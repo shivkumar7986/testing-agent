@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { Plus, ChevronDown, RefreshCw, Play, Sparkles } from "lucide-react";
+import { Plus, ChevronDown, RefreshCw, Play, Sparkles, ArrowUpRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { EnvBadge, type EnvValue } from "@/components/domain/EnvBadge";
@@ -44,65 +44,77 @@ export function QAEmployeeDashboard({
   const [selectedEnv, setSelectedEnv] = useState("All environments");
   const [envOpen, setEnvOpen] = useState(false);
 
-  // Employee tasks list matching Image 2
-  const EMPLOYEE_TASKS = [
-    {
-      id: "tsk-sso",
-      title: "SSO callback token expiry check",
-      statusBadge: "✕ Needs revision",
-      badgeClass:
-        "bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400",
-      website: "Billing Admin",
-      environment: "qa" as EnvValue,
-      planVersion: "Plan v1",
-      leadNote: "Lead note: Add invalid signature 401 assertion step.",
-      actionType: "fix",
-      actionLabel: "✦ Fix & Regenerate",
-      planId: "p-2",
-    },
-    {
-      id: "tsk-tracking",
-      title: "Verify login and open the Tracking page",
-      statusBadge: "✓ Approved",
-      badgeClass:
-        "bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400",
-      website: "Logistics Portal",
-      environment: "staging" as EnvValue,
-      planVersion: "Plan v2",
-      leadNote: null,
-      actionType: "run",
-      actionLabel: "▶ Run plan",
-      planId: "p-1",
-    },
-    {
-      id: "tsk-filters",
-      title: "Verify Dispatcher route filters",
-      statusBadge: "🕒 In review",
-      badgeClass:
-        "bg-[#FEF3C7] text-[#D97706] dark:bg-amber-950/40 dark:text-amber-400",
-      website: "Logistics Portal",
-      environment: "staging" as EnvValue,
-      planVersion: "Plan v1",
-      leadNote: "Submitted to Riya Sharma for approval",
-      actionType: "open",
-      actionLabel: "Open",
-      planId: "p-3",
-    },
-    {
-      id: "tsk-rounding",
-      title: "Invoice GST rounding boundary check",
-      statusBadge: "✎ Draft",
-      badgeClass:
-        "bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)]",
-      website: "Billing Admin",
-      environment: "qa" as EnvValue,
-      planVersion: "Plan —",
-      leadNote: null,
-      actionType: "open",
-      actionLabel: "Open",
-      planId: "p-4",
-    },
-  ];
+  // Dynamic Employee Tasks derived from `tasks` and `plans` props
+  const baseTasks = tasks.length > 0 ? tasks : [];
+  const dynamicEmployeeTasks = baseTasks.map((t) => {
+    // Find associated plan for this task
+    const associatedPlan =
+      (t.currentPlanId
+        ? plans.find(
+            (p) =>
+              p.id === t.currentPlanId ||
+              p.id === t.currentPlanId?.replace("plan-", "p-") ||
+              p.id === t.currentPlanId?.replace("p-", "plan-"),
+          )
+        : null) || plans.find((p) => p.taskId === t.id);
+
+    // Find associated website for environment
+    const associatedWebsite = websites.find((w) => w.id === t.websiteId);
+    const env = (associatedWebsite?.environment ||
+      (t as any).environment ||
+      "staging") as EnvValue;
+
+    let statusBadge = "✎ Draft";
+    let badgeClass =
+      "bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)]";
+    let actionType: "run" | "fix" | "open" = "open";
+    let actionLabel = "Open task";
+    let leadNote: string | null = null;
+
+    if (associatedPlan?.status === "rejected" || t.status === "failed") {
+      statusBadge = "✕ Needs revision";
+      badgeClass =
+        "bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400";
+      actionType = "fix";
+      actionLabel = "✦ Fix & Regenerate";
+      leadNote =
+        associatedPlan?.feedbackNote ||
+        "Lead note: Add invalid signature 401 assertion step.";
+    } else if (associatedPlan?.status === "approved" || t.status === "approved") {
+      statusBadge = "✓ Approved";
+      badgeClass =
+        "bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400";
+      actionType = "run";
+      actionLabel = "▶ Run plan";
+    } else if (associatedPlan?.status === "in_review" || t.status === "in_review") {
+      statusBadge = "🕒 In review";
+      badgeClass =
+        "bg-[#FEF3C7] text-[#D97706] dark:bg-amber-950/40 dark:text-amber-400";
+      actionType = "open";
+      actionLabel = "Review plan";
+      leadNote = "Submitted to QA Lead for sign-off";
+    } else if (associatedPlan) {
+      statusBadge = "✦ Plan Ready";
+      badgeClass =
+        "bg-[#EEF2FF] text-[#4F46E5] dark:bg-indigo-950/40 dark:text-indigo-400";
+      actionType = "open";
+      actionLabel = "View plan";
+    }
+
+    return {
+      id: t.id,
+      title: t.title,
+      statusBadge,
+      badgeClass,
+      website: t.websiteName || associatedWebsite?.name || "Logistics Portal",
+      environment: env,
+      planVersion: associatedPlan ? `Plan v${associatedPlan.version}` : "Plan —",
+      leadNote,
+      actionType,
+      actionLabel,
+      planId: associatedPlan?.id || null,
+    };
+  });
 
   // Employee recent runs matching Image 2
   const EMPLOYEE_RUNS = [
@@ -146,7 +158,34 @@ export function QAEmployeeDashboard({
     },
   ];
 
-  async function handleRunApprovedPlan(taskTitle: string, planId: string) {
+  const isAllEnvs = selectedEnv === "All environments" || selectedEnv === "all";
+  const matchesEnv = (env?: string) => {
+    if (isAllEnvs) return true;
+    if (!env) return false;
+    return env.toLowerCase() === selectedEnv.toLowerCase();
+  };
+
+  const filteredTasks = dynamicEmployeeTasks.filter((t) => matchesEnv(t.environment));
+  const filteredRuns = EMPLOYEE_RUNS.filter((r) => matchesEnv(r.environment));
+  const filteredAssignedWebsites = ASSIGNED_WEBSITES.filter((w) => matchesEnv(w.environment));
+
+  const totalMyTasks = filteredTasks.length;
+  const draftCount = filteredTasks.filter((t) => t.statusBadge.includes("Draft")).length;
+  const needsRevisionCount = filteredTasks.filter((t) => t.actionType === "fix").length;
+
+  const totalMyRuns = isAllEnvs ? 19 : filteredRuns.length;
+  const passedMyRuns = isAllEnvs ? 16 : filteredRuns.filter((r) => r.status === "passed").length;
+  const failedMyRuns = isAllEnvs ? 3 : filteredRuns.filter((r) => r.status === "failed").length;
+
+  const myPassRate =
+    totalMyRuns > 0
+      ? ((passedMyRuns / totalMyRuns) * 100).toFixed(1) + "%"
+      : isAllEnvs
+      ? "84.2%"
+      : "100%";
+
+  async function handleRunApprovedPlan(taskTitle: string, planId?: string | null) {
+    if (!planId) return;
     toast.success(`Started autonomous execution: ${taskTitle}`);
     try {
       await mockClient.triggerRun(planId);
@@ -265,10 +304,10 @@ export function QAEmployeeDashboard({
           </span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="mono-data text-[28px] font-bold text-gray-900 dark:text-white leading-none">
-              4
+              {totalMyTasks}
             </span>
             <span className="text-[12px] font-medium text-gray-500 dark:text-neutral-400">
-              1 draft
+              {draftCount} draft
             </span>
           </div>
         </Card>
@@ -280,7 +319,7 @@ export function QAEmployeeDashboard({
           </span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="mono-data text-[28px] font-bold text-gray-900 dark:text-white leading-none">
-              1
+              {needsRevisionCount}
             </span>
             <span className="text-[12px] font-medium text-rose-600 dark:text-rose-400">
               Lead feedback
@@ -295,10 +334,10 @@ export function QAEmployeeDashboard({
           </span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="mono-data text-[28px] font-bold text-gray-900 dark:text-white leading-none">
-              19
+              {totalMyRuns}
             </span>
             <span className="mono-data text-[12px] font-semibold text-emerald-600 dark:text-emerald-400">
-              16 passed
+              {passedMyRuns} passed
             </span>
           </div>
         </Card>
@@ -310,10 +349,10 @@ export function QAEmployeeDashboard({
           </span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="mono-data text-[28px] font-bold text-gray-900 dark:text-white leading-none">
-              84.2%
+              {myPassRate}
             </span>
             <span className="mono-data text-[12px] font-semibold text-rose-600 dark:text-rose-400">
-              3 to triage
+              {failedMyRuns} to triage
             </span>
           </div>
         </Card>
@@ -336,87 +375,98 @@ export function QAEmployeeDashboard({
 
               {/* Tasks list */}
               <div className="space-y-3">
-                {EMPLOYEE_TASKS.map((task) => (
-                  <div
-                    key={task.id}
-                    className="p-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-hover)] transition-colors flex items-center justify-between gap-4"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <h3 className="font-semibold text-[13px] text-gray-900 dark:text-white truncate">
-                          {task.title}
-                        </h3>
-                        <span
-                          className={cn(
-                            "px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0",
-                            task.badgeClass,
-                          )}
-                        >
-                          {task.statusBadge}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2 text-[12px] text-gray-500 dark:text-neutral-400 flex-wrap">
-                        <span className="font-medium text-gray-700 dark:text-gray-300">
-                          {task.website}
-                        </span>
-                        <EnvBadge env={task.environment} />
-                        <span>·</span>
-                        <span>{task.planVersion}</span>
-                        {task.leadNote && (
-                          <>
-                            <span>·</span>
-                            <span
-                              className={cn(
-                                "font-medium",
-                                task.actionType === "fix"
-                                  ? "text-rose-600 dark:text-rose-400"
-                                  : "text-gray-500",
-                              )}
-                            >
-                              {task.leadNote}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Action button */}
-                    {task.actionType === "run" ? (
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        onClick={() =>
-                          handleRunApprovedPlan(task.title, task.planId)
-                        }
-                        className="shrink-0 h-8 px-3.5 text-[12px] font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white gap-1"
-                      >
-                        <Play className="h-3 w-3 fill-current" /> Run plan
-                      </Button>
-                    ) : task.actionType === "fix" ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        asChild
-                        className="shrink-0 h-8 px-3 text-[12px] gap-1 font-medium border-gray-200"
-                      >
-                        <Link href={`/plans/${task.planId}`}>
-                          <Sparkles className="h-3.5 w-3.5 text-[#4F46E5]" />{" "}
-                          Fix & Regenerate
-                        </Link>
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        asChild
-                        className="shrink-0 h-8 px-3 text-[12px]"
-                      >
-                        <Link href={`/plans/${task.planId}`}>Open</Link>
-                      </Button>
-                    )}
+                {filteredTasks.length === 0 ? (
+                  <div className="p-8 text-center text-[var(--text-muted)] text-[13px] border border-dashed border-[var(--border)] rounded-lg">
+                    No tasks found for {selectedEnv} environment.
                   </div>
-                ))}
+                ) : (
+                  filteredTasks.map((task) => (
+                    <div
+                      key={task.id}
+                      className="p-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-hover)] transition-colors flex items-center justify-between gap-4"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2">
+                          <Link
+                            href={`/tasks/${task.id}`}
+                            className="font-semibold text-[13px] text-gray-900 dark:text-white hover:text-[#4F46E5] transition-colors truncate"
+                          >
+                            {task.title}
+                          </Link>
+                          <span
+                            className={cn(
+                              "px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0",
+                              task.badgeClass,
+                            )}
+                          >
+                            {task.statusBadge}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 text-[12px] text-gray-500 dark:text-neutral-400 flex-wrap">
+                          <span className="font-medium text-gray-700 dark:text-gray-300">
+                            {task.website}
+                          </span>
+                          <EnvBadge env={task.environment} />
+                          <span>·</span>
+                          <span>{task.planVersion}</span>
+                          {task.leadNote && (
+                            <>
+                              <span>·</span>
+                              <span
+                                className={cn(
+                                  "font-medium",
+                                  task.actionType === "fix"
+                                    ? "text-rose-600 dark:text-rose-400"
+                                    : "text-gray-500",
+                                )}
+                              >
+                                {task.leadNote}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Action button */}
+                      {task.actionType === "run" ? (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() =>
+                            handleRunApprovedPlan(task.title, task.planId)
+                          }
+                          className="shrink-0 h-8 px-3.5 text-[12px] font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white gap-1"
+                        >
+                          <Play className="h-3 w-3 fill-current" /> Run plan
+                        </Button>
+                      ) : task.actionType === "fix" ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          asChild
+                          className="shrink-0 h-8 px-3 text-[12px] gap-1 font-medium border-gray-200"
+                        >
+                          <Link href={`/plans/${task.planId}`}>
+                            <Sparkles className="h-3.5 w-3.5 text-[#4F46E5]" />{" "}
+                            Fix & Regenerate
+                          </Link>
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          asChild
+                          className="shrink-0 h-8 px-3 text-[12px] gap-1 font-medium border-gray-200"
+                        >
+                          <Link href={task.planId ? `/plans/${task.planId}` : `/tasks/${task.id}`}>
+                            Open <ArrowUpRight className="h-3.5 w-3.5 text-gray-400" />
+                          </Link>
+                        </Button>
+                      )}
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </Card>
@@ -531,70 +581,78 @@ export function QAEmployeeDashboard({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border)]">
-                  {EMPLOYEE_RUNS.map((run) => (
-                    <tr
-                      key={run.id}
-                      className="hover:bg-[var(--hover-row)] transition-colors"
-                    >
-                      <td className="py-3 px-4">
-                        {run.status === "passed" ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400">
-                            ✓ Passed
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400">
-                            ✕ Failed
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-4">
-                        <Link
-                          href={`/reports/${run.id}`}
-                          className="font-semibold text-[var(--text)] hover:text-[var(--primary)] transition-colors block leading-snug"
-                        >
-                          {run.taskTitle}
-                        </Link>
-                        <div className="flex items-center gap-2 mt-0.5">
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            {run.websiteName}
-                          </span>
-                          <EnvBadge env={run.environment} />
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
-                        {run.planVersion}
-                      </td>
-                      <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
-                        {run.duration}
-                      </td>
-                      <td className="py-3 px-4 text-[12px] text-[var(--text-muted)]">
-                        {run.started}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        {run.status === "failed" ? (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => handleTriageClick(run.taskTitle)}
-                            className="h-7 px-3 text-[12px] font-medium border-gray-200"
-                          >
-                            Triage
-                          </Button>
-                        ) : (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() =>
-                              toast.success(`Re-triggering ${run.taskTitle}`)
-                            }
-                            className="h-7 px-3 text-[12px] font-medium border-gray-200 gap-1"
-                          >
-                            <RefreshCw className="h-3 w-3" /> Re-run
-                          </Button>
-                        )}
+                  {filteredRuns.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-[var(--text-muted)] text-[13px]">
+                        No recent runs found for {selectedEnv} environment.
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredRuns.map((run) => (
+                      <tr
+                        key={run.id}
+                        className="hover:bg-[var(--hover-row)] transition-colors"
+                      >
+                        <td className="py-3 px-4">
+                          {run.status === "passed" ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400">
+                              ✓ Passed
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400">
+                              ✕ Failed
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          <Link
+                            href={`/reports/${run.id}`}
+                            className="font-semibold text-[var(--text)] hover:text-[var(--primary)] transition-colors block leading-snug"
+                          >
+                            {run.taskTitle}
+                          </Link>
+                          <div className="flex items-center gap-2 mt-0.5">
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {run.websiteName}
+                            </span>
+                            <EnvBadge env={run.environment} />
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
+                          {run.planVersion}
+                        </td>
+                        <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
+                          {run.duration}
+                        </td>
+                        <td className="py-3 px-4 text-[12px] text-[var(--text-muted)]">
+                          {run.started}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          {run.status === "failed" ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => handleTriageClick(run.taskTitle)}
+                              className="h-7 px-3 text-[12px] font-medium border-gray-200"
+                            >
+                              Triage
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() =>
+                                toast.success(`Re-triggering ${run.taskTitle}`)
+                              }
+                              className="h-7 px-3 text-[12px] font-medium border-gray-200 gap-1"
+                            >
+                              <RefreshCw className="h-3 w-3" /> Re-run
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -615,35 +673,41 @@ export function QAEmployeeDashboard({
               </div>
 
               <div className="space-y-3">
-                {ASSIGNED_WEBSITES.map((site) => (
-                  <div
-                    key={site.id}
-                    className="p-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-hover)] transition-colors flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-[13px] text-gray-900 dark:text-white">
-                          {site.name}
-                        </span>
-                        <EnvBadge env={site.environment} />
-                      </div>
-                      <p className="text-[11px] text-gray-400 dark:text-neutral-500 mt-0.5">
-                        {site.configVersion} · {site.rolesCount}
-                      </p>
-                    </div>
-
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      asChild
-                      className="h-7 px-2.5 text-[12px] font-medium border-gray-200 shrink-0"
-                    >
-                      <Link href={`/websites/${site.id}/config`}>
-                        View rules
-                      </Link>
-                    </Button>
+                {filteredAssignedWebsites.length === 0 ? (
+                  <div className="p-6 text-center text-[var(--text-muted)] text-[12px] border border-dashed border-[var(--border)] rounded-lg">
+                    No websites assigned for {selectedEnv} environment.
                   </div>
-                ))}
+                ) : (
+                  filteredAssignedWebsites.map((site) => (
+                    <div
+                      key={site.id}
+                      className="p-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-hover)] transition-colors flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-[13px] text-gray-900 dark:text-white">
+                            {site.name}
+                          </span>
+                          <EnvBadge env={site.environment} />
+                        </div>
+                        <p className="text-[11px] text-gray-400 dark:text-neutral-500 mt-0.5">
+                          {site.configVersion} · {site.rolesCount}
+                        </p>
+                      </div>
+
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        asChild
+                        className="h-7 px-2.5 text-[12px] font-medium border-gray-200 shrink-0"
+                      >
+                        <Link href={`/websites/${site.id}/config`}>
+                          View rules
+                        </Link>
+                      </Button>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </Card>

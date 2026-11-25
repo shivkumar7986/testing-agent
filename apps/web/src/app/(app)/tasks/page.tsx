@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
 import { mockClient } from '@/mocks/mockClient'
 import type { Task } from '@/mocks/data/tasks.mock'
+import type { Website } from '@/mocks/data/websites.mock'
 import { useUIStore } from '@/stores/ui.store'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
@@ -27,6 +28,7 @@ function TasksPageContent() {
   const { can, meta } = usePermissions()
   const canCreate = can('task.create')
   const [tasks, setTasks] = useState<Task[]>([])
+  const [websites, setWebsites] = useState<Website[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [selectedWebsite, setSelectedWebsite] = useState('all')
@@ -34,9 +36,21 @@ function TasksPageContent() {
 
   useEffect(() => {
     loadTasks()
+    loadWebsites()
     if (searchParams.get('new') === 'true') {
       const webId = searchParams.get('websiteId')
       openFormDrawer('create-task', webId ? { websiteId: webId } : undefined)
+    }
+
+    const handleWebsitesChanged = () => loadWebsites()
+    const handleTasksChanged = () => loadTasks()
+
+    window.addEventListener('testing_agent_websites_changed', handleWebsitesChanged)
+    window.addEventListener('testing_agent_tasks_changed', handleTasksChanged)
+
+    return () => {
+      window.removeEventListener('testing_agent_websites_changed', handleWebsitesChanged)
+      window.removeEventListener('testing_agent_tasks_changed', handleTasksChanged)
     }
   }, [searchParams, formDrawer])
 
@@ -45,6 +59,11 @@ function TasksPageContent() {
     const data = await mockClient.getTasks()
     setTasks(data)
     setLoading(false)
+  }
+
+  async function loadWebsites() {
+    const data = await mockClient.getWebsites()
+    setWebsites(data)
   }
 
   function handleCloneTask(task: Task) {
@@ -64,15 +83,22 @@ function TasksPageContent() {
       })
   }
 
-  // Unique websites list for the dropdown filter
-  const websiteOptions = Array.from(new Set(tasks.map((t) => t.websiteName)))
+  // Unique websites list for the dropdown filter (includes all registered websites + tasks)
+  const websiteOptions = Array.from(
+    new Set([
+      ...websites.filter((w) => w.status !== 'archived').map((w) => w.name),
+      ...tasks.map((t) => t.websiteName),
+    ])
+  ).filter(Boolean).sort()
 
   const filtered = tasks.filter((t) => {
     const matchesSearch =
       t.title.toLowerCase().includes(search.toLowerCase()) ||
       (t.displayId || t.id).toLowerCase().includes(search.toLowerCase())
     const matchesWebsite =
-      selectedWebsite === 'all' || t.websiteName === selectedWebsite
+      selectedWebsite === 'all' ||
+      t.websiteName === selectedWebsite ||
+      t.websiteId === selectedWebsite
     const matchesStatus =
       selectedStatus === 'all' ||
       (selectedStatus === 'approved' && t.status === 'approved') ||

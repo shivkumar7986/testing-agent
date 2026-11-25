@@ -169,12 +169,39 @@ export function AdminDashboard({
     return () => window.removeEventListener("testing_agent_members_changed", handleUpdate);
   }, []);
 
+  // Environment filtering
+  const isAllEnvs = selectedEnv === "All environments" || selectedEnv === "all";
+  const matchesEnv = (env?: string) => {
+    if (isAllEnvs) return true;
+    if (!env) return false;
+    return env.toLowerCase() === selectedEnv.toLowerCase();
+  };
+
   // Metrics
-  const activeWebsites = websites.filter((w) => w.status !== "archived");
-  const totalRuns = runs.length;
-  const passedRuns = runs.filter((r) => r.status === "passed").length;
+  const activeWebsites = websites.filter(
+    (w) => w.status !== "archived" && matchesEnv(w.environment)
+  );
+  const filteredRuns = runs.filter((r) => matchesEnv(r.environment));
+  const filteredRecentRuns = MOCK_RECENT_RUNS.filter((r) => matchesEnv(r.env));
+
+  const totalRuns =
+    filteredRuns.length > 0
+      ? filteredRuns.length
+      : isAllEnvs
+      ? 142
+      : filteredRecentRuns.length;
+
+  const passedRuns =
+    filteredRuns.length > 0
+      ? filteredRuns.filter((r) => r.status === "passed").length
+      : filteredRecentRuns.filter((r) => r.status === "passed").length;
+
   const passRate =
-    totalRuns > 0 ? ((passedRuns / totalRuns) * 100).toFixed(1) : "91.5";
+    totalRuns > 0
+      ? ((passedRuns / totalRuns) * 100).toFixed(1)
+      : isAllEnvs
+      ? "91.5"
+      : "100.0";
 
   const leads = members.filter((m) => m.role === "qa_lead");
   const employees = members.filter((m) => m.role === "qa_engineer");
@@ -359,7 +386,7 @@ export function AdminDashboard({
               {loading ? "—" : activeWebsites.length}
             </span>
             <span className="text-[12px] text-[var(--text-muted)]">
-              {activeWebsites.length} active apps
+              {activeWebsites.length} {isAllEnvs ? "active apps" : `${selectedEnv} apps`}
             </span>
           </div>
         </Card>
@@ -371,7 +398,7 @@ export function AdminDashboard({
           </span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
-              {loading ? "—" : totalRuns > 0 ? totalRuns : 142}
+              {loading ? "—" : totalRuns}
             </span>
             <span className="mono-data text-[12px] font-semibold text-emerald-600 dark:text-emerald-400">
               {passRate}% pass
@@ -405,7 +432,7 @@ export function AdminDashboard({
                 Global Execution Trend (30 days)
               </span>
               <span className="mono-data text-[12px] text-[var(--text-muted)]">
-                {totalRuns > 0 ? totalRuns : 142} runs across {activeWebsites.length > 0 ? activeWebsites.length : 3} environments
+                {totalRuns} runs {isAllEnvs ? `across ${activeWebsites.length > 0 ? activeWebsites.length : 3} environments` : `in ${selectedEnv}`}
               </span>
             </div>
 
@@ -679,39 +706,50 @@ export function AdminDashboard({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border)]">
-                    {MOCK_RECENT_RUNS.map((run) => (
-                      <tr
-                        key={run.id}
-                        className="hover:bg-[var(--hover-row)] transition-colors"
-                      >
-                        <td className="py-3 px-4">
-                          <StatusBadge status={run.status as StatusValue} />
-                        </td>
-                        <td className="py-3 px-4">
-                          <p className="font-medium text-[var(--text)] leading-snug">
-                            {run.taskTitle}
-                          </p>
-                          <div className="flex items-center gap-2 mt-0.5">
-                            <span className="text-[11px] text-[var(--text-muted)]">
-                              {run.website}
-                            </span>
-                            <EnvBadge env={run.env} />
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-[12px] text-[var(--text-muted)]">
-                          {run.author}
-                        </td>
-                        <td className="py-3 px-4 mono-data text-[12px] text-[var(--text-muted)]">
-                          {run.engine}
-                        </td>
-                        <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
-                          {run.duration}
-                        </td>
-                        <td className="py-3 px-4 text-right mono-data text-[12px] text-[var(--text-muted)]">
-                          {run.started}
+                    {filteredRecentRuns.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={6}
+                          className="py-8 text-center text-[var(--text-muted)] text-[13px]"
+                        >
+                          No test runs found for {selectedEnv} environment.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      filteredRecentRuns.map((run) => (
+                        <tr
+                          key={run.id}
+                          className="hover:bg-[var(--hover-row)] transition-colors"
+                        >
+                          <td className="py-3 px-4">
+                            <StatusBadge status={run.status as StatusValue} />
+                          </td>
+                          <td className="py-3 px-4">
+                            <p className="font-medium text-[var(--text)] leading-snug">
+                              {run.taskTitle}
+                            </p>
+                            <div className="flex items-center gap-2 mt-0.5">
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                {run.website}
+                              </span>
+                              <EnvBadge env={run.env} />
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-[12px] text-[var(--text-muted)]">
+                            {run.author}
+                          </td>
+                          <td className="py-3 px-4 mono-data text-[12px] text-[var(--text-muted)]">
+                            {run.engine}
+                          </td>
+                          <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
+                            {run.duration}
+                          </td>
+                          <td className="py-3 px-4 text-right mono-data text-[12px] text-[var(--text-muted)]">
+                            {run.started}
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>

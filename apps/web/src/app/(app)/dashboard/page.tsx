@@ -25,6 +25,22 @@ export default function DashboardPage() {
 
   useEffect(() => {
     loadDashboardData();
+
+    const handleUpdate = () => {
+      loadDashboardData();
+    };
+
+    window.addEventListener("testing_agent_tasks_changed", handleUpdate);
+    window.addEventListener("testing_agent_plans_changed", handleUpdate);
+    window.addEventListener("testing_agent_websites_changed", handleUpdate);
+    window.addEventListener("testing_agent_runs_changed", handleUpdate);
+
+    return () => {
+      window.removeEventListener("testing_agent_tasks_changed", handleUpdate);
+      window.removeEventListener("testing_agent_plans_changed", handleUpdate);
+      window.removeEventListener("testing_agent_websites_changed", handleUpdate);
+      window.removeEventListener("testing_agent_runs_changed", handleUpdate);
+    };
   }, []);
 
   async function loadDashboardData() {

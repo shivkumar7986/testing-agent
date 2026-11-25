@@ -88,6 +88,10 @@ export const mockClient = {
       diffPreview: `baseUrl: "${newSite.baseUrl}"\nloginUrl: "${newSite.loginUrl}"\nenvironment: "${newSite.environment}"`,
     })
 
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('testing_agent_websites_changed'))
+    }
+
     return newSite
   },
 
@@ -97,6 +101,11 @@ export const mockClient = {
     if (idx === -1) throw new Error('Website not found')
     all[idx] = { ...all[idx], ...updates, updatedAt: new Date().toISOString() }
     saveState(STORAGE_KEYS.websites, all)
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('testing_agent_websites_changed'))
+    }
+
     return all[idx]
   },
 
@@ -180,7 +189,14 @@ export const mockClient = {
 
   getTaskById: async (id: string): Promise<Task | null> => {
     const all = await mockClient.getTasks()
-    return all.find((t) => t.id === id) || null
+    const taskAliasMap: Record<string, string> = {
+      'tsk-sso': 'tsk-198',
+      'tsk-tracking': 'tsk-201',
+      'tsk-filters': 'tsk-199',
+      'tsk-rounding': 'tsk-200',
+    }
+    const resolvedId = taskAliasMap[id] || id
+    return all.find((t) => t.id === resolvedId || t.displayId === resolvedId || t.id === id) || null
   },
 
   createTask: async (data: Omit<Task, 'id' | 'createdAt' | 'updatedAt' | 'status'> & { status?: Task['status'] }): Promise<Task> => {
@@ -210,12 +226,21 @@ export const mockClient = {
   // Plans
   getPlans: async (): Promise<TestPlan[]> => {
     const all = loadState<Record<string, TestPlan>>(STORAGE_KEYS.plans, INITIAL_PLANS)
-    return Object.values(all)
+    const unique = new Map<string, TestPlan>()
+    for (const [key, plan] of Object.entries(all)) {
+      const canonicalKey = key.replace('p-', 'plan-')
+      if (!unique.has(canonicalKey) || key.startsWith('plan-')) {
+        unique.set(canonicalKey, plan)
+      }
+    }
+    return Array.from(unique.values())
   },
 
   getPlanById: async (planId: string): Promise<TestPlan | null> => {
     const all = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    return all[planId] || null
+    if (all[planId]) return all[planId]
+    const alias = planId.startsWith('p-') ? planId.replace('p-', 'plan-') : planId.replace('plan-', 'p-')
+    return all[alias] || null
   },
 
   generatePlan: async (taskId: string, feedback?: string): Promise<TestPlan> => {
@@ -333,13 +358,20 @@ export const mockClient = {
 
   approvePlan: async (planId: string): Promise<TestPlan> => {
     const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    let plan = allPlans[planId]
+    const normalizedId = allPlans[planId]
+      ? planId
+      : allPlans[planId.replace('p-', 'plan-')]
+      ? planId.replace('p-', 'plan-')
+      : planId
+    let plan = allPlans[normalizedId] || allPlans[planId]
     if (!plan) {
       const rawTasks = loadState<Task[]>(STORAGE_KEYS.tasks, INITIAL_TASKS)
-      const foundTask = rawTasks.find((t) => t.currentPlanId === planId)
+      const foundTask = rawTasks.find(
+        (t) => t.currentPlanId === planId || t.currentPlanId === normalizedId
+      )
       plan = {
         id: planId,
-        taskId: foundTask?.id || 't-1',
+        taskId: foundTask?.id || 'tsk-201',
         version: 1,
         status: 'approved',
         generatedBy: 'ai',
@@ -354,11 +386,16 @@ export const mockClient = {
     plan.approvedAt = new Date().toISOString()
     plan.approvedById = 'user-current'
     allPlans[planId] = plan
+    allPlans[normalizedId] = plan
     saveState(STORAGE_KEYS.plans, allPlans)
 
-    // Update task status
+    // Update task status safely
     if (plan.taskId) {
-      await mockClient.updateTask(plan.taskId, { status: 'approved' })
+      try {
+        await mockClient.updateTask(plan.taskId, { status: 'approved' })
+      } catch {
+        // Safe fallback if taskId is untracked
+      }
     }
 
     const actor = getCurrentActor()
@@ -380,13 +417,20 @@ export const mockClient = {
 
   rejectPlan: async (planId: string): Promise<TestPlan> => {
     const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    let plan = allPlans[planId]
+    const normalizedId = allPlans[planId]
+      ? planId
+      : allPlans[planId.replace('p-', 'plan-')]
+      ? planId.replace('p-', 'plan-')
+      : planId
+    let plan = allPlans[normalizedId] || allPlans[planId]
     if (!plan) {
       const rawTasks = loadState<Task[]>(STORAGE_KEYS.tasks, INITIAL_TASKS)
-      const foundTask = rawTasks.find((t) => t.currentPlanId === planId)
+      const foundTask = rawTasks.find(
+        (t) => t.currentPlanId === planId || t.currentPlanId === normalizedId
+      )
       plan = {
         id: planId,
-        taskId: foundTask?.id || 't-1',
+        taskId: foundTask?.id || 'tsk-201',
         version: 1,
         status: 'rejected',
         generatedBy: 'ai',
@@ -401,6 +445,7 @@ export const mockClient = {
     plan.rejectedAt = new Date().toISOString()
     plan.rejectedById = 'user-current'
     allPlans[planId] = plan
+    allPlans[normalizedId] = plan
     saveState(STORAGE_KEYS.plans, allPlans)
 
     const actor = getCurrentActor()
@@ -465,8 +510,17 @@ export const mockClient = {
   triggerRun: async (planId: string): Promise<Run> => {
     const plan = await mockClient.getPlanById(planId)
     if (!plan) throw new Error('Plan not found')
-    const task = await mockClient.getTaskById(plan.taskId)
-    if (!task) throw new Error('Task not found')
+    const foundTask = await mockClient.getTaskById(plan.taskId)
+    const task: Task = foundTask || {
+      id: plan.taskId || 'tsk-201',
+      websiteId: 'web-1',
+      websiteName: 'Logistics Portal',
+      title: plan.summary || 'Autonomous Test Execution',
+      status: 'approved',
+      providerKind: 'ollama',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
 
     const runId = `run-${Date.now()}`
     const casesCount = plan.cases?.length || 3

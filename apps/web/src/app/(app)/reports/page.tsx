@@ -15,12 +15,14 @@ import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
 import { mockClient } from '@/mocks/mockClient'
 import type { Run } from '@/mocks/data/runs.mock'
+import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 
 export default function ReportsPage() {
   const router = useRouter()
   const [runs, setRuns] = useState<Run[]>([])
+  const [websites, setWebsites] = useState<Website[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [selectedWebsite, setSelectedWebsite] = useState('all')
@@ -30,6 +32,18 @@ export default function ReportsPage() {
 
   useEffect(() => {
     loadRuns()
+    loadWebsites()
+
+    const handleWebsitesChanged = () => loadWebsites()
+    const handleRunsChanged = () => loadRuns()
+
+    window.addEventListener('testing_agent_websites_changed', handleWebsitesChanged)
+    window.addEventListener('testing_agent_runs_changed', handleRunsChanged)
+
+    return () => {
+      window.removeEventListener('testing_agent_websites_changed', handleWebsitesChanged)
+      window.removeEventListener('testing_agent_runs_changed', handleRunsChanged)
+    }
   }, [])
 
   async function loadRuns() {
@@ -37,6 +51,11 @@ export default function ReportsPage() {
     const data = await mockClient.getRuns()
     setRuns(data)
     setLoading(false)
+  }
+
+  async function loadWebsites() {
+    const data = await mockClient.getWebsites()
+    setWebsites(data)
   }
 
   function toggleSelect(id: string) {
@@ -86,7 +105,12 @@ export default function ReportsPage() {
     toast.success('Generated and downloaded comprehensive report')
   }
 
-  const websiteOptions = Array.from(new Set(runs.map((r) => r.websiteName)))
+  const websiteOptions = Array.from(
+    new Set([
+      ...websites.filter((w) => w.status !== 'archived').map((w) => w.name),
+      ...runs.map((r) => r.websiteName),
+    ])
+  ).filter(Boolean).sort()
 
   const filtered = runs.filter((r) => {
     const matchesSearch =

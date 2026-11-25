@@ -38,18 +38,28 @@ export function CreateTaskDrawer({
   const isWebsiteLocked = Boolean(formDrawerData?.websiteId)
 
   useEffect(() => {
+    function loadSites() {
+      mockClient.getWebsites().then((sites) => {
+        const activeSites = sites.filter((s) => s.status !== 'archived')
+        setWebsites(activeSites)
+        if (formDrawerData?.websiteId) {
+          setSelectedWebsiteId(formDrawerData.websiteId)
+        } else if (activeSites.length > 0 && (!selectedWebsiteId || !activeSites.some(s => s.id === selectedWebsiteId))) {
+          setSelectedWebsiteId(activeSites[0].id)
+        }
+      })
+    }
+
     if (isOpen) {
       if (formDrawerData?.websiteId) {
         setSelectedWebsiteId(formDrawerData.websiteId)
       }
-      mockClient.getWebsites().then((sites) => {
-        setWebsites(sites)
-        if (formDrawerData?.websiteId) {
-          setSelectedWebsiteId(formDrawerData.websiteId)
-        } else if (sites.length > 0 && !selectedWebsiteId) {
-          setSelectedWebsiteId(sites[0].id)
-        }
-      })
+      loadSites()
+
+      window.addEventListener('testing_agent_websites_changed', loadSites)
+      return () => {
+        window.removeEventListener('testing_agent_websites_changed', loadSites)
+      }
     }
   }, [isOpen, formDrawerData])
 
