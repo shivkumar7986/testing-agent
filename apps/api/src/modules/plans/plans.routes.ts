@@ -133,3 +133,12 @@ plansRouter.post(
     }
   }
 )
+
+plansRouter.delete('/plans/:id', requireRole('admin', 'qa_lead'), async (req, res, next) => {
+  try {
+    await plansService.remove(String(req.params.id), req.user!)
+    res.status(204).end()
+  } catch (err) {
+    next(err)
+  }
+})

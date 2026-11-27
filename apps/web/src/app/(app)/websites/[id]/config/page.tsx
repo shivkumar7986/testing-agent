@@ -98,7 +98,7 @@ function ConfigSideDrawer({
             <div className="flex items-start justify-between pb-1">
               <div>
                 <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
-                  <Sparkles className="h-4 w-4 text-[#4F46E5]" /> {title}
+                  <Sparkles className="h-4 w-4 text-[#047857]" /> {title}
                 </h2>
                 {description && (
                   <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
@@ -132,7 +132,7 @@ function ConfigSideDrawer({
             <button
               type="submit"
               disabled={loading}
-              className="h-10 px-5 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50 cursor-pointer flex items-center gap-2"
+              className="h-10 px-5 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50 cursor-pointer flex items-center gap-2"
             >
               {loading ? (
                 <>
@@ -169,7 +169,7 @@ export default function WebsiteConfigPage({
     | "rules"
     | "instructions"
     | "credentials"
-  >("roles");
+  >("credentials");
 
   // Version note state
   const [versionNote, setVersionNote] = useState("");
@@ -524,17 +524,36 @@ export default function WebsiteConfigPage({
     if (!config) return;
 
     if (process.env.NEXT_PUBLIC_USE_MOCKS === "false") {
-      const matchedRole =
-        config.roles.find((r) => r.id === editingCred?.roleId) ||
-        config.roles.find((r) => r.name.toLowerCase() === credForm.roleName.toLowerCase()) ||
-        config.roles[0];
-
-      if (!matchedRole) {
-        toast.error("Please create a Website Role in the Roles tab first.");
-        return;
-      }
+      const roleName = credForm.roleName.trim() || "user";
+      let matchedRole =
+        (editingCred ? config.roles.find((r) => r.id === editingCred.roleId) : undefined) ||
+        config.roles.find((r) => r.name.toLowerCase() === roleName.toLowerCase());
 
       try {
+        if (!matchedRole) {
+          const updatedConfig = await apiClient.updateConfig(config.websiteId, {
+            ...config,
+            roles: [
+              ...config.roles,
+              {
+                id: `tmp-${Date.now()}`,
+                name: roleName,
+                description: `${roleName} role`,
+                landingPath: "/dashboard",
+                allowedModules: ["Dashboard"],
+              },
+            ],
+          });
+          matchedRole = updatedConfig.roles.find(
+            (r) => r.name.toLowerCase() === roleName.toLowerCase()
+          );
+        }
+
+        if (!matchedRole) {
+          toast.error("Could not resolve role for credential");
+          return;
+        }
+
         await (apiClient as any).upsertCredential(
           config.websiteId,
           matchedRole.id,
@@ -671,19 +690,11 @@ export default function WebsiteConfigPage({
       {/* Top Header matching user screenshot */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-[22px] font-bold text-gray-900 dark:text-white tracking-tight">
-              {website?.name || "Logistics Portal"} · Configuration
-            </h1>
-            <span className="mono-data text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-[4px] bg-[#E0F2FE] text-[#0284C7] dark:bg-sky-950/40 dark:text-sky-400">
-              {website?.environment
-                ? website.environment.toUpperCase()
-                : "STAGING"}
-            </span>
-          </div>
+          <h1 className="text-[22px] font-bold text-gray-900 dark:text-white tracking-tight">
+            {website?.name || "Website"}
+          </h1>
           <p className="mono-data text-[12px] text-gray-500 dark:text-neutral-400 mt-1">
-            {website?.baseUrl || "https://staging.logistics.internal"} · Context
-            injected into Ollama & Gemini planners
+            {website?.baseUrl || ""}
           </p>
         </div>
 
@@ -694,7 +705,7 @@ export default function WebsiteConfigPage({
             asChild
             className="h-9 px-3.5 text-[13px] font-medium border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--hover-subtle)] hover:border-[var(--border-hover)] text-[var(--text)] rounded-lg transition-colors"
           >
-            <Link href={`/websites/${params.id}`}>← Overview</Link>
+            <Link href="/websites">← Websites</Link>
           </Button>
           <Button
             variant="primary"
@@ -705,7 +716,7 @@ export default function WebsiteConfigPage({
                 websiteId: website?.id || params.id,
               })
             }
-            className="gap-1.5 font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-9"
+            className="gap-1.5 font-medium bg-[#047857] hover:bg-[#065F46] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-9"
           >
             <Sparkles className="h-4 w-4" /> Create task
           </Button>
@@ -730,33 +741,6 @@ export default function WebsiteConfigPage({
         </div>
       )}
 
-      {/* 7 Tabs Navigation Row matching screenshots */}
-      <div className="flex items-center gap-6 border-b border-[var(--border)] text-[13px] overflow-x-auto">
-        {tabsList.map((t) => {
-          const isActive = activeTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setActiveTab(t.id)}
-              className={cn(
-                "flex items-center gap-1.5 pb-2.5 font-medium transition-colors select-none whitespace-nowrap cursor-pointer",
-                isActive
-                  ? "text-gray-900 dark:text-white font-semibold border-b-2 border-[#4F46E5] -mb-[1px]"
-                  : "text-gray-500 dark:text-neutral-400 hover:text-gray-900 dark:hover:text-white",
-              )}
-            >
-              <span>{t.label}</span>
-              {t.count !== null && (
-                <span className="text-[11px] font-medium text-[var(--text-muted)] bg-[var(--hover-subtle)] border border-[var(--border)] px-1.5 py-0.2 rounded-full">
-                  {t.count}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-
       {/* TAB 1: ROLES */}
       {activeTab === "roles" && (
         <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
@@ -775,7 +759,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={handleOpenAddRole}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                className="h-8 px-3.5 text-[12px] font-medium bg-[#047857] hover:bg-[#065F46] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
               >
                 + Add role
               </button>
@@ -860,12 +844,12 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated roles mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#4F46E5] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#047857] transition-colors"
               />
               <button
                 type="button"
                 onClick={() => handleSaveSection("roles")}
-                className="h-10 px-4 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save roles
               </button>
@@ -891,7 +875,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={handleOpenAddModule}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                className="h-8 px-3.5 text-[12px] font-medium bg-[#047857] hover:bg-[#065F46] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
               >
                 + Add module
               </button>
@@ -975,12 +959,12 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated modules mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#4F46E5] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#047857] transition-colors"
               />
               <button
                 type="button"
                 onClick={() => handleSaveSection("modules")}
-                className="h-10 px-4 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save modules
               </button>
@@ -1018,7 +1002,7 @@ export default function WebsiteConfigPage({
                     onChange={(e) =>
                       setAuthForm((p) => ({ ...p, authMethod: e.target.value }))
                     }
-                    className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#4F46E5] appearance-none cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                    className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#047857] appearance-none cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     <option value="Form login (Email / Password)">
                       Form login (Email / Password)
@@ -1046,7 +1030,7 @@ export default function WebsiteConfigPage({
                       redirectTarget: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#4F46E5] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#047857] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -1067,7 +1051,7 @@ export default function WebsiteConfigPage({
                       usernameSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#4F46E5] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#047857] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
 
@@ -1085,7 +1069,7 @@ export default function WebsiteConfigPage({
                       passwordSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#4F46E5] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#047857] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -1106,7 +1090,7 @@ export default function WebsiteConfigPage({
                       successIndicatorSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#4F46E5] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#047857] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
 
@@ -1124,7 +1108,7 @@ export default function WebsiteConfigPage({
                       failureMessageSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#4F46E5] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#047857] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -1138,12 +1122,12 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated auth flow mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#4F46E5] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#047857] transition-colors"
               />
               <button
                 type="button"
                 onClick={handleSaveAuthFlow}
-                className="h-10 px-4 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save auth flow
               </button>
@@ -1170,7 +1154,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={handleOpenAddRule}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                className="h-8 px-3.5 text-[12px] font-medium bg-[#047857] hover:bg-[#065F46] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
               >
                 + Add rule
               </button>
@@ -1196,7 +1180,7 @@ export default function WebsiteConfigPage({
                       P1
                     </span>
                   ) : rule.priority === "P3" || rule.priority === "low" ? (
-                    <span className="mono-data text-[11px] font-bold px-2 py-0.5 rounded-[4px] bg-[#E0E7FF] text-[#4F46E5] dark:bg-indigo-950/40 dark:text-indigo-400 shrink-0">
+                    <span className="mono-data text-[11px] font-bold px-2 py-0.5 rounded-[4px] bg-[#E0E7FF] text-[#047857] dark:bg-emerald-950/40 dark:text-emerald-400 shrink-0">
                       P3
                     </span>
                   ) : (
@@ -1230,7 +1214,7 @@ export default function WebsiteConfigPage({
                     <Switch
                       checked={rule.isActive}
                       onCheckedChange={() => toggleRule(rule.id)}
-                      className="data-[state=checked]:bg-[#4F46E5]"
+                      className="data-[state=checked]:bg-[#047857]"
                     />
                     <button
                       type="button"
@@ -1266,12 +1250,12 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated business rules mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#4F46E5] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#047857] transition-colors"
               />
               <button
                 type="button"
                 onClick={() => handleSaveSection("business rules")}
-                className="h-10 px-4 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save business rules
               </button>
@@ -1310,7 +1294,7 @@ export default function WebsiteConfigPage({
               value={instructionsText}
               onChange={(e) => setInstructionsText(e.target.value)}
               placeholder="Enter instructions appended directly to all AI agent reasoning loops..."
-              className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#4F46E5] transition-colors resize-none leading-relaxed disabled:opacity-60 disabled:cursor-not-allowed"
+              className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#047857] transition-colors resize-none leading-relaxed disabled:opacity-60 disabled:cursor-not-allowed"
             />
 
             {/* Quick Insert Examples */}
@@ -1366,12 +1350,12 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated instructions mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#4F46E5] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#047857] transition-colors"
               />
               <button
                 type="button"
                 onClick={handleSaveInstructions}
-                className="h-10 px-4 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save instructions
               </button>
@@ -1398,27 +1382,15 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={handleOpenAddCredential}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                className="h-8 px-3.5 text-[12px] font-medium bg-[#047857] hover:bg-[#065F46] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
               >
                 + Add credential
               </button>
             )}
           </div>
 
-          {/* Notice Banner */}
-          <div className="mx-6 mt-4 p-3 rounded-lg bg-[#EEF2FF]/60 dark:bg-indigo-950/30 border border-[#4F46E5]/20 flex items-center gap-2.5 text-[12px] text-gray-700 dark:text-gray-300">
-            <span className="text-[14px]">🛡</span>
-            <span>
-              <b className="font-semibold text-gray-900 dark:text-white">
-                Never sent to AI:
-              </b>{" "}
-              Stored credentials are masked in the UI, redacted from logs, and
-              stripped out of all Ollama and Gemini prompt packages.
-            </span>
-          </div>
-
           {/* Table */}
-          <div className="overflow-x-auto mt-4">
+          <div className="overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--border)] text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
@@ -1486,26 +1458,6 @@ export default function WebsiteConfigPage({
               </tbody>
             </table>
           </div>
-
-          {/* Bottom Version Note Bar */}
-          {canEditConfig && (
-            <div className="p-4 px-6 border-t border-[var(--border)] flex items-center gap-3 bg-[var(--surface)]">
-              <input
-                type="text"
-                placeholder="Version note (e.g. Updated credentials mapping)..."
-                value={versionNote}
-                onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#4F46E5] transition-colors"
-              />
-              <button
-                type="button"
-                onClick={() => handleSaveSection("credentials")}
-                className="h-10 px-4 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
-              >
-                Save credentials
-              </button>
-            </div>
-          )}
         </div>
       )}
 
@@ -1731,29 +1683,18 @@ export default function WebsiteConfigPage({
       >
         <div className="space-y-1.5">
           <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
-            Associated role
+            Role *
           </label>
-          <select
+          <input
+            type="text"
+            required
             value={credForm.roleName}
             onChange={(e) =>
               setCredForm((p) => ({ ...p, roleName: e.target.value }))
             }
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all cursor-pointer"
-          >
-            {config.roles.length > 0 ? (
-              config.roles.map((r) => (
-                <option key={r.id} value={r.name}>
-                  {r.name}
-                </option>
-              ))
-            ) : (
-              <>
-                <option value="Admin">Admin</option>
-                <option value="Dispatcher">Dispatcher</option>
-                <option value="Viewer">Viewer</option>
-              </>
-            )}
-          </select>
+            placeholder="e.g. employee or admin"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
+          />
         </div>
 
         <div className="space-y-1.5">
@@ -1775,7 +1716,7 @@ export default function WebsiteConfigPage({
 
         <div className="space-y-1.5">
           <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
-            Password / Secret token{" "}
+            Password{" "}
             {editingCred ? "(Leave blank to keep existing)" : "*"}
           </label>
           <input

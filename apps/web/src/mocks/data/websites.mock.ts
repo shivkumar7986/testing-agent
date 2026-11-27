@@ -6,6 +6,7 @@ export interface Website {
   environment: 'dev' | 'staging' | 'qa' | 'production'
   groupKey?: string
   status: 'active' | 'archived'
+  hasConfig?: boolean
   taskCount: number
   lastRunStatus?: 'passed' | 'failed' | 'error' | 'running'
   lastRunAt?: string

@@ -16,7 +16,7 @@ export default function SettingsRedirectPage() {
       })
       router.replace('/dashboard')
     } else {
-      router.replace('/settings/general')
+      router.replace('/settings/providers')
     }
   }, [router, user])
 

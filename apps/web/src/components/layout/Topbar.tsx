@@ -3,8 +3,7 @@
 import React from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { Search, Bell, PanelLeft } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { PanelLeft } from 'lucide-react'
 import { useUIStore } from '@/stores/ui.store'
 import { UserRoleMenu } from '@/components/layout/UserRoleMenu'
 import { apiClient } from "@/lib/apiClient"
@@ -93,10 +92,8 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
         items.push({ label: 'New Website' })
       } else {
         const websiteId = segments[1]
-        const hasSub = segments.length > 2
         items.push({
           label: websiteId,
-          href: hasSub ? `/websites/${websiteId}` : undefined,
           isId: true,
         })
 
@@ -189,7 +186,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
   // Module 6: Settings (/settings, /settings/general, /settings/providers, etc.)
   if (module === 'settings') {
     const items: BreadcrumbItem[] = [rootItem]
-    items.push({ label: 'Settings', href: segments.length > 1 ? '/settings/general' : undefined })
+    items.push({ label: 'Settings', href: segments.length > 1 ? '/settings/providers' : undefined })
 
     if (segments[1]) {
       const subLabel = PATH_LABELS[segments[1]] || segments[1]
@@ -222,8 +219,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
 
 export function Topbar() {
   const pathname = usePathname()
-  const { toggleSidebar, setCommandMenuOpen, openFormDrawer } = useUIStore()
-  const [unreadCount, setUnreadCount] = React.useState(0)
+  const { toggleSidebar } = useUIStore()
   const [parentTaskId, setParentTaskId] = React.useState<string | null>(() => {
     if (typeof window === 'undefined') return null
     const segments = pathname.split('/').filter(Boolean)
@@ -277,24 +273,6 @@ export function Topbar() {
       window.removeEventListener('testing_agent_runs_changed', resolveParent)
     }
   }, [pathname])
-
-  React.useEffect(() => {
-    let mounted = true
-    async function loadNotifCount() {
-      try {
-        const notifs = await apiClient.getNotifications()
-        if (mounted) {
-          setUnreadCount(notifs.filter((n) => !n.read).length)
-        }
-      } catch {}
-    }
-    loadNotifCount()
-    window.addEventListener('testing_agent_notifications_changed', loadNotifCount)
-    return () => {
-      mounted = false
-      window.removeEventListener('testing_agent_notifications_changed', loadNotifCount)
-    }
-  }, [])
 
   const breadcrumbs = getBreadcrumbItems(pathname, parentTaskId)
 
@@ -357,45 +335,8 @@ export function Topbar() {
         </nav>
       </div>
 
-      {/* Right: Search Input (⌘K) + Engine Pill + Notification Bell + User Role Menu */}
-      <div className="flex items-center gap-3 shrink-0">
-        <button
-          type="button"
-          onClick={() => setCommandMenuOpen(true)}
-          className="relative hidden md:flex items-center h-8 w-56 lg:w-64 pl-8 pr-8 text-[12px] bg-[var(--surface)] border border-[var(--border)] rounded-[6px] text-[var(--text-muted)] hover:border-[var(--border-hover)] hover:text-[var(--text)] transition-colors text-left select-none cursor-pointer"
-        >
-          <Search className="absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
-          <span className="truncate">Search websites, tasks...</span>
-          <kbd className="absolute right-2 px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-muted)] bg-[var(--surface-elevated)] border border-[var(--border)] rounded">
-            ⌘K
-          </kbd>
-        </button>
-
-        {/* Engine status pill */}
-        <div className="hidden sm:flex items-center gap-2 h-8 px-3 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[12px] select-none">
-          <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-          <span className="text-[var(--text)] font-medium">Ollama</span>
-          <span className="text-[var(--text-muted)]">·</span>
-          <span className="text-[var(--text-muted)]">Ready</span>
-        </div>
-
-        {/* Notification Bell Button: Opens Notifications Side Drawer */}
-        <Button
-          variant="secondary"
-          size="sm"
-          className="h-8 w-8 p-0 rounded-[6px] relative cursor-pointer"
-          onClick={() => openFormDrawer('notifications')}
-          aria-label="Open Notifications"
-        >
-          <Bell className="h-4 w-4 text-[var(--text-muted)]" />
-          {unreadCount > 0 && (
-            <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--primary)] ring-2 ring-[var(--surface)]" />
-          )}
-        </Button>
-
-        <div className="h-4 w-px bg-[var(--border)]" />
-
-        {/* User Account & Role Switcher */}
+      {/* Right: User Account */}
+      <div className="flex items-center shrink-0">
         <UserRoleMenu />
       </div>
     </header>

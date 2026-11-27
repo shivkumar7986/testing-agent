@@ -30,7 +30,6 @@ export function AddWebsiteDrawer({
   const [baseUrl, setBaseUrl] = useState('')
   const [loginUrl, setLoginUrl] = useState('')
   const [environment, setEnvironment] = useState<'dev' | 'staging' | 'qa' | 'production'>('staging')
-  const [groupKey, setGroupKey] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
@@ -41,13 +40,11 @@ export function AddWebsiteDrawer({
         setBaseUrl(editingSite.baseUrl || '')
         setLoginUrl(editingSite.loginUrl || '')
         setEnvironment((editingSite.environment as any) || 'staging')
-        setGroupKey(editingSite.groupKey || '')
       } else {
         setName('')
         setBaseUrl('')
         setLoginUrl('')
         setEnvironment('staging')
-        setGroupKey('')
       }
       setError('')
     }
@@ -93,14 +90,12 @@ export function AddWebsiteDrawer({
             baseUrl,
             loginUrl: loginUrl || baseUrl + '/login',
             environment,
-            groupKey: groupKey || undefined,
           })
         : await apiClient.createWebsite({
             name,
             baseUrl,
             loginUrl: loginUrl || baseUrl + '/login',
             environment,
-            groupKey: groupKey || undefined,
             status: 'active',
           })
       toast.success(editingSite ? `Updated ${saved.name}` : `Registered ${saved.name}`)
@@ -114,7 +109,6 @@ export function AddWebsiteDrawer({
       setBaseUrl('')
       setLoginUrl('')
       setEnvironment('staging')
-      setGroupKey('')
       handleClose()
     } catch (err: any) {
       setError(err.message || (editingSite ? 'Failed to update website' : 'Failed to register website'))
@@ -255,20 +249,6 @@ export function AddWebsiteDrawer({
                   )
                 })}
               </div>
-            </div>
-
-            {/* Field 5: Product group (optional) */}
-            <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-[var(--text)]">
-                Product group (optional)
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. Core Logistics Suite"
-                value={groupKey}
-                onChange={(e) => setGroupKey(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
-              />
             </div>
           </div>
 

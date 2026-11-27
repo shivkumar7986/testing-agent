@@ -68,9 +68,16 @@ export const plansService = {
       throw new AppError(409, 'GENERATION_IN_PROGRESS', 'A plan generation is already in progress for this task')
     }
 
-    const providerKind = override?.providerKind || task.providerKind
-    const providerRow = await prisma.aiProvider.findUnique({ where: { kind: providerKind } })
-    const resolvedModel = override?.model || task.model || providerRow?.defaultModel || 'default'
+    const defaultProvider = !override?.providerKind
+      ? (await prisma.aiProvider.findFirst({ where: { isDefault: true, isEnabled: true } })) ||
+        (await prisma.aiProvider.findFirst({ where: { isEnabled: true } }))
+      : null
+    const providerKind = override?.providerKind || defaultProvider?.kind || task.providerKind
+    const providerRow =
+      defaultProvider && defaultProvider.kind === providerKind
+        ? defaultProvider
+        : await prisma.aiProvider.findUnique({ where: { kind: providerKind } })
+    const resolvedModel = override?.model || providerRow?.defaultModel || task.model || 'default'
 
     // Fail fast on missing API key or disabled provider before queueing
     try {
@@ -152,7 +159,13 @@ export const plansService = {
         const role = plan.task.roleId
           ? await tx.websiteRole.findUnique({ where: { id: plan.task.roleId } })
           : null
-        const roleSlug = secretKey(role?.name || 'user')
+        const fallbackCred = !role
+          ? await tx.credential.findFirst({
+              where: { websiteId: plan.task.websiteId },
+              include: { role: true },
+            })
+          : null
+        const roleSlug = secretKey(role?.name || fallbackCred?.role?.name || 'user')
 
         const rebuiltPlan: PlaywrightPlan = {
           summary: plan.summary || '',
@@ -314,6 +327,40 @@ export const plansService = {
         },
       })
       return updated
+    })
+  },
+
+  async remove(planId: string, actor: { sub: string; name: string; role: string }) {
+    return prisma.$transaction(async (tx) => {
+      const plan = await tx.testPlan.findUnique({ where: { id: planId } })
+      if (!plan) throw new AppError(404, 'NOT_FOUND', 'Plan not found')
+
+      const runs = await tx.run.findMany({ where: { planId }, select: { id: true } })
+      const runIds = runs.map((r) => r.id)
+      if (runIds.length > 0) {
+        await tx.qaNote.deleteMany({ where: { stepLog: { runId: { in: runIds } } } })
+        await tx.stepLog.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.runCaseResult.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.report.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.run.deleteMany({ where: { id: { in: runIds } } })
+      }
+
+      await tx.aiGeneration.updateMany({ where: { planId }, data: { planId: null } })
+      await tx.testStep.deleteMany({ where: { testCase: { planId } } })
+      await tx.testCase.deleteMany({ where: { planId } })
+      await tx.testPlan.delete({ where: { id: planId } })
+
+      await tx.auditLog.create({
+        data: {
+          userId: actor.sub,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'plan.deleted',
+          entityType: 'test_plan',
+          entityId: planId,
+          diffPreview: JSON.stringify({ version: plan.version, status: plan.status }),
+        },
+      })
     })
   },
 }

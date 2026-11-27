@@ -22,7 +22,6 @@ const NAV_ITEMS = [
   { label: 'Websites', href: '/websites', icon: Globe },
   { label: 'Tasks', href: '/tasks', icon: ListTodo },
   { label: 'Reports', href: '/reports', icon: FileText },
-  { label: 'Users', href: '/users', icon: Users, restrictedToLeadOrAdmin: true },
 ]
 
 export function Sidebar() {
@@ -63,12 +62,7 @@ export function Sidebar() {
 
       {/* Navigation Links */}
       <nav className="flex-1 py-3 px-2 space-y-1 overflow-y-auto" aria-label="Main navigation">
-        {NAV_ITEMS.map(({ label, href, icon: Icon, restrictedToLeadOrAdmin }) => {
-          // Hide Users tab for QA Employee
-          if (restrictedToLeadOrAdmin && user?.role === 'qa_engineer') {
-            return null
-          }
-
+        {NAV_ITEMS.map(({ label, href, icon: Icon }) => {
           const active = pathname === href || pathname.startsWith(href + '/')
           return (
             <Link
@@ -93,7 +87,7 @@ export function Sidebar() {
             <div className="my-2 h-px bg-[var(--border)] mx-1" />
 
             <Link
-              href="/settings/general"
+              href="/settings/providers"
               title="Settings"
               className={cn(
                 'flex items-center gap-3 h-9 px-2.5 rounded-[6px] text-[13px] transition-all duration-150',

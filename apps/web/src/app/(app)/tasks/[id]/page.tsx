@@ -1,28 +1,92 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { Play, Sparkles, Copy, Archive, ExternalLink, Plus, AlertCircle } from 'lucide-react'
-import { apiClient } from "@/lib/apiClient"
+import { Play, Sparkles, CheckCircle2, Loader2, X } from 'lucide-react'
+import { apiClient } from '@/lib/apiClient'
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { TestPlan } from '@/mocks/data/plans.mock'
-import type { Run } from '@/mocks/data/runs.mock'
 import { toast } from 'sonner'
-import { useUIStore } from '@/stores/ui.store'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 
+const STAGE_LABEL: Record<string, string> = {
+  queued: 'Queued…',
+  inspecting: 'Inspecting live DOM…',
+  generating: 'Compiling test plan…',
+  verifying: 'Verifying selectors…',
+  saving: 'Saving plan…',
+}
+
+function friendlyTarget(loc: any): string {
+  const primary = loc?.primary || loc
+  if (!primary?.value) return 'element'
+  if (primary.strategy === 'role') return primary.name ? `${primary.value} "${primary.name}"` : primary.value
+  if (primary.strategy === 'label') return `"${primary.value}" field`
+  if (primary.strategy === 'placeholder') return `"${primary.value}" input`
+  if (primary.strategy === 'text') return `"${primary.value}"`
+  return primary.value
+}
+
+function friendlyValue(val?: string): string {
+  if (!val) return ''
+  if (val.includes('{{secret:')) return val.replace(/\{\{secret:([^}]+)\}\}/g, '[$1]')
+  if (val.length > 45) return `${val.slice(0, 45)}…`
+  return `"${val}"`
+}
+
+function formatStepDetails(s: any): { opLabel: string; opTone: string; actionText: string; expectText: string; mutates: boolean } {
+  const t = typeof s.target === 'object' && s.target ? s.target : {}
+  const op = t.op || s.op || 'none'
+  const val = t.value ?? s.value
+  const loc = t.locator || s.target?.locator
+  const exp = (typeof s.expected === 'object' && s.expected) || s.expect || {}
+
+  let opLabel = 'Check'
+  let actionText = ''
+
+  if (op === 'goto') {
+    opLabel = 'Navigate'
+    actionText = `Open ${val || '/'}`
+  } else if (op === 'fill') {
+    opLabel = 'Input'
+    actionText = `Enter ${friendlyValue(val)} into ${friendlyTarget(loc)}`
+  } else if (op === 'click') {
+    opLabel = 'Click'
+    actionText = `Click ${friendlyTarget(loc)}`
+  }
+
+  let expectText = ''
+  if (exp.type === 'route_check') {
+    expectText = `Page loads ${exp.path || '/'} (HTTP ${exp.status || 200})`
+  } else if (exp.type === 'redirect') {
+    expectText = `Redirects to ${exp.toPath || '/'}`
+  } else if (exp.type === 'heading') {
+    expectText = `Heading "${exp.text}" is visible`
+  } else if (exp.type === 'content_rule') {
+    const tgt = friendlyTarget(exp.target)
+    expectText =
+      exp.predicate === 'text_contains'
+        ? `${tgt} contains "${exp.value || ''}"`
+        : `${tgt} is ${exp.predicate || 'visible'}`
+  }
+
+  return { opLabel, opTone: 'bg-[var(--hover-subtle)] text-[var(--text-muted)] border border-[var(--border)]', actionText, expectText, mutates: Boolean(t.mutates || s.mutates) }
+}
+
 export default function TaskDetailPage({ params }: { params: { id: string } }) {
   const router = useRouter()
-  const { openFormDrawer } = useUIStore()
   const [task, setTask] = useState<Task | null>(null)
   const [plans, setPlans] = useState<TestPlan[]>([])
-  const [runs, setRuns] = useState<Run[]>([])
   const [loading, setLoading] = useState(true)
   const [editingPrompt, setEditingPrompt] = useState(false)
   const [draftPrompt, setDraftPrompt] = useState('')
   const [savingPrompt, setSavingPrompt] = useState(false)
+  const [busyPlanId, setBusyPlanId] = useState<string | null>(null)
+  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null)
+  const [generatingStage, setGeneratingStage] = useState<string | null>(null)
+  const genAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     loadData()
@@ -43,62 +107,98 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
     const t = await apiClient.getTaskById(params.id)
     if (t) {
       setTask(t)
-
-      // Fetch actual plans for this task
       const allPlans = await apiClient.getPlans()
       const taskPlans = allPlans
         .filter((p) => p.taskId === params.id || (t.currentPlanId && p.id === t.currentPlanId))
         .sort((a, b) => b.version - a.version)
       setPlans(taskPlans)
-
-      // Fetch actual runs for this task (NO dummy run injection!)
-      const allRuns = await apiClient.getRuns()
-      const taskRuns = allRuns.filter((r) => r.taskId === params.id || (t.lastRunId && r.id === t.lastRunId))
-      setRuns(taskRuns)
     }
     setLoading(false)
   }
 
-  async function handleTriggerRun() {
-    if (plans.length === 0) {
-      toast.error('No test plan found', {
-        description: 'Please generate a test plan first before running.',
-      })
-      openFormDrawer('generate-plan', { task })
-      return
-    }
-
-    const targetPlan = plans.find((p) => p.status === 'approved') || plans[0]
+  async function handleApprovePlan(planId: string) {
+    setBusyPlanId(planId)
     try {
-      const newRun = await apiClient.triggerRun(targetPlan.id)
+      await apiClient.approvePlan(planId)
+      toast.success('Plan approved')
+      await loadData()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to approve plan')
+    } finally {
+      setBusyPlanId(null)
+    }
+  }
+
+  async function handleRunPlan(planId: string) {
+    setBusyPlanId(planId)
+    try {
+      const newRun = await apiClient.triggerRun(planId)
       toast.success('Test execution initiated!')
       router.push(`/runs/${newRun.id}`)
-    } catch {
-      toast.error('Failed to trigger run')
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to trigger run')
+    } finally {
+      setBusyPlanId(null)
     }
   }
 
-  function handleCloneTask() {
-    toast.success('Task cloned as draft')
-    router.push('/tasks')
+  async function handleGeneratePlan(opts?: { mode?: 'regenerate'; planId?: string }) {
+    if (!task || generatingStage) return
+    const controller = new AbortController()
+    genAbortRef.current = controller
+    setGeneratingStage('queued')
+    try {
+      const client = apiClient as any
+      const newPlan =
+        opts?.mode === 'regenerate' && opts.planId && typeof client.regeneratePlan === 'function'
+          ? await client.regeneratePlan(opts.planId, undefined, {
+              signal: controller.signal,
+              onStage: (s: string) => setGeneratingStage(s),
+            })
+          : await client.generatePlan(task.id, undefined, {
+              signal: controller.signal,
+              onStage: (s: string) => setGeneratingStage(s),
+            })
+      toast.success(`Plan v${newPlan.version} generated!`)
+      setSelectedPlanId(newPlan.id)
+      await loadData()
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        toast.error('Failed to generate plan', {
+          description: err?.message || 'Unexpected error',
+        })
+      }
+    } finally {
+      genAbortRef.current = null
+      setGeneratingStage(null)
+    }
   }
 
-  function handleArchiveTask() {
-    toast.success('Task archived')
-    router.push('/tasks')
+  async function handleDeletePlan(planId: string) {
+    setBusyPlanId(planId)
+    try {
+      await apiClient.deletePlan(planId)
+      toast.success('Plan deleted')
+      if (selectedPlanId === planId) setSelectedPlanId(null)
+      await loadData()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to delete plan')
+    } finally {
+      setBusyPlanId(null)
+    }
   }
 
   if (loading) {
     return (
       <div className="space-y-5 animate-pulse">
-        <div className="h-10 bg-gray-100 rounded-lg w-1/3"></div>
+        <div className="h-10 bg-[var(--surface-elevated)] rounded-lg w-1/3" />
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <div className="lg:col-span-2 space-y-5">
-            <div className="h-44 bg-gray-100 rounded-xl"></div>
-            <div className="h-56 bg-gray-100 rounded-xl"></div>
+            <div className="h-44 bg-[var(--surface-elevated)] rounded-xl" />
+            <div className="h-56 bg-[var(--surface-elevated)] rounded-xl" />
           </div>
           <div className="lg:col-span-1">
-            <div className="h-80 bg-gray-100 rounded-xl"></div>
+            <div className="h-64 bg-[var(--surface-elevated)] rounded-xl" />
           </div>
         </div>
       </div>
@@ -107,140 +207,88 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
 
   if (!task) {
     return (
-      <div className="py-16 text-center text-gray-500">
+      <div className="py-16 text-center text-[var(--text-muted)]">
         Task not found.{' '}
-        <Link href="/tasks" className="text-indigo-600 underline ml-1">
+        <Link href="/tasks" className="text-[var(--primary)] underline ml-1">
           Return to Tasks
         </Link>
       </div>
     )
   }
 
-  const promptText = task.prompt || task.instruction || 'No prompt instruction provided.'
-  const displayId = task.displayId || task.id
-  const roleName = task.roleName || task.role || 'Dispatcher'
-  const engineText = task.engineDisplay || task.model || task.engine || 'ollama/qwen2.5:14b'
-  const priority = task.priority ? task.priority.toUpperCase() : 'P1'
+  const promptText = task.prompt || task.instruction || 'No instructions provided.'
+  const approvedPlan = plans.find((p) => p.status === 'approved')
+  const selectedPlan =
+    plans.find((p) => p.id === selectedPlanId) || approvedPlan || plans[0] || null
 
   return (
     <div className="space-y-6 animate-enter">
-      {/* Top Header */}
+      {/* Top Header: Task Title + 1-Click Generate Plan */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <h1 className="text-[20px] font-bold text-gray-900 dark:text-white tracking-tight">
-              {task.title}
-            </h1>
+        <h1 className="text-[22px] font-bold text-[var(--text)] tracking-tight">
+          {task.title}
+        </h1>
 
-            {/* Dynamic Status Badge */}
-            {task.status === 'approved' && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#DCFCE7] text-[#16A34A] border border-[#BBF7D0]">
-                ✓ Approved
-              </span>
-            )}
-            {task.status === 'in_review' && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                🕒 In review
-              </span>
-            )}
-            {task.status === 'plan_generated' && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-blue-50 text-blue-700 border border-blue-200">
-                ✦ Plan Generated
-              </span>
-            )}
-            {task.status === 'completed' && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
-                ✓ Completed
-              </span>
-            )}
-            {task.status === 'running' && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200 animate-pulse">
-                ● Running
-              </span>
-            )}
-            {(task.status === 'draft' || !task.status) && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-gray-100 text-gray-700 border border-gray-200">
-                Draft
-              </span>
-            )}
+        {generatingStage ? (
+          <div className="flex items-center gap-2 self-start sm:self-auto">
+            <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />
+              {STAGE_LABEL[generatingStage] || 'Generating…'}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={() => genAbortRef.current?.abort()}
+              className="gap-1"
+            >
+              <X className="h-3.5 w-3.5" /> Cancel
+            </Button>
           </div>
-          <p className="text-[12px] text-gray-500 dark:text-neutral-400 font-mono mt-1">
-            {displayId} · Role: {roleName} · Engine: {engineText} · Priority: {priority}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleArchiveTask}
-          >
-            Archive
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleCloneTask}
-          >
-            Clone
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => openFormDrawer('generate-plan', { task })}
-          >
-            <Sparkles className="h-3.5 w-3.5 text-indigo-500" /> Generate plan
-          </Button>
+        ) : (
           <Button
             variant="primary"
             size="sm"
-            onClick={handleTriggerRun}
+            onClick={() => handleGeneratePlan()}
+            className="gap-1.5 self-start sm:self-auto"
           >
-            <Play className="h-3.5 w-3.5 fill-current" /> Run plan
+            <Sparkles className="h-3.5 w-3.5" /> Generate plan
           </Button>
-        </div>
+        )}
       </div>
 
-      {/* Main Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        {/* Left Column (2 cols) */}
-        <div className="lg:col-span-2 space-y-5">
-          {/* Card 1: Natural-Language Prompt */}
+      {/* Main Grid: Equal 50/50 Width */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Left Column (1 col): Instructions + Plans */}
+        <div className="space-y-5">
+          {/* Card 1: Clean Instructions */}
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
             <div className="flex items-center justify-between">
               <h2 className="text-[14px] font-semibold text-[var(--text)]">
-                Natural-Language Prompt
+                Instructions
               </h2>
-              <div className="flex items-center gap-1.5">
-                <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)]">
-                  {task.websiteName || 'Web App'}
-                </span>
-                <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)]">
-                  {roleName}
-                </span>
-                {!editingPrompt && (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    className="h-6 px-2 text-[11px]"
-                    onClick={() => {
-                      setDraftPrompt(promptText)
-                      setEditingPrompt(true)
-                    }}
-                  >
-                    Edit
-                  </Button>
-                )}
-              </div>
+              {!editingPrompt && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="h-7 px-2.5 text-[12px]"
+                  onClick={() => {
+                    setDraftPrompt(promptText)
+                    setEditingPrompt(true)
+                  }}
+                >
+                  Edit
+                </Button>
+              )}
             </div>
 
             {editingPrompt ? (
-              <div className="mt-3 mb-4 space-y-2.5">
+              <div className="mt-3 space-y-2.5">
                 <textarea
                   value={draftPrompt}
                   onChange={(e) => setDraftPrompt(e.target.value)}
-                  rows={4}
+                  rows={5}
                   className="w-full rounded-[6px] border border-[var(--border)] bg-[var(--bg)] p-3 text-[13px] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
                 />
                 <div className="flex items-center justify-end gap-2">
@@ -277,55 +325,39 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                             : prev
                         )
                         setEditingPrompt(false)
-                        toast.success('Prompt updated')
+                        toast.success('Instructions updated')
                       } catch (err: any) {
-                        toast.error('Failed to update prompt', { description: err?.message })
+                        toast.error('Failed to update instructions', { description: err?.message })
                       } finally {
                         setSavingPrompt(false)
                       }
                     }}
                   >
-                    {savingPrompt ? 'Saving...' : 'Save Prompt'}
+                    {savingPrompt ? 'Saving...' : 'Save'}
                   </Button>
                 </div>
               </div>
             ) : (
-              <p className="text-[13px] text-[var(--text)] leading-relaxed mt-3 mb-4 whitespace-pre-wrap">
+              <p className="text-[13px] text-[var(--text)] leading-relaxed mt-3 whitespace-pre-wrap">
                 {promptText}
               </p>
             )}
-
-            <div className="border-t border-[var(--border)] pt-3 flex flex-wrap items-center gap-y-2 gap-x-6 text-[12px] text-[var(--text-muted)] font-mono">
-              <div>
-                <span>Target Website: </span>
-                <span className="text-[var(--text)] font-semibold">
-                  {task.websiteName || 'Logistics Portal'}
-                </span>
-              </div>
-              <div>
-                <span>Role: </span>
-                <span className="text-[var(--text)] font-semibold">{roleName}</span>
-              </div>
-              <div>
-                <span>Engine: </span>
-                <span className="text-[var(--text)] font-semibold">{engineText}</span>
-              </div>
-            </div>
           </div>
 
-          {/* Card 2: Plan Versions */}
+          {/* Card 2: Plans (v2, v1, ...) */}
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
             <div className="flex items-center justify-between mb-3.5">
               <div className="flex items-center gap-2">
                 <h2 className="text-[14px] font-semibold text-[var(--text)]">
-                  Plan Versions
+                  Plans
                 </h2>
                 <span className="text-[12px] text-[var(--text-muted)] font-mono">({plans.length})</span>
               </div>
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => openFormDrawer('generate-plan', { task })}
+                disabled={Boolean(generatingStage)}
+                onClick={() => handleGeneratePlan()}
               >
                 + New version
               </Button>
@@ -335,15 +367,24 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
               <div className="space-y-3">
                 {plans.map((p) => {
                   const isApproved = p.status === 'approved'
+                  const isSupersededOrLocked = p.status === 'superseded' || p.status === 'rejected'
+                  const isSelected = selectedPlan?.id === p.id
                   const totalSteps =
                     p.cases?.reduce((acc, c) => acc + (c.steps?.length || 0), 0) || 0
+                  const isBusy = busyPlanId === p.id
 
                   return (
                     <div
                       key={p.id}
-                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3.5 hover:border-[var(--border-hover)] transition-colors"
+                      onClick={() => setSelectedPlanId(p.id)}
+                      className={cn(
+                        'rounded-lg border p-3.5 transition-colors cursor-pointer',
+                        isSelected
+                          ? 'border-[var(--primary)] bg-[var(--primary-tint)]/30'
+                          : 'border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-hover)]'
+                      )}
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-3 flex-wrap">
                         <div className="flex items-center gap-2.5 flex-wrap">
                           <span className="font-mono font-bold text-[11px] text-[var(--text)] px-1.5 py-0.5 border border-[var(--border)] rounded bg-[var(--hover-subtle)]">
                             v{p.version}
@@ -355,6 +396,8 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                                 ? 'text-[var(--success)]'
                                 : p.status === 'rejected'
                                 ? 'text-[var(--danger)]'
+                                : p.status === 'superseded'
+                                ? 'text-[var(--text-muted)]'
                                 : 'text-amber-500'
                             )}
                           >
@@ -362,24 +405,61 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                               ? '✓ Approved'
                               : p.status === 'rejected'
                               ? '✕ Rejected'
+                              : p.status === 'superseded'
+                              ? 'Superseded'
                               : 'In review'}
                           </span>
                           <span className="text-[12px] text-[var(--text-muted)]">
                             {p.cases?.length || 0} cases · {totalSteps} steps
                           </span>
                         </div>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          asChild
-                        >
-                          <Link href={`/plans/${p.id}`}>
-                            Inspect plan ↗
-                          </Link>
-                        </Button>
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] font-mono mt-1.5">
-                        Engine: {p.engine} · {p.tokensUsed || 1250} tok
+
+                        <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                          {isSupersededOrLocked ? (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={isBusy}
+                              onClick={() => handleDeletePlan(p.id)}
+                            >
+                              Delete
+                            </Button>
+                          ) : (
+                            <>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={isBusy || Boolean(generatingStage)}
+                                onClick={() =>
+                                  handleGeneratePlan({ mode: 'regenerate', planId: p.id })
+                                }
+                              >
+                                Regenerate
+                              </Button>
+                              {!isApproved && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={isBusy}
+                                  onClick={() => handleApprovePlan(p.id)}
+                                >
+                                  Approve plan
+                                </Button>
+                              )}
+                              {isApproved && (
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  disabled={isBusy}
+                                  onClick={() => handleRunPlan(p.id)}
+                                  className="gap-1.5"
+                                >
+                                  <Play className="h-3 w-3 fill-current" /> Run plan
+                                </Button>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
                   )
@@ -390,148 +470,149 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                 <p className="text-[13px] text-[var(--text-muted)] font-medium">
                   No test plans generated yet for this task.
                 </p>
-                <p className="text-[12px] text-[var(--text-muted)] mt-1">
-                  Click below to compile this natural-language prompt into executable test cases.
-                </p>
                 <Button
                   variant="primary"
                   size="sm"
-                  onClick={() => openFormDrawer('generate-plan', { task })}
+                  disabled={Boolean(generatingStage)}
+                  onClick={() => handleGeneratePlan()}
                   className="mt-3.5 gap-1.5"
                 >
-                  <Sparkles className="h-3.5 w-3.5" /> Generate First Plan Version
+                  <Sparkles className="h-3.5 w-3.5" /> Generate First Plan
                 </Button>
-              </div>
-            )}
-          </div>
-
-          {/* Card 3: Run History */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-[14px] font-semibold text-[var(--text)]">
-                Run History
-              </h2>
-              <span className="text-[12px] text-[var(--text-muted)] font-mono">{runs.length} runs</span>
-            </div>
-
-            {runs.length > 0 ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead>
-                    <tr className="border-b border-[var(--border)] text-[11px] font-semibold uppercase text-[var(--text-muted)] tracking-wider">
-                      <th className="pb-2.5 font-medium">RUN ID</th>
-                      <th className="pb-2.5 font-medium">STATUS</th>
-                      <th className="pb-2.5 font-medium">PASS RATE</th>
-                      <th className="pb-2.5 font-medium">DURATION</th>
-                      <th className="pb-2.5 font-medium text-right">ACTION</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--border)]">
-                    {runs.map((r) => (
-                      <tr key={r.id} className="hover:bg-[var(--hover-row)]">
-                        <td className="py-3 font-mono font-medium text-[var(--text)]">
-                          {r.id}
-                        </td>
-                        <td className="py-3">
-                          <span
-                            className={cn(
-                              'inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium',
-                              r.status === 'passed'
-                                ? 'bg-[var(--success-tint)] text-[var(--success)]'
-                                : r.status === 'running'
-                                ? 'bg-[var(--info-tint)] text-[var(--info)]'
-                                : 'bg-[var(--danger-tint)] text-[var(--danger)]'
-                            )}
-                          >
-                            {r.status === 'passed'
-                              ? '✓ Passed'
-                              : r.status === 'running'
-                              ? '• Running'
-                              : '✕ Failed'}
-                          </span>
-                        </td>
-                        <td className="py-3 font-semibold text-[var(--text)]">
-                          {r.passRate !== undefined ? `${r.passRate}%` : '0%'}
-                        </td>
-                        <td className="py-3 font-mono text-[var(--text-muted)]">
-                          {r.durationMs ? `${(r.durationMs / 1000).toFixed(2)}s` : '0.0s'}
-                        </td>
-                        <td className="py-3 text-right">
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            asChild
-                          >
-                            <Link href={r.status === 'running' || r.status === 'queued' ? `/runs/${r.id}` : `/reports/${r.id}`}>
-                              {r.status === 'running' || r.status === 'queued' ? 'Open Run' : 'Open'}
-                            </Link>
-                          </Button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="text-center py-8 border border-dashed border-[var(--border)] rounded-lg">
-                <p className="text-[13px] text-[var(--text-muted)] font-medium">
-                  No test runs executed yet.
-                </p>
-                <p className="text-[12px] text-[var(--text-muted)] mt-1">
-                  Once a plan is generated and run, execution metrics and step logs will appear
-                  here.
-                </p>
               </div>
             )}
           </div>
         </div>
 
-        {/* Right Column (1 col): Dynamic Activity */}
+        {/* Right Column (1 col): Selected Plan Steps */}
         <div className="lg:col-span-1 space-y-5">
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
-            <h2 className="text-[14px] font-semibold text-[var(--text)] mb-4">
-              Activity
-            </h2>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-[14px] font-semibold text-[var(--text)]">
+                {selectedPlan?.status === 'approved' ? 'Approved Plan' : 'Plan Steps'}
+              </h2>
+              {selectedPlan && (
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium',
+                    selectedPlan.status === 'approved'
+                      ? 'bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400'
+                      : selectedPlan.status === 'rejected'
+                      ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400'
+                      : 'bg-amber-100 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400'
+                  )}
+                >
+                  {selectedPlan.status === 'approved' && <CheckCircle2 className="h-3 w-3" />}
+                  v{selectedPlan.version}
+                </span>
+              )}
+            </div>
 
-            <div className="relative pl-6 space-y-5 before:absolute before:left-2 before:top-2 before:bottom-2 before:w-[1px] before:bg-[var(--border)]">
-              {runs.map((r) => (
-                <div key={r.id} className="relative">
-                  <span className="absolute -left-6 top-1.5 h-2 w-2 rounded-full bg-[#7C3AED] ring-4 ring-[var(--surface)]" />
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    Run {r.id} {r.status} ({r.passRate || 100}% passed)
+            {selectedPlan ? (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <p className="text-[13px] text-[var(--text)] leading-relaxed">
+                    {selectedPlan.summary || `Test plan v${selectedPlan.version}`}
                   </p>
-                  <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                    Runner Worker
+                  <p className="text-[12px] text-[var(--text-muted)] mono-data">
+                    {selectedPlan.cases?.length || 0} cases ·{' '}
+                    {selectedPlan.cases?.reduce((acc, c) => acc + (c.steps?.length || 0), 0) || 0} steps
                   </p>
                 </div>
-              ))}
 
-              {plans.map((p) => (
-                <div key={p.id} className="relative">
-                  <span className="absolute -left-6 top-1.5 h-2 w-2 rounded-full bg-indigo-500 ring-4 ring-[var(--surface)]" />
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    {p.status === 'approved'
-                      ? `Approved Plan v${p.version}`
-                      : p.status === 'rejected'
-                      ? `Rejected Plan v${p.version}`
-                      : `Generated Plan v${p.version}`}
-                  </p>
-                  <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                    AI Compiler
-                  </p>
+                {selectedPlan.cases?.length > 0 && (
+                  <div className="space-y-3 border-t border-[var(--border)] pt-3 max-h-[420px] overflow-y-auto pr-1">
+                    {selectedPlan.cases.map((c, idx) => (
+                      <div key={c.id || idx} className="space-y-1.5">
+                        <div className="text-[12px] font-semibold text-[var(--text)] flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            {idx + 1}. {c.title}
+                          </span>
+                          <span className="text-[11px] mono-data text-[var(--text-muted)] shrink-0">
+                            {c.steps?.length || 0} steps
+                          </span>
+                        </div>
+                        <div className="space-y-2 pl-2.5 border-l border-[var(--border)]">
+                          {(c.steps || []).map((s: any, sIdx: number) => {
+                            const info = formatStepDetails(s)
+                            return (
+                              <div
+                                key={s.id || sIdx}
+                                className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 p-2.5 space-y-1"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="mono-data text-[11px] text-[var(--text-muted)] shrink-0">
+                                      {idx + 1}.{sIdx + 1}
+                                    </span>
+                                    <span className="text-[12.5px] font-medium text-[var(--text)] leading-snug truncate">
+                                      {s.action || s.title}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={cn(
+                                      'text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded shrink-0',
+                                      info.opTone
+                                    )}
+                                  >
+                                    {info.opLabel}
+                                  </span>
+                                </div>
+                                {info.actionText && (
+                                  <p className="text-[11.5px] text-[var(--text-muted)] leading-snug">
+                                    <span className="font-medium text-[var(--text)]/80">Action:</span>{' '}
+                                    {info.actionText}
+                                  </p>
+                                )}
+                                {info.expectText && (
+                                  <p className="text-[11.5px] text-[var(--text-muted)] leading-snug">
+                                    <span className="font-medium text-[var(--text)]/80">Verify:</span>{' '}
+                                    {info.expectText}
+                                  </p>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-[var(--border)]">
+                  {selectedPlan.status === 'approved' ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      className="w-full gap-1.5"
+                      disabled={busyPlanId === selectedPlan.id}
+                      onClick={() => handleRunPlan(selectedPlan.id)}
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" /> Run plan
+                    </Button>
+                  ) : selectedPlan.status !== 'rejected' ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      className="w-full"
+                      disabled={busyPlanId === selectedPlan.id}
+                      onClick={() => handleApprovePlan(selectedPlan.id)}
+                    >
+                      Approve plan
+                    </Button>
+                  ) : null}
                 </div>
-              ))}
-
-              <div className="relative">
-                <span className="absolute -left-6 top-1.5 h-2 w-2 rounded-full bg-emerald-500 ring-4 ring-[var(--surface)]" />
-                <p className="text-[13px] font-medium text-[var(--text)]">
-                  Created task {displayId}
+              </div>
+            ) : (
+              <div className="text-center py-8 border border-dashed border-[var(--border)] rounded-lg px-3">
+                <p className="text-[13px] text-[var(--text-muted)] font-medium">
+                  No plan selected
                 </p>
-                <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  Task Creator · {task.updatedAtLabel || 'Recently'}
+                <p className="text-[12px] text-[var(--text-muted)] mt-1">
+                  Generate a plan version to view its test steps here.
                 </p>
               </div>
-            </div>
+            )}
           </div>
         </div>
       </div>

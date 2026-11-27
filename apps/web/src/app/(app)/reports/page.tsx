@@ -19,6 +19,20 @@ import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 
+function formatReportDate(raw?: string): string {
+  if (!raw) return '—'
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  const now = new Date()
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const startDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const diffDays = Math.round((startToday - startDay) / 86_400_000)
+  const timeStr = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })
+  if (diffDays === 0) return `Today, ${timeStr}`
+  if (diffDays === 1) return `Yesterday, ${timeStr}`
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
+}
+
 export default function ReportsPage() {
   const router = useRouter()
   const [runs, setRuns] = useState<Run[]>([])
@@ -145,115 +159,54 @@ export default function ReportsPage() {
             Reports
           </h1>
           <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
-            Immutable run records, pass-rate history, side-by-side comparisons, and audit exports.
+            Execution reports and pass-rate history.
           </p>
-        </div>
-
-        <div className="flex items-center gap-2.5 shrink-0 self-start sm:self-auto">
-          {/* Compare (0/2) button */}
-          <Button
-            variant="secondary"
-            size="md"
-            type="button"
-            disabled={selectedRunIds.length !== 2}
-            onClick={handleCompare}
-            className={cn(
-              'h-10 px-4 text-[13px] font-medium rounded-lg transition-colors',
-              selectedRunIds.length === 2
-                ? 'text-[#4F46E5] border-[#4F46E5] shadow-xs'
-                : 'opacity-70 cursor-not-allowed'
-            )}
-          >
-            Compare ({selectedRunIds.length}/2)
-          </Button>
-
-          {/* + Generate report button */}
-          <Button
-            variant="primary"
-            size="md"
-            type="button"
-            onClick={handleGenerateReport}
-            className="gap-1.5 font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-10"
-          >
-            <Plus className="h-4 w-4" /> Generate report
-          </Button>
         </div>
       </div>
 
-      {/* Control Bar: [ Search ] [ All websites ▾ ] [ All results ▾ ] ----- [ Date-wise | Task-wise ] */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-1">
-        {/* Left Filters */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Search Input */}
-          <div className="relative w-full sm:w-64">
-            <input
-              type="text"
-              placeholder="Search run ID or task..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="h-10 w-full px-3.5 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-hover)] transition-colors"
-            />
-          </div>
-
-          {/* All websites dropdown */}
-          <div className="relative">
-            <select
-              value={selectedWebsite}
-              onChange={(e) => setSelectedWebsite(e.target.value)}
-              className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
-            >
-              <option value="all">All websites</option>
-              {websiteOptions.map((w) => (
-                <option key={w} value={w}>
-                  {w}
-                </option>
-              ))}
-            </select>
-            <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
-          </div>
-
-          {/* All results dropdown */}
-          <div className="relative">
-            <select
-              value={selectedResult}
-              onChange={(e) => setSelectedResult(e.target.value)}
-              className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
-            >
-              <option value="all">All results</option>
-              <option value="passed">Passed</option>
-              <option value="failed">Failed</option>
-              <option value="error">Error</option>
-            </select>
-            <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
-          </div>
+      {/* Control Bar: [ Search ] [ All websites ▾ ] [ All results ▾ ] */}
+      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+        {/* Search Input */}
+        <div className="relative w-full sm:w-64">
+          <input
+            type="text"
+            placeholder="Search task or website..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="h-10 w-full px-3.5 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-hover)] transition-colors"
+          />
         </div>
 
-        {/* Right: [ Date-wise | Task-wise ] Segmented Switch Toggle */}
-        <div className="flex items-center bg-[var(--hover-subtle)] p-0.5 rounded-[8px] border border-[var(--border)] self-end md:self-auto">
-          <button
-            type="button"
-            onClick={() => setViewGrouping('date')}
-            className={cn(
-              'h-8 px-3.5 text-[12px] font-medium rounded-[6px] transition-colors select-none',
-              viewGrouping === 'date'
-                ? 'bg-white dark:bg-[var(--surface)] text-[var(--text)] border border-gray-200/80 dark:border-[var(--border)] font-semibold shadow-xs'
-                : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-            )}
+        {/* All websites dropdown */}
+        <div className="relative">
+          <select
+            value={selectedWebsite}
+            onChange={(e) => setSelectedWebsite(e.target.value)}
+            className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
           >
-            Date-wise
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewGrouping('task')}
-            className={cn(
-              'h-8 px-3.5 text-[12px] font-medium rounded-[6px] transition-colors select-none',
-              viewGrouping === 'task'
-                ? 'bg-white dark:bg-[var(--surface)] text-[var(--text)] border border-gray-200/80 dark:border-[var(--border)] font-semibold shadow-xs'
-                : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-            )}
+            <option value="all">All websites</option>
+            {websiteOptions.map((w) => (
+              <option key={w} value={w}>
+                {w}
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
+        </div>
+
+        {/* All results dropdown */}
+        <div className="relative">
+          <select
+            value={selectedResult}
+            onChange={(e) => setSelectedResult(e.target.value)}
+            className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
           >
-            Task-wise
-          </button>
+            <option value="all">All results</option>
+            <option value="passed">Passed</option>
+            <option value="failed">Failed</option>
+            <option value="error">Error</option>
+          </select>
+          <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
         </div>
       </div>
 
@@ -268,121 +221,81 @@ export default function ReportsPage() {
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--border)] text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
-                  <th className="w-12 py-3.5 pl-6 pr-2 text-left">
-                    <span className="sr-only">Select</span>
-                  </th>
-                  <th className="text-left py-3.5 px-4 font-semibold">RUN</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">TASK & WEBSITE</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">ENV</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">RESULT</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">PASS RATE</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">DURATION</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">DATE</th>
-                  <th className="text-right py-3.5 px-6 font-semibold">OPEN</th>
+                  <th className="text-left py-3.5 px-6 font-semibold w-20">ID</th>
+                  <th className="text-left py-3.5 px-4 font-semibold">TASK</th>
+                  <th className="text-left py-3.5 px-4 font-semibold">WEBSITE</th>
+                  <th className="text-left py-3.5 px-4 font-semibold w-40">RESULT</th>
+                  <th className="text-left py-3.5 px-4 font-semibold w-44">DATE</th>
+                  <th className="text-right py-3.5 px-6 font-semibold w-28">ACTION</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {displayedRuns.map((run) => {
-                  const isChecked = selectedRunIds.includes(run.id)
-                  const dateString =
-                    run.dateLabel || run.startedAt.slice(0, 16).replace('T', ' ')
-                  const durationSeconds = (run.durationMs / 1000).toFixed(1) + 's'
+                {displayedRuns.map((run, idx) => {
+                  const r = run as any
+                  const total =
+                    typeof r.totalCases === 'number' && r.totalCases > 0
+                      ? r.totalCases
+                      : run.stepLogs?.length || 0
+                  const passed =
+                    typeof r.passedCases === 'number' && r.totalCases > 0
+                      ? r.passedCases
+                      : (run.stepLogs || []).filter((s) => s.status === 'passed').length
+                  const countText = total > 0 ? ` (${passed}/${total})` : ''
+                  const dateString = formatReportDate(run.startedAt || r.createdAt)
+                  const href =
+                    run.status === 'running' || run.status === 'queued'
+                      ? `/runs/${run.id}`
+                      : `/reports/${run.id}`
 
                   return (
                     <tr
                       key={run.id}
-                      className={cn(
-                        'hover:bg-[var(--hover-row)] transition-colors',
-                        isChecked && 'bg-[var(--primary-tint)]'
-                      )}
+                      className="hover:bg-[var(--hover-row)] transition-colors"
                     >
-                      {/* Checkbox */}
-                      <td className="py-3.5 pl-6 pr-2">
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => toggleSelect(run.id)}
-                          className="h-4 w-4 rounded border-[var(--border)] text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
-                        />
-                      </td>
-
-                      {/* RUN */}
-                      <td className="py-3.5 px-4 mono-data font-semibold text-[13px] text-[var(--text)]">
-                        <Link
-                          href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}
-                          className="hover:text-[var(--primary)] transition-colors"
-                        >
-                          {run.id}
+                      <td className="py-3.5 px-6 mono-data text-[12px] text-[var(--text-muted)]">
+                        <Link href={href} className="hover:text-[var(--primary)] transition-colors">
+                          #{displayedRuns.length - idx}
                         </Link>
                       </td>
 
-                      {/* TASK & WEBSITE */}
                       <td className="py-3.5 px-4">
                         <Link
-                          href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}
+                          href={href}
                           className="font-semibold text-[13px] text-[var(--text)] hover:text-[var(--primary)] transition-colors block leading-snug"
                         >
                           {run.taskTitle}
                         </Link>
-                        <span className="text-[12px] text-[var(--text-muted)] block mt-0.5">
-                          {run.websiteName}
-                        </span>
                       </td>
 
-                      {/* ENV Badge */}
-                      <td className="py-3.5 px-4">
-                        <span className="mono-data text-[11px] uppercase font-semibold tracking-wider px-2 py-0.5 rounded-[4px] bg-[var(--hover-subtle)] text-[var(--text-muted)] border border-[var(--border)]">
-                          {run.environment.toUpperCase()}
-                        </span>
+                      <td className="py-3.5 px-4 text-[13px] text-[var(--text)]">
+                        {run.websiteName}
                       </td>
 
-                      {/* RESULT */}
                       <td className="py-3.5 px-4">
                         {run.status === 'passed' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400">
-                            <Check className="h-3 w-3 stroke-[2.5]" /> Passed
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Passed{countText}
                           </span>
                         )}
-                        {run.status === 'failed' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400">
-                            <X className="h-3 w-3 stroke-[2.5]" /> Failed
+                        {(run.status === 'failed' || run.status === 'error') && (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-rose-500 shrink-0" /> Failed{countText}
                           </span>
                         )}
-                        {run.status === 'error' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#FEF3C7] text-[#D97706] dark:bg-amber-950/40 dark:text-amber-400">
-                            ! Error
-                          </span>
-                        )}
-                        {run.status === 'running' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#E0F2FE] text-[#0284C7] dark:bg-sky-950/40 dark:text-sky-400">
-                            <span className="h-1.5 w-1.5 rounded-full bg-[#0284C7] animate-pulse" /> Running
+                        {(run.status === 'running' || run.status === 'queued') && (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse shrink-0" /> Running
                           </span>
                         )}
                       </td>
 
-                      {/* PASS RATE */}
-                      <td className="py-3.5 px-4 mono-data font-semibold text-[13px] text-[var(--text)]">
-                        {run.passRate}%
-                      </td>
-
-                      {/* DURATION */}
-                      <td className="py-3.5 px-4 mono-data font-medium text-[13px] text-[var(--text)]">
-                        {durationSeconds}
-                      </td>
-
-                      {/* DATE */}
-                      <td className="py-3.5 px-4 mono-data text-[12px] text-[var(--text-muted)]">
+                      <td className="py-3.5 px-4 text-[12.5px] text-[var(--text-muted)]">
                         {dateString}
                       </td>
 
-                      {/* OPEN Action Button */}
                       <td className="py-3.5 px-6 text-right">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          asChild
-                        >
-                          <Link href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}>
+                        <Button variant="secondary" size="sm" asChild>
+                          <Link href={href}>
                             {run.status === 'running' || run.status === 'queued' ? 'Open Run' : 'Open'}
                           </Link>
                         </Button>

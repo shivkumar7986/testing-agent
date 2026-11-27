@@ -259,6 +259,7 @@ const realClient = {
   approvePlan: (planId: string) => request<any>(`/plans/${planId}/approve`, { method: 'POST' }),
   rejectPlan: (planId: string, reason?: string) =>
     request<any>(`/plans/${planId}/reject`, { method: 'POST', body: JSON.stringify({ reason }) }),
+  deletePlan: (planId: string) => request<void>(`/plans/${planId}`, { method: 'DELETE' }),
   updatePlanCases: (planId: string, cases: any[]) =>
     request<any>(`/plans/${planId}/cases`, { method: 'PATCH', body: JSON.stringify({ cases }) }),
 
@@ -280,11 +281,6 @@ const realClient = {
   // Audit Logs
   getAuditLogs: () => request<any[]>('/audit'),
   createAuditLog: async () => null,
-
-  // Notifications
-  getNotifications: () => request<any[]>('/notifications'),
-  markNotificationRead: (id: string) => request<any[]>(`/notifications/${id}/read`, { method: 'POST' }),
-  markAllNotificationsRead: () => request<any[]>('/notifications/read-all', { method: 'POST' }),
 
   // Providers
   getProviders: () => request<any[]>('/providers'),

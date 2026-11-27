@@ -5,7 +5,6 @@ import { INITIAL_PLANS, type TestPlan, type TestCase, type TestStep } from './da
 import { INITIAL_RUNS, type Run, type StepLog } from './data/runs.mock'
 import { INITIAL_MEMBERS, type Member } from './data/users.mock'
 import { INITIAL_AUDIT_LOGS, type AuditItem } from './data/audit.mock'
-import { INITIAL_NOTIFICATIONS, type NotificationItem } from './data/notifications.mock'
 import type { UserRole } from '@/stores/auth.store'
 
 const STORAGE_KEYS = {
@@ -16,7 +15,6 @@ const STORAGE_KEYS = {
   runs: 'testing_agent_mock_runs',
   members: 'testing_agent_mock_members_v3',
   auditLogs: 'testing_agent_mock_audit_logs',
-  notifications: 'testing_agent_mock_notifications',
 }
 
 function loadState<T>(key: string, fallback: T): T {
@@ -415,6 +413,12 @@ export const mockClient = {
     return plan
   },
 
+  deletePlan: async (planId: string): Promise<void> => {
+    const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
+    delete allPlans[planId]
+    saveState(STORAGE_KEYS.plans, allPlans)
+  },
+
   rejectPlan: async (planId: string): Promise<TestPlan> => {
     const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
     const normalizedId = allPlans[planId]
@@ -711,31 +715,6 @@ export const mockClient = {
       window.dispatchEvent(new CustomEvent('testing_agent_audit_changed'))
     }
     return newLog
-  },
-
-  // Notifications
-  getNotifications: async (): Promise<NotificationItem[]> => {
-    return loadState<NotificationItem[]>(STORAGE_KEYS.notifications, INITIAL_NOTIFICATIONS)
-  },
-
-  markNotificationRead: async (id: string): Promise<NotificationItem[]> => {
-    const all = loadState<NotificationItem[]>(STORAGE_KEYS.notifications, INITIAL_NOTIFICATIONS)
-    const updated = all.map((n) => (n.id === id ? { ...n, read: true } : n))
-    saveState(STORAGE_KEYS.notifications, updated)
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('testing_agent_notifications_changed'))
-    }
-    return updated
-  },
-
-  markAllNotificationsRead: async (): Promise<NotificationItem[]> => {
-    const all = loadState<NotificationItem[]>(STORAGE_KEYS.notifications, INITIAL_NOTIFICATIONS)
-    const updated = all.map((n) => ({ ...n, read: true }))
-    saveState(STORAGE_KEYS.notifications, updated)
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('testing_agent_notifications_changed'))
-    }
-    return updated
   },
 }
 

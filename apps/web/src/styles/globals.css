@@ -15,7 +15,7 @@
   body {
     background-color: var(--bg);
     color: var(--text);
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
     font-size: 14px;
     line-height: 1.5;
   }
@@ -47,9 +47,175 @@
   .animate-fade-in {
     animation: fadeIn 200ms ease-out forwards;
   }
+  .animate-login-fade-up {
+    animation: loginFadeUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
   .tactile:active {
     transform: scale(0.985);
     transition: transform 120ms ease-out;
+  }
+}
+
+/* Login page split layout & 6s flow graphic */
+.login-split {
+  display: grid;
+  grid-template-columns: 1fr;
+  min-height: 100vh;
+  background-color: #ffffff;
+}
+
+.login-left-panel {
+  display: none;
+}
+
+@media (min-width: 860px) {
+  .login-split {
+    grid-template-columns: 1.1fr 1fr;
+  }
+  .login-left-panel {
+    display: flex;
+  }
+}
+
+.login-flow-dot {
+  animation: loginDotTravel 6s linear infinite;
+}
+
+.login-node-1 {
+  animation: loginNode1 6s ease-in-out infinite;
+}
+.login-node-2 {
+  animation: loginNode2 6s ease-in-out infinite;
+}
+.login-node-3 {
+  animation: loginNode3 6s ease-in-out infinite;
+}
+.login-node-4 {
+  animation: loginNode4 6s ease-in-out infinite;
+}
+
+@keyframes loginFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes loginDotTravel {
+  0% {
+    left: 0%;
+    opacity: 0;
+  }
+  6% {
+    opacity: 1;
+  }
+  72% {
+    left: 100%;
+    opacity: 1;
+  }
+  82%,
+  100% {
+    left: 100%;
+    opacity: 0;
+  }
+}
+
+@keyframes loginNode1 {
+  0%,
+  5% {
+    background-color: #cfe5db;
+    border-color: #047857;
+    transform: scale(1);
+  }
+  12%,
+  75% {
+    background-color: #047857;
+    border-color: #047857;
+    transform: scale(1.06);
+  }
+  88%,
+  100% {
+    background-color: #cfe5db;
+    border-color: #cfe5db;
+    transform: scale(1);
+  }
+}
+
+@keyframes loginNode2 {
+  0%,
+  20% {
+    background-color: #cfe5db;
+    border-color: #cfe5db;
+    transform: scale(1);
+  }
+  28%,
+  75% {
+    background-color: #047857;
+    border-color: #047857;
+    transform: scale(1.06);
+  }
+  88%,
+  100% {
+    background-color: #cfe5db;
+    border-color: #cfe5db;
+    transform: scale(1);
+  }
+}
+
+@keyframes loginNode3 {
+  0%,
+  42% {
+    background-color: #cfe5db;
+    border-color: #cfe5db;
+    transform: scale(1);
+  }
+  50%,
+  75% {
+    background-color: #047857;
+    border-color: #047857;
+    transform: scale(1.06);
+  }
+  88%,
+  100% {
+    background-color: #cfe5db;
+    border-color: #cfe5db;
+    transform: scale(1);
+  }
+}
+
+@keyframes loginNode4 {
+  0%,
+  64% {
+    background-color: #cfe5db;
+    border-color: #cfe5db;
+    transform: scale(1);
+  }
+  72%,
+  82% {
+    background-color: #047857;
+    border-color: #047857;
+    transform: scale(1.06);
+  }
+  90%,
+  100% {
+    background-color: #cfe5db;
+    border-color: #cfe5db;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-login-fade-up,
+  .login-flow-dot,
+  .login-node-1,
+  .login-node-2,
+  .login-node-3,
+  .login-node-4 {
+    animation: none !important;
   }
 }
 

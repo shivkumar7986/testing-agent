@@ -138,7 +138,7 @@ export default function UsersPage() {
             size="md"
             type="button"
             onClick={handleOpenInvite}
-            className="gap-1.5 font-medium shrink-0 bg-[#4F46E5] hover:bg-[#4338CA] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-10"
+            className="gap-1.5 font-medium shrink-0 bg-[#047857] hover:bg-[#065F46] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-10"
           >
             <Plus className="h-4 w-4" /> Invite user
           </Button>
@@ -147,9 +147,9 @@ export default function UsersPage() {
 
       {/* Role Notice Banner */}
       {isLead && (
-        <div className="bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 rounded-lg p-3.5 text-[12px] flex items-center justify-between">
-          <div className="flex items-center gap-2.5 text-indigo-900 dark:text-indigo-200">
-            <UserCheck className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+        <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 rounded-lg p-3.5 text-[12px] flex items-center justify-between">
+          <div className="flex items-center gap-2.5 text-emerald-900 dark:text-emerald-200">
+            <UserCheck className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
             <span>
               <strong>QA Lead Permissions:</strong> You can invite and manage <strong>QA Employees</strong> in your testing squad. Only an <strong>Admin</strong> can invite or edit Admin and QA Lead accounts.
             </span>

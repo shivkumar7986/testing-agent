@@ -8,7 +8,6 @@ import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { StatusBadge, type StatusValue } from '@/components/domain/StatusBadge'
-import { Timeline } from '@/components/domain/Timeline'
 import { StepLogDrawer } from '@/components/domain/StepLogDrawer'
 import { useRunSocket } from '@/lib/socket'
 import { apiClient } from "@/lib/apiClient"
@@ -174,110 +173,140 @@ export default function RunPage({ params }: { params: { id: string } }) {
 
             {isLive ? (
               liveFrame ? (
-                <img
-                  src={liveFrame}
-                  alt="Live Chromium execution"
-                  className="w-full max-h-[420px] object-contain rounded-[8px] border border-[var(--border)] bg-black"
-                />
+                <div className="w-full max-w-[540px]">
+                  <img
+                    src={liveFrame}
+                    alt="Live Chromium execution"
+                    className="w-full max-h-[300px] object-contain rounded-[8px] border border-[var(--border)] bg-black"
+                  />
+                </div>
               ) : (
-                <div className="h-48 rounded-[8px] border border-[var(--border)] bg-[var(--bg)] flex items-center justify-center text-[12px] text-[var(--text-muted)]">
+                <div className="w-full max-w-[540px] h-44 rounded-[8px] border border-[var(--border)] bg-[var(--bg)] flex items-center justify-center text-[12px] text-[var(--text-muted)]">
                   Connecting to live Chromium stream...
                 </div>
               )
             ) : fullVideoUrl ? (
-              <video
-                src={fullVideoUrl}
-                controls
-                playsInline
-                className="w-full max-h-[460px] rounded-[8px] border border-[var(--border)] bg-black"
-              />
+              <div className="w-full max-w-[540px]">
+                <video
+                  src={fullVideoUrl}
+                  controls
+                  playsInline
+                  className="w-full max-h-[300px] rounded-[8px] border border-[var(--border)] bg-black"
+                />
+              </div>
             ) : null}
           </Card>
         )
       })()}
 
-      {/* Split Run View: Timeline (Left 4 cols) & Step Table (Right 8 cols) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-4">
-          <Card>
-            <div className="text-[12px] font-semibold text-[var(--text)] uppercase tracking-wider mb-4 flex items-center justify-between">
-              <span>Chronological Timeline</span>
-              <span className="mono-data text-[11px] text-[var(--text-muted)]">{run.stepLogs.length} events</span>
-            </div>
-            <Timeline
-              logs={run.stepLogs}
-              selectedLogId={selectedLog?.id}
-              onSelectLog={setSelectedLog}
-            />
-          </Card>
+      {/* Test Steps Grouped by Test Case */}
+      <Card className="p-0 overflow-hidden">
+        <div className="px-4 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] font-semibold text-[var(--text)]">
+              Test Steps
+            </span>
+            <span className="text-[12px] text-[var(--text-muted)]">
+              ({run.stepLogs.length})
+            </span>
+          </div>
+          <span className="text-[12px] text-[var(--text-muted)]">
+            Click any step for details
+          </span>
         </div>
 
-        <div className="lg:col-span-8">
-          <Card className="p-0 overflow-hidden">
-            <div className="p-4 border-b border-[var(--border)] flex items-center justify-between">
-              <span className="text-[12px] font-semibold text-[var(--text)] uppercase tracking-wider">
-                Step Execution Matrix
-              </span>
-              <span className="text-[12px] text-[var(--text-muted)]">
-                Click any step to inspect request/response payloads
-              </span>
-            </div>
+        {run.stepLogs.length === 0 ? (
+          <div className="py-8 text-center text-[13px] text-[var(--text-muted)]">
+            No step events recorded yet.
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--border)]">
+            {(() => {
+              const groups: Array<{ key: string; title: string; logs: StepLog[] }> = []
+              const map = new Map<string, { key: string; title: string; logs: StepLog[] }>()
+              for (const log of run.stepLogs) {
+                const key = log.caseId || log.caseTitle || 'default'
+                const title = log.caseTitle || 'Test Case'
+                let g = map.get(key)
+                if (!g) {
+                  g = { key, title, logs: [] }
+                  map.set(key, g)
+                  groups.push(g)
+                }
+                g.logs.push(log)
+              }
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-[13px]">
-                <thead>
-                  <tr className="border-b border-[var(--border)] text-[11px] text-[var(--text-muted)] uppercase tracking-wider">
-                    <th className="text-left py-3 px-4 w-12">#</th>
-                    <th className="text-left py-3 px-4">Status</th>
-                    <th className="text-left py-3 px-4">Test Step Action</th>
-                    <th className="text-left py-3 px-4">Validation Type</th>
-                    <th className="text-right py-3 px-4">Duration</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border)]">
-                  {run.stepLogs.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="py-8 text-center text-[var(--text-muted)]">
-                        No step events recorded yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    run.stepLogs.map((log, idx) => (
-                      <tr
-                        key={log.id}
-                        onClick={() => setSelectedLog(log)}
-                        className={`cursor-pointer transition-colors ${
-                          selectedLog?.id === log.id
-                            ? 'bg-[var(--surface-elevated)]'
-                            : 'hover:bg-[var(--hover-row)]'
-                        }`}
-                      >
-                        <td className="py-3 px-4 mono-data text-[12px] text-[var(--text-muted)]">
-                          {idx + 1}
-                        </td>
-                        <td className="py-3 px-4">
-                          <StatusBadge status={log.status as StatusValue} />
-                        </td>
-                        <td className="py-3 px-4 font-medium text-[var(--text)]">
-                          {log.action}
-                        </td>
-                        <td className="py-3 px-4">
-                          <span className="inline-block px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--surface-elevated)] text-[var(--text-muted)] border border-[var(--border)]">
-                            {log.validationType}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right mono-data text-[var(--text-muted)]">
-                          {formatDuration(log.durationMs)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </Card>
-        </div>
-      </div>
+              return groups.map((group, gIdx) => {
+                const groupPassed = group.logs.filter((l) => l.status === 'passed').length
+                const groupFailed = group.logs.filter((l) => l.status === 'failed').length
+                return (
+                  <div key={group.key}>
+                    {/* Group Header */}
+                    <div className="px-4 py-2.5 bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] flex items-center justify-between gap-3">
+                      <span className="text-[13px] font-semibold text-[var(--text)] truncate">
+                        {gIdx + 1}. {group.title}
+                      </span>
+                      <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] shrink-0 mono-data">
+                        <span>{group.logs.length} {group.logs.length === 1 ? 'step' : 'steps'}</span>
+                        <span>·</span>
+                        <span className={groupFailed > 0 ? 'text-[var(--danger)] font-medium' : 'text-[var(--success)] font-medium'}>
+                          {groupPassed}/{group.logs.length} passed
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Group Steps */}
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-[13px]">
+                        <tbody className="divide-y divide-[var(--border)]/60">
+                          {group.logs.map((log, sIdx) => {
+                            const cleanAction = (log.action || '').replace(
+                              /\s*\((route_check|content_rule|redirect|heading)\)\s*$/i,
+                              ''
+                            )
+                            const stepError = log.errorMessage || (log as any).error
+                            return (
+                              <tr
+                                key={log.id}
+                                onClick={() => setSelectedLog(log)}
+                                className={`cursor-pointer transition-colors ${
+                                  selectedLog?.id === log.id
+                                    ? 'bg-[var(--surface-elevated)]'
+                                    : 'hover:bg-[var(--hover-row)]'
+                                }`}
+                              >
+                                <td className="py-2.5 px-4 mono-data text-[12px] text-[var(--text-muted)] w-14 align-top">
+                                  {gIdx + 1}.{sIdx + 1}
+                                </td>
+                                <td className="py-2.5 px-4 w-32 align-top">
+                                  <StatusBadge status={log.status as StatusValue} />
+                                </td>
+                                <td className="py-2.5 px-4">
+                                  <div className="font-medium text-[var(--text)]">
+                                    {cleanAction}
+                                  </div>
+                                  {log.status === 'failed' && stepError && (
+                                    <p className="mt-1 text-[12px] text-[var(--danger)] line-clamp-2">
+                                      {stepError}
+                                    </p>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-4 text-right mono-data text-[var(--text-muted)] w-28 align-top">
+                                  {formatDuration(log.durationMs)}
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )
+              })
+            })()}
+          </div>
+        )}
+      </Card>
 
       {/* Diagnostics Drawer */}
       <StepLogDrawer

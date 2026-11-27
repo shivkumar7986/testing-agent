@@ -57,7 +57,10 @@ function TasksPageContent() {
   async function loadTasks() {
     setLoading(true)
     const data = await apiClient.getTasks()
-    setTasks(data)
+    const sorted = [...data].sort(
+      (a, b) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime()
+    )
+    setTasks(sorted)
     setLoading(false)
   }
 
@@ -137,7 +140,7 @@ function TasksPageContent() {
           }}
           className={`gap-1.5 font-medium shrink-0 self-start sm:self-auto rounded-[8px] px-4 py-2 text-[13px] shadow-none ${
             canCreate
-              ? 'bg-[#4F46E5] hover:bg-[#4338CA] text-white cursor-pointer'
+              ? 'bg-[#047857] hover:bg-[#065F46] text-white cursor-pointer'
               : 'bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)] cursor-not-allowed opacity-60'
           }`}
           title={!canCreate ? 'Viewer role is read-only' : undefined}
@@ -175,22 +178,6 @@ function TasksPageContent() {
           </select>
           <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
         </div>
-
-        {/* All statuses dropdown */}
-        <div className="relative">
-          <select
-            value={selectedStatus}
-            onChange={(e) => setSelectedStatus(e.target.value)}
-            className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
-          >
-            <option value="all">All statuses</option>
-            <option value="approved">Approved</option>
-            <option value="completed">Completed</option>
-            <option value="in_review">In review</option>
-            <option value="draft">Draft</option>
-          </select>
-          <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
-        </div>
       </div>
 
       {/* Main Table Card */}
@@ -209,139 +196,76 @@ function TasksPageContent() {
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--border)] text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
-                  <th className="text-left py-3.5 px-6 font-semibold">TASK GOAL</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">WEBSITE & ROLE</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">STATUS</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">AI ENGINE</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">LAST RUN</th>
-                  <th className="text-left py-3.5 px-4 font-semibold">UPDATED</th>
-                  <th className="text-right py-3.5 px-6 font-semibold">ACTIONS</th>
+                  <th className="text-left py-3.5 px-6 font-semibold w-20">ID</th>
+                  <th className="text-left py-3.5 px-4 font-semibold">NAME</th>
+                  <th className="text-left py-3.5 px-4 font-semibold">WEBSITE</th>
+                  <th className="text-left py-3.5 px-4 font-semibold w-36">PLAN STATUS</th>
+                  <th className="text-right py-3.5 px-6 font-semibold w-40">ACTION</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {filtered.map((task) => {
-                  const displayId = task.displayId || task.id
-                  const isInReview = task.status === 'in_review' || task.status === 'plan_generated'
+                {filtered.map((task, idx) => {
+                  const isPlanReady = Boolean(task.currentPlanId) || task.status !== 'draft'
 
                   return (
                     <tr
                       key={task.id}
                       className="hover:bg-[var(--hover-row)] transition-colors"
                     >
-                      {/* Column 1: TASK GOAL */}
-                      <td className="py-3.5 px-6">
+                      {/* Column 1: ID */}
+                      <td className="py-3.5 px-6 mono-data text-[12px] text-[var(--text-muted)]">
+                        <Link
+                          href={`/tasks/${task.id}`}
+                          className="hover:text-[var(--primary)] transition-colors"
+                        >
+                          #{filtered.length - idx}
+                        </Link>
+                      </td>
+
+                      {/* Column 2: NAME */}
+                      <td className="py-3.5 px-4">
                         <Link
                           href={`/tasks/${task.id}`}
                           className="font-semibold text-[13px] text-[var(--text)] hover:text-[var(--primary)] transition-colors block leading-snug"
                         >
                           {task.title}
                         </Link>
-                        <span className="mono-data text-[12px] text-[var(--text-muted)] block mt-0.5">
-                          {displayId}
-                        </span>
                       </td>
 
-                      {/* Column 2: WEBSITE & ROLE */}
+                      {/* Column 3: WEBSITE */}
+                      <td className="py-3.5 px-4 text-[13px] font-medium text-[var(--text)]">
+                        {task.websiteName}
+                      </td>
+
+                      {/* Column 4: PLAN STATUS */}
                       <td className="py-3.5 px-4">
-                        <span className="text-[13px] font-medium text-[var(--text)] block leading-snug">
-                          {task.websiteName}
-                        </span>
-                        <span className="text-[12px] text-[var(--text-muted)] block mt-0.5">
-                          Role: {task.roleName || 'Dispatcher'}
-                        </span>
-                      </td>
-
-                      {/* Column 3: STATUS */}
-                      <td className="py-3.5 px-4">
-                        {task.status === 'approved' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400">
-                            <Check className="h-3 w-3 stroke-[2.5]" /> Approved
+                        {isPlanReady ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Plan Ready
                           </span>
-                        )}
-                        {task.status === 'completed' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400">
-                            <Check className="h-3 w-3 stroke-[2.5]" /> Completed
-                          </span>
-                        )}
-                        {isInReview && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#FEF3C7] text-[#D97706] dark:bg-amber-950/40 dark:text-amber-400">
-                            <Clock className="h-3 w-3" /> In review
-                          </span>
-                        )}
-                        {task.status === 'draft' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[var(--hover-subtle)] text-[var(--text-muted)]">
-                            <FileEdit className="h-3 w-3" /> Draft
-                          </span>
-                        )}
-                        {task.status === 'running' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#E0F2FE] text-[#0284C7] dark:bg-sky-950/40 dark:text-sky-400">
-                            <span className="h-1.5 w-1.5 rounded-full bg-[#0284C7] animate-pulse" /> Running
-                          </span>
-                        )}
-                        {task.status === 'failed' && (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400">
-                            Failed
-                          </span>
-                        )}
-                      </td>
-
-                      {/* Column 4: AI ENGINE */}
-                      <td className="py-3.5 px-4 mono-data text-[13px] text-[var(--text-muted)]">
-                        {task.engineDisplay || task.model || 'ollama/qwen2.5:14b'}
-                      </td>
-
-                      {/* Column 5: LAST RUN */}
-                      <td className="py-3.5 px-4 mono-data text-[13px] font-medium text-[var(--text)]">
-                        {task.lastRunId ? (
-                          <Link
-                            href={`/runs/${task.lastRunId}`}
-                            className="hover:text-[var(--primary)] transition-colors"
-                          >
-                            {task.lastRunId}
-                          </Link>
                         ) : (
-                          <span className="text-[var(--text-muted)] font-mono">—</span>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-rose-500 shrink-0" /> Not Generated
+                          </span>
                         )}
                       </td>
 
-                      {/* Column 6: UPDATED */}
-                      <td className="py-3.5 px-4 text-[13px] text-[var(--text-muted)]">
-                        {task.updatedAtLabel || 'Recently'}
-                      </td>
-
-                      {/* Column 7: ACTIONS */}
+                      {/* Column 5: ACTION */}
                       <td className="py-3.5 px-6 text-right">
                         <div className="flex items-center justify-end gap-2">
-                          {isInReview ? (
+                          <Button variant="secondary" size="sm" asChild>
+                            <Link href={`/tasks/${task.id}`}>Open</Link>
+                          </Button>
+                          {canCreate && (
                             <Button
                               variant="secondary"
                               size="sm"
-                              asChild
+                              type="button"
+                              onClick={() => openFormDrawer('create-task', { task })}
                             >
-                              <Link href={task.currentPlanId ? `/plans/${task.currentPlanId}` : `/tasks/${task.id}`}>
-                                Review plan
-                              </Link>
-                            </Button>
-                          ) : (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              asChild
-                            >
-                              <Link href={`/tasks/${task.id}`}>
-                                Open
-                              </Link>
+                              Edit
                             </Button>
                           )}
-
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            type="button"
-                            onClick={() => handleCloneTask(task)}
-                          >
-                            Clone
-                          </Button>
                         </div>
                       </td>
                     </tr>

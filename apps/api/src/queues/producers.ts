@@ -125,6 +125,17 @@ function mapExpectType(type: Expect['type']): ValidationType {
   return 'custom'
 }
 
+function inferStrategyFromPrompt(prompt: string): PlanStrategy {
+  const p = prompt.toLowerCase()
+  const hasNegative = /\b(invalid|wrong|empty|missing|error|validation|boundary|min|max|negative|403|404|fail|reject)\b/.test(p)
+  const hasPositive = /\b(valid|success|redirect|dashboard|login|submit|create|add|verify)\b/.test(p)
+  const isMultiStep = /\b1\.|\b2\.|\b3\./.test(p) || prompt.length > 260 || /\b(comprehensive|all|end-to-end|e2e|suite)\b/.test(p)
+
+  if (hasNegative && !hasPositive && !isMultiStep) return 'negative'
+  if (hasNegative || isMultiStep) return 'comprehensive'
+  return 'smoke'
+}
+
 function createInProcessQueue<T>(
   name: string,
   handler: (ctx: {
@@ -286,8 +297,6 @@ async function processGeneratePlan({
 
     const provider = buildProvider(activeProviderKind, providerRow, activeModel)
     const role = config?.roles.find((r) => r.id === task.roleId)
-    const roleName = role?.name || 'user'
-    const roleSlug = secretKey(roleName)
     const authFlow = (config?.authFlow as Record<string, any>) ?? {}
 
     const allowPrivate = process.env.ALLOW_PRIVATE_TARGETS === 'true' || Boolean(task.website.isInternal)
@@ -304,14 +313,17 @@ async function processGeneratePlan({
       where: { websiteId: task.websiteId },
       include: { role: true },
     })
+    const roleSlugFromTask = role?.name ? secretKey(role.name) : ''
     const matchedCreds = task.roleId
       ? allCreds.filter(
           (c) =>
             c.roleId === task.roleId ||
-            secretKey(c.role?.name || '') === roleSlug
+            (roleSlugFromTask && secretKey(c.role?.name || '') === roleSlugFromTask)
         )
       : allCreds
     const creds = matchedCreds.length > 0 ? matchedCreds : allCreds
+    const roleName = role?.name || creds[0]?.role?.name || config?.roles[0]?.name || 'user'
+    const roleSlug = secretKey(roleName)
     for (const c of creds) {
       const u = decryptSecret(c.usernameEncrypted)
       const p = decryptSecret(c.passwordEncrypted)
@@ -408,7 +420,7 @@ async function processGeneratePlan({
       })),
       rules: (config?.rules ?? []).map((r) => ({ id: r.id, text: r.text, priority: r.priority })),
       customInstructions: config?.customInstructions,
-      strategy,
+      strategy: strategy || inferStrategyFromPrompt(task.prompt),
       previousPlan,
       inspectedPage,
       inspectedPages,
@@ -603,15 +615,21 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
           secretKey(c.role?.name || '') === secretKey(taskRole.name)
       )
       : allCreds
+    let hasUserKey = false
     for (const c of creds) {
       const u = decryptSecret(c.usernameEncrypted)
       const p = decryptSecret(c.passwordEncrypted)
       const name = c.role?.name || 'user'
       const slug = secretKey(name)
+      if (name === 'user' || slug === 'user') hasUserKey = true
       vault.set(`${name}.username`, u)
       vault.set(`${name}.password`, p)
       vault.set(`${slug}.username`, u)
       vault.set(`${slug}.password`, p)
+    }
+    if (creds.length > 0 && !hasUserKey) {
+      vault.set('user.username', decryptSecret(creds[0].usernameEncrypted))
+      vault.set('user.password', decryptSecret(creds[0].passwordEncrypted))
     }
 
     const loginPath = new URL(run.task.website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')

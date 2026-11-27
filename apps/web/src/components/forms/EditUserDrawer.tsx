@@ -318,7 +318,7 @@ export function EditUserDrawer({
               <button
                 type="submit"
                 disabled={loading || !canManage}
-                className="h-10 px-5 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50"
+                className="h-10 px-5 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50"
               >
                 {loading ? 'Saving...' : 'Save changes'}
               </button>

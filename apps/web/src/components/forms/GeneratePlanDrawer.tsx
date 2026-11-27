@@ -204,8 +204,11 @@ export function GeneratePlanDrawer({
       })
 
       rawClose()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('testing_agent_plans_changed'))
+      }
       if (propOnSuccess) propOnSuccess(newPlan)
-      router.push(`/plans/${newPlan.id}`)
+      router.push(`/tasks/${activeTask.id}`)
     } catch (err: any) {
       if (err?.name === 'AbortError') return
       toast.error('Failed to compile test plan', {
@@ -268,7 +271,7 @@ export function GeneratePlanDrawer({
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] p-4 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider flex items-center gap-1.5">
-                  <FileText className="h-3.5 w-3.5 text-indigo-500" /> Target Goal
+                  <FileText className="h-3.5 w-3.5 text-emerald-500" /> Target Goal
                 </span>
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] text-[var(--text-muted)]">
                   {activeTask.websiteName || 'Application'} · {activeTask.roleName || activeTask.role || 'User'}
@@ -285,7 +288,7 @@ export function GeneratePlanDrawer({
             {/* Section 2: Compilation Strategy */}
             <div className="space-y-2">
               <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
-                <Layers className="h-4 w-4 text-indigo-500" />
+                <Layers className="h-4 w-4 text-emerald-500" />
                 Compilation Strategy
               </label>
               <div className="grid grid-cols-1 gap-2">
@@ -314,7 +317,7 @@ export function GeneratePlanDrawer({
                       <span className="text-[13px] font-semibold text-[var(--text)]">
                         Comprehensive (Recommended)
                       </span>
-                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
+                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                         Default
                       </span>
                     </div>
@@ -389,7 +392,7 @@ export function GeneratePlanDrawer({
             {/* Section 3: AI Engine & Model */}
             <div className="space-y-3">
               <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
-                <Cpu className="h-4 w-4 text-indigo-500" />
+                <Cpu className="h-4 w-4 text-emerald-500" />
                 AI Compiler Engine
               </label>
 
@@ -496,7 +499,7 @@ export function GeneratePlanDrawer({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label className="block text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5">
-                  <SlidersHorizontal className="h-4 w-4 text-indigo-500" />
+                  <SlidersHorizontal className="h-4 w-4 text-emerald-500" />
                   {isRegenerate ? 'Refinement Feedback & Directives' : 'Compiler Guidance & Refinements'}
                 </label>
                 <span className="text-[11px] text-[var(--text-muted)]">
@@ -533,7 +536,7 @@ export function GeneratePlanDrawer({
                     type="checkbox"
                     checked={includeVisualDifs}
                     onChange={(e) => setIncludeVisualDiffs(e.target.checked)}
-                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#4F46E5] focus:ring-[#4F46E5]"
+                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#047857] focus:ring-[#047857]"
                   />
                   <span>Capture visual screenshots after each DOM state transition</span>
                 </label>
@@ -543,7 +546,7 @@ export function GeneratePlanDrawer({
                     type="checkbox"
                     checked={strictHttpChecks}
                     onChange={(e) => setStrictHttpChecks(e.target.checked)}
-                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#4F46E5] focus:ring-[#4F46E5]"
+                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#047857] focus:ring-[#047857]"
                   />
                   <span>Strict HTTP status validation (assert 200/201 on API endpoints)</span>
                 </label>
@@ -553,7 +556,7 @@ export function GeneratePlanDrawer({
                     type="checkbox"
                     checked={isolateCookies}
                     onChange={(e) => setIsolateCookies(e.target.checked)}
-                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#4F46E5] focus:ring-[#4F46E5]"
+                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#047857] focus:ring-[#047857]"
                   />
                   <span>Isolate session storage and cookies between test cases</span>
                 </label>

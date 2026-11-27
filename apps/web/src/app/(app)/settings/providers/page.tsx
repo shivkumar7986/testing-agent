@@ -24,7 +24,7 @@ export default function ProvidersSettingsPage() {
       toast.error('Access Denied', {
         description: 'AI Providers configuration requires Administrator privileges.',
       })
-      router.replace('/settings/general')
+      router.replace('/dashboard')
     }
   }, [user, router])
 
@@ -194,7 +194,7 @@ export default function ProvidersSettingsPage() {
                   name="defaultEngine"
                   checked={defaultEngine === 'ollama'}
                   onChange={() => handleDefaultEngineChange('ollama')}
-                  className="h-4 w-4 text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
+                  className="h-4 w-4 accent-[#047857] text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
                 />
                 <span>Default engine</span>
               </label>
@@ -224,7 +224,24 @@ export default function ProvidersSettingsPage() {
                   onChange={(e) => setOllamaModel(e.target.value)}
                   className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
                 >
-                  {Array.from(new Set([ollamaModel, ...ollamaModels, 'qwen2.5:14b', 'llama3.1:8b', 'mistral-nemo:12b'].filter(Boolean))).map((m) => (
+                  {Array.from(
+                    new Set(
+                      [
+                        ollamaModel,
+                        ...ollamaModels,
+                        'qwen2.5:14b',
+                        'qwen2.5:7b',
+                        'qwen2.5:32b',
+                        'llama3.2:3b',
+                        'llama3.1:8b',
+                        'llama3:8b-instruct-q4_K_M',
+                        'mistral:7b',
+                        'mistral-nemo:12b',
+                        'deepseek-r1:8b',
+                        'gemma2:9b',
+                      ].filter(Boolean)
+                    )
+                  ).map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -235,45 +252,16 @@ export default function ProvidersSettingsPage() {
             </div>
           </div>
 
-          {/* Bottom status & actions */}
-          <div className="flex items-center justify-between pt-2">
-            <span
-              className={cn(
-                'inline-flex items-center gap-1.5 text-[12px] font-medium',
-                ollamaOk === false
-                  ? 'text-red-600 dark:text-red-400'
-                  : ollamaOk === true
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-[var(--text-muted)]'
-              )}
+          {/* Bottom actions */}
+          <div className="flex items-center justify-end pt-2">
+            <Button
+              variant="primary"
+              size="sm"
+              type="button"
+              onClick={() => handleSave('Ollama')}
             >
-              {ollamaOk === true && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
-              {ollamaOk === null
-                ? 'Not tested'
-                : ollamaOk
-                  ? `Healthy · ${ollamaLatency ?? 0}ms`
-                  : 'Unreachable'}
-            </span>
-
-            <div className="flex items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                type="button"
-                onClick={testOllama}
-                disabled={ollamaTesting}
-              >
-                {ollamaTesting ? 'Testing...' : 'Test connection'}
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                type="button"
-                onClick={() => handleSave('Ollama')}
-              >
-                Save
-              </Button>
-            </div>
+              Save
+            </Button>
           </div>
         </div>
 
@@ -299,7 +287,7 @@ export default function ProvidersSettingsPage() {
                   name="defaultEngine"
                   checked={defaultEngine === 'gemini'}
                   onChange={() => handleDefaultEngineChange('gemini')}
-                  className="h-4 w-4 text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
+                  className="h-4 w-4 accent-[#047857] text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
                 />
                 <span>Default engine</span>
               </label>
@@ -339,6 +327,10 @@ export default function ProvidersSettingsPage() {
                   onChange={(e) => setGeminiModel(e.target.value)}
                   className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
                 >
+                  <option value="gemini-2.5-flash">gemini-2.5-flash (Fast &amp; Balanced)</option>
+                  <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Fast &amp; Light)</option>
+                  <option value="gemini-2.5-pro">gemini-2.5-pro (Reasoning)</option>
+                  <option value="gemini-2.0-flash">gemini-2.0-flash</option>
                   <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast &amp; Stable)</option>
                   <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
                   <option value="gemini-flash-lite-latest">gemini-flash-lite-latest</option>
@@ -356,102 +348,19 @@ export default function ProvidersSettingsPage() {
 
           {/* Bottom status & actions */}
           <div className="flex items-center justify-between pt-2">
-            <span
-              className={cn(
-                'inline-flex items-center gap-1.5 text-[12px] font-medium',
-                geminiOk === false
-                  ? 'text-red-600 dark:text-red-400'
-                  : geminiOk === true
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-[var(--text-muted)]'
-              )}
-            >
-              {geminiOk === true && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
-              {geminiOk === null
-                ? hasGeminiKey
-                  ? 'Key saved (click Test connection)'
-                  : 'Not tested'
-                : geminiOk
-                  ? `Healthy · ${geminiLatency ?? 0}ms`
-                  : 'Connection failed'}
+            <span className="text-[12px] font-medium text-[var(--text-muted)]">
+              {hasGeminiKey ? 'API key saved' : 'API key not set'}
             </span>
 
-            <div className="flex items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                type="button"
-                onClick={testGemini}
-                disabled={geminiTesting}
-              >
-                {geminiTesting ? 'Testing...' : 'Test connection'}
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                type="button"
-                onClick={() => handleSave('Gemini')}
-              >
-                Save
-              </Button>
-            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              type="button"
+              onClick={() => handleSave('Gemini')}
+            >
+              Save
+            </Button>
           </div>
-        </div>
-      </div>
-
-      {/* Row 2: AI Usage (Last 30 days) Table */}
-      <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
-        <div className="p-5 border-b border-[var(--border)]">
-          <h2 className="text-[15px] font-semibold text-[var(--text)]">
-            AI Usage (Last 30 days)
-          </h2>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-[13px]">
-            <thead>
-              <tr className="border-b border-[var(--border)] text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
-                <th className="text-left py-3.5 px-6 font-semibold">PROVIDER</th>
-                <th className="text-left py-3.5 px-4 font-semibold">MODEL</th>
-                <th className="text-left py-3.5 px-4 font-semibold">PLAN CALLS</th>
-                <th className="text-left py-3.5 px-4 font-semibold">TOTAL TOKENS</th>
-                <th className="text-left py-3.5 px-4 font-semibold">SCHEMA REPAIRS / ERRORS</th>
-                <th className="text-left py-3.5 px-6 font-semibold">AVG LATENCY</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {usageRows.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="py-8 text-center text-[var(--text-muted)] text-[13px]">
-                    No AI plan generation calls recorded in the last 30 days.
-                  </td>
-                </tr>
-              ) : (
-                usageRows.map((row) => (
-                  <tr key={`${row.providerKind}-${row.model}`} className="hover:bg-[var(--hover-row)] transition-colors">
-                    <td className="py-3.5 px-6 font-bold text-[var(--text)]">
-                      {row.providerKind === 'ollama' ? 'Ollama (Local)' : 'Gemini (Cloud)'}
-                    </td>
-                    <td className="py-3.5 px-4 mono-data text-[var(--text-muted)]">
-                      {row.model}
-                    </td>
-                    <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                      {row.calls}
-                    </td>
-                    <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                      {Number(row.totalTokens || 0).toLocaleString()}
-                    </td>
-                    <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                      {row.errors}
-                    </td>
-                    <td className="py-3.5 px-6 mono-data text-[var(--text)]">
-                      {row.avgLatencyMs ? `${(row.avgLatencyMs / 1000).toFixed(2)}s` : '—'}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
         </div>
       </div>
     </div>

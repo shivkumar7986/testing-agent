@@ -133,30 +133,6 @@ async function main() {
     },
   })
 
-  await prisma.user.upsert({
-    where: { email: 'riya@company.com' },
-    update: {},
-    create: {
-      name: 'Riya Sharma',
-      email: 'riya@company.com',
-      passwordHash,
-      role: 'qa_lead',
-      isActive: true,
-    },
-  })
-
-  await prisma.user.upsert({
-    where: { email: 'karan@company.com' },
-    update: {},
-    create: {
-      name: 'Karan Verma',
-      email: 'karan@company.com',
-      passwordHash,
-      role: 'qa_engineer',
-      isActive: true,
-    },
-  })
-
   await prisma.aiProvider.upsert({
     where: { kind: 'ollama' },
     update: {},

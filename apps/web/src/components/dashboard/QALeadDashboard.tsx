@@ -19,7 +19,7 @@ const ENV_OPTIONS = [
   { label: 'All environments', value: 'all', dot: null },
   { label: 'Production', value: 'production', dot: 'bg-rose-500' },
   { label: 'Staging', value: 'staging', dot: 'bg-sky-500' },
-  { label: 'QA', value: 'qa', dot: 'bg-indigo-500' },
+  { label: 'QA', value: 'qa', dot: 'bg-emerald-500' },
   { label: 'Dev', value: 'dev', dot: 'bg-neutral-400' },
 ]
 
@@ -242,7 +242,7 @@ export function QALeadDashboard({
               className={cn(
                 'h-9 px-3.5 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] flex items-center gap-2 transition-colors select-none',
                 envOpen
-                  ? 'border-[#4F46E5] ring-2 ring-[#4F46E5]/20'
+                  ? 'border-[#047857] ring-2 ring-[#047857]/20'
                   : 'hover:border-[var(--border-hover)]'
               )}
             >
@@ -274,7 +274,7 @@ export function QALeadDashboard({
                         className={cn(
                           'w-full text-left px-3.5 py-2 text-[12px] flex items-center justify-between transition-colors',
                           isSelected
-                            ? 'bg-[#EEF2FF] dark:bg-indigo-950/40 text-[#4F46E5] font-semibold'
+                            ? 'bg-[#ECF8F3] dark:bg-emerald-950/40 text-[#047857] font-semibold'
                             : 'text-[var(--text)] hover:bg-[var(--hover-row)]'
                         )}
                       >
@@ -286,7 +286,7 @@ export function QALeadDashboard({
                           )}
                           <span>{opt.label}</span>
                         </div>
-                        {isSelected && <Check className="h-3.5 w-3.5 text-[#4F46E5]" />}
+                        {isSelected && <Check className="h-3.5 w-3.5 text-[#047857]" />}
                       </button>
                     )
                   })}
@@ -312,7 +312,7 @@ export function QALeadDashboard({
             size="md"
             type="button"
             onClick={() => openFormDrawer('create-task')}
-            className="gap-1.5 font-medium bg-[#4F46E5] hover:bg-[#4338CA] text-white"
+            className="gap-1.5 font-medium bg-[#047857] hover:bg-[#065F46] text-white"
           >
             <Plus className="h-3.5 w-3.5" /> Create task
           </Button>
@@ -603,7 +603,7 @@ export function QALeadDashboard({
               {STABILITY_BARS.map((bar, i) => (
                 <div key={i} className="flex-1 flex flex-col items-center h-full justify-end group">
                   <div
-                    className="w-full rounded-t-[3px] bg-[#D4D7F8] dark:bg-[#3E4378] group-hover:bg-[#4F46E5] transition-colors duration-150"
+                    className="w-full rounded-t-[3px] bg-[#D4D7F8] dark:bg-[#3E4378] group-hover:bg-[#047857] transition-colors duration-150"
                     style={{ height: `${bar.height}%` }}
                     title={`Day ${i + 1}: ${bar.height}%`}
                   />

@@ -12,7 +12,7 @@ export const websitesService = {
           : {}),
       },
       include: {
-        _count: { select: { tasks: true } },
+        _count: { select: { tasks: true, configs: true } },
         tasks: {
           take: 1,
           orderBy: { updatedAt: 'desc' },
@@ -25,6 +25,7 @@ export const websitesService = {
     return sites.map((s) => ({
       ...s,
       taskCount: s._count.tasks,
+      hasConfig: s._count.configs > 0,
       lastRunStatus: s.tasks[0]?.runs[0]?.status ?? null,
     }))
   },

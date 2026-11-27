@@ -34,14 +34,17 @@ export function CreateTaskDrawer({
   const [role, setRole] = useState('Admin')
   const [loading, setLoading] = useState(false)
 
-  const isWebsiteLocked = Boolean(formDrawerData?.websiteId)
+  const editingTask = formDrawerData?.task as any | undefined
+  const isWebsiteLocked = Boolean(formDrawerData?.websiteId || editingTask)
 
   useEffect(() => {
     function loadSites() {
       apiClient.getWebsites().then((sites) => {
         const activeSites = sites.filter((s) => s.status !== 'archived')
         setWebsites(activeSites)
-        if (formDrawerData?.websiteId) {
+        if (editingTask?.websiteId) {
+          setSelectedWebsiteId(editingTask.websiteId)
+        } else if (formDrawerData?.websiteId) {
           setSelectedWebsiteId(formDrawerData.websiteId)
         } else if (activeSites.length > 0 && (!selectedWebsiteId || !activeSites.some(s => s.id === selectedWebsiteId))) {
           setSelectedWebsiteId(activeSites[0].id)
@@ -50,12 +53,20 @@ export function CreateTaskDrawer({
     }
 
     if (isOpen) {
-      setTitle('')
-      setInstruction('')
-      setPriority('P1')
-      setRole('Admin')
-      if (formDrawerData?.websiteId) {
-        setSelectedWebsiteId(formDrawerData.websiteId)
+      if (editingTask) {
+        setTitle(editingTask.title || '')
+        setInstruction(editingTask.prompt || editingTask.instruction || '')
+        setPriority(editingTask.priority || 'P1')
+        setRole(editingTask.roleName || editingTask.role || 'Admin')
+        if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
+      } else {
+        setTitle('')
+        setInstruction('')
+        setPriority('P1')
+        setRole('Admin')
+        if (formDrawerData?.websiteId) {
+          setSelectedWebsiteId(formDrawerData.websiteId)
+        }
       }
       loadSites()
 
@@ -85,6 +96,21 @@ export function CreateTaskDrawer({
 
     setLoading(true)
     try {
+      if (editingTask) {
+        await apiClient.updateTask(editingTask.id, {
+          title: title.trim(),
+          prompt: instruction.trim(),
+          instruction: instruction.trim(),
+        })
+        toast.success('Task updated')
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('testing_agent_tasks_changed'))
+        }
+        handleClose()
+        if (propOnSuccess) propOnSuccess()
+        return
+      }
+
       const selectedSite = websites.find((w) => w.id === selectedWebsiteId)
       const created = await apiClient.createTask({
         websiteId: selectedWebsiteId,
@@ -127,15 +153,10 @@ export function CreateTaskDrawer({
           {/* Header & Fields */}
           <div className="px-8 pt-8 pb-4 space-y-4 overflow-y-auto">
             {/* Header */}
-            <div className="flex items-start justify-between pb-1">
-              <div>
-                <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
-                  <Sparkles className="h-4 w-4 text-[#4F46E5]" /> Create testing task
-                </h2>
-                <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
-                  Instruct AI to explore user journeys or validate business invariants.
-                </p>
-              </div>
+            <div className="flex items-center justify-between pb-1">
+              <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
+                <Sparkles className="h-4 w-4 text-[#047857]" /> {editingTask ? 'Edit Task' : 'Create Task'}
+              </h2>
               <button
                 type="button"
                 onClick={handleClose}
@@ -146,15 +167,15 @@ export function CreateTaskDrawer({
               </button>
             </div>
 
-            {/* Target Website */}
+            {/* Website */}
             <div className="space-y-1.5 pt-1">
               <div className="flex items-center justify-between">
                 <label className="block text-[13px] font-medium text-[var(--text)]">
-                  Target website
+                  Website
                 </label>
                 {isWebsiteLocked && (
                   <span className="inline-flex items-center gap-1 text-[11px] font-mono font-medium text-amber-500 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                    <Lock className="h-3 w-3" /> Locked to current website
+                    <Lock className="h-3 w-3" /> Locked
                   </span>
                 )}
               </div>
@@ -171,21 +192,16 @@ export function CreateTaskDrawer({
               >
                 {websites.map((w) => (
                   <option key={w.id} value={w.id} className="bg-[var(--surface)] text-[var(--text)]">
-                    {w.name} ({w.environment.toUpperCase()})
+                    {w.name}
                   </option>
                 ))}
               </select>
-              {isWebsiteLocked && (
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Task will be automatically registered and linked to this application.
-                </p>
-              )}
             </div>
 
-            {/* Task Title */}
+            {/* Title */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Task title
+                Title
               </label>
               <input
                 type="text"
@@ -198,59 +214,18 @@ export function CreateTaskDrawer({
               />
             </div>
 
-            {/* Natural Language Instructions */}
+            {/* Instructions */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Natural language instructions
+                Instructions
               </label>
               <textarea
-                rows={4}
+                rows={6}
                 required
-                placeholder="Describe step-by-step what the AI agent should test, what invariants to assert, and edge cases to check..."
+                placeholder="Describe step-by-step what should be tested..."
                 value={instruction}
                 onChange={(e) => setInstruction(e.target.value)}
                 className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all resize-none"
-              />
-            </div>
-
-            {/* Priority */}
-            <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-[var(--text)]">
-                Priority
-              </label>
-              <div className="grid grid-cols-4 gap-2">
-                {(['P0', 'P1', 'P2', 'P3'] as const).map((p) => {
-                  const isSelected = priority === p
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => setPriority(p)}
-                      className={cn(
-                        'h-9 rounded-lg text-[12px] font-mono font-semibold transition-all border',
-                        isSelected
-                          ? 'border-[#4F46E5] bg-[#4F46E5] text-white shadow-xs'
-                          : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] hover:bg-[var(--hover-subtle)]'
-                      )}
-                    >
-                      {p}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
-            {/* Persona / Role */}
-            <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-[var(--text)]">
-                Test persona / Role
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. Admin or Dispatcher"
-                value={role}
-                onChange={(e) => setRole(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
               />
             </div>
           </div>
@@ -271,7 +246,7 @@ export function CreateTaskDrawer({
               disabled={loading}
               className="h-10 px-5 text-[13px]"
             >
-              {loading ? 'Generating...' : 'Create task'}
+              {loading ? 'Saving...' : editingTask ? 'Save Changes' : 'Create Task'}
             </Button>
           </div>
         </form>
