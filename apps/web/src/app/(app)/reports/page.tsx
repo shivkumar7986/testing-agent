@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
@@ -48,13 +48,13 @@ export default function ReportsPage() {
 
   async function loadRuns() {
     setLoading(true)
-    const data = await mockClient.getRuns()
+    const data = await apiClient.getRuns()
     setRuns(data)
     setLoading(false)
   }
 
   async function loadWebsites() {
-    const data = await mockClient.getWebsites()
+    const data = await apiClient.getWebsites()
     setWebsites(data)
   }
 
@@ -309,7 +309,7 @@ export default function ReportsPage() {
                       {/* RUN */}
                       <td className="py-3.5 px-4 mono-data font-semibold text-[13px] text-[var(--text)]">
                         <Link
-                          href={`/reports/${run.id}`}
+                          href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}
                           className="hover:text-[var(--primary)] transition-colors"
                         >
                           {run.id}
@@ -319,7 +319,7 @@ export default function ReportsPage() {
                       {/* TASK & WEBSITE */}
                       <td className="py-3.5 px-4">
                         <Link
-                          href={`/reports/${run.id}`}
+                          href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}
                           className="font-semibold text-[13px] text-[var(--text)] hover:text-[var(--primary)] transition-colors block leading-snug"
                         >
                           {run.taskTitle}
@@ -382,7 +382,9 @@ export default function ReportsPage() {
                           size="sm"
                           asChild
                         >
-                          <Link href={`/reports/${run.id}`}>Open</Link>
+                          <Link href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}>
+                            {run.status === 'running' || run.status === 'queued' ? 'Open Run' : 'Open'}
+                          </Link>
                         </Button>
                       </td>
                     </tr>

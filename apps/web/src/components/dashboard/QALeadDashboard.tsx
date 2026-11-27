@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button'
 import { EnvBadge, type EnvValue } from '@/components/domain/EnvBadge'
 import { cn } from '@/lib/utils'
 import { useUIStore } from '@/stores/ui.store'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { Run } from '@/mocks/data/runs.mock'
@@ -212,7 +212,7 @@ export function QALeadDashboard({
     toast.info('Triggered test execution for last approved plan: Verify login & Tracking')
     try {
       if (plans.length > 0) {
-        await mockClient.triggerRun(plans[0].id)
+        await apiClient.triggerRun(plans[0].id)
         onReload()
       }
     } catch {
@@ -553,7 +553,7 @@ export function QALeadDashboard({
                         </td>
                         <td className="py-3 px-4">
                           <Link
-                            href={`/reports/${run.id}`}
+                            href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}
                             className="font-semibold text-[var(--text)] hover:text-[var(--primary)] transition-colors block leading-snug"
                           >
                             {run.taskTitle}

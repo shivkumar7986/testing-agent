@@ -16,7 +16,7 @@ import {
   Clock,
   Plus,
 } from 'lucide-react'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import { cn } from '@/lib/utils'
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Task } from '@/mocks/data/tasks.mock'
@@ -76,10 +76,10 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
 
   async function loadRunData() {
     setLoading(true)
-    const data = await mockClient.getRunById(params.id)
+    const data = await apiClient.getRunById(params.id)
     setRun(data)
     if (data?.taskId) {
-      const taskData = await mockClient.getTaskById(data.taskId)
+      const taskData = await apiClient.getTaskById(data.taskId)
       setTask(taskData)
     } else {
       setTask(null)
@@ -150,19 +150,22 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
     )
   }
 
-  const isFailed = run ? run.status === 'failed' : params.id === 'run-940'
-  const isPassed = run ? run.status === 'passed' : params.id !== 'run-940'
-  const currentRunId = run?.id || params.id || 'run-940'
-  const targetTaskId = run?.taskId || task?.id || 'tsk-201'
-  const targetTaskTitle = run?.taskTitle || task?.title || 'Dispatcher role redirect & Tracking verification'
-  const targetWebsiteName = run?.websiteName || task?.websiteName || 'Logistics Portal'
-  const targetPlanId = run?.planId || task?.currentPlanId || 'plan-1'
-  const passRateDisplay = run?.passRate !== undefined ? `${run.passRate}%` : '100%'
-  const totalCases = run?.totalCases || (run?.stepLogs?.length) || 3
-  const passedCases = run?.passedCases !== undefined ? run.passedCases : (isPassed ? totalCases : Math.max(0, totalCases - 1))
-  const durationDisplay = run?.durationMs ? `${(run.durationMs / 1000).toFixed(2)}s` : '1.42s'
-  const totalSteps = run?.stepLogs?.length || 3
-  const passedSteps = run?.stepLogs?.filter((s) => s.status === 'passed').length || (isPassed ? totalSteps : Math.max(0, totalSteps - 1))
+  const isRunning = run ? run.status === 'running' || run.status === 'queued' : false
+  const isFailed = run
+    ? run.status === 'failed' || run.status === 'error' || run.status === 'cancelled'
+    : false
+  const isPassed = run ? run.status === 'passed' : false
+  const currentRunId = run?.id || params.id
+  const targetTaskId = run?.taskId || task?.id || ''
+  const targetTaskTitle = run?.taskTitle || task?.title || 'Test Execution Report'
+  const targetWebsiteName = run?.websiteName || task?.websiteName || 'Target Website'
+  const targetPlanId = run?.planId || task?.currentPlanId || ''
+  const passRateDisplay = run ? `${run.passRate ?? 0}%` : '0%'
+  const totalCases = run?.totalCases ?? (run as any)?.caseResults?.length ?? 0
+  const passedCases = run?.passedCases ?? 0
+  const durationDisplay = run?.durationMs ? `${(run.durationMs / 1000).toFixed(2)}s` : '—'
+  const totalSteps = run?.stepLogs?.length ?? 0
+  const passedSteps = run?.stepLogs?.filter((s) => s.status === 'passed').length ?? 0
 
   return (
     <div className="space-y-5">
@@ -195,7 +198,11 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
             <h1 className="text-[20px] font-bold text-[var(--text)] tracking-tight">
               {targetTaskTitle}
             </h1>
-            {isFailed ? (
+            {isRunning ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-sky-500/10 text-sky-400 border border-sky-500/20">
+                <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" /> Running
+              </span>
+            ) : isFailed ? (
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-rose-500/10 text-rose-400 border border-rose-500/20">
                 ✕ Failed
               </span>
@@ -253,12 +260,16 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
               <ExternalLink className="h-3.5 w-3.5 text-[var(--text-muted)]" /> View Task
             </Link>
           </Button>
-          <Button variant="secondary" size="sm" onClick={handleExport}>
-            <Download className="h-3.5 w-3.5 text-[var(--text-muted)]" /> Export JSON
-          </Button>
-          <Button variant="primary" size="sm" onClick={handleShare}>
-            <Share2 className="h-3.5 w-3.5" /> Share link
-          </Button>
+          {!isRunning && (
+            <>
+              <Button variant="secondary" size="sm" onClick={handleExport}>
+                <Download className="h-3.5 w-3.5 text-[var(--text-muted)]" /> Export JSON
+              </Button>
+              <Button variant="primary" size="sm" onClick={handleShare}>
+                <Share2 className="h-3.5 w-3.5" /> Share link
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
@@ -332,7 +343,7 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
             AI ENGINE
           </div>
           <div className="text-[14px] font-bold text-[var(--text)] font-mono mt-1">
-            {task?.model || task?.engineDisplay || 'ollama/qwen2.5:14b'}
+            {task?.model || (task?.providerKind ? `${task.providerKind}` : '—')}
           </div>
           <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
             Plan Execution Result
@@ -340,64 +351,111 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
         </div>
       </div>
 
-      {/* Red Banner: Failure Details */}
-      {isFailed && (
-        <div className="rounded-[16px] border border-rose-900/50 overflow-hidden bg-[var(--surface)] shadow-none">
-          <div className="bg-rose-950/20 px-5 py-3 flex items-center justify-between border-b border-rose-900/40">
-            <span className="text-[13px] font-bold text-rose-400 flex items-center gap-1.5">
-              ✕ Failure Details · 05 · Open dashboard / verify role redirect
-            </span>
-            <span className="px-2.5 py-0.5 rounded text-[11px] font-mono text-rose-400 bg-[var(--surface)] border border-rose-900/50 font-medium">
-              category: assertion_failed
-            </span>
-          </div>
+      {/* Red Banner: Failure Details (dynamic from real failed step or run status) */}
+      {isFailed && (() => {
+        const failedStep = run?.stepLogs?.find((s: any) => s.status === 'failed' || s.status === 'error') as any
+        const category = failedStep?.errorCategory || (run?.status === 'cancelled' ? 'cancelled_by_user' : run?.status === 'error' ? 'engine_error' : 'assertion_failed')
+        const stepTitle = failedStep?.checkPerformed || (run?.status === 'cancelled' ? 'Run stopped by user' : 'Execution error')
+        const errorMsg = failedStep?.errorMessage || (run?.status === 'cancelled' ? 'Execution was manually cancelled before completion.' : 'Runner encountered an error before completing steps. Check API server logs for details.')
+        const respSummary = failedStep?.responseSummary ? JSON.stringify(failedStep.responseSummary, null, 2) : null
+        return (
+          <div className="rounded-[16px] border border-rose-900/50 overflow-hidden bg-[var(--surface)] shadow-none">
+            <div className="bg-rose-950/20 px-5 py-3 flex items-center justify-between border-b border-rose-900/40">
+              <span className="text-[13px] font-bold text-rose-400 flex items-center gap-1.5">
+                ✕ Failure Details · {stepTitle}
+              </span>
+              <span className="px-2.5 py-0.5 rounded text-[11px] font-mono text-rose-400 bg-[var(--surface)] border border-rose-900/50 font-medium">
+                category: {category}
+              </span>
+            </div>
 
-          <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-5">
-            {/* Left: Expected vs Actual */}
-            <div>
-              <div className="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider mb-2">
-                EXPECTED VS ACTUAL
+            <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div>
+                <div className="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider mb-2">
+                  ERROR / ACTUAL RESULT
+                </div>
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3.5 text-[12px] font-mono text-rose-400">
+                  {errorMsg}
+                </div>
               </div>
-              <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3.5 space-y-1.5 text-[12px] font-mono">
-                <p className="text-emerald-400">
-                  <span className="font-semibold">Expected:</span> Final URL matches /dashboard (Dispatcher landing path)
-                </p>
-                <p className="text-rose-400">
-                  <span className="font-semibold">Actual:</span> HTTP 302 redirected to /orders?from=login
-                </p>
+
+              <div>
+                <div className="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider mb-2">
+                  RESPONSE SUMMARY
+                </div>
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3.5 text-[12px] font-mono text-[var(--text)] whitespace-pre-wrap">
+                  {respSummary || `status: ${run?.status}`}
+                </div>
               </div>
-              <p className="text-[11px] text-[var(--text-muted)] font-mono mt-2.5 flex items-center gap-1.5">
-                <span className="font-bold text-[var(--text)]">ℹ</span> Dependent step 06 (/tracking) was skipped; independent Case 05 still executed.
+            </div>
+          </div>
+        )
+      })()}
+
+      {/* Recorded Execution Video */}
+      {(() => {
+        const rawVideoUrl =
+          (run as any)?.report?.summary?.videoUrl ||
+          (run as any)?.videoUrl
+        const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
+        const fullVideoUrl =
+          typeof rawVideoUrl === 'string' && rawVideoUrl
+            ? rawVideoUrl.startsWith('http')
+              ? rawVideoUrl
+              : `${apiBase}${rawVideoUrl}`
+            : null
+        return (
+          <div className="rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
+            <div className="flex items-center justify-between mb-3">
+              <span className="text-[13px] font-semibold text-[var(--text)] uppercase tracking-wider">
+                Recorded Execution Video
+              </span>
+              {fullVideoUrl && (
+                <a
+                  href={`${fullVideoUrl}?download=1`}
+                  download={`report-${run?.runNumber || 'run'}.webm`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] text-[12px] font-medium bg-[var(--primary)] text-white hover:opacity-90 transition-opacity"
+                >
+                  Save Video (.webm)
+                </a>
+              )}
+            </div>
+            {fullVideoUrl ? (
+              <video
+                src={fullVideoUrl}
+                controls
+                playsInline
+                className="w-full max-h-[460px] rounded-[8px] border border-[var(--border)] bg-black"
+              />
+            ) : (
+              <p className="text-[12px] text-[var(--text-muted)]">
+                No video recorded for this run. Re-run the plan to capture a `.webm` execution video.
               </p>
-            </div>
-
-            {/* Right: Response Summary */}
-            <div>
-              <div className="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider mb-2">
-                RESPONSE SUMMARY
-              </div>
-              <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3.5 text-[12px] font-mono text-[var(--text)] space-y-1">
-                <p>GET /dashboard → 302 Found</p>
-                <p>Location: /orders?from=login</p>
-                <p>x-role-resolved: customer_fallback</p>
-              </div>
-            </div>
+            )}
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {/* Main 2-Column Section */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         {/* Left Column: Per-Case Outcomes */}
         <div className="lg:col-span-2 space-y-3">
           <h2 className="text-[14px] font-semibold text-[var(--text)] mb-2">
-            Per-Case Outcomes ({run?.stepLogs && run.stepLogs.length > 0 ? run.stepLogs.length : 5})
+            Per-Step Outcomes ({run?.stepLogs?.length ?? 0})
           </h2>
 
           {run?.stepLogs && run.stepLogs.length > 0 ? (
-            run.stepLogs.map((log, idx) => {
-              const num = String(idx + 1).padStart(2, '0')
+            run.stepLogs.map((log: any, idx: number) => {
+              const num = String(idx + 1).padStart(2, "0")
               const isLogExpanded = expandedCases[num] !== false
+              const badgeCls =
+                log.status === "passed"
+                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                  : log.status === "skipped"
+                    ? "bg-neutral-500/10 text-neutral-400 border-neutral-500/20"
+                    : "bg-rose-500/10 text-rose-400 border-rose-500/20"
+              const badgeLabel =
+                log.status === "passed" ? "✓ Passed" : log.status === "skipped" ? "Skipped" : "✕ Failed"
               return (
                 <div key={log.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-none">
                   <div
@@ -411,345 +469,66 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
                         <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
                       )}
                       <span className="font-mono text-[12px] font-semibold text-[var(--text-muted)]">{num}</span>
-                      <span className="text-[13px] font-medium text-[var(--text)]">{log.caseTitle || log.action}</span>
+                      <span className="text-[13px] font-medium text-[var(--text)]">{log.caseTitle || log.action || log.checkPerformed}</span>
                     </div>
                     <div className="flex items-center gap-3">
                       <span className="text-[12px] text-[var(--text-muted)] font-mono">{log.durationMs}ms</span>
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                        ✓ Passed
+                      <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border ${badgeCls}`}>
+                        {badgeLabel}
                       </span>
                     </div>
                   </div>
-
-                  {isLogExpanded && (
-                    <div className="mt-3 pt-3 border-t border-[var(--border)] space-y-2">
-                      <div className="flex items-center justify-between text-[11px] font-mono text-[var(--text-muted)]">
-                        <span>Validation: {log.validationType}</span>
-                        <span>HTTP {log.responseSummary?.statusCode || 200} OK</span>
+                  {isLogExpanded && (() => {
+                    const rawShot = log.responseSummary?.screenshot
+                    const shotRel =
+                      typeof rawShot === 'string'
+                        ? rawShot.includes('/sentinel-shots/')
+                          ? rawShot.split('/sentinel-shots/').pop()
+                          : rawShot.split('/').pop()
+                        : undefined
+                    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
+                    const shotUrl =
+                      log.status !== 'passed' && shotRel
+                        ? `${apiBase}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
+                        : null
+                    return (
+                      <div className="mt-3 pt-3 border-t border-[var(--border)] space-y-2 text-[12px] text-[var(--text-muted)]">
+                        <p>Check: <span className="font-mono text-[var(--text)]">{log.checkPerformed}</span></p>
+                        {log.errorMessage && (
+                          <p className="text-rose-400 font-mono">Error: {log.errorMessage}</p>
+                        )}
+                        {shotUrl && (
+                          <div className="pt-1">
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="text-[11px] uppercase tracking-wider font-medium">Screenshot Proof</span>
+                              <a
+                                href={shotUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-[11px] text-[var(--primary)] hover:underline"
+                              >
+                                Open full size
+                              </a>
+                            </div>
+                            <a href={shotUrl} target="_blank" rel="noreferrer" className="block">
+                              <img
+                                src={shotUrl}
+                                alt={`Step ${num} screenshot`}
+                                className="w-full max-h-56 object-contain rounded-[6px] border border-[var(--border)] bg-[var(--bg)]"
+                              />
+                            </a>
+                          </div>
+                        )}
                       </div>
-                      <p className="text-[12px] text-[var(--text)] bg-[var(--hover-subtle)] p-2.5 rounded-lg border border-[var(--border)] leading-relaxed font-sans">
-                        {log.checkPerformed}
-                      </p>
-                    </div>
-                  )}
+                    )
+                  })()}
                 </div>
               )
             })
           ) : (
-            <>
-              {/* Case 01 */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-none">
-            <div
-              className="flex items-center justify-between cursor-pointer"
-              onClick={() => toggleCase('01')}
-            >
-              <div className="flex items-center gap-2">
-                {expandedCases['01'] ? (
-                  <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
-                ) : (
-                  <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
-                )}
-                <span className="font-mono text-[12px] font-semibold text-[var(--text-muted)]">01</span>
-                <span className="text-[13px] font-medium text-[var(--text)]">
-                  Login route & form structure accessible
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[12px] text-[var(--text-muted)] font-mono">256ms</span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                  ✓ Passed
-                </span>
-              </div>
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center text-[13px] text-[var(--text-muted)]">
+              No step logs recorded yet for this run (status: <span className="font-mono">{run?.status}</span>).
             </div>
-          </div>
-
-          {/* Case 02 */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-none">
-            <div
-              className="flex items-center justify-between cursor-pointer"
-              onClick={() => toggleCase('02')}
-            >
-              <div className="flex items-center gap-2">
-                {expandedCases['02'] ? (
-                  <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
-                ) : (
-                  <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
-                )}
-                <span className="font-mono text-[12px] font-semibold text-[var(--text-muted)]">02</span>
-                <span className="text-[13px] font-medium text-[var(--text)]">
-                  Credentials validated and session issued
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[12px] text-[var(--text-muted)] font-mono">550ms</span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                  ✓ Passed
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Case 03 (Failed) */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-none">
-            <div
-              className="flex items-center justify-between cursor-pointer"
-              onClick={() => toggleCase('03')}
-            >
-              <div className="flex items-center gap-2">
-                {expandedCases['03'] ? (
-                  <ChevronDown className="h-4 w-4 text-[var(--text)]" />
-                ) : (
-                  <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
-                )}
-                <span className="font-mono text-[12px] font-semibold text-[var(--text-muted)]">03</span>
-                <span className="text-[13px] font-semibold text-[var(--text)]">
-                  Role redirect to Dispatcher Dashboard
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[12px] text-[var(--text-muted)] font-mono">384ms</span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/10 text-rose-400 border border-rose-500/20">
-                  ✕ Failed
-                </span>
-              </div>
-            </div>
-
-            {expandedCases['03'] && (
-              <div className="mt-3 pt-3 border-t border-[var(--border)] overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead>
-                    <tr className="border-b border-[var(--border)] text-[11px] font-semibold uppercase text-[var(--text-muted)] tracking-wider">
-                      <th className="pb-2 font-medium w-10">#</th>
-                      <th className="pb-2 font-medium">STEP & RECORDED DETAIL</th>
-                      <th className="pb-2 font-medium">CHECK</th>
-                      <th className="pb-2 font-medium">STATUS</th>
-                      <th className="pb-2 font-medium text-right">TIME</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] align-top">05</td>
-                      <td className="py-2.5 align-top">
-                        <div className="font-medium text-[var(--text)]">Open dashboard</div>
-                        <div className="text-[11px] text-[var(--text-muted)] font-mono mt-0.5">
-                          Expected /dashboard, received 302 → /orders?from=login
-                        </div>
-                        <div className="mt-2 p-2 rounded bg-[var(--surface-elevated)] border border-[var(--border)] text-[11px] text-[var(--text)] font-mono">
-                          {qaNotes['03']}
-                        </div>
-                      </td>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] align-top">redirect</td>
-                      <td className="py-2.5 align-top">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/10 text-rose-400 border border-rose-500/20">
-                          ✕ Failed
-                        </span>
-                      </td>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] text-right align-top">384ms</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          {/* Case 04 (Skipped) */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-none">
-            <div
-              className="flex items-center justify-between cursor-pointer"
-              onClick={() => toggleCase('04')}
-            >
-              <div className="flex items-center gap-2">
-                {expandedCases['04'] ? (
-                  <ChevronDown className="h-4 w-4 text-[var(--text)]" />
-                ) : (
-                  <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
-                )}
-                <span className="font-mono text-[12px] font-semibold text-[var(--text-muted)]">04</span>
-                <span className="text-[13px] font-medium text-[var(--text)]">
-                  Dashboard to Tracking navigation
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[12px] text-[var(--text-muted)] font-mono">0ms</span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--hover-subtle)] text-[var(--text-muted)] border border-[var(--border)]">
-                  - Skipped
-                </span>
-              </div>
-            </div>
-
-            {expandedCases['04'] && (
-              <div className="mt-3 pt-3 border-t border-[var(--border)] overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead>
-                    <tr className="border-b border-[var(--border)] text-[11px] font-semibold uppercase text-[var(--text-muted)] tracking-wider">
-                      <th className="pb-2 font-medium w-10">#</th>
-                      <th className="pb-2 font-medium">STEP & RECORDED DETAIL</th>
-                      <th className="pb-2 font-medium">CHECK</th>
-                      <th className="pb-2 font-medium">STATUS</th>
-                      <th className="pb-2 font-medium text-right">TIME</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] align-top">06</td>
-                      <td className="py-2.5 align-top">
-                        <div className="font-medium text-[var(--text)]">Open Tracking page</div>
-                        <div className="text-[11px] text-[var(--text-muted)] font-mono mt-0.5">
-                          Skipped due to failed parent dependency (Step 05)
-                        </div>
-                        {editingNoteFor === '04' ? (
-                          <div className="mt-2 flex gap-2">
-                            <input
-                              type="text"
-                              value={noteDraft}
-                              onChange={(e) => setNoteDraft(e.target.value)}
-                              placeholder="Write post-run QA note..."
-                              className="text-xs border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] rounded px-2.5 py-1 flex-1"
-                              autoFocus
-                            />
-                            <button
-                              onClick={() => handleSaveNote('04')}
-                              className="text-xs bg-[#4F46E5] text-white px-2.5 py-1 rounded"
-                            >
-                              Save
-                            </button>
-                            <button
-                              onClick={() => setEditingNoteFor(null)}
-                              className="text-xs border border-[var(--border)] text-[var(--text-muted)] px-2 py-1 rounded"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : qaNotes['04'] ? (
-                          <div className="mt-2 p-2 rounded bg-[var(--surface-elevated)] border border-[var(--border)] text-[11px] text-[var(--text)] font-mono">
-                            {qaNotes['04']}
-                          </div>
-                        ) : (
-                          <button
-                            onClick={() => {
-                              setEditingNoteFor('04')
-                              setNoteDraft('')
-                            }}
-                            className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text)] mt-2 block"
-                          >
-                            + Add post-run QA note...
-                          </button>
-                        )}
-                      </td>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] align-top">navigation</td>
-                      <td className="py-2.5 align-top">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--hover-subtle)] text-[var(--text-muted)] border border-[var(--border)]">
-                          - Skipped
-                        </span>
-                      </td>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] text-right align-top">0ms</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          {/* Case 05 (Passed) */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-none">
-            <div
-              className="flex items-center justify-between cursor-pointer"
-              onClick={() => toggleCase('05')}
-            >
-              <div className="flex items-center gap-2">
-                {expandedCases['05'] ? (
-                  <ChevronDown className="h-4 w-4 text-[var(--text)]" />
-                ) : (
-                  <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
-                )}
-                <span className="font-mono text-[12px] font-semibold text-[var(--text-muted)]">05</span>
-                <span className="text-[13px] font-medium text-[var(--text)]">
-                  Unauthenticated /tracking protection rule
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[12px] text-[var(--text-muted)] font-mono">189ms</span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                  ✓ Passed
-                </span>
-              </div>
-            </div>
-
-            {expandedCases['05'] && (
-              <div className="mt-3 pt-3 border-t border-[var(--border)] overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead>
-                    <tr className="border-b border-[var(--border)] text-[11px] font-semibold uppercase text-[var(--text-muted)] tracking-wider">
-                      <th className="pb-2 font-medium w-10">#</th>
-                      <th className="pb-2 font-medium">STEP & RECORDED DETAIL</th>
-                      <th className="pb-2 font-medium">CHECK</th>
-                      <th className="pb-2 font-medium">STATUS</th>
-                      <th className="pb-2 font-medium text-right">TIME</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] align-top">07</td>
-                      <td className="py-2.5 align-top">
-                        <div className="font-medium text-[var(--text)]">
-                          Verify unauthenticated redirect rule
-                        </div>
-                        <div className="text-[11px] text-[var(--text-muted)] font-mono mt-0.5">
-                          Anonymous GET /tracking → 302 /login (Rule P1 passed)
-                        </div>
-                        {editingNoteFor === '05' ? (
-                          <div className="mt-2 flex gap-2">
-                            <input
-                              type="text"
-                              value={noteDraft}
-                              onChange={(e) => setNoteDraft(e.target.value)}
-                              placeholder="Write post-run QA note..."
-                              className="text-xs border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] rounded px-2.5 py-1 flex-1"
-                              autoFocus
-                            />
-                            <button
-                              onClick={() => handleSaveNote('05')}
-                              className="text-xs bg-[#4F46E5] text-white px-2.5 py-1 rounded"
-                            >
-                              Save
-                            </button>
-                            <button
-                              onClick={() => setEditingNoteFor(null)}
-                              className="text-xs border border-[var(--border)] text-[var(--text-muted)] px-2 py-1 rounded"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : qaNotes['05'] ? (
-                          <div className="mt-2 p-2 rounded bg-[var(--surface-elevated)] border border-[var(--border)] text-[11px] text-[var(--text)] font-mono">
-                            {qaNotes['05']}
-                          </div>
-                        ) : (
-                          <button
-                            onClick={() => {
-                              setEditingNoteFor('05')
-                              setNoteDraft('')
-                            }}
-                            className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text)] mt-2 block"
-                          >
-                            + Add post-run QA note...
-                          </button>
-                        )}
-                      </td>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] align-top">content_rule</td>
-                      <td className="py-2.5 align-top">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                          ✓ Passed
-                        </span>
-                      </td>
-                      <td className="py-2.5 font-mono text-[var(--text-muted)] text-right align-top">189ms</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-            </>
           )}
         </div>
 
@@ -761,144 +540,42 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
                 Chronological Timeline
               </h2>
               <span className="text-[13px] text-[var(--text-muted)] font-mono font-medium">
-                {run?.stepLogs && run.stepLogs.length > 0 ? run.stepLogs.length : 7} steps
+                {run?.stepLogs?.length ?? 0} steps
               </span>
             </div>
 
-            <div className="relative pl-7 space-y-5 before:absolute before:left-[11px] before:top-2 before:bottom-2 before:w-[1px] before:bg-[var(--border)]">
-              {run?.stepLogs && run.stepLogs.length > 0 ? (
-                run.stepLogs.map((log, idx) => (
-                  <div key={log.id} className="relative flex items-start justify-between gap-2">
-                    <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[#10B981] ring-4 ring-[var(--surface)]" />
-                    <div>
-                      <p className="text-[13px] font-medium text-[var(--text)]">
-                        {String(idx + 1).padStart(2, '0')}. {log.caseTitle || log.action}
-                      </p>
-                      <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                        {log.validationType}
-                      </p>
+            {run?.stepLogs && run.stepLogs.length > 0 ? (
+              <div className="relative pl-7 space-y-5 before:absolute before:left-[11px] before:top-2 before:bottom-2 before:w-[1px] before:bg-[var(--border)]">
+                {run.stepLogs.map((log: any, idx: number) => {
+                  const dotColor =
+                    log.status === 'passed'
+                      ? 'bg-[#10B981]'
+                      : log.status === 'skipped'
+                        ? 'bg-[var(--text-muted)]'
+                        : 'bg-[#EF4444]'
+                  return (
+                    <div key={log.id} className="relative flex items-start justify-between gap-2">
+                      <span className={`absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full ${dotColor} ring-4 ring-[var(--surface)]`} />
+                      <div>
+                        <p className="text-[13px] font-medium text-[var(--text)]">
+                          {String(idx + 1).padStart(2, '0')}. {log.caseTitle || log.action || log.checkPerformed}
+                        </p>
+                        <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
+                          {log.startedAt ? new Date(log.startedAt).toLocaleTimeString() : ''} · {log.status}
+                        </p>
+                      </div>
+                      <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
+                        {log.durationMs}ms
+                      </span>
                     </div>
-                    <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                      {log.durationMs}ms
-                    </span>
-                  </div>
-                ))
-              ) : (
-                <>
-                  {/* Step 1 */}
-              <div className="relative flex items-start justify-between gap-2">
-                <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[#10B981] ring-4 ring-[var(--surface)]" />
-                <div>
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    01. Open login page
-                  </p>
-                  <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                    14:10:04.120 · route_check
-                  </p>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                  214ms
-                </span>
+                  )
+                })}
               </div>
-
-              {/* Step 2 */}
-              <div className="relative flex items-start justify-between gap-2">
-                <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[#10B981] ring-4 ring-[var(--surface)]" />
-                <div>
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    02. Verify form fields
-                  </p>
-                  <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                    14:10:04.340 · form_structure
-                  </p>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                  42ms
-                </span>
-              </div>
-
-              {/* Step 3 */}
-              <div className="relative flex items-start justify-between gap-2">
-                <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[#10B981] ring-4 ring-[var(--surface)]" />
-                <div>
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    03. Inject encrypted role secret
-                  </p>
-                  <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                    14:10:04.390 · form_structure
-                  </p>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                  38ms
-                </span>
-              </div>
-
-              {/* Step 4 */}
-              <div className="relative flex items-start justify-between gap-2">
-                <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[#10B981] ring-4 ring-[var(--surface)]" />
-                <div>
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    04. Submit login form
-                  </p>
-                  <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                    14:10:04.910 · auth_response
-                  </p>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                  512ms
-                </span>
-              </div>
-
-              {/* Step 5 (Red) */}
-              <div className="relative flex items-start justify-between gap-2">
-                <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[#EF4444] ring-4 ring-[var(--surface)]" />
-                <div>
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    05. Open dashboard
-                  </p>
-                  <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                    14:10:05.310 · redirect
-                  </p>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                  384ms
-                </span>
-              </div>
-
-              {/* Step 6 (Gray) */}
-              <div className="relative flex items-start justify-between gap-2">
-                <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[var(--text-muted)] ring-4 ring-[var(--surface)]" />
-                <div>
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    06. Open Tracking page
-                  </p>
-                  <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                    14:10:05.320 · navigation
-                  </p>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                  0ms
-                </span>
-              </div>
-
-              {/* Step 7 */}
-              <div className="relative flex items-start justify-between gap-2">
-                <span className="absolute left-[7px] -translate-x-1/2 top-1.5 h-2 w-2 rounded-full bg-[#10B981] ring-4 ring-[var(--surface)]" />
-                <div>
-                  <p className="text-[13px] font-medium text-[var(--text)]">
-                    07. Verify unauthenticated redirect rule
-                  </p>
-                  <p className="text-[12px] text-[var(--text-muted)] font-mono mt-0.5">
-                    14:10:05.515 · content_rule
-                  </p>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] font-mono shrink-0">
-                  189ms
-                </span>
-              </div>
-                </>
-              )}
-            </div>
+            ) : (
+              <p className="text-[13px] text-[var(--text-muted)] text-center py-6">
+                No timeline events recorded yet.
+              </p>
+            )}
           </div>
         </div>
       </div>

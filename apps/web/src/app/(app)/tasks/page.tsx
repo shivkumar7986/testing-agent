@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { Website } from '@/mocks/data/websites.mock'
 import { useUIStore } from '@/stores/ui.store'
@@ -56,18 +56,18 @@ function TasksPageContent() {
 
   async function loadTasks() {
     setLoading(true)
-    const data = await mockClient.getTasks()
+    const data = await apiClient.getTasks()
     setTasks(data)
     setLoading(false)
   }
 
   async function loadWebsites() {
-    const data = await mockClient.getWebsites()
+    const data = await apiClient.getWebsites()
     setWebsites(data)
   }
 
   function handleCloneTask(task: Task) {
-    mockClient
+    apiClient
       .createTask({
         websiteId: task.websiteId,
         websiteName: task.websiteName,

@@ -6,7 +6,7 @@ import { Eye, EyeOff, Shield, ShieldCheck, UserCheck, Wrench, ArrowRight, KeyRou
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useAuthStore, MOCK_USERS, type UserRole } from '@/stores/auth.store'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from '@/lib/apiClient'
 import { ROLE_DEFINITIONS } from '@/lib/permissions'
 import { toast } from 'sonner'
 
@@ -66,8 +66,9 @@ export default function LoginPage() {
   const router = useRouter()
   const { setAuth } = useAuthStore()
 
+  const isRealBackend = process.env.NEXT_PUBLIC_USE_MOCKS === 'false'
   const [email, setEmail] = useState('admin@testingagent.ai')
-  const [password, setPassword] = useState('admin')
+  const [password, setPassword] = useState(isRealBackend ? 'Admin@12345' : 'admin')
   const [showPass, setShowPass] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -75,14 +76,32 @@ export default function LoginPage() {
   function fillRole(role: UserRole) {
     const cred = DEMO_CREDENTIALS[role]
     setEmail(cred.email)
-    setPassword(cred.password)
+    setPassword(isRealBackend ? 'Admin@12345' : cred.password)
     setError('')
     toast.info(`Auto-filled ${cred.title} credentials`, {
-      description: `Email: ${cred.email} | Password: ${cred.password}`,
+      description: `Email: ${cred.email} | Password: ${isRealBackend ? 'Admin@12345' : cred.password}`,
     })
   }
 
-  function instantLogin(role: UserRole) {
+  async function instantLogin(role: UserRole) {
+    if (isRealBackend) {
+      const cred = DEMO_CREDENTIALS[role]
+      setLoading(true)
+      setError('')
+      try {
+        const res = await (apiClient as any).login(cred.email, 'Admin@12345')
+        setAuth(res.user, res.accessToken)
+        toast.success(`Logged in as ${res.user.name}`, {
+          description: `Role: ${ROLE_DEFINITIONS[role].label}`,
+        })
+        router.push('/dashboard')
+      } catch (err: any) {
+        setError(err?.message || 'Login failed')
+      } finally {
+        setLoading(false)
+      }
+      return
+    }
     const user = MOCK_USERS[role]
     setAuth(user, `mock-token-${role}`)
     toast.success(`Logged in as ${user.name}`, {
@@ -108,10 +127,26 @@ export default function LoginPage() {
       return
     }
 
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      try {
+        const res = await (apiClient as any).login(email.trim(), password)
+        setAuth(res.user, res.accessToken)
+        toast.success(`Welcome, ${res.user.name}!`, {
+          description: `Signed in as ${ROLE_DEFINITIONS[res.user.role as UserRole]?.label || res.user.role}`,
+        })
+        router.push('/dashboard')
+      } catch (err: any) {
+        setError(err?.message || 'Invalid email or password')
+      } finally {
+        setLoading(false)
+      }
+      return
+    }
+
     await new Promise((r) => setTimeout(r, 300))
 
-    // 1. Check registered members database (mockClient.getMembers())
-    const members = await mockClient.getMembers()
+    // 1. Check registered members database (apiClient.getMembers())
+    const members = await apiClient.getMembers()
     const foundMember = members.find(
       (m) => m.email.toLowerCase() === email.trim().toLowerCase()
     )

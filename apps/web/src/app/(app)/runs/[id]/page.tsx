@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { ArrowLeft, Play, RefreshCw, XCircle, Terminal, Radio } from 'lucide-react'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/ui/button'
@@ -10,20 +11,26 @@ import { StatusBadge, type StatusValue } from '@/components/domain/StatusBadge'
 import { Timeline } from '@/components/domain/Timeline'
 import { StepLogDrawer } from '@/components/domain/StepLogDrawer'
 import { useRunSocket } from '@/lib/socket'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import { mockSocket } from '@/mocks/mockSocket'
 import type { StepLog } from '@/mocks/data/runs.mock'
 import { formatDuration } from '@/lib/format'
 import { toast } from 'sonner'
 
 export default function RunPage({ params }: { params: { id: string } }) {
-  const { run, isLive, setRun } = useRunSocket(params.id)
+  const router = useRouter()
+  const { run, isLive, setRun, liveFrame } = useRunSocket(params.id)
   const [selectedLog, setSelectedLog] = useState<StepLog | null>(null)
 
-  // Start simulation if running and has empty steps
+  // Start simulation only in mock mode
   useEffect(() => {
-    if (run && run.status === 'running' && run.stepLogs.length === 0) {
-      mockClient.getPlanById(run.planId).then((plan) => {
+    if (
+      process.env.NEXT_PUBLIC_USE_MOCKS !== 'false' &&
+      run &&
+      run.status === 'running' &&
+      run.stepLogs.length === 0
+    ) {
+      apiClient.getPlanById(run.planId).then((plan) => {
         if (plan) {
           mockSocket.startLiveRunSimulation(run.id, plan)
         }
@@ -42,22 +49,32 @@ export default function RunPage({ params }: { params: { id: string } }) {
 
   async function handleRerun() {
     try {
-      const newRun = await mockClient.triggerRun(run!.planId)
+      const newRun = await apiClient.triggerRun(run!.planId)
       toast.success('New run started!')
-      window.location.href = `/runs/${newRun.id}`
+      router.push(`/runs/${newRun.id}`)
     } catch {
       toast.error('Failed to trigger re-run')
     }
   }
 
-  function handleCancel() {
+  async function handleCancel() {
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      try {
+        const updated = await (apiClient as any).cancelRun(run!.id)
+        setRun((prev) => (prev ? { ...prev, ...updated, status: 'cancelled' } : prev))
+        toast.info('Run execution stopped')
+      } catch (err: any) {
+        toast.error(err?.message || 'Failed to stop run')
+      }
+      return
+    }
     mockSocket.stopRunSimulation(run!.id)
     toast.info('Run execution stopped')
   }
 
   function handleAddNote(note: string) {
     if (!selectedLog) return
-    mockClient.addQaNoteToStepLog(run!.id, selectedLog.id, note, 'QA Engineer').then((updated) => {
+    apiClient.addQaNoteToStepLog(run!.id, selectedLog.id, note, 'QA Engineer').then((updated) => {
       setRun({ ...updated })
       const found = updated.stepLogs.find((l) => l.id === selectedLog.id)
       if (found) setSelectedLog(found)
@@ -68,8 +85,8 @@ export default function RunPage({ params }: { params: { id: string } }) {
   return (
     <div className="animate-enter space-y-6">
       <PageHeader
-        title={`Run #${run.runNumber} — ${run.taskTitle}`}
-        description={`Target Website: ${run.websiteName} (${run.environment.toUpperCase()})`}
+        title={`Run #${run.runNumber} — ${run.taskTitle || run.taskId}`}
+        description={`Target Website: ${run.websiteName || 'Target'} (${(run.environment || 'dev').toUpperCase()})`}
         action={
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="sm" asChild>
@@ -120,6 +137,64 @@ export default function RunPage({ params }: { params: { id: string } }) {
           />
         </div>
       </Card>
+
+      {/* Live Chromium View (while running) or Recorded Video Replay (after completion) */}
+      {(isLive || (run as any).videoUrl) && (() => {
+        const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
+        const rawVideoUrl = (run as any).videoUrl as string | undefined
+        const fullVideoUrl = rawVideoUrl
+          ? rawVideoUrl.startsWith('http')
+            ? rawVideoUrl
+            : `${apiBase}${rawVideoUrl}`
+          : null
+        return (
+          <Card className="p-4">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] font-semibold text-[var(--text)] uppercase tracking-wider">
+                  {isLive ? 'Live Chromium Execution' : 'Recorded Execution Video'}
+                </span>
+                {isLive && (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/15 text-rose-400 border border-rose-500/30">
+                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                    LIVE
+                  </span>
+                )}
+              </div>
+              {!isLive && fullVideoUrl && (
+                <a
+                  href={`${fullVideoUrl}?download=1`}
+                  download={`run-${run.runNumber}.webm`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] text-[12px] font-medium bg-[var(--primary)] text-white hover:opacity-90 transition-opacity"
+                >
+                  Save Video (.webm)
+                </a>
+              )}
+            </div>
+
+            {isLive ? (
+              liveFrame ? (
+                <img
+                  src={liveFrame}
+                  alt="Live Chromium execution"
+                  className="w-full max-h-[420px] object-contain rounded-[8px] border border-[var(--border)] bg-black"
+                />
+              ) : (
+                <div className="h-48 rounded-[8px] border border-[var(--border)] bg-[var(--bg)] flex items-center justify-center text-[12px] text-[var(--text-muted)]">
+                  Connecting to live Chromium stream...
+                </div>
+              )
+            ) : fullVideoUrl ? (
+              <video
+                src={fullVideoUrl}
+                controls
+                playsInline
+                className="w-full max-h-[460px] rounded-[8px] border border-[var(--border)] bg-black"
+              />
+            ) : null}
+          </Card>
+        )
+      })()}
 
       {/* Split Run View: Timeline (Left 4 cols) & Step Table (Right 8 cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

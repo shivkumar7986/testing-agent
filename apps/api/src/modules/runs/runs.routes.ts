@@ -1,0 +1,74 @@
+import { Router } from 'express'
+import { requireAuth } from '../../middleware/auth'
+import { runsService } from './runs.service'
+
+export const runsRouter = Router()
+runsRouter.use(requireAuth)
+
+runsRouter.get('/runs', async (req, res, next) => {
+  try {
+    res.json({
+      data: await runsService.list({
+        taskId: req.query.taskId as string | undefined,
+        websiteId: req.query.websiteId as string | undefined,
+        status: req.query.status as string | undefined,
+      }),
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.get('/runs/:id', async (req, res, next) => {
+  try {
+    res.json({ data: await runsService.getById(req.params.id) })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.get('/runs/:id/steps', async (req, res, next) => {
+  try {
+    const run = await runsService.getById(req.params.id)
+    res.json({ data: run.stepLogs })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.post('/plans/:id/runs', async (req, res, next) => {
+  try {
+    const key = req.headers['idempotency-key'] as string | undefined
+    const run = await runsService.triggerRun(req.params.id, key, req.user!, 'manual')
+    res.status(202).json({ data: run })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
+  try {
+    const prev = await runsService.getById(req.params.id)
+    const run = await runsService.triggerRun(prev.planId, undefined, req.user!, 'rerun')
+    res.status(202).json({ data: run })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.post('/runs/:id/cancel', async (req, res, next) => {
+  try {
+    res.json({ data: await runsService.cancelRun(req.params.id) })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.post('/step-logs/:id/notes', async (req, res, next) => {
+  try {
+    res.status(201).json({ data: await runsService.addQaNote(req.params.id, req.body.note, req.user!.sub) })
+  } catch (err) {
+    next(err)
+  }
+})
+

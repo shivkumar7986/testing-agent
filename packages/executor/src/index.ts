@@ -1,0 +1,738 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { chromium, type BrowserContext, type Locator, type Page, type Request } from 'playwright'
+import type { Expect, PlaywrightPlan, PlaywrightStep, Target } from '@testing-agent/shared'
+export {
+  inspectPage,
+  inspectLivePage,
+  inspectAuthenticatedSite,
+  type InspectedPage,
+  type InspectedInput,
+  type InspectedButton,
+  type InspectedLink,
+  type InspectResult,
+  type InspectOptions,
+  type AuthenticatedInspectOptions,
+  type AuthenticatedInspectResult,
+} from './inspect'
+export { verifyAndHealPlan, type VerifyPlanResult, type VerifyWarning } from './verifyPlan'
+export { assertSafeTarget, UnsafeTargetError } from './safeTarget'
+
+export type Policy = {
+  baseUrl: string
+  allowedHosts: string[]
+  readOnly: boolean
+  allowedMutations: { method: string; path: string }[]
+}
+
+export type StepResult = {
+  id: string
+  caseId?: string
+  title: string
+  status: 'passed' | 'failed' | 'skipped'
+  ms: number
+  check: string
+  healed: boolean
+  warning?: 'ambiguous_locator'      // ← from user's version: detect multi-match locators
+  error?: string                     // short 1-line message shown in UI
+  errorCategory?: string             // e.g. 'locator_not_found' | 'timeout' | 'assertion_failed' | 'policy_blocked' | 'secret_missing'
+  errorDetail?: string               // multi-line full diagnostic + fix suggestions
+  screenshot?: string
+}
+
+export type RunOptions = {
+  runId?: string
+  stepTimeoutMs?: number
+  shotDir?: string
+  shouldCancel?: () => boolean
+  onStepFinished?: (result: StepResult) => Promise<void> | void
+  onFrame?: (dataUrl: string) => void
+}
+
+// ─────────────────────────── SECRET VAULT ───────────────────────────────────
+// Secrets live only here. Output passes through scrub().
+export class SecretVault {
+  #m = new Map<string, string>()
+
+  set(key: string, value: string) {
+    this.#m.set(key, value)
+    // Also register lowercase variant so "Admin.username" matches "admin.username"
+    this.#m.set(key.toLowerCase(), value)
+  }
+
+  resolve(text: string): string {
+    if (!text.includes('{{secret:')) return text
+    let out = text
+    for (const [k, v] of this.#m) out = out.replaceAll(`{{secret:${k}}}`, v)
+    if (out.includes('{{secret:')) {
+      // List which placeholders are missing + what IS available
+      const missing = [...out.matchAll(/\{\{secret:([^}]+)\}\}/g)].map((m) => m[1])
+      const available = [...new Set([...this.#m.keys()])]
+      throw new Error(
+        `Secret placeholder not configured: ${missing.join(', ')}.\n` +
+          `Available secrets: ${available.length ? available.join(', ') : '(none — check Website Config → Credentials)'}.`
+      )
+    }
+    return out
+  }
+
+  scrub(text: string): string {
+    let out = text
+    for (const v of this.#m.values()) if (v) out = out.split(v).join('[secret]')
+    return out
+  }
+
+  toJSON() { return '[secret vault]' }
+}
+
+// ─────────────────────────── NETWORK GUARD ──────────────────────────────────
+// 127.0.0.1 and localhost are the same machine — normalize before comparing so
+// a plan generated against "localhost" works against "127.0.0.1" and vice-versa.
+// Port still has to match exactly (unless it's the same loopback address).
+const normHost = (h: string) => h.toLowerCase().replace(/^127\.0\.0\.1/, 'localhost')
+
+export async function installGuard(context: BrowserContext, p: Policy, blocked: string[]) {
+  const allowed = new Set(p.allowedHosts.map(normHost))
+  await context.route('**/*', (route) => {
+    const req: Request = route.request()
+    const url = new URL(req.url())
+    const deny = (why: string) => {
+      blocked.push(`${why}: ${req.method()} ${url.host}${url.pathname}`)
+      return route.abort('blockedbyclient')
+    }
+    if (!['http:', 'https:'].includes(url.protocol)) return deny('blocked_scheme')
+    const read = ['GET', 'HEAD', 'OPTIONS'].includes(req.method())
+    const isStaticAsset = read && ['stylesheet', 'font', 'image', 'media', 'script'].includes(req.resourceType())
+    if (!allowed.has(normHost(url.host)) && !isStaticAsset) return deny('blocked_host')
+    const normPath = url.pathname.replace(/\/{2,}/g, '/')
+    const okMutation = p.allowedMutations.some(
+      (m) => m.method === req.method() && m.path.replace(/\/{2,}/g, '/') === normPath
+    )
+    if (p.readOnly && !read && !okMutation) return deny('blocked_method')
+    return route.continue()
+  })
+}
+
+// ─────────────────────────── LOCATOR BUILDER ────────────────────────────────
+function pw(page: Page, l: Target['primary']): Locator {
+  switch (l.strategy) {
+    case 'role':
+      return page.getByRole(l.value as Parameters<Page['getByRole']>[0], l.name ? { name: l.name } : {})
+    case 'label':  return page.getByLabel(l.value)
+    case 'text':   return page.getByText(l.value)
+    case 'testid': return page.getByTestId(l.value)
+    case 'css':    return page.locator(l.value)
+  }
+}
+
+type Located = { loc: Locator; healed: boolean; ambiguous: boolean }
+
+/**
+ * Locator ladder: primary first, then fallbacks. A fallback match is "healed".
+ * When preferClickable=true (click steps), text-strategy items try button/link
+ * before falling back to plain text — avoiding accidental clicks on static text
+ * that visually matches the button label (e.g. section headings, breadcrumbs).
+ * Also detects ambiguous locators (count > 1) and reports them as a warning.
+ */
+async function healFromDom(
+  page: Page,
+  ladder: Target['primary'][],
+  preferClickable: boolean
+): Promise<Locator | null> {
+  const rawTerms = ladder.map((l) => l.name || l.value).join(' ')
+  const cleaned = rawTerms
+    .replace(/input|textarea|select|button|name=|id=|type=|\[|\]|"|'|#|=/gi, ' ')
+    .toLowerCase()
+  const tokens = Array.from(new Set(cleaned.split(/[^a-z0-9]+/).filter((t) => t.length >= 2)))
+  if (tokens.length === 0) return null
+
+  const healId = `heal-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+  const matched = await page
+    .evaluate(
+      ({ tokens, preferClickable, healId }) => {
+        const isVisible = (el: Element) => {
+          const s = window.getComputedStyle(el)
+          if (s.display === 'none' || s.visibility === 'hidden') return false
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        }
+
+        const scoreText = (haystack: string) => {
+          const lower = haystack.toLowerCase()
+          let hits = 0
+          for (const tk of tokens) {
+            if (lower.includes(tk)) hits++
+          }
+          return hits / tokens.length
+        }
+
+        if (preferClickable) {
+          const clickables = Array.from(
+            document.querySelectorAll('button, input[type="submit"], a[href], [role="button"]')
+          ).filter(isVisible)
+          let bestEl: Element | null = null
+          let bestScore = 0
+          for (const el of clickables) {
+            const txt = [
+              el.textContent || '',
+              (el as HTMLInputElement).value || '',
+              el.getAttribute('aria-label') || '',
+              el.getAttribute('title') || '',
+              el.id || '',
+              (el as HTMLInputElement).name || '',
+            ].join(' ')
+            const sc = scoreText(txt)
+            if (sc > bestScore) {
+              bestScore = sc
+              bestEl = el
+            }
+          }
+          if (bestEl && bestScore >= 0.5) {
+            bestEl.setAttribute('data-qa-heal', healId)
+            return true
+          }
+          return false
+        }
+
+        const inputs = Array.from(document.querySelectorAll('input, textarea, select')).filter(
+          (el) =>
+            isVisible(el) &&
+            (el as HTMLInputElement).type !== 'hidden' &&
+            !(el as HTMLInputElement).disabled
+        )
+        let bestEl: Element | null = null
+        let bestScore = 0
+        for (const el of inputs) {
+          const inp = el as HTMLInputElement
+          const parts: string[] = [
+            inp.name || '',
+            inp.id || '',
+            inp.placeholder || '',
+            inp.getAttribute('aria-label') || '',
+          ]
+          if (el.tagName.toLowerCase() === 'select') {
+            const optText = Array.from((el as HTMLSelectElement).options)
+              .slice(0, 3)
+              .map((o) => o.text)
+              .join(' ')
+            if (optText) parts.push(optText)
+          }
+          if (inp.id) {
+            const lbl = document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)
+            if (lbl?.textContent) parts.push(lbl.textContent)
+          }
+          const parentLbl = inp.closest('label')
+          if (parentLbl?.textContent) parts.push(parentLbl.textContent)
+
+          // Walk up while the container still wraps ONLY this single visible input — catches any layout/CSS framework
+          let singleContainer: Element | null = inp.parentElement
+          let bestContainerText = ''
+          for (let depth = 0; depth < 5 && singleContainer; depth++) {
+            const visibleInContainer = Array.from(
+              singleContainer.querySelectorAll('input, textarea, select')
+            ).filter((child) => isVisible(child) && (child as HTMLInputElement).type !== 'hidden')
+            if (visibleInContainer.length === 1) {
+              bestContainerText = singleContainer.textContent || ''
+              singleContainer = singleContainer.parentElement
+            } else {
+              break
+            }
+          }
+          if (bestContainerText) parts.push(bestContainerText)
+
+          let p: Element | null = inp
+          for (let d = 0; d < 4 && p; d++, p = p.parentElement) {
+            if (p.previousElementSibling?.textContent) {
+              parts.push(p.previousElementSibling.textContent)
+            }
+          }
+
+          const sc = scoreText(parts.join(' '))
+          if (sc > bestScore) {
+            bestScore = sc
+            bestEl = el
+          }
+        }
+        if (bestEl && bestScore >= 0.5) {
+          bestEl.setAttribute('data-qa-heal', healId)
+          return true
+        }
+        return false
+      },
+      { tokens, preferClickable, healId }
+    )
+    .catch(() => false)
+
+  if (!matched) return null
+  return page.locator(`[data-qa-heal="${healId}"]`).first()
+}
+
+export async function locate(page: Page, t: Target, timeout: number, preferClickable = false): Promise<Located> {
+  const ladder = [t.primary, ...(t.fallbacks || [])]
+  for (let i = 0; i < ladder.length; i++) {
+    const item = ladder[i]
+    const candidates: Array<{ all: Locator; waitMs: number }> = []
+    if (preferClickable && item.strategy === 'text') {
+      candidates.push(
+        { all: page.getByRole('button', { name: item.value, exact: false }), waitMs: 1500 },
+        { all: page.getByRole('link',   { name: item.value, exact: false }), waitMs: 800 }
+      )
+    }
+    candidates.push({ all: pw(page, item), waitMs: i === 0 ? Math.min(timeout, 3500) : 1500 })
+
+    for (const { all, waitMs } of candidates) {
+      const loc = all.first()
+      try {
+        await loc.waitFor({ state: 'attached', timeout: waitMs })
+        const ambiguous = (await all.count().catch(() => 1)) > 1
+        return { loc, healed: i > 0, ambiguous }
+      } catch { /* try next */ }
+    }
+  }
+
+  const healedLoc = await healFromDom(page, ladder, preferClickable)
+  if (healedLoc) {
+    return { loc: healedLoc, healed: true, ambiguous: false }
+  }
+
+  // Build a user-friendly error listing every strategy tried
+  const tried = ladder.map((l) => `${l.strategy}="${l.value}"`).join(', ')
+  const currentUrl = (() => { try { return page.url() } catch { return '(unknown)' } })()
+  throw new Error(
+    `Element not found after trying ${ladder.length} locator(s): [${tried}].\n` +
+      `Current page: ${currentUrl}\n` +
+      `Tip: Check that the element exists on the page, the selector is correct, and the page has fully loaded.`
+  )
+}
+
+// ─────────────────────────── TIMEOUT WRAPPER ────────────────────────────────
+const withTimeout = <T>(p: Promise<T>, ms: number, label: string) => {
+  let timer: NodeJS.Timeout
+  const guard = new Promise<never>((_, rej) => {
+    timer = setTimeout(() => rej(new Error(`Step timed out after ${ms}ms: "${label}"`)), ms)
+  })
+  return Promise.race([p, guard]).finally(() => clearTimeout(timer))
+}
+
+const safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_')
+
+// ─────────────────────────── ERROR CLASSIFIER ───────────────────────────────
+function classifyError(err: Error, freshBlocked: string[]): { category: string; message: string; detail: string } {
+  const raw = err.message || String(err)
+
+  if (freshBlocked.length) {
+    return {
+      category: 'policy_blocked',
+      message: `Network request blocked by policy: ${freshBlocked[0]}`,
+      detail:
+        `The browser attempted a request that was blocked by the execution policy.\n` +
+        `Blocked requests:\n${freshBlocked.map((b) => `  • ${b}`).join('\n')}\n\n` +
+        `Fix: Check Website Config → Allowed Hosts/Mutations, or adjust the plan step.`,
+    }
+  }
+
+  if (raw.includes('Secret placeholder not configured') || raw.includes('Unknown secret placeholder')) {
+    return {
+      category: 'secret_missing',
+      message: raw.split('\n')[0],
+      detail: raw + '\n\nFix: Go to Website Config → Credentials and add the missing credential for the role used in this task.',
+    }
+  }
+
+  if (raw.includes('Element not found') || raw.includes('No locator matched') || raw.includes('unsupported_op')) {
+    return {
+      category: 'locator_not_found',
+      message: raw.split('\n')[0],
+      detail: raw + '\n\nFix: Edit the step locator in the Plan editor or update the Website Config → Site Map to match the current UI.',
+    }
+  }
+
+  if (raw.includes('waitForURL') || (raw.includes('Timeout') && !raw.includes('timed out'))) {
+    return {
+      category: 'timeout',
+      message: `Redirect did not happen — page stayed on the same URL.`,
+      detail:
+        `Expected a redirect to the target URL but the browser did not navigate.\n` +
+        `Possible causes:\n` +
+        `  • Login failed (wrong credentials — check Screenshot Preview)\n` +
+        `  • The app redirected to a different path than the plan expects\n` +
+        `  • A network request was blocked (check blocked list in Response Summary)\n` +
+        `  • The page has a slow server-side auth handler\n\n` +
+        `Fix: Review the Screenshot Preview for visible errors, then update the redirect target path or credentials.`,
+    }
+  }
+
+  if (raw.includes('timed out') || raw.includes('Step exceeded') || raw.includes('Step timed out')) {
+    return {
+      category: 'timeout',
+      message: raw.split('\n')[0],
+      detail: raw + '\n\nFix: Increase STEP_TIMEOUT_MS in apps/api/.env, or verify the element/page loads within the timeout.',
+    }
+  }
+
+  if (raw.includes('expected path') || raw.includes('expected status') || raw.includes('text does not contain') || raw.includes('Heading not found')) {
+    return { category: 'assertion_failed', message: raw.split('\n')[0], detail: raw }
+  }
+
+  if (raw.includes('unsupported_check') || raw.includes('needs a target') || raw.includes('invalid URL') || raw.includes('goto')) {
+    return {
+      category: 'navigation_error',
+      message: raw.split('\n')[0],
+      detail: raw + '\n\nFix: Check the step URL path is relative (e.g. "/login") and the Website Base URL is correctly set in Website Config.',
+    }
+  }
+
+  return { category: 'unexpected_error', message: raw.split('\n')[0], detail: raw }
+}
+
+// ─────────────────────────── ACT (perform step action) ───────────────────────
+export async function act(
+  page: Page,
+  s: PlaywrightStep,
+  base: string,
+  vault: SecretVault,
+  timeout: number
+): Promise<{ healed: boolean; ambiguous: boolean }> {
+  const none = { healed: false, ambiguous: false }
+  if (s.op === 'none') return none
+  if (s.op === 'goto') {
+    let targetUrl: string
+    try {
+      targetUrl = new URL(s.value ?? '/', base).toString()
+    } catch {
+      throw new Error(
+        `Invalid URL in goto step: "${s.value}" (base: "${base}").\nMake sure the step value is a relative path like "/login" or "/dashboard".`
+      )
+    }
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout })
+    return none
+  }
+  if (s.op !== 'fill' && s.op !== 'click') throw new Error(`unsupported_op: ${String(s.op)}`)
+  if (!s.target) throw new Error(
+    `Step "${s.title}" (op: ${s.op}) is missing a target locator.\nEdit this step in the Plan editor to add a valid selector.`
+  )
+  const { loc, healed, ambiguous } = await locate(page, s.target, timeout, s.op === 'click')
+  if (s.op === 'fill') {
+    const resolved = vault.resolve(s.value ?? '')
+    const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input')
+    if (tag === 'select') {
+      const deadline = Date.now() + Math.min(timeout, 5000)
+      let optionValue: string | null = null
+      while (Date.now() < deadline) {
+        optionValue = await loc.evaluate((el, targetText) => {
+          const sel = el as HTMLSelectElement
+          const wanted = targetText.replace(/\s+/g, ' ').trim().toLowerCase()
+          const wantedNoSpace = targetText.replace(/\s+/g, '').toLowerCase()
+          const opts = Array.from(sel.options)
+          for (const o of opts) {
+            const t = o.text.replace(/\s+/g, ' ').trim().toLowerCase()
+            const v = o.value.replace(/\s+/g, ' ').trim().toLowerCase()
+            if (t === wanted || v === wanted) return o.value
+          }
+          for (const o of opts) {
+            const t = o.text.replace(/\s+/g, ' ').trim().toLowerCase()
+            const v = o.value.replace(/\s+/g, ' ').trim().toLowerCase()
+            if (t.includes(wanted) || v.includes(wanted)) return o.value
+          }
+          for (const o of opts) {
+            const tNoSpace = o.text.replace(/\s+/g, '').toLowerCase()
+            if (tNoSpace.includes(wantedNoSpace)) return o.value
+          }
+          return null
+        }, resolved)
+        if (optionValue !== null) break
+        await page.waitForTimeout(200)
+      }
+      if (optionValue === null) {
+        const available = await loc
+          .evaluate((el) => Array.from((el as HTMLSelectElement).options).map((o) => o.text.trim()).filter(Boolean).slice(0, 12))
+          .catch(() => [] as string[])
+        throw new Error(
+          `Select option "${resolved}" not found in dropdown. Available options: ${available.length ? available.join(', ') : '(none)'}`
+        )
+      }
+      await loc.selectOption(optionValue)
+      return { healed, ambiguous }
+    }
+    await loc.fill(resolved)
+    // Handle JS timepicker/datepicker plugins that overwrite value on focus or leave a popup covering submit buttons
+    const actual = await loc.inputValue().catch(() => resolved)
+    if (actual !== resolved) {
+      await loc.evaluate((el, val) => {
+        const inp = el as HTMLInputElement
+        inp.value = val
+        inp.dispatchEvent(new Event('input', { bubbles: true }))
+        inp.dispatchEvent(new Event('change', { bubbles: true }))
+      }, resolved)
+    }
+    await loc.press('Escape').catch(() => {})
+    await loc
+      .evaluate((el) => {
+        ;(el as HTMLElement).blur()
+        document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      })
+      .catch(() => {})
+  } else {
+    await loc.click()
+  }
+  return { healed, ambiguous }
+}
+
+// ─────────────────────────── VERIFY (assert outcome) ────────────────────────
+export async function verify(
+  page: Page,
+  e: Expect,
+  base: string,
+  vault: SecretVault,
+  timeout: number,
+  docStatus: () => number
+) {
+  switch (e.type) {
+    case 'route_check': {
+      const expectedPath = e.path.replace(/\/{2,}/g, '/')
+      const getNormPath = () => {
+        try {
+          return new URL(page.url()).pathname.replace(/\/{2,}/g, '/')
+        } catch {
+          return page.url()
+        }
+      }
+      if (getNormPath() !== expectedPath) {
+        // Wait briefly in case a preceding click triggered an async navigation/redirect
+        await page
+          .waitForURL((u) => u.pathname.replace(/\/{2,}/g, '/') === expectedPath, {
+            timeout: Math.min(timeout, 5000),
+          })
+          .catch(() => {})
+      }
+      const currentUrl = page.url()
+      const urlPath = getNormPath()
+      if (urlPath !== expectedPath)
+        throw new Error(`URL assertion failed.\nExpected: "${expectedPath}"\nActual:   "${urlPath}"\nFull URL: ${currentUrl}`)
+      const status = docStatus()
+      if (status !== 0 && e.status && status !== e.status)
+        throw new Error(`HTTP status assertion failed.\nExpected: ${e.status}\nActual:   ${status}\nPath: ${urlPath}`)
+      return
+    }
+
+    case 'redirect': {
+      const targetPath = new URL(e.toPath, base).pathname.replace(/\/{2,}/g, '/')
+      try {
+        await page.waitForURL((url) => url.pathname.replace(/\/{2,}/g, '/') === targetPath, { timeout })
+      } catch {
+        const currentPath = (() => { try { return new URL(page.url()).pathname } catch { return page.url() } })()
+        throw new Error(
+          `Redirect did not happen within ${(timeout / 1000).toFixed(0)}s.\n` +
+            `Expected to land on: "${e.toPath}"\n` +
+            `Still on:            "${currentPath}"\n\n` +
+            `Check the Screenshot Preview — the page likely shows a login error or stayed on a form.\n` +
+            `Possible fixes:\n` +
+            `  • Wrong credentials in Website Config → Credentials\n` +
+            `  • The app redirects to a different path after login (update the redirect step)\n` +
+            `  • A network request was blocked (check blocked list in Response Summary)`
+        )
+      }
+      return
+    }
+
+    case 'heading': {
+      try {
+        await page.getByRole('heading', { name: e.text }).first().waitFor({ state: 'visible', timeout })
+      } catch {
+        const currentPath = (() => { try { return new URL(page.url()).pathname } catch { return page.url() } })()
+        const headings = await page.getByRole('heading').allInnerTexts().catch(() => [] as string[])
+        throw new Error(
+          `Heading not found: "${e.text}"\n` +
+            `Current page: ${currentPath}\n` +
+            `Headings visible on page: ${headings.length ? headings.map((h) => `"${h}"`).join(', ') : '(none found)'}\n\n` +
+            `Fix: Update the expected heading text in the Plan editor to match what the app actually renders.`
+        )
+      }
+      return
+    }
+
+    case 'content_rule': {
+      const { loc } = await locate(page, e.target, timeout)
+      if (e.predicate === 'hidden') {
+        try { await loc.waitFor({ state: 'hidden', timeout }) }
+        catch { throw new Error(`Element expected to be hidden but is still visible.\nLocator: ${e.target.primary.strategy}="${e.target.primary.value}"`) }
+        return
+      }
+      try { await loc.waitFor({ state: 'visible', timeout }) }
+      catch {
+        const currentPath = (() => { try { return new URL(page.url()).pathname } catch { return page.url() } })()
+        throw new Error(
+          `Element not visible within ${(timeout / 1000).toFixed(0)}s.\n` +
+            `Locator: ${e.target.primary.strategy}="${e.target.primary.value}"\nCurrent page: ${currentPath}`
+        )
+      }
+      if (e.predicate === 'text_contains') {
+        const expected = vault.resolve(e.value ?? '')
+        const innerText = await loc.innerText().catch(() => '')
+        const inputVal  = await loc.inputValue().catch(() => '')
+        const text = innerText || inputVal
+        if (!text.includes(expected))
+          throw new Error(`Text assertion failed.\nExpected to contain: "${e.value ?? ''}"\nActual text found:   "${text.trim().slice(0, 200)}${text.length > 200 ? '…' : ''}"`)
+      }
+      return
+    }
+
+    default:
+      // Never let an unimplemented check pass silently.
+      throw new Error(`unsupported_check: ${(e as { type: string }).type}`)
+  }
+}
+
+// ─────────────────────────── MAIN RUNNER ────────────────────────────────────
+export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: SecretVault, opts: RunOptions = {}) {
+  const stepTimeout = opts.stepTimeoutMs ?? 8000
+  // Per-run subdirectory keeps screenshots from different runs from overwriting each other
+  const shotDir = path.join(opts.shotDir ?? '/tmp/sentinel-shots', safeName(opts.runId ?? 'local'))
+  fs.mkdirSync(shotDir, { recursive: true })
+
+  const blocked: string[] = []
+  const results: StepResult[] = []
+  let cancelled = false
+
+  // A failing callback (DB or socket down) must never change a step's result or crash the run.
+  const emit = async (r: StepResult) => {
+    results.push(r)
+    try { await opts.onStepFinished?.(r) }
+    catch (err) { console.error(`onStepFinished failed for ${r.id}:`, (err as Error).message) }
+  }
+
+  const skip = async (c: { id?: string; title?: string }, s: PlaywrightStep, reason?: string) =>
+    emit({
+      id: s.id, caseId: c.id, title: s.title, status: 'skipped',
+      ms: 0, check: s.expect.type, healed: false,
+      errorCategory: 'skipped',
+      errorDetail: reason,
+    })
+
+  const headless = process.env.PLAYWRIGHT_HEADLESS !== 'false'
+  const browser = await chromium.launch({
+    headless,
+    slowMo: headless ? undefined : 300,
+    executablePath: process.env.CHROMIUM_PATH || undefined,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+  })
+
+  let videoPath: string | undefined
+  try {
+    const context = await browser.newContext({
+      serviceWorkers: 'block',
+      acceptDownloads: false,
+      viewport: { width: 1280, height: 800 },
+      recordVideo: { dir: shotDir, size: { width: 1280, height: 800 } },
+    })
+    // Guard against esbuild/tsx keepNames helper (__name) inside browser evaluate() calls
+    await context.addInitScript('window.__name = window.__name || function(t){ return t; };')
+    await installGuard(context, policy, blocked)
+    const page = await context.newPage()
+    page.setDefaultTimeout(stepTimeout)
+
+    // Optional live CDP screencast for real-time streaming to /runs/[id]
+    let cdp: Awaited<ReturnType<typeof context.newCDPSession>> | undefined
+    if (opts.onFrame) {
+      try {
+        cdp = await context.newCDPSession(page)
+        let lastSent = 0
+        cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
+          await cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
+          const now = Date.now()
+          if (now - lastSent >= 150) {
+            lastSent = now
+            opts.onFrame?.(`data:image/jpeg;base64,${data}`)
+          }
+        })
+        await cdp.send('Page.startScreencast', {
+          format: 'jpeg',
+          quality: 65,
+          maxWidth: 1280,
+          maxHeight: 800,
+          everyNthFrame: 2,
+        })
+      } catch {
+        cdp = undefined
+      }
+    }
+
+    // Only the main frame's document counts; iframes must not overwrite the status.
+    let lastDocStatus = 0
+    page.on('response', (r) => {
+      const q = r.request()
+      if (q.resourceType() === 'document' && q.frame() === page.mainFrame()) lastDocStatus = r.status()
+    })
+
+    for (const c of plan.cases) {
+      let caseFailed = false
+      for (const s of c.steps) {
+        // After a cancel, every remaining step is reported as skipped so counts add up.
+        if (!cancelled && opts.shouldCancel?.()) cancelled = true
+        if (cancelled) {
+          await skip(c, s, 'Run was cancelled.')
+          continue
+        }
+        if (caseFailed) {
+          await skip(c, s, `Skipped because a previous step in case "${c.title}" failed. Dependent steps in the same case are not executed.`)
+          continue
+        }
+
+        const t0 = performance.now()
+        const blockedBefore = blocked.length
+        let healed = false
+        let ambiguous = false
+
+        try {
+          await withTimeout(
+            (async () => {
+              const a = await act(page, s, policy.baseUrl, vault, stepTimeout)
+              healed = a.healed
+              ambiguous = a.ambiguous
+              await verify(page, s.expect, policy.baseUrl, vault, stepTimeout, () => lastDocStatus)
+            })(),
+            stepTimeout + 2000,
+            s.title
+          )
+          await emit({
+            id: s.id, caseId: c.id, title: s.title, status: 'passed',
+            ms: Math.round(performance.now() - t0), check: s.expect.type, healed,
+            ...(ambiguous ? { warning: 'ambiguous_locator' as const } : {}),
+          })
+        } catch (e: any) {
+          caseFailed = true
+          const freshBlocked = blocked.slice(blockedBefore)
+          const { category, message, detail } = classifyError(e as Error, freshBlocked)
+
+          const shotName = `${safeName(s.id)}.png`
+          const shot = path.join(shotDir, shotName)
+          await page
+            .screenshot({ path: shot, mask: [page.locator('input[type=password]')], fullPage: false })
+            .catch(() => {})
+
+          await emit({
+            id: s.id, caseId: c.id, title: s.title, status: 'failed',
+            ms: Math.round(performance.now() - t0), check: s.expect.type, healed,
+            error: vault.scrub(message),
+            errorCategory: category,
+            errorDetail: vault.scrub(detail),
+            screenshot: shot,
+            ...(ambiguous ? { warning: 'ambiguous_locator' as const } : {}),
+          })
+        }
+      }
+    }
+
+    if (cdp) {
+      await cdp.send('Page.stopScreencast').catch(() => {})
+    }
+    const video = page.video()
+    // Closing context finalizes the .webm video file on disk
+    await context.close()
+    videoPath = await video?.path().catch(() => undefined)
+  } finally {
+    await browser.close()
+  }
+
+  return { results, blocked, cancelled, videoPath }
+}

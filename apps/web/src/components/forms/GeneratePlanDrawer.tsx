@@ -14,7 +14,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { useUIStore } from '@/stores/ui.store'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Task } from '@/mocks/data/tasks.mock'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
@@ -39,7 +39,18 @@ export function GeneratePlanDrawer({
   const { formDrawer, formDrawerData, closeFormDrawer } = useUIStore()
 
   const isOpen = propOpen !== undefined ? propOpen : formDrawer === 'generate-plan'
-  const handleClose = propOnClose || closeFormDrawer
+  const rawClose = propOnClose || closeFormDrawer
+  const abortRef = React.useRef<AbortController | null>(null)
+
+  const handleClose = () => {
+    if (abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
+      setLoading(false)
+      toast.info('Plan generation cancelled')
+    }
+    rawClose()
+  }
 
   const [activeTask, setActiveTask] = useState<Task | null>(
     (propTask !== undefined ? propTask : (formDrawerData?.task as Task | null)) || null
@@ -54,6 +65,22 @@ export function GeneratePlanDrawer({
   const [strictHttpChecks, setStrictHttpChecks] = useState(true)
   const [isolateCookies, setIsolateCookies] = useState(true)
   const [loading, setLoading] = useState(false)
+  const [compileStage, setCompileStage] = useState(0)
+
+  useEffect(() => {
+    if (!loading) {
+      setCompileStage(0)
+      return
+    }
+    const t1 = setTimeout(() => setCompileStage(1), 1200)
+    const t2 = setTimeout(() => setCompileStage(2), 4000)
+    const t3 = setTimeout(() => setCompileStage(3), 8500)
+    return () => {
+      clearTimeout(t1)
+      clearTimeout(t2)
+      clearTimeout(t3)
+    }
+  }, [loading])
 
   const isRegenerate = formDrawerData?.mode === 'regenerate'
   const nextVersion = formDrawerData?.currentVersion ? formDrawerData.currentVersion + 1 : 2
@@ -65,30 +92,65 @@ export function GeneratePlanDrawer({
     } else if (formDrawerData?.task) {
       setActiveTask(formDrawerData.task)
     } else if (formDrawerData?.taskId) {
-      mockClient.getTaskById(formDrawerData.taskId).then((t) => {
+      apiClient.getTaskById(formDrawerData.taskId).then((t) => {
         if (t) setActiveTask(t)
       })
     }
   }, [propTask, formDrawerData])
 
-  // Sync initial task engine
+  // Sync initial task engine + saved provider defaults
+  const [providerDefaults, setProviderDefaults] = useState<{
+    defaultKind: 'ollama' | 'gemini'
+    ollama: string
+    gemini: string
+  }>({
+    defaultKind: 'ollama',
+    ollama: 'llama3:8b-instruct-q4_K_M',
+    gemini: 'gemini-3.8-flash',
+  })
+  const [ollamaModels, setOllamaModels] = useState<string[]>([])
+
+  useEffect(() => {
+    if (isOpen && process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      ;(apiClient as any)
+        .getProviders()
+        .then((list: any[]) => {
+          const ol = list.find((p) => p.kind === 'ollama')
+          const gm = list.find((p) => p.kind === 'gemini')
+          const defaultKind = gm?.isDefault ? 'gemini' : 'ollama'
+          setProviderDefaults({
+            defaultKind,
+            ollama: ol?.defaultModel || 'llama3:8b-instruct-q4_K_M',
+            gemini: gm?.defaultModel || 'gemini-3.8-flash',
+          })
+        })
+        .catch(() => {})
+      ;(apiClient as any)
+        .getOllamaModels()
+        .then((models: string[]) => {
+          if (Array.isArray(models) && models.length > 0) setOllamaModels(models)
+        })
+        .catch(() => {})
+    }
+  }, [isOpen])
+
   useEffect(() => {
     if (activeTask) {
       const taskEngine = (activeTask.providerKind || activeTask.engine || 'ollama') as 'ollama' | 'gemini' | 'hybrid'
       setEngine(taskEngine)
-      setModel(activeTask.model || (taskEngine === 'gemini' ? 'gemini-2.5-pro' : 'ollama/qwen2.5:14b'))
+      setModel(taskEngine === 'gemini' ? providerDefaults.gemini : providerDefaults.ollama)
     }
-  }, [activeTask])
+  }, [activeTask, providerDefaults])
 
   // Update default model on engine switch
   function handleEngineChange(newEngine: 'ollama' | 'gemini' | 'hybrid') {
     setEngine(newEngine)
     if (newEngine === 'gemini') {
-      setModel('gemini-2.5-pro')
+      setModel(providerDefaults.gemini)
     } else if (newEngine === 'ollama') {
-      setModel('ollama/qwen2.5:14b')
+      setModel(providerDefaults.ollama)
     } else {
-      setModel('hybrid-fast-verify')
+      setModel(providerDefaults.ollama)
     }
   }
 
@@ -108,6 +170,8 @@ export function GeneratePlanDrawer({
     if (!activeTask) return
 
     setLoading(true)
+    const controller = new AbortController()
+    abortRef.current = controller
     try {
       // Build feedback directive including strategy preferences
       let fullDirective = feedback.trim()
@@ -117,20 +181,38 @@ export function GeneratePlanDrawer({
         fullDirective = `[Strategy: Deep Regression & Boundary Fuzzing] ${fullDirective}`
       }
 
-      const newPlan = await mockClient.generatePlan(activeTask.id, fullDirective || undefined)
+      const client = apiClient as any
+      const opts = {
+        providerKind: engine === 'gemini' ? 'gemini' : 'ollama',
+        model: model === 'hybrid-fast-verify' ? providerDefaults.ollama : model,
+        strategy,
+        signal: controller.signal,
+        onStage: (stage: string) => {
+          if (stage === 'inspecting') setCompileStage(0)
+          else if (stage === 'generating') setCompileStage(1)
+          else if (stage === 'saving') setCompileStage(3)
+        },
+      }
+      const newPlan =
+        isRegenerate && formDrawerData?.planId && typeof client.regeneratePlan === 'function'
+          ? await client.regeneratePlan(formDrawerData.planId, fullDirective || undefined, opts)
+          : await client.generatePlan(activeTask.id, fullDirective || undefined, opts)
 
+      abortRef.current = null
       toast.success(`Plan v${newPlan.version} compiled successfully!`, {
         description: `${newPlan.cases.length} test cases generated with deterministic assertions.`,
       })
 
-      handleClose()
+      rawClose()
       if (propOnSuccess) propOnSuccess(newPlan)
       router.push(`/plans/${newPlan.id}`)
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       toast.error('Failed to compile test plan', {
         description: err.message || 'An unexpected error occurred.',
       })
     } finally {
+      abortRef.current = null
       setLoading(false)
     }
   }
@@ -361,19 +443,50 @@ export function GeneratePlanDrawer({
                 >
                   {engine === 'ollama' && (
                     <>
-                      <option value="ollama/qwen2.5:14b">qwen2.5:14b (Default High Precision)</option>
-                      <option value="ollama/llama3.1:8b">llama3.1:8b (Fast Lightweight)</option>
-                      <option value="ollama/deepseek-r1:14b">deepseek-r1:14b (Reasoning Specialist)</option>
+                      {Array.from(
+                        new Set(
+                          [
+                            providerDefaults.ollama,
+                            ...ollamaModels,
+                            'llama3:8b-instruct-q4_K_M',
+                            'phi3:mini',
+                            'qwen2.5:14b',
+                          ].filter(Boolean)
+                        )
+                      ).map((m) => (
+                        <option key={m} value={m}>
+                          {m}{m === providerDefaults.ollama ? ' (Default)' : ''}
+                        </option>
+                      ))}
                     </>
                   )}
                   {engine === 'gemini' && (
                     <>
-                      <option value="gemini-2.5-pro">Gemini 2.5 Pro (Multimodal Complex Planning)</option>
-                      <option value="gemini-2.5-flash">Gemini 2.5 Flash (Ultra Fast Latency)</option>
+                      {Array.from(
+                        new Set(
+                          [
+                            providerDefaults.gemini,
+                            'gemini-3.5-flash-lite',
+                            'gemini-3.1-flash-lite',
+                            'gemini-flash-lite-latest',
+                            'gemini-3.8-flash',
+                            'gemini-3.7-flash',
+                            'gemini-flash-latest',
+                            'gemini-3.1-pro-preview',
+                            'gemini-pro-latest',
+                          ].filter(Boolean)
+                        )
+                      ).map((m) => (
+                        <option key={m} value={m}>
+                          {m}{m === providerDefaults.gemini ? ' (Default)' : ''}
+                        </option>
+                      ))}
                     </>
                   )}
                   {engine === 'hybrid' && (
-                    <option value="hybrid-fast-verify">Hybrid: Ollama Fast Scout + Gemini Plan Synthesis</option>
+                    <option value={providerDefaults.ollama}>
+                      Hybrid (Playwright Scout + {providerDefaults.ollama})
+                    </option>
                   )}
                 </select>
               </div>
@@ -446,6 +559,63 @@ export function GeneratePlanDrawer({
                 </label>
               </div>
             </div>
+
+            {loading && (
+              <div className="rounded-xl border border-[var(--primary)]/30 bg-[var(--primary-tint)] p-4 space-y-3 animate-enter">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="h-2 w-2 rounded-full bg-[var(--primary)] animate-pulse" />
+                    <span className="text-[13px] font-semibold text-[var(--text)]">
+                      Generating Test Plan
+                    </span>
+                  </div>
+                  <span className="mono-data text-[12px] font-semibold text-[var(--primary)]">
+                    {[25, 55, 80, 92][compileStage]}%
+                  </span>
+                </div>
+
+                <div className="h-1.5 w-full rounded-full bg-[var(--track-bg)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[var(--primary)] transition-all duration-700 ease-out"
+                    style={{ width: `${[25, 55, 80, 92][compileStage]}%` }}
+                  />
+                </div>
+
+                <div className="space-y-1.5 pt-1">
+                  {[
+                    'Injecting website config & business rules',
+                    `Compiling steps with ${engine === 'gemini' ? 'Gemini' : 'Ollama'} (${model})`,
+                    'Validating Playwright JSON schema & locators',
+                    'Saving test cases & steps to MySQL',
+                  ].map((label, idx) => {
+                    const done = compileStage > idx
+                    const active = compileStage === idx
+                    return (
+                      <div key={label} className="flex items-center gap-2 text-[12px]">
+                        {done ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
+                        ) : active ? (
+                          <Loader2 className="h-3.5 w-3.5 text-[var(--primary)] animate-spin shrink-0" />
+                        ) : (
+                          <span className="h-3.5 w-3.5 rounded-full border border-[var(--border-hover)] shrink-0" />
+                        )}
+                        <span
+                          className={cn(
+                            done
+                              ? 'text-[var(--text)]'
+                              : active
+                                ? 'text-[var(--text)] font-medium'
+                                : 'text-[var(--text-muted)]'
+                          )}
+                        >
+                          {label}
+                        </span>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Bottom Actions Bar */}

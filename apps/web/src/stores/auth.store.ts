@@ -34,6 +34,8 @@ export const MOCK_USERS: Record<UserRole, AuthUser> = {
 interface AuthState {
   user: AuthUser | null
   accessToken: string | null
+  hasHydrated: boolean
+  setHasHydrated: (v: boolean) => void
   setAuth: (user: AuthUser, token: string) => void
   clearAuth: () => void
   switchRole: (role: UserRole) => void
@@ -45,6 +47,8 @@ export const useAuthStore = create<AuthState>()(
     (set) => ({
       user: null, // Base URL shows Login Screen on fresh session
       accessToken: null,
+      hasHydrated: false,
+      setHasHydrated: (hasHydrated) => set({ hasHydrated }),
       setAuth: (user, accessToken) => set({ user, accessToken }),
       clearAuth: () => set({ user: null, accessToken: null }),
       switchRole: (role: UserRole) => {
@@ -57,7 +61,10 @@ export const useAuthStore = create<AuthState>()(
     }),
     {
       name: 'testing-agent-auth',
-      partialize: (s) => ({ user: s.user }),
+      partialize: (s) => ({ user: s.user, accessToken: s.accessToken }),
+      onRehydrateStorage: () => (state) => {
+        state?.setHasHydrated(true)
+      },
     }
   )
 )

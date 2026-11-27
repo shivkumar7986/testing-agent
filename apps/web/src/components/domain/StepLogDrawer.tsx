@@ -7,6 +7,8 @@ import { StatusBadge } from './StatusBadge'
 import { Button } from '@/components/ui/button'
 import { formatDuration } from '@/lib/format'
 
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
+
 interface StepLogDrawerProps {
   log: StepLog | null
   onClose: () => void
@@ -17,6 +19,21 @@ export function StepLogDrawer({ log, onClose, onAddNote }: StepLogDrawerProps) {
   const [noteText, setNoteText] = useState('')
 
   if (!log) return null
+
+  const rawScreenshot =
+    log.responseSummary && typeof log.responseSummary === 'object'
+      ? (log.responseSummary as Record<string, unknown>).screenshot
+      : undefined
+  const screenshotRel =
+    typeof rawScreenshot === 'string'
+      ? rawScreenshot.includes('/sentinel-shots/')
+        ? rawScreenshot.split('/sentinel-shots/').pop()
+        : rawScreenshot.split('/').pop()
+      : undefined
+  const screenshotUrl =
+    log.status !== 'passed' && screenshotRel
+      ? `${API_BASE}/screenshots/${screenshotRel.split('/').map(encodeURIComponent).join('/')}`
+      : null
 
   function handleSubmitNote(e: React.FormEvent) {
     e.preventDefault()
@@ -69,6 +86,31 @@ export function StepLogDrawer({ log, onClose, onAddNote }: StepLogDrawerProps) {
           </div>
         )}
 
+        {screenshotUrl && (
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <h4 className="text-[11px] font-medium text-[var(--text-muted)] uppercase tracking-wider">
+                Screenshot Preview
+              </h4>
+              <a
+                href={screenshotUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="text-[11px] text-[var(--primary)] hover:underline"
+              >
+                Open full size
+              </a>
+            </div>
+            <a href={screenshotUrl} target="_blank" rel="noreferrer" className="block">
+              <img
+                src={screenshotUrl}
+                alt="Step failure screenshot"
+                className="w-full rounded-[6px] border border-[var(--border)] bg-[var(--bg)] object-contain max-h-64"
+              />
+            </a>
+          </div>
+        )}
+
         {log.responseSummary && (
           <div>
             <h4 className="text-[11px] font-medium text-[var(--text-muted)] uppercase tracking-wider mb-1">
@@ -85,9 +127,21 @@ export function StepLogDrawer({ log, onClose, onAddNote }: StepLogDrawerProps) {
             <h4 className="text-[11px] font-medium text-[var(--danger)] uppercase tracking-wider mb-1">
               Failure Details ({log.errorCategory})
             </h4>
-            <div className="text-[12px] text-[var(--danger)] bg-[var(--danger-tint)] p-3 rounded-[6px] border border-[var(--danger)]/30 font-mono">
+            <div className="text-[12px] text-[var(--danger)] bg-[var(--danger-tint)] p-3 rounded-[6px] border border-[var(--danger)]/30 font-mono whitespace-pre-wrap">
               {log.errorMessage}
             </div>
+            {/* Show full diagnostic detail if available (from requestSummary.detail) */}
+            {log.requestSummary && typeof log.requestSummary === 'object' &&
+              typeof (log.requestSummary as Record<string, unknown>).detail === 'string' && (
+              <details className="mt-2">
+                <summary className="text-[11px] text-[var(--text-muted)] cursor-pointer hover:text-[var(--text)] select-none">
+                  Show diagnostic detail &amp; fix suggestions
+                </summary>
+                <pre className="mt-1.5 text-[11px] mono-data text-[var(--text-muted)] bg-[var(--bg)] p-3 rounded-[6px] border border-[var(--border)] overflow-x-auto whitespace-pre-wrap">
+                  {String((log.requestSummary as Record<string, unknown>).detail)}
+                </pre>
+              </details>
+            )}
           </div>
         )}
 

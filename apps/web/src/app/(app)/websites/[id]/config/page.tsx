@@ -16,7 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { StateView } from "@/components/data/StateView";
 import { Switch } from "@/components/ui/switch";
-import { mockClient } from "@/mocks/mockClient";
+import { apiClient } from "@/lib/apiClient";
 import type { Website } from "@/mocks/data/websites.mock";
 import type {
   FullWebsiteConfig,
@@ -169,16 +169,10 @@ export default function WebsiteConfigPage({
     | "rules"
     | "instructions"
     | "credentials"
-    | "versions"
   >("roles");
 
   // Version note state
   const [versionNote, setVersionNote] = useState("");
-
-  // Expanded diff states in versions tab
-  const [expandedDiffs, setExpandedDiffs] = useState<Record<number, boolean>>({
-    4: true,
-  });
 
   // Instructions text state
   const [instructionsText, setInstructionsText] = useState("");
@@ -221,11 +215,11 @@ export default function WebsiteConfigPage({
   const [ruleForm, setRuleForm] = useState<{
     text: string;
     priority: "P1" | "P2" | "P3";
-    tag: string;
+    isActive: boolean;
   }>({
     text: "",
     priority: "P2",
-    tag: "Custom",
+    isActive: true,
   });
 
   // Credential Modal state
@@ -244,8 +238,8 @@ export default function WebsiteConfigPage({
   async function loadConfig() {
     setLoading(true);
     const [data, site] = await Promise.all([
-      mockClient.getConfigByWebsiteId(params.id),
-      mockClient.getWebsiteById(params.id),
+      apiClient.getConfigByWebsiteId(params.id),
+      apiClient.getWebsiteById(params.id),
     ]);
     setConfig(data);
     setWebsite(site);
@@ -282,7 +276,7 @@ export default function WebsiteConfigPage({
     if (!config) return;
     try {
       const note = versionNote ? `${summary}: ${versionNote}` : summary;
-      const saved = await mockClient.updateConfig(params.id, updated, note);
+      const saved = await apiClient.updateConfig(params.id, updated, note);
       setConfig(saved);
       setVersionNote("");
       toast.success(`${summary} saved successfully`);
@@ -439,7 +433,7 @@ export default function WebsiteConfigPage({
     setRuleForm({
       text: "",
       priority: "P2",
-      tag: "Custom",
+      isActive: true,
     });
     setRuleModalOpen(true);
   }
@@ -454,7 +448,7 @@ export default function WebsiteConfigPage({
           : rule.priority === "P3" || rule.priority === "low"
             ? "P3"
             : "P2",
-      tag: rule.tag || "Custom",
+      isActive: rule.isActive ?? true,
     });
     setRuleModalOpen(true);
   }
@@ -471,7 +465,6 @@ export default function WebsiteConfigPage({
       const newRule: BusinessRule = {
         id: `rule-${Date.now()}`,
         ...ruleForm,
-        isActive: true,
       };
       newRules = [...config.businessRules, newRule];
     }
@@ -529,6 +522,35 @@ export default function WebsiteConfigPage({
   async function handleSaveCredModal(e: React.FormEvent) {
     e.preventDefault();
     if (!config) return;
+
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === "false") {
+      const matchedRole =
+        config.roles.find((r) => r.id === editingCred?.roleId) ||
+        config.roles.find((r) => r.name.toLowerCase() === credForm.roleName.toLowerCase()) ||
+        config.roles[0];
+
+      if (!matchedRole) {
+        toast.error("Please create a Website Role in the Roles tab first.");
+        return;
+      }
+
+      try {
+        await (apiClient as any).upsertCredential(
+          config.websiteId,
+          matchedRole.id,
+          credForm.usernameMasked,
+          credForm.secretMasked || "unchanged",
+        );
+        const refreshed = await apiClient.getConfigByWebsiteId(config.websiteId);
+        setConfig(refreshed);
+        toast.success(`Encrypted & saved credential for ${matchedRole.name}`);
+        setCredModalOpen(false);
+      } catch (err: any) {
+        toast.error(err?.message || "Failed to save credential");
+      }
+      return;
+    }
+
     let newCreds: MaskedCredential[];
     if (editingCred) {
       newCreds = config.credentials.map((c) =>
@@ -566,6 +588,17 @@ export default function WebsiteConfigPage({
 
   async function handleRemoveCredential(roleId: string, roleName: string) {
     if (!config) return;
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === "false") {
+      try {
+        await (apiClient as any).deleteCredential(config.websiteId, roleId);
+        const refreshed = await apiClient.getConfigByWebsiteId(config.websiteId);
+        setConfig(refreshed);
+        toast.success(`Removed credential for ${roleName}`);
+      } catch (err: any) {
+        toast.error(err?.message || "Failed to remove credential");
+      }
+      return;
+    }
     const newCreds = config.credentials.filter((c) => c.roleId !== roleId);
     await persistConfig(
       { credentials: newCreds },
@@ -631,7 +664,6 @@ export default function WebsiteConfigPage({
       label: "Credentials",
       count: config.credentials.length,
     },
-    { id: "versions", label: "Versions", count: config.versions.length },
   ] as const;
 
   return (
@@ -1477,112 +1509,6 @@ export default function WebsiteConfigPage({
         </div>
       )}
 
-      {/* TAB 7: VERSIONS */}
-      {activeTab === "versions" && (
-        <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none p-6 space-y-6">
-          {/* Card Header */}
-          <div>
-            <h2 className="text-[15px] font-bold text-gray-900 dark:text-white tracking-tight">
-              Configuration Version History
-            </h2>
-            <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
-              Every task locks the exact config snapshot version used at
-              generation time.
-            </p>
-          </div>
-
-          {/* Vertical Timeline List */}
-          <div className="relative pl-6 space-y-4 before:absolute before:left-2 before:top-2 before:bottom-2 before:w-[1px] before:bg-gray-200 dark:before:bg-neutral-800">
-            {config.versions.map((ver) => {
-              const isDiffVisible = expandedDiffs[ver.version] || false;
-              const isActive = ver.isActive || ver.version === config.version;
-
-              return (
-                <div key={ver.version} className="relative">
-                  {/* Timeline dot */}
-                  <span
-                    className={cn(
-                      "absolute -left-[21px] top-4.5 h-2 w-2 rounded-full ring-4 ring-[var(--surface)]",
-                      isActive
-                        ? "bg-[#4F46E5]"
-                        : "bg-[var(--border)]",
-                    )}
-                  />
-
-                  {/* Version Item Card */}
-                  <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]/50">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-start gap-3">
-                        {/* Version tag badge */}
-                        <span
-                          className={cn(
-                            "mono-data text-[11px] font-bold px-2 py-0.5 rounded-[4px] border shrink-0",
-                            isActive
-                              ? "border-[#4F46E5]/40 text-[#4F46E5] bg-[#EEF2FF] dark:bg-indigo-950/40"
-                              : "border-[var(--border)] text-[var(--text-muted)] bg-[var(--surface-elevated)]",
-                          )}
-                        >
-                          v{ver.version}
-                        </span>
-
-                        <div>
-                          <h3 className="font-bold text-[13px] text-[var(--text)] leading-snug">
-                            {ver.title || ver.summary}
-                          </h3>
-                          <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
-                            {ver.author} · {ver.category || "General"} ·{" "}
-                            {ver.createdAt}
-                          </p>
-                        </div>
-                      </div>
-
-                      {/* Right actions */}
-                      <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-auto">
-                        {ver.diff && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedDiffs((prev) => ({
-                                ...prev,
-                                [ver.version]: !prev[ver.version],
-                              }))
-                            }
-                            className="h-8 px-3 text-[12px] font-medium border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--hover-subtle)] hover:border-[var(--border-hover)] text-[var(--text)] rounded-[6px] transition-colors cursor-pointer"
-                          >
-                            {isDiffVisible ? "Hide diff" : "View diff"}
-                          </button>
-                        )}
-
-                        {isActive ? (
-                          <span className="text-[13px] font-semibold text-emerald-600 dark:text-emerald-400 px-2">
-                            Active
-                          </span>
-                        ) : canEditConfig ? (
-                          <button
-                            type="button"
-                            onClick={() => handleRestoreVersion(ver)}
-                            className="h-8 px-3 text-[12px] font-medium border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--hover-subtle)] hover:border-[var(--border-hover)] text-[var(--text)] rounded-[6px] transition-colors flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <RotateCcw className="h-3 w-3" /> Restore
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-
-                    {/* Diff Viewer */}
-                    {isDiffVisible && ver.diff && (
-                      <div className="mt-3 p-3 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] font-mono text-[12px] text-[var(--text)] whitespace-pre leading-relaxed">
-                        {ver.diff}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
       {/* Role Add/Edit Side Drawer */}
       <ConfigSideDrawer
         open={roleModalOpen}
@@ -1777,17 +1703,19 @@ export default function WebsiteConfigPage({
 
           <div className="space-y-1.5">
             <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
-              Category tag
+              Active status
             </label>
-            <input
-              type="text"
-              value={ruleForm.tag}
-              onChange={(e) =>
-                setRuleForm((p) => ({ ...p, tag: e.target.value }))
-              }
-              placeholder="e.g. Auth, Routing, Data"
-              className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
-            />
+            <div className="h-11 px-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] flex items-center justify-between">
+              <span className="text-[13px] text-[var(--text-muted)]">
+                {ruleForm.isActive ? "Active in AI prompts" : "Disabled"}
+              </span>
+              <Switch
+                checked={ruleForm.isActive}
+                onCheckedChange={(checked) =>
+                  setRuleForm((p) => ({ ...p, isActive: checked }))
+                }
+              />
+            </div>
           </div>
         </div>
       </ConfigSideDrawer>

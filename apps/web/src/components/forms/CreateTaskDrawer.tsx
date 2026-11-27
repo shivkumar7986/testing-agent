@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { X, Sparkles, Lock } from 'lucide-react'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
@@ -31,7 +31,6 @@ export function CreateTaskDrawer({
   const [title, setTitle] = useState('')
   const [instruction, setInstruction] = useState('')
   const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P1')
-  const [engine, setEngine] = useState<'ollama' | 'gemini' | 'hybrid'>('ollama')
   const [role, setRole] = useState('Admin')
   const [loading, setLoading] = useState(false)
 
@@ -39,7 +38,7 @@ export function CreateTaskDrawer({
 
   useEffect(() => {
     function loadSites() {
-      mockClient.getWebsites().then((sites) => {
+      apiClient.getWebsites().then((sites) => {
         const activeSites = sites.filter((s) => s.status !== 'archived')
         setWebsites(activeSites)
         if (formDrawerData?.websiteId) {
@@ -51,6 +50,10 @@ export function CreateTaskDrawer({
     }
 
     if (isOpen) {
+      setTitle('')
+      setInstruction('')
+      setPriority('P1')
+      setRole('Admin')
       if (formDrawerData?.websiteId) {
         setSelectedWebsiteId(formDrawerData.websiteId)
       }
@@ -83,7 +86,7 @@ export function CreateTaskDrawer({
     setLoading(true)
     try {
       const selectedSite = websites.find((w) => w.id === selectedWebsiteId)
-      const created = await mockClient.createTask({
+      const created = await apiClient.createTask({
         websiteId: selectedWebsiteId,
         websiteName: selectedSite?.name || 'Logistics Portal',
         title,
@@ -92,8 +95,6 @@ export function CreateTaskDrawer({
         priority,
         role,
         roleName: role,
-        engine,
-        engineDisplay: `${engine}/qwen2.5:14b`,
         status: 'draft',
       })
       toast.success('Task created successfully')
@@ -233,39 +234,6 @@ export function CreateTaskDrawer({
                       )}
                     >
                       {p}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
-            {/* AI Engine Selector */}
-            <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-[var(--text)]">
-                AI Engine
-              </label>
-              <div className="h-11 flex items-center bg-[var(--hover-subtle)] p-1 rounded-lg border border-[var(--border)]">
-                {(
-                  [
-                    { label: 'Ollama (Local)', value: 'ollama' },
-                    { label: 'Gemini (Cloud)', value: 'gemini' },
-                    { label: 'Hybrid', value: 'hybrid' },
-                  ] as const
-                ).map((eng) => {
-                  const isSelected = engine === eng.value
-                  return (
-                    <button
-                      key={eng.value}
-                      type="button"
-                      onClick={() => setEngine(eng.value)}
-                      className={cn(
-                        'flex-1 h-9 rounded-md text-[12px] font-medium transition-all select-none',
-                        isSelected
-                          ? 'bg-[var(--surface)] text-[var(--text)] font-semibold shadow-xs'
-                          : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-                      )}
-                    >
-                      {eng.label}
                     </button>
                   )
                 })}

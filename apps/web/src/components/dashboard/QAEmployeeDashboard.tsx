@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { EnvBadge, type EnvValue } from "@/components/domain/EnvBadge";
 import { cn } from "@/lib/utils";
 import { useUIStore } from "@/stores/ui.store";
-import { mockClient } from "@/mocks/mockClient";
+import { apiClient } from "@/lib/apiClient";
 import type { Website } from "@/mocks/data/websites.mock";
 import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
@@ -188,7 +188,7 @@ export function QAEmployeeDashboard({
     if (!planId) return;
     toast.success(`Started autonomous execution: ${taskTitle}`);
     try {
-      await mockClient.triggerRun(planId);
+      await apiClient.triggerRun(planId);
       onReload();
     } catch {
       // fallback
@@ -606,7 +606,7 @@ export function QAEmployeeDashboard({
                         </td>
                         <td className="py-3 px-4">
                           <Link
-                            href={`/reports/${run.id}`}
+                            href={run.status === 'running' || run.status === 'queued' ? `/runs/${run.id}` : `/reports/${run.id}`}
                             className="font-semibold text-[var(--text)] hover:text-[var(--primary)] transition-colors block leading-snug"
                           >
                             {run.taskTitle}

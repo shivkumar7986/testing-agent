@@ -21,7 +21,7 @@ import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
 import type { TestPlan } from "@/mocks/data/plans.mock";
 import { INITIAL_MEMBERS, type Member } from "@/mocks/data/users.mock";
-import { mockClient } from "@/mocks/mockClient";
+import { apiClient } from "@/lib/apiClient";
 import { EditUserDrawer } from "@/components/forms/EditUserDrawer";
 import { toast } from "sonner";
 
@@ -34,11 +34,6 @@ const ENV_OPTIONS = [
 ];
 
 const ROLE_OPTIONS = ["All roles", "Admin", "QA Lead", "QA Employee"];
-
-const TREND_BARS = [
-  55, 62, 58, 70, 75, 68, 80, 83, 72, 79, 88, 78, 84, 86, 75, 82, 90, 85, 88,
-  80, 86, 92, 84, 88, 90, 86, 92, 88, 94, 90,
-];
 
 const AUDIT_LOG = [
   {
@@ -144,7 +139,9 @@ interface AdminDashboardProps {
 
 export function AdminDashboard({
   websites,
+  tasks,
   runs,
+  plans,
   loading,
 }: AdminDashboardProps) {
   const { openFormDrawer, openDeleteUserModal } = useUIStore();
@@ -153,20 +150,35 @@ export function AdminDashboard({
   const [roleFilter, setRoleFilter] = useState("All roles");
   const [roleOpen, setRoleOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"team" | "runs">("team");
-  const [members, setMembers] = useState<Member[]>(INITIAL_MEMBERS);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
 
   useEffect(() => {
     async function loadMembers() {
-      const list = await mockClient.getMembers();
+      const list = await apiClient.getMembers();
       setMembers(list);
     }
+    async function loadAudit() {
+      try {
+        const logs = await apiClient.getAuditLogs("admin");
+        setAuditLogs(logs);
+      } catch {}
+    }
     loadMembers();
+    loadAudit();
 
     const handleUpdate = () => {
       loadMembers();
     };
+    const handleAuditUpdate = () => {
+      loadAudit();
+    };
     window.addEventListener("testing_agent_members_changed", handleUpdate);
-    return () => window.removeEventListener("testing_agent_members_changed", handleUpdate);
+    window.addEventListener("testing_agent_audit_changed", handleAuditUpdate);
+    return () => {
+      window.removeEventListener("testing_agent_members_changed", handleUpdate);
+      window.removeEventListener("testing_agent_audit_changed", handleAuditUpdate);
+    };
   }, []);
 
   // Environment filtering
@@ -182,26 +194,46 @@ export function AdminDashboard({
     (w) => w.status !== "archived" && matchesEnv(w.environment)
   );
   const filteredRuns = runs.filter((r) => matchesEnv(r.environment));
-  const filteredRecentRuns = MOCK_RECENT_RUNS.filter((r) => matchesEnv(r.env));
 
-  const totalRuns =
-    filteredRuns.length > 0
-      ? filteredRuns.length
-      : isAllEnvs
-      ? 142
-      : filteredRecentRuns.length;
-
-  const passedRuns =
-    filteredRuns.length > 0
-      ? filteredRuns.filter((r) => r.status === "passed").length
-      : filteredRecentRuns.filter((r) => r.status === "passed").length;
-
+  const totalRuns = filteredRuns.length;
+  const passedRuns = filteredRuns.filter((r) => r.status === "passed").length;
   const passRate =
-    totalRuns > 0
-      ? ((passedRuns / totalRuns) * 100).toFixed(1)
-      : isAllEnvs
-      ? "91.5"
-      : "100.0";
+    totalRuns > 0 ? ((passedRuns / totalRuns) * 100).toFixed(1) : "0.0";
+  const aiUsageCount = plans.length > 0 ? plans.length : tasks.length;
+
+  // Dynamic 30-day execution trend derived from filteredRuns
+  const trendDays = (() => {
+    const today = new Date();
+    const byDay = new Map<string, { passed: number; failed: number; other: number }>();
+    for (const r of filteredRuns) {
+      const rawDate = r.startedAt || (r as any).createdAt || r.finishedAt;
+      if (!rawDate) continue;
+      const d = new Date(rawDate);
+      if (Number.isNaN(d.getTime())) continue;
+      const key = d.toISOString().slice(0, 10);
+      const cur = byDay.get(key) ?? { passed: 0, failed: 0, other: 0 };
+      if (r.status === "passed") cur.passed += 1;
+      else if (r.status === "failed" || (r.status as string) === "error") cur.failed += 1;
+      else cur.other += 1;
+      byDay.set(key, cur);
+    }
+    const list: Array<{ key: string; label: string; total: number; passed: number; failed: number }> = [];
+    for (let offset = 29; offset >= 0; offset--) {
+      const d = new Date(today.getTime() - offset * 86_400_000);
+      const key = d.toISOString().slice(0, 10);
+      const counts = byDay.get(key) ?? { passed: 0, failed: 0, other: 0 };
+      const total = counts.passed + counts.failed + counts.other;
+      list.push({
+        key,
+        label: d.toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+        total,
+        passed: counts.passed,
+        failed: counts.failed,
+      });
+    }
+    return list;
+  })();
+  const maxTrendCount = Math.max(1, ...trendDays.map((d) => d.total));
 
   const leads = members.filter((m) => m.role === "qa_lead");
   const employees = members.filter((m) => m.role === "qa_engineer");
@@ -413,10 +445,10 @@ export function AdminDashboard({
           </span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
-              246
+              {aiUsageCount}
             </span>
             <span className="mono-data text-[12px] font-semibold text-emerald-600 dark:text-emerald-400">
-              0 errors
+              {filteredRuns.filter((r) => r.status === "error").length} errors
             </span>
           </div>
         </Card>
@@ -437,17 +469,29 @@ export function AdminDashboard({
             </div>
 
             <div className="flex-1 flex items-end gap-[3px] pb-2 px-1">
-              {TREND_BARS.map((h, i) => (
-                <div
-                  key={i}
-                  className="flex-1 flex flex-col justify-end h-full group"
-                >
+              {trendDays.map((d) => {
+                const heightPct = d.total > 0 ? Math.max(10, Math.round((d.total / maxTrendCount) * 100)) : 4;
+                const barColor =
+                  d.total === 0
+                    ? "bg-[var(--border)]/60"
+                    : d.failed > 0 && d.passed === 0
+                    ? "bg-rose-400/80 dark:bg-rose-500/70 group-hover:bg-rose-500"
+                    : d.failed > 0
+                    ? "bg-amber-400/80 dark:bg-amber-500/70 group-hover:bg-amber-500"
+                    : "bg-[#6366F1]/75 dark:bg-[#6366F1]/70 group-hover:bg-[var(--primary)]";
+                return (
                   <div
-                    className="w-full rounded-t-[3px] bg-[#D4D7F8] dark:bg-[#3E4378] group-hover:bg-[var(--primary)] transition-colors duration-150"
-                    style={{ height: `${h}%` }}
-                  />
-                </div>
-              ))}
+                    key={d.key}
+                    title={`${d.label}: ${d.total} run(s) (${d.passed} passed, ${d.failed} failed)`}
+                    className="flex-1 flex flex-col justify-end h-full group"
+                  >
+                    <div
+                      className={`w-full rounded-t-[3px] transition-all duration-150 ${barColor}`}
+                      style={{ height: `${heightPct}%` }}
+                    />
+                  </div>
+                );
+              })}
             </div>
 
             <div className="flex justify-between items-center text-[11px] mono-data text-[var(--text-muted)] pt-2 border-t border-[var(--border)]">
@@ -706,17 +750,17 @@ export function AdminDashboard({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border)]">
-                    {filteredRecentRuns.length === 0 ? (
+                    {filteredRuns.length === 0 ? (
                       <tr>
                         <td
                           colSpan={6}
                           className="py-8 text-center text-[var(--text-muted)] text-[13px]"
                         >
-                          No test runs found for {selectedEnv} environment.
+                          No test runs recorded yet.
                         </td>
                       </tr>
                     ) : (
-                      filteredRecentRuns.map((run) => (
+                      filteredRuns.slice(0, 10).map((run) => (
                         <tr
                           key={run.id}
                           className="hover:bg-[var(--hover-row)] transition-colors"
@@ -726,26 +770,26 @@ export function AdminDashboard({
                           </td>
                           <td className="py-3 px-4">
                             <p className="font-medium text-[var(--text)] leading-snug">
-                              {run.taskTitle}
+                              {run.taskTitle || run.taskId}
                             </p>
                             <div className="flex items-center gap-2 mt-0.5">
                               <span className="text-[11px] text-[var(--text-muted)]">
-                                {run.website}
+                                {run.websiteName || "Target"}
                               </span>
-                              <EnvBadge env={run.env} />
+                              <EnvBadge env={(run.environment || "dev") as EnvValue} />
                             </div>
                           </td>
                           <td className="py-3 px-4 text-[12px] text-[var(--text-muted)]">
-                            {run.author}
+                            {run.triggeredByName || "System"}
                           </td>
                           <td className="py-3 px-4 mono-data text-[12px] text-[var(--text-muted)]">
-                            {run.engine}
+                            {run.executor || "playwright"}
                           </td>
                           <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
-                            {run.duration}
+                            {run.durationMs ? `${(run.durationMs / 1000).toFixed(1)}s` : "—"}
                           </td>
                           <td className="py-3 px-4 text-right mono-data text-[12px] text-[var(--text-muted)]">
-                            {run.started}
+                            {run.startedAt ? new Date(run.startedAt).toLocaleString() : "Queued"}
                           </td>
                         </tr>
                       ))
@@ -770,33 +814,32 @@ export function AdminDashboard({
             </div>
 
             <div className="space-y-4">
-              {AUDIT_LOG.map((entry) => (
-                <div key={entry.id} className="flex flex-col gap-0.5">
-                  <p className="text-[12px] text-[var(--text)] leading-snug">
-                    <span className="font-semibold">{entry.actor}</span>
-                    {entry.actorRole && (
-                      <span className="text-[var(--text-muted)]">
-                        {" "}({entry.actorRole})
-                      </span>
-                    )}{" "}
-                    {entry.action}
-                    {entry.target && (
-                      <>
-                        {" "}
-                        <span className="font-semibold">{entry.target}</span>
-                        {entry.targetRole && (
-                          <span className="text-[var(--text-muted)]">
-                            {" "}({entry.targetRole})
-                          </span>
-                        )}
-                      </>
-                    )}
-                  </p>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    {entry.time}
-                  </span>
-                </div>
-              ))}
+              {auditLogs.length === 0 ? (
+                <p className="text-[12px] text-[var(--text-muted)]">No audit events recorded yet.</p>
+              ) : (
+                auditLogs.slice(0, 6).map((entry) => (
+                  <div key={entry.id} className="flex flex-col gap-0.5">
+                    <p className="text-[12px] text-[var(--text)] leading-snug">
+                      <span className="font-semibold">{entry.actor || entry.actorName}</span>
+                      {entry.actorRole && (
+                        <span className="text-[var(--text-muted)]">
+                          {" "}({entry.actorRole})
+                        </span>
+                      )}{" "}
+                      {entry.action}
+                      {entry.entity && (
+                        <>
+                          {" "}
+                          <span className="font-semibold">{entry.entity}</span>
+                        </>
+                      )}
+                    </p>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {entry.timestamp}
+                    </span>
+                  </div>
+                ))
+              )}
             </div>
           </Card>
         </div>

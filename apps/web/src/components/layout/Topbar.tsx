@@ -7,7 +7,7 @@ import { Search, Bell, PanelLeft } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useUIStore } from '@/stores/ui.store'
 import { UserRoleMenu } from '@/components/layout/UserRoleMenu'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 
 function getPlanTaskId(planId: string): string | null {
   if (typeof window === 'undefined') return null
@@ -247,7 +247,7 @@ export function Topbar() {
         if (found) {
           if (mounted) setParentTaskId(found)
         } else {
-          mockClient.getPlanById(id).then((p) => {
+          apiClient.getPlanById(id).then((p) => {
             if (mounted && p?.taskId) setParentTaskId(p.taskId)
           })
         }
@@ -256,7 +256,7 @@ export function Topbar() {
         if (found) {
           if (mounted) setParentTaskId(found)
         } else {
-          mockClient.getRunById(id).then((r) => {
+          apiClient.getRunById(id).then((r) => {
             if (mounted && r?.taskId) setParentTaskId(r.taskId)
           })
         }
@@ -282,7 +282,7 @@ export function Topbar() {
     let mounted = true
     async function loadNotifCount() {
       try {
-        const notifs = await mockClient.getNotifications()
+        const notifs = await apiClient.getNotifications()
         if (mounted) {
           setUnreadCount(notifs.filter((n) => !n.read).length)
         }

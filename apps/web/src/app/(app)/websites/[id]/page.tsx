@@ -10,7 +10,7 @@ import { EnvBadge, type EnvValue } from '@/components/domain/EnvBadge'
 import { StatusBadge, type StatusValue } from '@/components/domain/StatusBadge'
 import { EngineBadge, type EngineKind } from '@/components/domain/EngineBadge'
 import { StateView } from '@/components/data/StateView'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { FullWebsiteConfig } from '@/mocks/data/configs.mock'
@@ -35,12 +35,12 @@ export default function WebsiteDetailPage({ params }: { params: { id: string } }
   }, [params.id, formDrawer])
 
   async function loadData() {
-    const site = await mockClient.getWebsiteById(params.id)
+    const site = await apiClient.getWebsiteById(params.id)
     if (site) {
       setWebsite(site)
-      const siteTasks = await mockClient.getTasks({ websiteId: params.id })
+      const siteTasks = await apiClient.getTasks({ websiteId: params.id })
       setTasks(siteTasks)
-      const siteConfig = await mockClient.getConfigByWebsiteId(params.id)
+      const siteConfig = await apiClient.getConfigByWebsiteId(params.id)
       setConfig(siteConfig)
     }
     setLoading(false)
@@ -101,6 +101,15 @@ export default function WebsiteDetailPage({ params }: { params: { id: string } }
         description={website.baseUrl}
         action={
           <div className="flex gap-2">
+            {canManage && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => openFormDrawer('add-website', { website })}
+              >
+                Edit Website
+              </Button>
+            )}
             <Button variant="secondary" size="sm" asChild>
               <Link href={`/websites/${website.id}/config`}>
                 <Settings className="h-4 w-4" /> {canManage ? 'Configure' : 'View Config'}

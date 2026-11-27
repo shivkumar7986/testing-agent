@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { StatusBadge, type StatusValue } from '@/components/domain/StatusBadge'
 import { StateView } from '@/components/data/StateView'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Run } from '@/mocks/data/runs.mock'
 import { formatDuration } from '@/lib/format'
 
@@ -28,7 +28,7 @@ function CompareReportsContent() {
       return
     }
 
-    Promise.all([mockClient.getRunById(runAId), mockClient.getRunById(runBId)]).then(
+    Promise.all([apiClient.getRunById(runAId), apiClient.getRunById(runBId)]).then(
       ([a, b]) => {
         setRunA(a)
         setRunB(b)

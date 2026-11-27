@@ -1,0 +1,432 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum PlatformRole {
+  admin
+  qa_lead
+  qa_engineer
+}
+
+enum Environment {
+  dev
+  staging
+  qa
+  production
+}
+
+enum WebsiteStatus {
+  active
+  archived
+}
+
+enum TaskStatus {
+  draft
+  plan_generated
+  approved
+  running
+  completed
+  failed
+  archived
+}
+
+enum PlanStatus {
+  draft
+  in_review
+  approved
+  rejected
+  superseded
+}
+
+enum RunStatus {
+  queued
+  running
+  passed
+  failed
+  error
+  cancelled
+}
+
+enum StepStatus {
+  passed
+  failed
+  skipped
+  error
+}
+
+enum Priority {
+  high
+  medium
+  low
+}
+
+enum ProviderKind {
+  ollama
+  gemini
+}
+
+enum RunTrigger {
+  manual
+  rerun
+  schedule
+}
+
+enum ValidationType {
+  route_check
+  form_structure
+  auth_response
+  redirect
+  navigation
+  heading
+  content_rule
+  custom
+}
+
+model User {
+  id            String         @id @default(uuid()) @db.Char(36)
+  name          String         @db.VarChar(120)
+  email         String         @unique @db.VarChar(191)
+  passwordHash  String         @db.Text
+  role          PlatformRole   @default(qa_engineer)
+  isActive      Boolean        @default(true)
+  failedLogins  Int            @default(0)
+  lockedUntil   DateTime?
+  lastLoginAt   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  websites      Website[]
+  tasks         Task[]
+  runs          Run[]
+  sessions      Session[]
+  apiTokens     ApiToken[]
+  notifications Notification[]
+}
+
+model Session {
+  id               String    @id @default(uuid()) @db.Char(36)
+  userId           String    @db.Char(36)
+  refreshTokenHash String?   @db.VarChar(128)
+  ip               String?   @db.VarChar(45)
+  userAgent        String?   @db.VarChar(255)
+  lastActiveAt     DateTime  @default(now())
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model ApiToken {
+  id         String    @id @default(uuid()) @db.Char(36)
+  userId     String    @db.Char(36)
+  name       String    @db.VarChar(120)
+  tokenHash  String    @db.VarChar(128)
+  lastUsedAt DateTime?
+  expiresAt  DateTime?
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model AiProvider {
+  id              String       @id @default(uuid()) @db.Char(36)
+  kind            ProviderKind @unique
+  baseUrl         String?      @db.VarChar(255)
+  defaultModel    String       @db.VarChar(120)
+  apiKeyEncrypted String?      @db.Text
+  isDefault       Boolean      @default(false)
+  isEnabled       Boolean      @default(true)
+  updatedAt       DateTime     @updatedAt
+}
+
+model WorkspaceSetting {
+  key   String @id @db.VarChar(100)
+  value Json
+}
+
+model Website {
+  id          String          @id @default(uuid()) @db.Char(36)
+  name        String          @db.VarChar(150)
+  baseUrl     String          @db.VarChar(255)
+  loginUrl    String          @db.VarChar(255)
+  environment Environment
+  groupKey    String?         @db.VarChar(100)
+  isInternal  Boolean         @default(false)
+  status      WebsiteStatus   @default(active)
+  createdById String          @db.Char(36)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  createdBy   User            @relation(fields: [createdById], references: [id])
+  configs     WebsiteConfig[]
+  credentials Credential[]
+  tasks       Task[]
+
+  @@unique([baseUrl, environment])
+  @@index([environment, status])
+}
+
+model WebsiteConfig {
+  id                 String          @id @default(uuid()) @db.Char(36)
+  websiteId          String          @db.Char(36)
+  version            Int
+  summary            String?         @db.VarChar(255)
+  authFlow           Json
+  customInstructions String?         @db.Text
+  isCurrent          Boolean         @default(true)
+  createdById        String          @db.Char(36)
+  createdAt          DateTime        @default(now())
+  website            Website         @relation(fields: [websiteId], references: [id])
+  roles              WebsiteRole[]
+  modules            WebsiteModule[]
+  rules              BusinessRule[]
+
+  @@unique([websiteId, version])
+  @@index([websiteId, isCurrent])
+}
+
+model WebsiteRole {
+  id             String        @id @default(uuid()) @db.Char(36)
+  configId       String        @db.Char(36)
+  name           String        @db.VarChar(100)
+  description    String?       @db.Text
+  landingPath    String        @db.VarChar(255)
+  allowedModules Json          // string[]
+  config         WebsiteConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+  credentials    Credential[]
+}
+
+model WebsiteModule {
+  id              String        @id @default(uuid()) @db.Char(36)
+  configId        String        @db.Char(36)
+  name            String        @db.VarChar(120)
+  path            String        @db.VarChar(255)
+  expectedHeading String?       @db.VarChar(255)
+  keyElements     Json?
+  navPath         Json?
+  config          WebsiteConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+}
+
+model BusinessRule {
+  id       String        @id @default(uuid()) @db.Char(36)
+  configId String        @db.Char(36)
+  moduleId String?       @db.Char(36)
+  text     String        @db.Text
+  priority Priority      @default(medium)
+  isActive Boolean       @default(true)
+  config   WebsiteConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+}
+
+model Credential {
+  id                String      @id @default(uuid()) @db.Char(36)
+  websiteId         String      @db.Char(36)
+  roleId            String      @db.Char(36)
+  usernameEncrypted String      @db.Text
+  passwordEncrypted String      @db.Text
+  keyVersion        Int         @default(1)
+  updatedAt         DateTime    @updatedAt
+  website           Website     @relation(fields: [websiteId], references: [id])
+  role              WebsiteRole @relation(fields: [roleId], references: [id])
+
+  @@unique([websiteId, roleId])
+}
+
+model Task {
+  id            String         @id @default(uuid()) @db.Char(36)
+  websiteId     String         @db.Char(36)
+  configVersion Int
+  title         String         @db.VarChar(200)
+  prompt        String         @db.Text
+  roleId        String?        @db.Char(36)
+  providerKind  ProviderKind
+  model         String?        @db.VarChar(120)
+  priority      Priority       @default(medium)
+  tags          Json           // string[]
+  status        TaskStatus     @default(draft)
+  createdById   String         @db.Char(36)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  website       Website        @relation(fields: [websiteId], references: [id])
+  createdBy     User           @relation(fields: [createdById], references: [id])
+  plans         TestPlan[]
+  generations   AiGeneration[]
+  runs          Run[]
+
+  @@index([websiteId, status])
+}
+
+model AiGeneration {
+  id             String       @id @default(uuid()) @db.Char(36)
+  taskId         String       @db.Char(36)
+  planId         String?      @db.Char(36)
+  providerKind   ProviderKind
+  model          String       @db.VarChar(120)
+  promptSnapshot Json
+  rawResponse    Json?
+  tokensIn       Int?
+  tokensOut      Int?
+  latencyMs      Int?
+  status         String       @db.VarChar(30) // queued | succeeded | failed
+  error          String?      @db.Text
+  createdAt      DateTime     @default(now())
+  task           Task         @relation(fields: [taskId], references: [id])
+
+  @@index([taskId, createdAt])
+}
+
+model TestPlan {
+  id              String     @id @default(uuid()) @db.Char(36)
+  taskId          String     @db.Char(36)
+  version         Int
+  status          PlanStatus @default(draft)
+  generatedBy     String     @db.VarChar(20) // ai | user
+  engine          ProviderKind?
+  model           String?    @db.VarChar(120)
+  tokensUsed      Int?
+  summary         String?    @db.Text
+  feedbackNote    String?    @db.Text
+  rejectionReason String?    @db.Text
+  approvedById    String?    @db.Char(36)
+  approvedAt      DateTime?
+  createdAt       DateTime   @default(now())
+  task            Task       @relation(fields: [taskId], references: [id])
+  cases           TestCase[]
+  runs            Run[]
+
+  @@unique([taskId, version])
+}
+
+model TestCase {
+  id              String     @id @default(uuid()) @db.Char(36)
+  planId          String     @db.Char(36)
+  position        Int
+  title           String     @db.VarChar(255)
+  objective       String?    @db.Text
+  expectedOutcome String     @db.Text
+  isOptional      Boolean    @default(false)
+  plan            TestPlan   @relation(fields: [planId], references: [id], onDelete: Restrict)
+  steps           TestStep[]
+
+  @@unique([planId, position])
+}
+
+model TestStep {
+  id             String         @id @default(uuid()) @db.Char(36)
+  caseId         String         @db.Char(36)
+  position       Int
+  action         String         @db.Text
+  validationType ValidationType
+  target         Json?
+  expected       Json?
+  testCase       TestCase       @relation(fields: [caseId], references: [id], onDelete: Restrict)
+
+  @@unique([caseId, position])
+}
+
+model Run {
+  id             String          @id @default(uuid()) @db.Char(36)
+  planId         String          @db.Char(36)
+  taskId         String          @db.Char(36)
+  runNumber      Int
+  idempotencyKey String?         @unique @db.VarChar(128)
+  trigger        RunTrigger      @default(manual)
+  status         RunStatus       @default(queued)
+  executor       String          @default("http") @db.VarChar(30)
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  durationMs     Int?
+  triggeredById  String          @db.Char(36)
+  plan           TestPlan        @relation(fields: [planId], references: [id], onDelete: Restrict)
+  task           Task            @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  triggeredBy    User            @relation(fields: [triggeredById], references: [id])
+  caseResults    RunCaseResult[]
+  stepLogs       StepLog[]
+  report         Report?
+
+  @@index([taskId, startedAt])
+  @@index([status])
+}
+
+model RunCaseResult {
+  id         String     @id @default(uuid()) @db.Char(36)
+  runId      String     @db.Char(36)
+  caseId     String     @db.Char(36)
+  status     StepStatus
+  durationMs Int?
+  run        Run        @relation(fields: [runId], references: [id], onDelete: Restrict)
+}
+
+model StepLog {
+  id              String     @id @default(uuid()) @db.Char(36)
+  runId           String     @db.Char(36)
+  caseId          String     @db.Char(36)
+  stepId          String     @db.Char(36)
+  status          StepStatus
+  startedAt       DateTime
+  endedAt         DateTime
+  durationMs      Int
+  checkPerformed  String     @db.Text
+  requestSummary  Json?
+  responseSummary Json?
+  errorCategory   String?    @db.VarChar(60)
+  errorMessage    String?    @db.Text
+  run             Run        @relation(fields: [runId], references: [id], onDelete: Restrict)
+  notes           QaNote[]
+
+  @@index([runId, startedAt])
+  @@index([status])
+}
+
+model QaNote {
+  id        String   @id @default(uuid()) @db.Char(36)
+  stepLogId String   @db.Char(36)
+  userId    String   @db.Char(36)
+  note      String   @db.Text
+  createdAt DateTime @default(now())
+  stepLog   StepLog  @relation(fields: [stepLogId], references: [id])
+}
+
+model Report {
+  id             String    @id @default(uuid()) @db.Char(36)
+  runId          String    @unique @db.Char(36)
+  summary        Json
+  passRate       Float
+  shareToken     String?   @unique @db.VarChar(128)
+  shareExpiresAt DateTime?
+  pdfPath        String?   @db.VarChar(255)
+  createdAt      DateTime  @default(now())
+  run            Run       @relation(fields: [runId], references: [id])
+}
+
+model AuditLog {
+  id          String   @id @default(uuid()) @db.Char(36)
+  userId      String?  @db.Char(36)
+  actorName   String   @db.VarChar(120)
+  actorRole   String   @db.VarChar(30)
+  action      String   @db.VarChar(100)
+  entityType  String   @db.VarChar(60)
+  entityId    String   @db.VarChar(120)
+  before      Json?
+  after       Json?
+  diffPreview String?  @db.Text
+  ip          String?  @db.VarChar(45)
+  createdAt   DateTime @default(now())
+
+  @@index([entityType, entityId, createdAt])
+}
+
+model Notification {
+  id        String    @id @default(uuid()) @db.Char(36)
+  userId    String    @db.Char(36)
+  type      String    @db.VarChar(60)
+  payload   Json
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id])
+
+  @@index([userId, readAt])
+}

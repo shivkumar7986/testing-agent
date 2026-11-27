@@ -4,7 +4,7 @@ import React, { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Play, Sparkles, Copy, Archive, ExternalLink, Plus, AlertCircle } from 'lucide-react'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { TestPlan } from '@/mocks/data/plans.mock'
 import type { Run } from '@/mocks/data/runs.mock'
@@ -20,6 +20,9 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
   const [plans, setPlans] = useState<TestPlan[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [loading, setLoading] = useState(true)
+  const [editingPrompt, setEditingPrompt] = useState(false)
+  const [draftPrompt, setDraftPrompt] = useState('')
+  const [savingPrompt, setSavingPrompt] = useState(false)
 
   useEffect(() => {
     loadData()
@@ -37,19 +40,19 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
 
   async function loadData() {
     setLoading(true)
-    const t = await mockClient.getTaskById(params.id)
+    const t = await apiClient.getTaskById(params.id)
     if (t) {
       setTask(t)
 
       // Fetch actual plans for this task
-      const allPlans = await mockClient.getPlans()
+      const allPlans = await apiClient.getPlans()
       const taskPlans = allPlans
         .filter((p) => p.taskId === params.id || (t.currentPlanId && p.id === t.currentPlanId))
         .sort((a, b) => b.version - a.version)
       setPlans(taskPlans)
 
       // Fetch actual runs for this task (NO dummy run injection!)
-      const allRuns = await mockClient.getRuns()
+      const allRuns = await apiClient.getRuns()
       const taskRuns = allRuns.filter((r) => r.taskId === params.id || (t.lastRunId && r.id === t.lastRunId))
       setRuns(taskRuns)
     }
@@ -67,7 +70,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
 
     const targetPlan = plans.find((p) => p.status === 'approved') || plans[0]
     try {
-      const newRun = await mockClient.triggerRun(targetPlan.id)
+      const newRun = await apiClient.triggerRun(targetPlan.id)
       toast.success('Test execution initiated!')
       router.push(`/runs/${newRun.id}`)
     } catch {
@@ -215,12 +218,82 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                 <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)]">
                   {roleName}
                 </span>
+                {!editingPrompt && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => {
+                      setDraftPrompt(promptText)
+                      setEditingPrompt(true)
+                    }}
+                  >
+                    Edit
+                  </Button>
+                )}
               </div>
             </div>
 
-            <p className="text-[13px] text-[var(--text)] leading-relaxed mt-3 mb-4">
-              {promptText}
-            </p>
+            {editingPrompt ? (
+              <div className="mt-3 mb-4 space-y-2.5">
+                <textarea
+                  value={draftPrompt}
+                  onChange={(e) => setDraftPrompt(e.target.value)}
+                  rows={4}
+                  className="w-full rounded-[6px] border border-[var(--border)] bg-[var(--bg)] p-3 text-[13px] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingPrompt}
+                    onClick={() => setEditingPrompt(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={savingPrompt || draftPrompt.trim().length < 5}
+                    onClick={async () => {
+                      if (!task) return
+                      setSavingPrompt(true)
+                      try {
+                        const updated = await apiClient.updateTask(task.id, {
+                          prompt: draftPrompt.trim(),
+                          instruction: draftPrompt.trim(),
+                        })
+                        setTask((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                ...(updated || {}),
+                                prompt: draftPrompt.trim(),
+                                instruction: draftPrompt.trim(),
+                              }
+                            : prev
+                        )
+                        setEditingPrompt(false)
+                        toast.success('Prompt updated')
+                      } catch (err: any) {
+                        toast.error('Failed to update prompt', { description: err?.message })
+                      } finally {
+                        setSavingPrompt(false)
+                      }
+                    }}
+                  >
+                    {savingPrompt ? 'Saving...' : 'Save Prompt'}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <p className="text-[13px] text-[var(--text)] leading-relaxed mt-3 mb-4 whitespace-pre-wrap">
+                {promptText}
+              </p>
+            )}
 
             <div className="border-t border-[var(--border)] pt-3 flex flex-wrap items-center gap-y-2 gap-x-6 text-[12px] text-[var(--text-muted)] font-mono">
               <div>
@@ -389,7 +462,9 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                             size="sm"
                             asChild
                           >
-                            <Link href={`/reports/${r.id}`}>Open</Link>
+                            <Link href={r.status === 'running' || r.status === 'queued' ? `/runs/${r.id}` : `/reports/${r.id}`}>
+                              {r.status === 'running' || r.status === 'queued' ? 'Open Run' : 'Open'}
+                            </Link>
                           </Button>
                         </td>
                       </tr>

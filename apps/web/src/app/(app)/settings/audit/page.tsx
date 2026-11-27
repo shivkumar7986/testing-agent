@@ -9,7 +9,7 @@ import { SettingsNav } from '@/components/layout/SettingsNav'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { AuditItem } from '@/mocks/data/audit.mock'
 
 export default function AuditSettingsPage() {
@@ -34,7 +34,7 @@ export default function AuditSettingsPage() {
   // Load audit logs based on role and listen for real-time updates
   useEffect(() => {
     async function loadLogs() {
-      const data = await mockClient.getAuditLogs(user?.role)
+      const data = await apiClient.getAuditLogs(user?.role)
       setLogs(data)
       setLoading(false)
     }
@@ -44,7 +44,7 @@ export default function AuditSettingsPage() {
 
     const handleAuditChange = () => {
       if (user?.role && user?.role !== 'qa_engineer') {
-        mockClient.getAuditLogs(user?.role).then(setLogs)
+        apiClient.getAuditLogs(user?.role).then(setLogs)
       }
     }
 

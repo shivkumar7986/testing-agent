@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { useAuthStore, type UserRole } from '@/stores/auth.store'
 import { useUIStore } from '@/stores/ui.store'
 import { type Member } from '@/mocks/data/users.mock'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import { canManageUser } from '@/lib/permissions'
 
 interface EditUserDrawerProps {
@@ -41,7 +41,7 @@ export function EditUserDrawer({
   // Load available QA Leads
   useEffect(() => {
     async function loadLeads() {
-      const all = await mockClient.getMembers()
+      const all = await apiClient.getMembers()
       const leads = all.filter((m) => m.role === 'qa_lead' && m.status !== 'disabled')
       setAvailableLeads(leads)
     }
@@ -91,7 +91,7 @@ export function EditUserDrawer({
 
     setLoading(true)
     try {
-      await mockClient.updateMember(member.id, {
+      await apiClient.updateMember(member.id, {
         name: fullName.trim(),
         email: email.trim(),
         role,

@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { useAuthStore } from "@/stores/auth.store";
-import { mockClient } from "@/mocks/mockClient";
+import { apiClient } from "@/lib/apiClient";
 import type { Website } from "@/mocks/data/websites.mock";
 import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
@@ -48,10 +48,10 @@ export default function DashboardPage() {
       setLoading(true);
       const [fetchedWebsites, fetchedTasks, fetchedRuns, fetchedPlans] =
         await Promise.all([
-          mockClient.getWebsites(),
-          mockClient.getTasks(),
-          mockClient.getRuns(),
-          mockClient.getPlans(),
+          apiClient.getWebsites(),
+          apiClient.getTasks(),
+          apiClient.getRuns(),
+          apiClient.getPlans(),
         ]);
       setWebsites(fetchedWebsites);
       setTasks(fetchedTasks);

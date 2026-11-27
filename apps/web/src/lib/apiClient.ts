@@ -1,4 +1,308 @@
 import { mockClient } from '@/mocks/mockClient'
+import { useAuthStore } from '@/stores/auth.store'
 
-export const apiClient = mockClient
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
+const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
 
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public code: string | undefined,
+    message: string,
+    public details?: unknown
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+let refreshInFlight: Promise<boolean> | null = null
+function refreshSession(): Promise<boolean> {
+  refreshInFlight ??= (async () => {
+    try {
+      const r = await fetch(`${API_BASE}/auth/refresh`, { method: 'POST', credentials: 'include' })
+      if (!r.ok) return false
+      const { data } = await r.json()
+      useAuthStore.getState().setAuth(data.user, data.accessToken)
+      return true
+    } catch {
+      return false
+    }
+  })().finally(() => {
+    refreshInFlight = null
+  })
+  return refreshInFlight
+}
+
+async function request<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
+  const { accessToken, clearAuth } = useAuthStore.getState()
+  const headers = new Headers(init?.headers)
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  if (accessToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${accessToken}`)
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    credentials: 'include',
+    headers,
+  })
+
+  if (res.status === 401 && path !== '/auth/login' && path !== '/auth/refresh') {
+    if (!retried && (await refreshSession())) {
+      return request<T>(path, init, true)
+    }
+    clearAuth()
+    if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+      window.location.href = '/login'
+    }
+    throw new ApiError(401, 'SESSION_EXPIRED', 'Session expired')
+  }
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    throw new ApiError(
+      res.status,
+      body?.error?.code,
+      body?.error?.message || `HTTP ${res.status}`,
+      body?.error?.details
+    )
+  }
+
+  if (res.status === 204) return undefined as T
+  const text = await res.text()
+  if (!text) return undefined as T
+  return (JSON.parse(text) as { data: T }).data
+}
+
+type JobState = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled'
+interface JobStatus {
+  state: JobState
+  stage?: string
+  error?: string
+  errorCode?: string
+  returnvalue?: { planId?: string }
+}
+
+function abortError() {
+  return new DOMException('Plan generation cancelled', 'AbortError')
+}
+
+function sleep(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError())
+    const onAbort = () => {
+      clearTimeout(t)
+      reject(abortError())
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function cancelJobOnServer(jobId: string) {
+  await request(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(() => { })
+}
+
+async function waitForJob(
+  jobId: string,
+  {
+    signal,
+    deadlineMs = 200_000,
+    onStage,
+  }: { signal?: AbortSignal; deadlineMs?: number; onStage?: (stage: string) => void } = {}
+): Promise<{ planId: string }> {
+  const start = Date.now()
+  let delay = 1000
+  let consecutiveErrors = 0
+  try {
+    while (Date.now() - start < deadlineMs) {
+      await sleep(delay, signal)
+      delay = Math.min(delay * 1.3, 3000)
+
+      let job: JobStatus
+      try {
+        job = await request<JobStatus>(`/jobs/${encodeURIComponent(jobId)}`, { signal })
+        consecutiveErrors = 0
+      } catch (e: any) {
+        if (e?.name === 'AbortError') throw e
+        if (e?.status === 404) {
+          throw new Error('Generation job was lost (server restarted?). Please retry.')
+        }
+        if (++consecutiveErrors >= 4) throw e
+        continue
+      }
+
+      if (job.stage) onStage?.(job.stage)
+      if (job.state === 'completed') {
+        if (job.returnvalue?.planId) return { planId: job.returnvalue.planId }
+        throw new Error('Generation finished without a plan.')
+      }
+      if (job.state === 'cancelled') throw abortError()
+      if (job.state === 'failed') throw new Error(job.error || 'AI plan compilation failed.')
+    }
+    throw new Error('Plan generation timed out')
+  } catch (e: any) {
+    if (e?.name === 'AbortError' || e?.message === 'Plan generation timed out') {
+      await cancelJobOnServer(jobId)
+    }
+    throw e
+  }
+}
+
+const realClient = {
+  // Auth
+  login: (email: string, password: string) =>
+    request<{ user: any; sessionId: string; accessToken: string }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
+
+  // Websites
+  getWebsites: () => request<any[]>('/websites'),
+  getWebsiteById: (id: string) => request<any>(`/websites/${id}`),
+  createWebsite: (data: any) => request<any>('/websites', { method: 'POST', body: JSON.stringify(data) }),
+  updateWebsite: (id: string, updates: any) =>
+    request<any>(`/websites/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
+  archiveWebsite: (id: string) => request<any>(`/websites/${id}/archive`, { method: 'POST' }),
+  restoreWebsite: (id: string) => request<any>(`/websites/${id}/restore`, { method: 'POST' }),
+
+  // Configs
+  getConfigByWebsiteId: (websiteId: string) => request<any>(`/websites/${websiteId}/config`),
+  updateConfig: (websiteId: string, updates: any, summary?: string) =>
+    request<any>(`/websites/${websiteId}/config`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...updates, summary }),
+    }),
+  upsertCredential: (websiteId: string, roleId: string, username: string, password: string) =>
+    request<any>(`/websites/${websiteId}/credentials/${roleId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ username, password }),
+    }),
+  deleteCredential: (websiteId: string, roleId: string) =>
+    request<any>(`/websites/${websiteId}/credentials/${roleId}`, {
+      method: 'DELETE',
+    }),
+
+  // Tasks
+  getTasks: (filters?: { websiteId?: string }) =>
+    request<any[]>(filters?.websiteId ? `/tasks?websiteId=${encodeURIComponent(filters.websiteId)}` : '/tasks'),
+  getTaskById: (id: string) => request<any>(`/tasks/${id}`),
+  createTask: (data: any) => request<any>('/tasks', { method: 'POST', body: JSON.stringify(data) }),
+  updateTask: (id: string, updates: any) =>
+    request<any>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
+
+  // Plans
+  getPlans: () => request<any[]>('/plans'),
+  getPlansByTask: (taskId: string) => request<any[]>(`/tasks/${encodeURIComponent(taskId)}/plans`),
+  getPlanById: (planId: string) => request<any>(`/plans/${encodeURIComponent(planId)}`),
+  generatePlan: async (
+    taskId: string,
+    feedback?: string,
+    opts?: {
+      providerKind?: string
+      model?: string
+      strategy?: string
+      signal?: AbortSignal
+      onStage?: (stage: string) => void
+    }
+  ) => {
+    const res = await request<{ jobId: string; generationId: string }>(
+      `/tasks/${encodeURIComponent(taskId)}/plans/generate`,
+      {
+        method: 'POST',
+        signal: opts?.signal,
+        body: JSON.stringify({
+          feedback,
+          providerKind: opts?.providerKind,
+          model: opts?.model,
+          strategy: opts?.strategy,
+        }),
+      }
+    )
+    const { planId } = await waitForJob(res.jobId, { signal: opts?.signal, onStage: opts?.onStage })
+    return request<any>(`/plans/${encodeURIComponent(planId)}`, { signal: opts?.signal })
+  },
+  regeneratePlan: async (
+    planId: string,
+    feedback?: string,
+    opts?: {
+      providerKind?: string
+      model?: string
+      strategy?: string
+      signal?: AbortSignal
+      onStage?: (stage: string) => void
+    }
+  ) => {
+    const res = await request<{ jobId: string; generationId: string }>(
+      `/plans/${encodeURIComponent(planId)}/regenerate`,
+      {
+        method: 'POST',
+        signal: opts?.signal,
+        body: JSON.stringify({
+          feedback,
+          providerKind: opts?.providerKind,
+          model: opts?.model,
+          strategy: opts?.strategy,
+        }),
+      }
+    )
+    const { planId: nextPlanId } = await waitForJob(res.jobId, { signal: opts?.signal, onStage: opts?.onStage })
+    return request<any>(`/plans/${encodeURIComponent(nextPlanId)}`, { signal: opts?.signal })
+  },
+  approvePlan: (planId: string) => request<any>(`/plans/${planId}/approve`, { method: 'POST' }),
+  rejectPlan: (planId: string, reason?: string) =>
+    request<any>(`/plans/${planId}/reject`, { method: 'POST', body: JSON.stringify({ reason }) }),
+  updatePlanCases: (planId: string, cases: any[]) =>
+    request<any>(`/plans/${planId}/cases`, { method: 'PATCH', body: JSON.stringify({ cases }) }),
+
+  // Runs
+  getRuns: () => request<any[]>('/runs'),
+  getRunById: (id: string) => request<any>(`/runs/${id}`),
+  triggerRun: (planId: string) => request<any>(`/plans/${planId}/runs`, { method: 'POST' }),
+  cancelRun: (id: string) => request<any>(`/runs/${id}/cancel`, { method: 'POST' }),
+  addQaNoteToStepLog: (_runId: string, logId: string, note: string) =>
+    request<any>(`/step-logs/${logId}/notes`, { method: 'POST', body: JSON.stringify({ note }) }),
+
+  // Members
+  getMembers: () => request<any[]>('/users'),
+  createMember: (data: any) => request<any>('/users', { method: 'POST', body: JSON.stringify(data) }),
+  updateMember: (id: string, updates: any) =>
+    request<any>(`/users/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
+  deleteMember: (id: string) => request<any>(`/users/${id}`, { method: 'PATCH', body: JSON.stringify({ isActive: false }) }),
+
+  // Audit Logs
+  getAuditLogs: () => request<any[]>('/audit'),
+  createAuditLog: async () => null,
+
+  // Notifications
+  getNotifications: () => request<any[]>('/notifications'),
+  markNotificationRead: (id: string) => request<any[]>(`/notifications/${id}/read`, { method: 'POST' }),
+  markAllNotificationsRead: () => request<any[]>('/notifications/read-all', { method: 'POST' }),
+
+  // Providers
+  getProviders: () => request<any[]>('/providers'),
+  updateProvider: (kind: 'ollama' | 'gemini', body: any) =>
+    request<any>(`/providers/${kind}`, { method: 'PUT', body: JSON.stringify(body) }),
+  testProvider: (kind: 'ollama' | 'gemini') =>
+    request<{ ok: boolean; latencyMs: number; detail?: string }>(`/providers/${kind}/test`, { method: 'POST' }),
+  getOllamaModels: () => request<string[]>('/providers/ollama/models'),
+  getProviderUsage: () => request<any[]>('/providers/usage'),
+
+  // Workspace Settings & API Tokens
+  getSettings: () => request<Record<string, any>>('/settings'),
+  updateSettings: (body: Record<string, any>) =>
+    request<any>('/settings', { method: 'PUT', body: JSON.stringify(body) }),
+  getTokens: () => request<any[]>('/tokens'),
+  createToken: (label: string) =>
+    request<any>('/tokens', { method: 'POST', body: JSON.stringify({ label }) }),
+  revokeToken: (id: string) => request<any>(`/tokens/${id}`, { method: 'DELETE' }),
+}
+
+export const apiClient = (USE_MOCKS ? mockClient : realClient) as typeof mockClient

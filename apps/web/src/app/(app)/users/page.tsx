@@ -8,7 +8,7 @@ import { usePermissions, canManageUser, canAddRole } from '@/lib/permissions'
 import { useAuthStore, type UserRole } from '@/stores/auth.store'
 import { useUIStore } from '@/stores/ui.store'
 import { INITIAL_MEMBERS, type Member } from '@/mocks/data/users.mock'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import { EditUserDrawer } from '@/components/forms/EditUserDrawer'
 import { toast } from 'sonner'
 
@@ -32,7 +32,7 @@ export default function UsersPage() {
 
   useEffect(() => {
     async function loadMembers() {
-      const list = await mockClient.getMembers()
+      const list = await apiClient.getMembers()
       setMembers(list)
     }
     loadMembers()
@@ -80,7 +80,7 @@ export default function UsersPage() {
     }
 
     try {
-      await mockClient.updateMember(memberId, { role: newRole })
+      await apiClient.updateMember(memberId, { role: newRole })
       toast.success('Updated role successfully')
     } catch (err: any) {
       toast.error('Failed to update role', { description: err.message })
@@ -104,7 +104,7 @@ export default function UsersPage() {
 
     const newStatus = member.status === 'disabled' ? 'active' : 'disabled'
     try {
-      await mockClient.updateMember(member.id, { status: newStatus })
+      await apiClient.updateMember(member.id, { status: newStatus })
       toast.success(newStatus === 'active' ? `Enabled account for ${member.name}` : `Disabled access for ${member.name}`)
     } catch (err: any) {
       toast.error('Failed to update user status', { description: err.message })

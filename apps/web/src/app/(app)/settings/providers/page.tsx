@@ -8,6 +8,7 @@ import { Check, ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import { apiClient } from '@/lib/apiClient'
 
 export default function ProvidersSettingsPage() {
   const router = useRouter()
@@ -30,36 +31,138 @@ export default function ProvidersSettingsPage() {
   const [defaultEngine, setDefaultEngine] = useState<'ollama' | 'gemini'>('ollama')
 
   // Ollama state
-  const [ollamaUrl, setOllamaUrl] = useState('http://localhost:11434')
+  const [ollamaUrl, setOllamaUrl] = useState('http://127.0.0.1:11434')
   const [ollamaModel, setOllamaModel] = useState('qwen2.5:14b')
+  const [ollamaModels, setOllamaModels] = useState<string[]>([])
   const [ollamaTesting, setOllamaTesting] = useState(false)
-  const [ollamaLatency, setOllamaLatency] = useState(28)
+  const [ollamaLatency, setOllamaLatency] = useState<number | null>(null)
+  const [ollamaOk, setOllamaOk] = useState<boolean | null>(null)
 
   // Gemini state
-  const [geminiKey, setGeminiKey] = useState('AIzaSyD-98124_live_mock_secure_key')
+  const [geminiKey, setGeminiKey] = useState('')
+  const [hasGeminiKey, setHasGeminiKey] = useState(false)
   const [showGeminiKey, setShowGeminiKey] = useState(false)
-  const [geminiModel, setGeminiModel] = useState('gemini-2.5-pro')
+  const [geminiModel, setGeminiModel] = useState('gemini-3.8-flash')
   const [geminiTesting, setGeminiTesting] = useState(false)
-  const [geminiLatency, setGeminiLatency] = useState(142)
+  const [geminiLatency, setGeminiLatency] = useState<number | null>(null)
+  const [geminiOk, setGeminiOk] = useState<boolean | null>(null)
+  const [usageRows, setUsageRows] = useState<any[]>([])
+
+  useEffect(() => {
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      ;(apiClient as any)
+        .getProviders()
+        .then((list: any[]) => {
+          const ol = list.find((p) => p.kind === 'ollama')
+          const gm = list.find((p) => p.kind === 'gemini')
+          if (ol) {
+            if (ol.baseUrl) setOllamaUrl(ol.baseUrl)
+            if (ol.defaultModel) setOllamaModel(ol.defaultModel)
+            if (ol.isDefault) setDefaultEngine('ollama')
+          }
+          if (gm) {
+            if (gm.defaultModel) setGeminiModel(gm.defaultModel)
+            setHasGeminiKey(Boolean(gm.hasApiKey))
+            if (gm.isDefault) setDefaultEngine('gemini')
+          }
+        })
+        .catch(() => {})
+
+      ;(apiClient as any)
+        .getOllamaModels()
+        .then((models: string[]) => {
+          if (Array.isArray(models) && models.length > 0) setOllamaModels(models)
+        })
+        .catch(() => {})
+
+      ;(apiClient as any)
+        .getProviderUsage()
+        .then((rows: any[]) => {
+          if (Array.isArray(rows)) setUsageRows(rows)
+        })
+        .catch(() => {})
+    }
+  }, [])
+
+  async function handleDefaultEngineChange(kind: 'ollama' | 'gemini') {
+    setDefaultEngine(kind)
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      try {
+        await (apiClient as any).updateProvider(kind, { isDefault: true })
+        toast.success(`${kind === 'ollama' ? 'Ollama' : 'Gemini'} saved as default engine in MySQL`)
+      } catch (err: any) {
+        toast.error(err?.message || 'Failed to update default engine')
+      }
+    } else {
+      toast.success(`${kind === 'ollama' ? 'Ollama' : 'Gemini'} set as default engine`)
+    }
+  }
 
   async function testOllama() {
     setOllamaTesting(true)
-    await new Promise((r) => setTimeout(r, 600))
-    setOllamaLatency(Math.floor(Math.random() * 10) + 24)
-    setOllamaTesting(false)
-    toast.success('Ollama connected successfully (200 OK)')
+    try {
+      if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+        const res = await (apiClient as any).testProvider('ollama')
+        setOllamaLatency(res.latencyMs)
+        setOllamaOk(res.ok)
+        if (res.ok) toast.success(`Ollama connected (${res.latencyMs}ms)`)
+        else toast.error(`Ollama unreachable: ${res.detail || 'Check ollama serve'}`)
+      } else {
+        setOllamaLatency(28)
+        setOllamaOk(true)
+        toast.success('Ollama connected successfully (200 OK)')
+      }
+    } catch (err: any) {
+      setOllamaOk(false)
+      toast.error(err?.message || 'Ollama test failed')
+    } finally {
+      setOllamaTesting(false)
+    }
   }
 
   async function testGemini() {
     setGeminiTesting(true)
-    await new Promise((r) => setTimeout(r, 700))
-    setGeminiLatency(Math.floor(Math.random() * 20) + 130)
-    setGeminiTesting(false)
-    toast.success('Gemini API quota verified')
+    try {
+      if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+        const res = await (apiClient as any).testProvider('gemini')
+        setGeminiLatency(res.latencyMs)
+        setGeminiOk(res.ok)
+        if (res.ok) toast.success(`Gemini API connected (${res.latencyMs}ms)`)
+        else toast.error(`Gemini check failed: ${res.detail || 'Invalid or missing key'}`)
+      } else {
+        setGeminiLatency(140)
+        setGeminiOk(true)
+        toast.success('Gemini API quota verified')
+      }
+    } catch (err: any) {
+      setGeminiOk(false)
+      toast.error(err?.message || 'Gemini test failed')
+    } finally {
+      setGeminiTesting(false)
+    }
   }
 
-  function handleSave(provider: string) {
-    toast.success(`Saved configuration for ${provider}`)
+  async function handleSave(provider: string) {
+    if (process.env.NEXT_PUBLIC_USE_MOCKS !== 'false') {
+      toast.success(`Saved configuration for ${provider}`)
+      return
+    }
+    const kind = provider.toLowerCase() === 'gemini' ? 'gemini' : 'ollama'
+    try {
+      await (apiClient as any).updateProvider(kind, {
+        ...(kind === 'ollama'
+          ? { baseUrl: ollamaUrl, defaultModel: ollamaModel }
+          : { defaultModel: geminiModel, ...(geminiKey.trim() ? { apiKey: geminiKey.trim() } : {}) }),
+        isDefault: defaultEngine === kind,
+      })
+      if (kind === 'gemini' && geminiKey.trim()) {
+        setHasGeminiKey(true)
+        setGeminiKey('')
+      }
+      toast.success(`Saved ${kind} configuration to MySQL`)
+    } catch (err: any) {
+      toast.error(err?.message || `Failed to save ${kind}`)
+    }
   }
 
   return (
@@ -90,10 +193,7 @@ export default function ProvidersSettingsPage() {
                   type="radio"
                   name="defaultEngine"
                   checked={defaultEngine === 'ollama'}
-                  onChange={() => {
-                    setDefaultEngine('ollama')
-                    toast.success('Ollama set as default engine')
-                  }}
+                  onChange={() => handleDefaultEngineChange('ollama')}
                   className="h-4 w-4 text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
                 />
                 <span>Default engine</span>
@@ -124,9 +224,11 @@ export default function ProvidersSettingsPage() {
                   onChange={(e) => setOllamaModel(e.target.value)}
                   className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
                 >
-                  <option value="qwen2.5:14b">qwen2.5:14b</option>
-                  <option value="llama3.1:8b">llama3.1:8b</option>
-                  <option value="mistral-nemo:12b">mistral-nemo:12b</option>
+                  {Array.from(new Set([ollamaModel, ...ollamaModels, 'qwen2.5:14b', 'llama3.1:8b', 'mistral-nemo:12b'].filter(Boolean))).map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
                 </select>
                 <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
               </div>
@@ -135,8 +237,22 @@ export default function ProvidersSettingsPage() {
 
           {/* Bottom status & actions */}
           <div className="flex items-center justify-between pt-2">
-            <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-600 dark:text-emerald-400">
-              <Check className="h-3.5 w-3.5 stroke-[2.5]" /> Healthy · {ollamaLatency}ms
+            <span
+              className={cn(
+                'inline-flex items-center gap-1.5 text-[12px] font-medium',
+                ollamaOk === false
+                  ? 'text-red-600 dark:text-red-400'
+                  : ollamaOk === true
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-[var(--text-muted)]'
+              )}
+            >
+              {ollamaOk === true && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+              {ollamaOk === null
+                ? 'Not tested'
+                : ollamaOk
+                  ? `Healthy · ${ollamaLatency ?? 0}ms`
+                  : 'Unreachable'}
             </span>
 
             <div className="flex items-center gap-2">
@@ -182,10 +298,7 @@ export default function ProvidersSettingsPage() {
                   type="radio"
                   name="defaultEngine"
                   checked={defaultEngine === 'gemini'}
-                  onChange={() => {
-                    setDefaultEngine('gemini')
-                    toast.success('Gemini set as default engine')
-                  }}
+                  onChange={() => handleDefaultEngineChange('gemini')}
                   className="h-4 w-4 text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
                 />
                 <span>Default engine</span>
@@ -202,7 +315,8 @@ export default function ProvidersSettingsPage() {
                   type={showGeminiKey ? 'text' : 'password'}
                   value={geminiKey}
                   onChange={(e) => setGeminiKey(e.target.value)}
-                  className="w-full h-10 px-3.5 pr-16 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] transition-colors"
+                  placeholder={hasGeminiKey ? '•••••••••••••••••••• (saved in DB — enter to replace)' : 'Paste Gemini API key (or set GEMINI_API_KEY in .env)'}
+                  className="w-full h-10 px-3.5 pr-16 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-hover)] transition-colors"
                 />
                 <button
                   type="button"
@@ -225,8 +339,14 @@ export default function ProvidersSettingsPage() {
                   onChange={(e) => setGeminiModel(e.target.value)}
                   className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
                 >
-                  <option value="gemini-2.5-pro">gemini-2.5-pro</option>
-                  <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast &amp; Stable)</option>
+                  <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+                  <option value="gemini-flash-lite-latest">gemini-flash-lite-latest</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                  <option value="gemini-3.7-flash">gemini-3.7-flash</option>
+                  <option value="gemini-flash-latest">gemini-flash-latest</option>
+                  <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
+                  <option value="gemini-pro-latest">gemini-pro-latest</option>
                   <option value="gemini-1.5-pro">gemini-1.5-pro</option>
                 </select>
                 <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
@@ -236,8 +356,24 @@ export default function ProvidersSettingsPage() {
 
           {/* Bottom status & actions */}
           <div className="flex items-center justify-between pt-2">
-            <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-600 dark:text-emerald-400">
-              <Check className="h-3.5 w-3.5 stroke-[2.5]" /> Healthy · {geminiLatency}ms
+            <span
+              className={cn(
+                'inline-flex items-center gap-1.5 text-[12px] font-medium',
+                geminiOk === false
+                  ? 'text-red-600 dark:text-red-400'
+                  : geminiOk === true
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-[var(--text-muted)]'
+              )}
+            >
+              {geminiOk === true && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+              {geminiOk === null
+                ? hasGeminiKey
+                  ? 'Key saved (click Test connection)'
+                  : 'Not tested'
+                : geminiOk
+                  ? `Healthy · ${geminiLatency ?? 0}ms`
+                  : 'Connection failed'}
             </span>
 
             <div className="flex items-center gap-2">
@@ -284,46 +420,36 @@ export default function ProvidersSettingsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)]">
-              <tr className="hover:bg-[var(--hover-row)] transition-colors">
-                <td className="py-3.5 px-6 font-bold text-[var(--text)]">
-                  Ollama (Local)
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text-muted)]">
-                  qwen2.5:14b
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                  184
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                  312,480
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                  3 / 0
-                </td>
-                <td className="py-3.5 px-6 mono-data text-[var(--text)]">
-                  1.8s
-                </td>
-              </tr>
-              <tr className="hover:bg-[var(--hover-row)] transition-colors">
-                <td className="py-3.5 px-6 font-bold text-[var(--text)]">
-                  Gemini (Cloud)
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text-muted)]">
-                  gemini-2.5-pro
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                  62
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                  118,900
-                </td>
-                <td className="py-3.5 px-4 mono-data text-[var(--text)]">
-                  0 / 0
-                </td>
-                <td className="py-3.5 px-6 mono-data text-[var(--text)]">
-                  1.1s
-                </td>
-              </tr>
+              {usageRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-[var(--text-muted)] text-[13px]">
+                    No AI plan generation calls recorded in the last 30 days.
+                  </td>
+                </tr>
+              ) : (
+                usageRows.map((row) => (
+                  <tr key={`${row.providerKind}-${row.model}`} className="hover:bg-[var(--hover-row)] transition-colors">
+                    <td className="py-3.5 px-6 font-bold text-[var(--text)]">
+                      {row.providerKind === 'ollama' ? 'Ollama (Local)' : 'Gemini (Cloud)'}
+                    </td>
+                    <td className="py-3.5 px-4 mono-data text-[var(--text-muted)]">
+                      {row.model}
+                    </td>
+                    <td className="py-3.5 px-4 mono-data text-[var(--text)]">
+                      {row.calls}
+                    </td>
+                    <td className="py-3.5 px-4 mono-data text-[var(--text)]">
+                      {Number(row.totalTokens || 0).toLocaleString()}
+                    </td>
+                    <td className="py-3.5 px-4 mono-data text-[var(--text)]">
+                      {row.errors}
+                    </td>
+                    <td className="py-3.5 px-6 mono-data text-[var(--text)]">
+                      {row.avgLatencyMs ? `${(row.avgLatencyMs / 1000).toFixed(2)}s` : '—'}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

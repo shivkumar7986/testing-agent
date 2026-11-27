@@ -8,6 +8,7 @@ import { SettingsNav } from '@/components/layout/SettingsNav'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
+import { apiClient } from '@/lib/apiClient'
 
 interface ApiToken {
   id: string
@@ -15,21 +16,6 @@ interface ApiToken {
   prefix: string
   created: string
 }
-
-const INITIAL_TOKENS: ApiToken[] = [
-  {
-    id: 'tok-1',
-    label: 'GitHub Actions CI',
-    prefix: 'sqa_live_84f2••••••••',
-    created: '12d ago',
-  },
-  {
-    id: 'tok-2',
-    label: 'Nightly Staging Cron',
-    prefix: 'sqa_live_31a9••••••••',
-    created: '3d ago',
-  },
-]
 
 export default function GeneralSettingsPage() {
   const router = useRouter()
@@ -42,25 +28,79 @@ export default function GeneralSettingsPage() {
     }
   }, [user, router])
 
-  const [stepTimeout, setStepTimeout] = useState('15000')
+  const [stepTimeout, setStepTimeout] = useState('10000')
   const [repairRetries, setRepairRetries] = useState('2 retries (recommended)')
-  const [retention, setRetention] = useState('365 days')
+  const [retention, setRetention] = useState('90 days')
   const [requireApprover, setRequireApprover] = useState(true)
-  const [tokens, setTokens] = useState<ApiToken[]>(INITIAL_TOKENS)
+  const [tokens, setTokens] = useState<ApiToken[]>([])
+  const [newRawToken, setNewRawToken] = useState<string | null>(null)
 
-  function handleSave(e: React.FormEvent) {
+  useEffect(() => {
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      ;(apiClient as any)
+        .getSettings()
+        .then((s: Record<string, any>) => {
+          if (s.stepTimeoutMs !== undefined) setStepTimeout(String(s.stepTimeoutMs))
+          if (s.repairRetries !== undefined) setRepairRetries(String(s.repairRetries))
+          if (s.retentionDays !== undefined) setRetention(String(s.retentionDays))
+          if (s.requireSeparateApprover !== undefined) setRequireApprover(Boolean(s.requireSeparateApprover))
+        })
+        .catch(() => {})
+      ;(apiClient as any)
+        .getTokens()
+        .then((list: ApiToken[]) => setTokens(list))
+        .catch(() => {})
+    }
+  }, [])
+
+  async function handleSave(e: React.FormEvent) {
     e.preventDefault()
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      try {
+        await (apiClient as any).updateSettings({
+          stepTimeoutMs: Number(stepTimeout) || 10000,
+          repairRetries,
+          retentionDays: retention,
+          requireSeparateApprover: requireApprover,
+        })
+        toast.success('Workspace execution & governance settings saved to MySQL')
+      } catch (err: any) {
+        toast.error(err?.message || 'Failed to save settings')
+      }
+      return
+    }
     toast.success('Workspace execution & governance settings saved')
   }
 
-  function handleRevokeToken(id: string, label: string) {
+  async function handleRevokeToken(id: string, label: string) {
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      try {
+        await (apiClient as any).revokeToken(id)
+        setTokens((prev) => prev.filter((t) => t.id !== id))
+        toast.success(`Revoked API token for "${label}"`)
+      } catch (err: any) {
+        toast.error(err?.message || 'Failed to revoke token')
+      }
+      return
+    }
     setTokens((prev) => prev.filter((t) => t.id !== id))
     toast.success(`Revoked API token for "${label}"`)
   }
 
-  function handleCreateToken() {
+  async function handleCreateToken() {
     const name = prompt('Enter a label for the new API token:')
-    if (!name) return
+    if (!name?.trim()) return
+    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+      try {
+        const created = await (apiClient as any).createToken(name.trim())
+        setTokens((prev) => [created, ...prev])
+        setNewRawToken(created.rawToken)
+        toast.success(`Generated token "${name.trim()}"`)
+      } catch (err: any) {
+        toast.error(err?.message || 'Failed to create token')
+      }
+      return
+    }
     const newToken: ApiToken = {
       id: `tok-${Date.now()}`,
       label: name,
@@ -175,6 +215,28 @@ export default function GeneralSettingsPage() {
 
       {/* Card 2: Workspace API Tokens */}
       <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
+        {newRawToken && (
+          <div className="p-4 bg-emerald-500/10 border-b border-emerald-500/30 flex items-center justify-between gap-3">
+            <div className="text-[12px] text-[var(--text)]">
+              <span className="font-semibold">Copy your new API token now (shown once): </span>
+              <code className="mono-data px-2 py-0.5 rounded bg-[var(--surface)] border border-[var(--border)] select-all">
+                {newRawToken}
+              </code>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                navigator.clipboard.writeText(newRawToken)
+                toast.success('Token copied to clipboard')
+                setNewRawToken(null)
+              }}
+            >
+              Copy &amp; Dismiss
+            </Button>
+          </div>
+        )}
         <div className="p-5 flex items-center justify-between border-b border-[var(--border)]">
           <h2 className="text-[15px] font-semibold text-[var(--text)]">
             Workspace API Tokens

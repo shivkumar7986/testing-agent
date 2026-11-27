@@ -3,17 +3,29 @@
   "version": "1.0.0",
   "private": true,
   "workspaces": [
-    "apps/*"
+    "apps/*",
+    "packages/*"
   ],
   "scripts": {
-    "dev": "npm run dev --workspace=testing-agent-web",
-    "build": "npm run build --workspace=testing-agent-web",
+    "dev": "concurrently -k -n WEB,API -c cyan,green \"npm run dev:web\" \"npm run dev:api\"",
+    "dev:with-worker": "concurrently -k -n WEB,API,WORKER -c cyan,green,yellow \"npm run dev:web\" \"npm run dev:api\" \"npm run dev:worker\"",
+    "dev:web": "npm run dev --workspace=testing-agent-web",
+    "dev:backend": "npm run dev:api",
+    "dev:api": "npm run dev --workspace=@testing-agent/api",
+    "dev:worker": "npm run dev --workspace=@testing-agent/worker",
+    "build": "npm run build --workspace=testing-agent-web && npm run build --workspace=@testing-agent/api && npm run build --workspace=@testing-agent/worker",
+    "build:web": "npm run build --workspace=testing-agent-web",
+    "build:backend": "npm run build --workspace=@testing-agent/api && npm run build --workspace=@testing-agent/worker",
     "start": "npm run start --workspace=testing-agent-web",
     "pm2:start": "pm2 start ecosystem.config.js --env production",
+    "pm2:web": "pm2 start ecosystem.config.js --only testing-agent-web --env production",
+    "pm2:backend": "pm2 start ecosystem.config.js --only testing-agent-api --env production",
     "pm2:stop": "pm2 stop ecosystem.config.js",
     "pm2:restart": "pm2 restart ecosystem.config.js --env production",
-    "pm2:logs": "pm2 logs testing-agent",
+    "pm2:logs": "pm2 logs",
     "pm2:status": "pm2 status"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
   }
 }
-

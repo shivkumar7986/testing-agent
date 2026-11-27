@@ -6,17 +6,16 @@ import { AppShell } from '@/components/layout/AppShell'
 import { useAuthStore } from '@/stores/auth.store'
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
-  const { user } = useAuthStore()
+  const { user, hasHydrated } = useAuthStore()
   const router = useRouter()
 
   useEffect(() => {
-    if (!user) {
+    if (hasHydrated && !user) {
       router.replace('/login')
     }
-  }, [user, router])
+  }, [hasHydrated, user, router])
 
-  if (!user) return null
+  if (!hasHydrated || !user) return null
 
   return <AppShell>{children}</AppShell>
 }
-

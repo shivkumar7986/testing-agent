@@ -5,7 +5,7 @@ import { AlertTriangle, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useUIStore } from '@/stores/ui.store'
 import { type Member } from '@/mocks/data/users.mock'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 
 interface DeleteUserModalProps {
   open?: boolean
@@ -49,7 +49,7 @@ export function DeleteUserModal({
     if (!member) return
     setLoading(true)
     try {
-      await mockClient.deleteMember(member.id)
+      await apiClient.deleteMember(member.id)
       toast.success(`${member.name} has been deleted.`)
       if (propOnSuccess) propOnSuccess()
       handleClose()

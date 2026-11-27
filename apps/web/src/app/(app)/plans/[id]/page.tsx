@@ -13,7 +13,7 @@ import {
   Sparkles,
   Check,
 } from 'lucide-react'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { TestPlan, TestCase, TestStep, ValidationType } from '@/mocks/data/plans.mock'
 import { toast } from 'sonner'
 import {
@@ -165,14 +165,14 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
 
   async function loadPlan() {
     setLoading(true)
-    const p = await mockClient.getPlanById(params.id)
+    const p = await apiClient.getPlanById(params.id)
     if (p) {
       setPlan(p)
       if (p.cases && p.cases.length > 0) {
         setCases(p.cases)
       }
       if (p.taskId) {
-        const t = await mockClient.getTaskById(p.taskId)
+        const t = await apiClient.getTaskById(p.taskId)
         if (t) setTask(t)
       }
       if (params.id === 'plan-1') {
@@ -187,7 +187,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
     } else {
       // Look up associated task if params.id corresponds to a task
       const possibleTaskId = params.id.startsWith('p-') ? params.id.replace('p-', '') : params.id
-      const associatedTask = await mockClient.getTaskById(possibleTaskId)
+      const associatedTask = await apiClient.getTaskById(possibleTaskId)
 
       if (associatedTask) {
         setTask(associatedTask)
@@ -363,7 +363,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
       return
     }
     try {
-      await mockClient.approvePlan(plan.id)
+      await apiClient.approvePlan(plan.id)
       setPlan((prev) => (prev ? { ...prev, status: 'approved' } : null))
       toast.success(`Plan v${plan.version || 2} approved and locked!`)
       const destTaskId = plan.taskId || task?.id
@@ -394,7 +394,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
       return
     }
     try {
-      await mockClient.rejectPlan(plan.id)
+      await apiClient.rejectPlan(plan.id)
       setPlan((prev) => (prev ? { ...prev, status: 'rejected' } : null))
       toast.success(`Plan v${plan.version || 1} has been rejected.`)
     } catch {
@@ -408,7 +408,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
     setRegenerating(true)
     try {
       const destTaskId = plan.taskId || task?.id || params.id.replace('p-', '')
-      const newPlan = await mockClient.generatePlan(destTaskId, regenFeedback)
+      const newPlan = await apiClient.generatePlan(destTaskId, regenFeedback)
       setRegenOpen(false)
       toast.success(`Plan regenerated as v${newPlan.version}`)
       router.push(`/plans/${newPlan.id}`)
@@ -457,6 +457,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
 
   const isApproved = plan?.status === 'approved'
   const isRejected = plan?.status === 'rejected'
+  const isLocked = isApproved || plan?.status === 'superseded'
 
   const validationTypeCounts = cases.reduce((acc, c) => {
     c.steps?.forEach((s) => {
@@ -503,6 +504,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
             onClick={() =>
               openFormDrawer('generate-plan', {
                 taskId: plan?.taskId || task?.id,
+                planId: plan?.id,
                 mode: 'regenerate',
                 currentVersion: plan?.version || 1,
               })
@@ -552,14 +554,16 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
             <h2 className="text-[14px] font-semibold text-[var(--text)]">
               Test Cases ({cases.length})
             </h2>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={handleAddCase}
-              className="h-8 text-[12px]"
-            >
-              + Add test case
-            </Button>
+            {!isLocked && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleAddCase}
+                className="h-8 text-[12px]"
+              >
+                + Add test case
+              </Button>
+            )}
           </div>
 
           {/* List of Test Cases */}
@@ -609,8 +613,9 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                         <span className="text-[12px] text-[var(--text-muted)]">Optional</span>
                         <button
                           type="button"
-                          onClick={() => toggleOptional(c.id)}
-                          className={`w-9 h-5 flex items-center rounded-full p-0.5 transition-colors ${
+                          disabled={isLocked}
+                          onClick={() => !isLocked && toggleOptional(c.id)}
+                          className={`w-9 h-5 flex items-center rounded-full p-0.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                             c.isOptional ? 'bg-[#4F46E5]' : 'bg-[var(--border)]'
                           }`}
                         >
@@ -644,13 +649,28 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                           </thead>
                           <tbody className="divide-y divide-[var(--border)]">
                             {c.steps.map((step, sIdx) => {
+                              const t = (step.target || {}) as Record<string, any>
+                              const exp = (step.expected || {}) as Record<string, any>
+                              const loc = t.locator?.primary || exp.target?.primary
                               const targetVal =
-                                step.target?.url || step.target?.selector || (sIdx === 0 ? '/login' : 'form#login')
+                                t.url ||
+                                t.selector ||
+                                (t.op === 'goto' ? t.value : undefined) ||
+                                (loc ? `${loc.strategy}: ${loc.name || loc.value}` : undefined) ||
+                                (t.op === 'none' ? 'current page' : '—')
+
                               const expectedVal =
                                 typeof step.expected === 'string'
-                                   ? step.expected
-                                   : step.expected?.text ||
-                                     (sIdx === 0 ? 'HTTP 200' : 'email, password, submit')
+                                  ? step.expected
+                                  : exp.type === 'route_check'
+                                  ? `${exp.path || '/'} (HTTP ${exp.status ?? 200})`
+                                  : exp.type === 'redirect'
+                                  ? `Redirect → ${exp.toPath}`
+                                  : exp.type === 'heading'
+                                  ? `Heading: "${exp.text}"`
+                                  : exp.type === 'content_rule'
+                                  ? `${exp.predicate || 'visible'}${exp.value ? `: "${exp.value}"` : ''}`
+                                  : exp.text || (exp.status ? `HTTP ${exp.status}` : exp.path || '—')
 
                               return (
                                 <tr key={step.id} className="hover:bg-[var(--hover-row)]">
@@ -660,7 +680,9 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                                   <td className="py-2.5">
                                     <select
                                       value={step.validationType}
+                                      disabled={isLocked}
                                       onChange={(e) => {
+                                        if (isLocked) return
                                         const nextType = e.target.value as ValidationType
                                         setCases((prev) =>
                                           prev.map((item) => {
@@ -674,9 +696,10 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                                           })
                                         )
                                       }}
-                                      className="border border-[var(--border)] rounded px-2 py-1 text-[11px] font-mono text-[var(--text)] bg-[var(--surface-elevated)] focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                      className="border border-[var(--border)] rounded px-2 py-1 text-[11px] font-mono text-[var(--text)] bg-[var(--surface-elevated)] focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed"
                                     >
                                       <option value="route_check">route_check</option>
+                                      <option value="content_rule">content_rule</option>
                                       <option value="form_structure">form_structure</option>
                                       <option value="auth_response">auth_response</option>
                                       <option value="redirect">redirect</option>
@@ -695,7 +718,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                                     <div className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
                                       <button
                                         type="button"
-                                        disabled={sIdx === 0}
+                                        disabled={isLocked || sIdx === 0}
                                         onClick={() => handleMoveStep(c.id, sIdx, 'up')}
                                         className="hover:text-[var(--text)] disabled:opacity-30 p-0.5"
                                         title="Move up"
@@ -704,7 +727,7 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                                       </button>
                                       <button
                                         type="button"
-                                        disabled={sIdx === c.steps.length - 1}
+                                        disabled={isLocked || sIdx === c.steps.length - 1}
                                         onClick={() => handleMoveStep(c.id, sIdx, 'down')}
                                         className="hover:text-[var(--text)] disabled:opacity-30 p-0.5"
                                         title="Move down"
@@ -713,8 +736,9 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                                       </button>
                                       <button
                                         type="button"
+                                        disabled={isLocked}
                                         onClick={() => handleDeleteStep(c.id, step.id)}
-                                        className="hover:text-red-400 p-0.5 ml-1"
+                                        className="hover:text-red-400 disabled:opacity-30 p-0.5 ml-1"
                                         title="Delete step"
                                       >
                                         <X className="h-3 w-3" />
@@ -728,13 +752,15 @@ export default function PlanReviewPage({ params }: { params: { id: string } }) {
                         </table>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleAddStep(c.id)}
-                        className="mt-3 text-[12px] text-indigo-400 hover:text-indigo-300 font-medium flex items-center gap-1"
-                      >
-                        + Add step
-                      </button>
+                      {!isLocked && (
+                        <button
+                          type="button"
+                          onClick={() => handleAddStep(c.id)}
+                          className="mt-3 text-[12px] text-indigo-400 hover:text-indigo-300 font-medium flex items-center gap-1"
+                        >
+                          + Add step
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

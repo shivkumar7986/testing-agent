@@ -18,7 +18,7 @@ import {
   Layers,
 } from 'lucide-react'
 import { useUIStore } from '@/stores/ui.store'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { NotificationItem } from '@/mocks/data/notifications.mock'
 import { formatRelative } from '@/lib/format'
 import { Button } from '@/components/ui/button'
@@ -45,7 +45,7 @@ export function NotificationsDrawer({
   // Load notifications from mockClient
   const loadNotifications = async () => {
     try {
-      const data = await mockClient.getNotifications()
+      const data = await apiClient.getNotifications()
       setNotifications(data)
     } catch {
       // fallback
@@ -85,13 +85,13 @@ export function NotificationsDrawer({
       : notifications
 
   const handleMarkAllRead = async () => {
-    const updated = await mockClient.markAllNotificationsRead()
+    const updated = await apiClient.markAllNotificationsRead()
     setNotifications(updated)
   }
 
   const handleItemClick = async (item: NotificationItem) => {
     if (!item.read) {
-      await mockClient.markNotificationRead(item.id)
+      await apiClient.markNotificationRead(item.id)
     }
     handleClose()
     router.push(item.href)

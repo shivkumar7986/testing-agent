@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react'
 import { X, AlertTriangle } from 'lucide-react'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
@@ -21,9 +21,10 @@ export function AddWebsiteDrawer({
   onClose: propOnClose,
   onSuccess: propOnSuccess,
 }: AddWebsiteDrawerProps) {
-  const { formDrawer, closeFormDrawer } = useUIStore()
+  const { formDrawer, formDrawerData, closeFormDrawer } = useUIStore()
   const isOpen = propOpen !== undefined ? propOpen : formDrawer === 'add-website'
   const handleClose = propOnClose || closeFormDrawer
+  const editingSite = (formDrawerData?.website as Website | undefined) || undefined
 
   const [name, setName] = useState('')
   const [baseUrl, setBaseUrl] = useState('')
@@ -32,6 +33,25 @@ export function AddWebsiteDrawer({
   const [groupKey, setGroupKey] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (isOpen) {
+      if (editingSite) {
+        setName(editingSite.name || '')
+        setBaseUrl(editingSite.baseUrl || '')
+        setLoginUrl(editingSite.loginUrl || '')
+        setEnvironment((editingSite.environment as any) || 'staging')
+        setGroupKey(editingSite.groupKey || '')
+      } else {
+        setName('')
+        setBaseUrl('')
+        setLoginUrl('')
+        setEnvironment('staging')
+        setGroupKey('')
+      }
+      setError('')
+    }
+  }, [isOpen, editingSite])
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -67,16 +87,27 @@ export function AddWebsiteDrawer({
 
     setLoading(true)
     try {
-      const created = await mockClient.createWebsite({
-        name,
-        baseUrl,
-        loginUrl: loginUrl || baseUrl + '/login',
-        environment,
-        groupKey: groupKey || undefined,
-        status: 'active',
-      })
-      toast.success(`Registered ${created.name}`)
-      if (propOnSuccess) propOnSuccess(created)
+      const saved = editingSite
+        ? await apiClient.updateWebsite(editingSite.id, {
+            name,
+            baseUrl,
+            loginUrl: loginUrl || baseUrl + '/login',
+            environment,
+            groupKey: groupKey || undefined,
+          })
+        : await apiClient.createWebsite({
+            name,
+            baseUrl,
+            loginUrl: loginUrl || baseUrl + '/login',
+            environment,
+            groupKey: groupKey || undefined,
+            status: 'active',
+          })
+      toast.success(editingSite ? `Updated ${saved.name}` : `Registered ${saved.name}`)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('testing_agent_websites_changed'))
+      }
+      if (propOnSuccess) propOnSuccess(saved)
 
       // Reset
       setName('')
@@ -86,7 +117,7 @@ export function AddWebsiteDrawer({
       setGroupKey('')
       handleClose()
     } catch (err: any) {
-      setError(err.message || 'Failed to register website')
+      setError(err.message || (editingSite ? 'Failed to update website' : 'Failed to register website'))
     } finally {
       setLoading(false)
     }

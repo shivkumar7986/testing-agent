@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
-import { mockClient } from '@/mocks/mockClient'
+import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
@@ -51,7 +51,7 @@ function WebsitesPageContent() {
 
   async function loadWebsites() {
     setLoading(true)
-    const data = await mockClient.getWebsites()
+    const data = await apiClient.getWebsites()
     setWebsites(data)
     setLoading(false)
   }
@@ -59,11 +59,11 @@ function WebsitesPageContent() {
   async function handleToggleArchive(site: Website) {
     try {
       if (site.status === 'active') {
-        const updated = await mockClient.archiveWebsite(site.id)
+        const updated = await apiClient.archiveWebsite(site.id)
         setWebsites((prev) => prev.map((s) => (s.id === site.id ? updated : s)))
         toast.success(`Archived ${site.name}`)
       } else {
-        const updated = await mockClient.restoreWebsite(site.id)
+        const updated = await apiClient.restoreWebsite(site.id)
         setWebsites((prev) => prev.map((s) => (s.id === site.id ? updated : s)))
         toast.success(`Restored ${site.name}`)
       }
