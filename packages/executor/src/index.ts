@@ -284,11 +284,21 @@ export async function locate(page: Page, t: Target, timeout: number, preferClick
     candidates.push({ all: pw(page, item), waitMs: i === 0 ? Math.min(timeout, 3500) : 1500 })
 
     for (const { all, waitMs } of candidates) {
-      const loc = all.first()
+      const firstLoc = all.first()
       try {
-        await loc.waitFor({ state: 'attached', timeout: waitMs })
-        const ambiguous = (await all.count().catch(() => 1)) > 1
-        return { loc, healed: i > 0, ambiguous }
+        await firstLoc.waitFor({ state: 'attached', timeout: waitMs })
+        const count = await all.count().catch(() => 1)
+        const ambiguous = count > 1
+        if (count > 1) {
+          const limit = Math.min(count, 12)
+          for (let k = 0; k < limit; k++) {
+            const candidate = all.nth(k)
+            if (await candidate.isVisible().catch(() => false)) {
+              return { loc: candidate, healed: i > 0, ambiguous }
+            }
+          }
+        }
+        return { loc: firstLoc, healed: i > 0, ambiguous }
       } catch { /* try next */ }
     }
   }
