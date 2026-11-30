@@ -43,6 +43,9 @@ export default function RunPage({ params }: { params: { id: string } }) {
 
   const passedSteps = run.stepLogs.filter((s) => s.status === 'passed').length
   const failedSteps = run.stepLogs.filter((s) => s.status === 'failed').length
+  const configErrors = run.stepLogs.filter(
+    (s) => s.status === 'failed' && (s as any).failureSource === 'config_or_tool'
+  )
   const totalSteps = run.stepLogs.length || 1
   const progressPercent = Math.min(100, Math.round((passedSteps / totalSteps) * 100))
 
@@ -137,6 +140,20 @@ export default function RunPage({ params }: { params: { id: string } }) {
         </div>
       </Card>
 
+      {/* Separate Setup / Configuration Error Notice (not a target website bug) */}
+      {configErrors.length > 0 && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-1.5">
+          <p className="text-[12.5px] font-semibold text-amber-700 dark:text-amber-300">
+            Setup / Configuration Issue (Not a Target Website Error)
+          </p>
+          {configErrors.map((ce) => (
+            <p key={ce.id} className="text-[12.5px] text-amber-800 dark:text-amber-200">
+              • {ce.errorMessage || ce.action}
+            </p>
+          ))}
+        </div>
+      )}
+
       {/* Live Chromium View (while running) or Recorded Video Replay (after completion) */}
       {(isLive || (run as any).videoUrl) && (() => {
         const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
@@ -222,14 +239,15 @@ export default function RunPage({ params }: { params: { id: string } }) {
         ) : (
           <div className="divide-y divide-[var(--border)]">
             {(() => {
-              const groups: Array<{ key: string; title: string; logs: StepLog[] }> = []
-              const map = new Map<string, { key: string; title: string; logs: StepLog[] }>()
+              const groups: Array<{ key: string; title: string; expectedOutcome?: string | null; logs: StepLog[] }> = []
+              const map = new Map<string, { key: string; title: string; expectedOutcome?: string | null; logs: StepLog[] }>()
               for (const log of run.stepLogs) {
                 const key = log.caseId || log.caseTitle || 'default'
                 const title = log.caseTitle || 'Test Case'
+                const expectedOutcome = (log as any).caseExpectedOutcome || null
                 let g = map.get(key)
                 if (!g) {
-                  g = { key, title, logs: [] }
+                  g = { key, title, expectedOutcome, logs: [] }
                   map.set(key, g)
                   groups.push(g)
                 }
@@ -242,17 +260,24 @@ export default function RunPage({ params }: { params: { id: string } }) {
                 return (
                   <div key={group.key}>
                     {/* Group Header */}
-                    <div className="px-4 py-2.5 bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] flex items-center justify-between gap-3">
-                      <span className="text-[13px] font-semibold text-[var(--text)] truncate">
-                        {gIdx + 1}. {group.title}
-                      </span>
-                      <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] shrink-0 mono-data">
-                        <span>{group.logs.length} {group.logs.length === 1 ? 'step' : 'steps'}</span>
-                        <span>·</span>
-                        <span className={groupFailed > 0 ? 'text-[var(--danger)] font-medium' : 'text-[var(--success)] font-medium'}>
-                          {groupPassed}/{group.logs.length} passed
+                    <div className="px-4 py-2.5 bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] flex flex-col gap-1">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-[13px] font-semibold text-[var(--text)] truncate">
+                          {gIdx + 1}. {group.title}
                         </span>
+                        <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] shrink-0 mono-data">
+                          <span>{group.logs.length} {group.logs.length === 1 ? 'step' : 'steps'}</span>
+                          <span>·</span>
+                          <span className={groupFailed > 0 ? 'text-[var(--danger)] font-medium' : 'text-[var(--success)] font-medium'}>
+                            {groupPassed}/{group.logs.length} passed
+                          </span>
+                        </div>
                       </div>
+                      {groupFailed === 0 && groupPassed === group.logs.length && group.expectedOutcome && (
+                        <p className="text-[12px] text-[var(--success)]">
+                          ✓ {group.expectedOutcome}
+                        </p>
+                      )}
                     </div>
 
                     {/* Group Steps */}
@@ -261,10 +286,11 @@ export default function RunPage({ params }: { params: { id: string } }) {
                         <tbody className="divide-y divide-[var(--border)]/60">
                           {group.logs.map((log, sIdx) => {
                             const cleanAction = (log.action || '').replace(
-                              /\s*\((route_check|content_rule|redirect|heading)\)\s*$/i,
+                              /\s*\((route_check|content_rule|redirect|heading)(?:,\s*healed)?\)\s*$/i,
                               ''
                             )
                             const stepError = log.errorMessage || (log as any).error
+                            const verifiedSummary = (log as any).verifiedSummary as string | undefined
                             return (
                               <tr
                                 key={log.id}
@@ -285,9 +311,22 @@ export default function RunPage({ params }: { params: { id: string } }) {
                                   <div className="font-medium text-[var(--text)]">
                                     {cleanAction}
                                   </div>
+                                  {log.status === 'passed' && verifiedSummary && (
+                                    <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                                      ✓ {verifiedSummary}
+                                    </p>
+                                  )}
                                   {log.status === 'failed' && stepError && (
-                                    <p className="mt-1 text-[12px] text-[var(--danger)] line-clamp-2">
-                                      {stepError}
+                                    <p
+                                      className={`mt-1 text-[12px] line-clamp-2 ${
+                                        (log as any).failureSource === 'config_or_tool'
+                                          ? 'text-amber-700 dark:text-amber-300'
+                                          : 'text-[var(--danger)]'
+                                      }`}
+                                    >
+                                      {(log as any).failureSource === 'config_or_tool'
+                                        ? `Setup / Config: ${stepError}`
+                                        : `Website Issue: ${stepError}`}
                                     </p>
                                   )}
                                 </td>

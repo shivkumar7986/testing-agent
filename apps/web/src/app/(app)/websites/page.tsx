@@ -1,15 +1,17 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
+import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
-import { Plus, ArrowUpRight, CheckCircle2, Clock } from 'lucide-react'
+import { Plus, ArrowUpRight, Trash2, AlertTriangle, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
 import { apiClient } from '@/lib/apiClient'
 import type { Website } from '@/mocks/data/websites.mock'
 import { useUIStore } from '@/stores/ui.store'
 import { usePermissions } from '@/lib/permissions'
+import { toast } from 'sonner'
 
 function WebsitesPageContent() {
   const searchParams = useSearchParams()
@@ -18,6 +20,8 @@ function WebsitesPageContent() {
   const canManage = can('website.manage')
   const [websites, setWebsites] = useState<Website[]>([])
   const [loading, setLoading] = useState(true)
+  const [deleteTarget, setDeleteTarget] = useState<Website | null>(null)
+  const [deleting, setDeleting] = useState(false)
 
   useEffect(() => {
     loadWebsites()
@@ -34,6 +38,21 @@ function WebsitesPageContent() {
       .sort((a, b) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime())
     setWebsites(active)
     setLoading(false)
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return
+    setDeleting(true)
+    try {
+      await (apiClient as any).deleteWebsite(deleteTarget.id)
+      toast.success(`Deleted ${deleteTarget.name}`)
+      setDeleteTarget(null)
+      await loadWebsites()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to delete website')
+    } finally {
+      setDeleting(false)
+    }
   }
 
   return (
@@ -153,6 +172,19 @@ function WebsitesPageContent() {
                             {canManage ? 'Configure' : 'View config'}
                           </Link>
                         </Button>
+                        {canManage && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            type="button"
+                            onClick={() => setDeleteTarget(site)}
+                            className="text-[var(--danger)] hover:bg-[var(--danger-tint)] px-2"
+                            title="Delete website"
+                            aria-label={`Delete ${site.name}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -162,6 +194,91 @@ function WebsitesPageContent() {
           </div>
         </div>
       </StateView>
+
+      {/* Delete Website Confirmation Modal (portaled to body for full-viewport backdrop) */}
+      {deleteTarget &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4">
+            <div
+              className="fixed inset-0 bg-black/45 backdrop-blur-[5px] animate-fade-in"
+              onClick={() => !deleting && setDeleteTarget(null)}
+              aria-hidden="true"
+            />
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="relative z-10 w-full max-w-[440px] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-2xl space-y-4 animate-fade-in"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="h-9 w-9 rounded-lg bg-[var(--danger-tint)] flex items-center justify-center text-[var(--danger)] shrink-0">
+                    <AlertTriangle className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-[16px] font-semibold text-[var(--text)]">
+                      Delete Website
+                    </h2>
+                    <p className="text-[12px] text-[var(--text-muted)]">
+                      This action cannot be undone.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => !deleting && setDeleteTarget(null)}
+                  className="text-[var(--text-muted)] hover:text-[var(--text)] p-1 rounded cursor-pointer"
+                  aria-label="Close modal"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)]/60 p-3.5 space-y-1.5 text-[13px]">
+                <p className="text-[var(--text)]">
+                  Are you sure you want to delete{' '}
+                  <span className="font-semibold">{deleteTarget.name}</span>?
+                </p>
+                <p className="text-[12.5px] text-[var(--text-muted)] leading-relaxed">
+                  Deleting this website will also permanently delete{' '}
+                  <span className="font-semibold text-[var(--text)]">
+                    {(deleteTarget as any).taskCount ?? 0}{' '}
+                    {(deleteTarget as any).taskCount === 1 ? 'task' : 'tasks'}
+                  </span>{' '}
+                  and{' '}
+                  <span className="font-semibold text-[var(--text)]">
+                    {(deleteTarget as any).reportCount ?? 0}{' '}
+                    {(deleteTarget as any).reportCount === 1 ? 'report' : 'reports'}
+                  </span>{' '}
+                  (along with all associated plans, runs, and credentials).
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => setDeleteTarget(null)}
+                  disabled={deleting}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  type="button"
+                  onClick={handleConfirmDelete}
+                  loading={deleting}
+                  className="!bg-[#DC2626] hover:!bg-[#B91C1C] !text-white !border-transparent"
+                >
+                  {deleting ? 'Deleting...' : 'Delete Website'}
+                </Button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

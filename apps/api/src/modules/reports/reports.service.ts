@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { prisma } from '@testing-agent/db'
 import { AppError } from '../../utils/errors'
+import { enrichStepLogsWithPlan } from '../../utils/formatStepVerification'
 
 export const reportsService = {
   async list() {
@@ -25,13 +26,27 @@ export const reportsService = {
         run: {
           include: {
             task: { include: { website: true } },
+            plan: {
+              include: {
+                cases: {
+                  orderBy: { position: 'asc' },
+                  include: { steps: { orderBy: { position: 'asc' } } },
+                },
+              },
+            },
             stepLogs: { orderBy: { startedAt: 'asc' } },
           },
         },
       },
     })
     if (!report) throw new AppError(404, 'NOT_FOUND', 'Report not found')
-    return report
+    return {
+      ...report,
+      run: {
+        ...report.run,
+        stepLogs: enrichStepLogsWithPlan(report.run.stepLogs, report.run.plan),
+      },
+    }
   },
 
   async compareRuns(runAId: string, runBId: string) {

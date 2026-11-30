@@ -77,24 +77,53 @@ export function AddWebsiteDrawer({
     }
     setError('')
 
-    if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
+    const trimmedName = name.trim()
+    const trimmedBaseUrl = baseUrl.trim().replace(/\/+$/, '')
+    const trimmedLoginUrl = loginUrl.trim()
+
+    if (!trimmedName) {
+      setError('Website name is required')
+      return
+    }
+
+    if (!trimmedBaseUrl.startsWith('http://') && !trimmedBaseUrl.startsWith('https://')) {
       setError('Base URL must begin with http:// or https://')
+      return
+    }
+
+    try {
+      new URL(trimmedBaseUrl)
+    } catch {
+      setError('Please enter a valid Base URL')
       return
     }
 
     setLoading(true)
     try {
+      const existingSites = await apiClient.getWebsites()
+      const normalizedInput = trimmedBaseUrl.toLowerCase()
+      const duplicate = existingSites.find(
+        (s: Website) =>
+          s.id !== editingSite?.id &&
+          (s.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase() === normalizedInput
+      )
+      if (duplicate) {
+        setError(`A website with this URL already exists (${duplicate.name})`)
+        setLoading(false)
+        return
+      }
+
       const saved = editingSite
         ? await apiClient.updateWebsite(editingSite.id, {
-            name,
-            baseUrl,
-            loginUrl: loginUrl || baseUrl + '/login',
+            name: trimmedName,
+            baseUrl: trimmedBaseUrl,
+            loginUrl: trimmedLoginUrl || trimmedBaseUrl + '/login',
             environment,
           })
         : await apiClient.createWebsite({
-            name,
-            baseUrl,
-            loginUrl: loginUrl || baseUrl + '/login',
+            name: trimmedName,
+            baseUrl: trimmedBaseUrl,
+            loginUrl: trimmedLoginUrl || trimmedBaseUrl + '/login',
             environment,
             status: 'active',
           })

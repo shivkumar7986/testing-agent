@@ -658,6 +658,27 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir: process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots',
       shouldCancel: () => signal.aborted,
+      onStandardCheck: async (stdRes) => {
+        const now = new Date()
+        const stepLog = await prisma.stepLog.create({
+          data: {
+            runId,
+            caseId: '00000000-0000-4000-8000-000000000001',
+            stepId: crypto.randomUUID(),
+            status: stdRes.status,
+            startedAt: new Date(now.getTime() - (stdRes.ms || 0)),
+            endedAt: now,
+            durationMs: stdRes.ms || 0,
+            checkPerformed: stdRes.ruleName,
+            responseSummary: stdRes.verifiedSummary
+              ? ({ verifiedSummary: stdRes.verifiedSummary } as any)
+              : undefined,
+            errorCategory: stdRes.status === 'failed' ? 'assertion_failed' : undefined,
+            errorMessage: stdRes.error,
+          },
+        })
+        emitRunEvent(runId, 'step.finished', stepLog)
+      },
       onFrame: (image) => {
         emitRunEvent(runId, 'run.frame', { image })
       },

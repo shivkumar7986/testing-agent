@@ -1,6 +1,10 @@
 import { prisma } from '@testing-agent/db'
 import { AppError } from '../../utils/errors'
 
+function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '').toLowerCase()
+}
+
 export const websitesService = {
   async list(query: { environment?: string; status?: string; search?: string }) {
     const sites = await prisma.website.findMany({
@@ -22,9 +26,19 @@ export const websitesService = {
       orderBy: { updatedAt: 'desc' },
     })
 
+    const reports = await prisma.report.findMany({
+      select: { run: { select: { task: { select: { websiteId: true } } } } },
+    })
+    const reportCounts = new Map<string, number>()
+    for (const r of reports) {
+      const wid = r.run?.task?.websiteId
+      if (wid) reportCounts.set(wid, (reportCounts.get(wid) ?? 0) + 1)
+    }
+
     return sites.map((s) => ({
       ...s,
       taskCount: s._count.tasks,
+      reportCount: reportCounts.get(s.id) ?? 0,
       hasConfig: s._count.configs > 0,
       lastRunStatus: s.tasks[0]?.runs[0]?.status ?? null,
     }))
@@ -50,16 +64,27 @@ export const websitesService = {
     },
     actor: { sub: string; name: string; role: string }
   ) {
-    const existing = await prisma.website.findUnique({
-      where: { baseUrl_environment: { baseUrl: input.baseUrl, environment: input.environment } },
+    const cleanName = input.name.trim()
+    const cleanBaseUrl = input.baseUrl.trim().replace(/\/+$/, '')
+    const cleanLoginUrl = input.loginUrl.trim()
+    const normalized = normalizeBaseUrl(cleanBaseUrl)
+
+    const allWebsites = await prisma.website.findMany({
+      select: { id: true, baseUrl: true },
     })
-    if (existing) {
-      throw new AppError(409, 'DUPLICATE_WEBSITE', 'Website URL already exists for this environment')
+    if (allWebsites.some((w) => normalizeBaseUrl(w.baseUrl) === normalized)) {
+      throw new AppError(409, 'DUPLICATE_WEBSITE', 'A website with this URL already exists')
     }
 
     return prisma.$transaction(async (tx) => {
       const website = await tx.website.create({
-        data: { ...input, createdById: actor.sub },
+        data: {
+          ...input,
+          name: cleanName,
+          baseUrl: cleanBaseUrl,
+          loginUrl: cleanLoginUrl,
+          createdById: actor.sub,
+        },
       })
 
       await tx.websiteConfig.create({
@@ -100,7 +125,22 @@ export const websitesService = {
     const existing = await prisma.website.findUnique({ where: { id } })
     if (!existing) throw new AppError(404, 'NOT_FOUND', 'Website not found')
 
-    const updated = await prisma.website.update({ where: { id }, data: updates })
+    const cleanUpdates = { ...updates }
+    if (typeof cleanUpdates.name === 'string') cleanUpdates.name = cleanUpdates.name.trim()
+    if (typeof cleanUpdates.loginUrl === 'string') cleanUpdates.loginUrl = cleanUpdates.loginUrl.trim()
+    if (typeof cleanUpdates.baseUrl === 'string') {
+      cleanUpdates.baseUrl = cleanUpdates.baseUrl.trim().replace(/\/+$/, '')
+      const normalized = normalizeBaseUrl(cleanUpdates.baseUrl)
+      const others = await prisma.website.findMany({
+        where: { id: { not: id } },
+        select: { id: true, baseUrl: true },
+      })
+      if (others.some((w) => normalizeBaseUrl(w.baseUrl) === normalized)) {
+        throw new AppError(409, 'DUPLICATE_WEBSITE', 'A website with this URL already exists')
+      }
+    }
+
+    const updated = await prisma.website.update({ where: { id }, data: cleanUpdates })
     await prisma.auditLog.create({
       data: {
         userId: actor.sub,
@@ -114,6 +154,97 @@ export const websitesService = {
       },
     })
     return updated
+  },
+
+  async remove(id: string, actor: { sub: string; name: string; role: string }) {
+    return prisma.$transaction(async (tx) => {
+      const existing = await tx.website.findUnique({ where: { id } })
+      if (!existing) throw new AppError(404, 'NOT_FOUND', 'Website not found')
+
+      const tasks = await tx.task.findMany({
+        where: { websiteId: id },
+        select: { id: true },
+      })
+      const taskIds = tasks.map((t) => t.id)
+
+      const runs = taskIds.length
+        ? await tx.run.findMany({ where: { taskId: { in: taskIds } }, select: { id: true } })
+        : []
+      const runIds = runs.map((r) => r.id)
+
+      const plans = taskIds.length
+        ? await tx.testPlan.findMany({ where: { taskId: { in: taskIds } }, select: { id: true } })
+        : []
+      const planIds = plans.map((p) => p.id)
+
+      const cases = planIds.length
+        ? await tx.testCase.findMany({ where: { planId: { in: planIds } }, select: { id: true } })
+        : []
+      const caseIds = cases.map((c) => c.id)
+
+      const configs = await tx.websiteConfig.findMany({
+        where: { websiteId: id },
+        select: { id: true },
+      })
+      const configIds = configs.map((c) => c.id)
+
+      let deletedReports = 0
+      if (runIds.length > 0) {
+        const stepLogs = await tx.stepLog.findMany({
+          where: { runId: { in: runIds } },
+          select: { id: true },
+        })
+        const stepLogIds = stepLogs.map((l) => l.id)
+        if (stepLogIds.length > 0) {
+          await tx.qaNote.deleteMany({ where: { stepLogId: { in: stepLogIds } } })
+        }
+        await tx.stepLog.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.runCaseResult.deleteMany({ where: { runId: { in: runIds } } })
+        const repRes = await tx.report.deleteMany({ where: { runId: { in: runIds } } })
+        deletedReports = repRes.count
+        await tx.run.deleteMany({ where: { id: { in: runIds } } })
+      }
+
+      if (caseIds.length > 0) {
+        await tx.testStep.deleteMany({ where: { caseId: { in: caseIds } } })
+      }
+      if (planIds.length > 0) {
+        await tx.testCase.deleteMany({ where: { planId: { in: planIds } } })
+        await tx.testPlan.deleteMany({ where: { id: { in: planIds } } })
+      }
+      if (taskIds.length > 0) {
+        await tx.aiGeneration.deleteMany({ where: { taskId: { in: taskIds } } })
+        await tx.task.deleteMany({ where: { id: { in: taskIds } } })
+      }
+
+      await tx.credential.deleteMany({ where: { websiteId: id } })
+      if (configIds.length > 0) {
+        await tx.businessRule.deleteMany({ where: { configId: { in: configIds } } })
+        await tx.websiteModule.deleteMany({ where: { configId: { in: configIds } } })
+        await tx.websiteRole.deleteMany({ where: { configId: { in: configIds } } })
+      }
+      await tx.websiteConfig.deleteMany({ where: { websiteId: id } })
+      await tx.website.delete({ where: { id } })
+
+      await tx.auditLog.create({
+        data: {
+          userId: actor.sub,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'website.deleted',
+          entityType: 'website',
+          entityId: id,
+          before: existing as any,
+        },
+      })
+
+      return {
+        deleted: true,
+        id,
+        deletedTasks: taskIds.length,
+        deletedReports,
+      }
+    })
   },
 }
 

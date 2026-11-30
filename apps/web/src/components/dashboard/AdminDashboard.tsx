@@ -2,12 +2,11 @@
 
 import React from "react";
 import Link from "next/link";
-import { Plus } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { StatusBadge, type StatusValue } from "@/components/domain/StatusBadge";
 import { EnvBadge, type EnvValue } from "@/components/domain/EnvBadge";
-import { useUIStore } from "@/stores/ui.store";
 import type { Website } from "@/mocks/data/websites.mock";
 import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
@@ -28,8 +27,6 @@ export function AdminDashboard({
   runs,
   loading,
 }: AdminDashboardProps) {
-  const { openFormDrawer } = useUIStore();
-
   const activeWebsites = websites.filter((w) => w.status !== "archived");
   const activeTasks = tasks.filter((t) => t.status !== "archived");
   const sortedRuns = [...runs].sort((a, b) => {
@@ -45,72 +42,73 @@ export function AdminDashboard({
   return (
     <div className="space-y-6 animate-enter pb-10">
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-[24px] font-bold text-[var(--text)] tracking-tight leading-tight">
-            Dashboard
-          </h1>
-          <p className="text-[13px] text-[var(--text-muted)] mt-1">
-            Overview of registered websites, active tasks, and test plan runs.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <Button
-            variant="primary"
-            size="md"
-            type="button"
-            onClick={() => openFormDrawer("add-website")}
-            className="gap-1.5 font-medium"
-          >
-            <Plus className="h-3.5 w-3.5" /> Add website
-          </Button>
-        </div>
+      <div>
+        <h1 className="text-[24px] font-bold text-[var(--text)] tracking-tight leading-tight">
+          Dashboard
+        </h1>
+        <p className="text-[13px] text-[var(--text-muted)] mt-1">
+          Overview of registered websites, active tasks, and test plan runs.
+        </p>
       </div>
 
-      {/* 3 Metric Cards */}
+      {/* 3 Clickable Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <Card className="p-4 flex flex-col justify-between h-[105px]">
-          <span className="text-[12px] font-medium text-[var(--text-muted)]">
-            Total Websites
-          </span>
-          <div className="flex items-baseline justify-between mt-2">
-            <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
-              {loading ? "—" : activeWebsites.length}
-            </span>
-            <span className="text-[12px] text-[var(--text-muted)]">
-              active apps
-            </span>
-          </div>
-        </Card>
+        <Link href="/websites" className="group block">
+          <Card className="p-4 flex flex-col justify-between h-[105px] hover:border-[var(--primary)]/50 hover:shadow-sm transition-all cursor-pointer">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-medium text-[var(--text-muted)] group-hover:text-[var(--text)] transition-colors">
+                Total Websites
+              </span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-muted)] group-hover:text-[var(--primary)] transition-colors" />
+            </div>
+            <div className="flex items-baseline justify-between mt-2">
+              <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
+                {loading ? "—" : activeWebsites.length}
+              </span>
+              <span className="text-[12px] text-[var(--text-muted)]">
+                active apps
+              </span>
+            </div>
+          </Card>
+        </Link>
 
-        <Card className="p-4 flex flex-col justify-between h-[105px]">
-          <span className="text-[12px] font-medium text-[var(--text-muted)]">
-            Active Tasks
-          </span>
-          <div className="flex items-baseline justify-between mt-2">
-            <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
-              {loading ? "—" : activeTasks.length}
-            </span>
-            <span className="text-[12px] text-[var(--text-muted)]">
-              configured tests
-            </span>
-          </div>
-        </Card>
+        <Link href="/tasks" className="group block">
+          <Card className="p-4 flex flex-col justify-between h-[105px] hover:border-[var(--primary)]/50 hover:shadow-sm transition-all cursor-pointer">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-medium text-[var(--text-muted)] group-hover:text-[var(--text)] transition-colors">
+                Active Tasks
+              </span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-muted)] group-hover:text-[var(--primary)] transition-colors" />
+            </div>
+            <div className="flex items-baseline justify-between mt-2">
+              <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
+                {loading ? "—" : activeTasks.length}
+              </span>
+              <span className="text-[12px] text-[var(--text-muted)]">
+                configured tests
+              </span>
+            </div>
+          </Card>
+        </Link>
 
-        <Card className="p-4 flex flex-col justify-between h-[105px]">
-          <span className="text-[12px] font-medium text-[var(--text-muted)]">
-            Plan Runs
-          </span>
-          <div className="flex items-baseline justify-between mt-2">
-            <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
-              {loading ? "—" : totalRuns}
-            </span>
-            <span className="mono-data text-[12px] font-semibold text-emerald-600 dark:text-emerald-400">
-              {passRate}% pass
-            </span>
-          </div>
-        </Card>
+        <Link href="/reports" className="group block">
+          <Card className="p-4 flex flex-col justify-between h-[105px] hover:border-[var(--primary)]/50 hover:shadow-sm transition-all cursor-pointer">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-medium text-[var(--text-muted)] group-hover:text-[var(--text)] transition-colors">
+                Plan Runs
+              </span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-muted)] group-hover:text-[var(--primary)] transition-colors" />
+            </div>
+            <div className="flex items-baseline justify-between mt-2">
+              <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
+                {loading ? "—" : totalRuns}
+              </span>
+              <span className="mono-data text-[12px] font-semibold text-emerald-600 dark:text-emerald-400">
+                {passRate}% pass
+              </span>
+            </div>
+          </Card>
+        </Link>
       </div>
 
       {/* Recent Runs */}

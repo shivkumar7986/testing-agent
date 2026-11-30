@@ -2,6 +2,7 @@ import { prisma } from '@testing-agent/db'
 import { markRunCancelled, runQueue } from '../../queues/producers'
 import { emitRunEvent } from '../../realtime/eventBridge'
 import { AppError } from '../../utils/errors'
+import { enrichStepLogsWithPlan } from '../../utils/formatStepVerification'
 
 export const runsService = {
   async list(filters: { taskId?: string; websiteId?: string; status?: string }) {
@@ -42,6 +43,14 @@ export const runsService = {
         triggeredBy: { select: { name: true } },
         report: true,
         caseResults: true,
+        plan: {
+          include: {
+            cases: {
+              orderBy: { position: 'asc' },
+              include: { steps: { orderBy: { position: 'asc' } } },
+            },
+          },
+        },
         stepLogs: {
           orderBy: { startedAt: 'asc' },
           include: { notes: { orderBy: { createdAt: 'asc' } } },
@@ -69,10 +78,7 @@ export const runsService = {
       passedCases,
       failedCases,
       videoUrl: reportSummary?.videoUrl ?? null,
-      stepLogs: run.stepLogs.map((l) => ({
-        ...l,
-        action: l.checkPerformed,
-      })),
+      stepLogs: enrichStepLogsWithPlan(run.stepLogs, run.plan),
     }
   },
 

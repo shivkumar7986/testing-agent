@@ -115,6 +115,18 @@ export const mockClient = {
     return mockClient.updateWebsite(id, { status: 'active' })
   },
 
+  deleteWebsite: async (id: string) => {
+    const all = await mockClient.getWebsites()
+    saveState(STORAGE_KEYS.websites, all.filter((w) => w.id !== id))
+    const allTasks = loadState<Task[]>(STORAGE_KEYS.tasks, INITIAL_TASKS)
+    const removedTaskIds = new Set(allTasks.filter((t) => t.websiteId === id).map((t) => t.id))
+    saveState(STORAGE_KEYS.tasks, allTasks.filter((t) => t.websiteId !== id))
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('testing_agent_websites_changed'))
+    }
+    return { deleted: true, id, deletedTasks: removedTaskIds.size, deletedReports: 0 }
+  },
+
   // Configs
   getConfigByWebsiteId: async (websiteId: string): Promise<FullWebsiteConfig> => {
     const allConfigs = loadState(STORAGE_KEYS.configs, INITIAL_CONFIGS)

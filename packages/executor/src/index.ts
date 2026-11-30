@@ -1,5 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import type { StandardCheckResult } from './standardsRunner'
+import { runFormStandardChecks } from './standardsRunner'
 import { chromium, type BrowserContext, type Locator, type Page, type Request } from 'playwright'
 import type { Expect, PlaywrightPlan, PlaywrightStep, Target } from '@testing-agent/shared'
 export {
@@ -47,6 +49,7 @@ export type RunOptions = {
   shouldCancel?: () => boolean
   onStepFinished?: (result: StepResult) => Promise<void> | void
   onFrame?: (dataUrl: string) => void
+  onStandardCheck?: (result: StandardCheckResult) => Promise<void> | void
 }
 
 // ─────────────────────────── SECRET VAULT ───────────────────────────────────
@@ -664,6 +667,7 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
       if (q.resourceType() === 'document' && q.frame() === page.mainFrame()) lastDocStatus = r.status()
     })
 
+    const checkedFormPaths = new Set<string>()
     for (const c of plan.cases) {
       let caseFailed = false
       for (const s of c.steps) {
@@ -672,6 +676,15 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
         if (cancelled) {
           await skip(c, s, 'Run was cancelled.')
           continue
+        }
+        const currentPath = page.url().split('?')[0]
+        if (
+          opts.onStandardCheck &&
+          (s.op === 'fill' || s.op === 'click') &&
+          !checkedFormPaths.has(currentPath)
+        ) {
+          checkedFormPaths.add(currentPath)
+          await runFormStandardChecks(page, opts.onStandardCheck).catch(() => {})
         }
         if (caseFailed) {
           await skip(c, s, `Skipped because a previous step in case "${c.title}" failed. Dependent steps in the same case are not executed.`)
@@ -736,3 +749,4 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
 
   return { results, blocked, cancelled, videoPath }
 }
+export * from './standardsRunner'

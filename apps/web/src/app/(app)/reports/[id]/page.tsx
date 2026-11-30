@@ -170,21 +170,51 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
         </div>
       </div>
 
-      {/* Failure Reason */}
+      {/* Separate Setup / Configuration Notice (not a target website bug) */}
+      {(() => {
+        const configErrors = (run?.stepLogs || []).filter(
+          (s: any) => s.status === 'failed' && s.failureSource === 'config_or_tool'
+        )
+        if (configErrors.length === 0) return null
+        return (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-1.5">
+            <div className="text-[13px] font-semibold text-amber-700 dark:text-amber-300">
+              Setup / Configuration Issue (Not a Target Website Error)
+            </div>
+            {configErrors.map((ce: any) => (
+              <p key={ce.id} className="text-[12.5px] text-amber-800 dark:text-amber-200">
+                • {ce.errorMessage || ce.checkPerformed}
+              </p>
+            ))}
+          </div>
+        )
+      })()}
+
+      {/* Target Website Failure Reason */}
       {isFailed && (() => {
-        const failedStep = run?.stepLogs?.find((s: any) => s.status === 'failed' || s.status === 'error') as any
-        const stepTitle = failedStep?.checkPerformed || (run?.status === 'cancelled' ? 'Run stopped by user' : 'Execution error')
+        const websiteFailedStep = run?.stepLogs?.find(
+          (s: any) => (s.status === 'failed' || s.status === 'error') && s.failureSource !== 'config_or_tool'
+        ) as any
+        const hasConfigOnlyError =
+          !websiteFailedStep &&
+          run?.stepLogs?.some((s: any) => s.status === 'failed' && s.failureSource === 'config_or_tool')
+        if (hasConfigOnlyError) return null
+
+        const stepTitle = (
+          websiteFailedStep?.checkPerformed ||
+          (run?.status === 'cancelled' ? 'Run stopped by user' : 'Execution error')
+        ).replace(/\s*\((route_check|content_rule|redirect|heading)(?:,\s*healed)?\)\s*$/i, '')
         const errorMsg =
-          failedStep?.errorMessage ||
+          websiteFailedStep?.errorMessage ||
           (run?.status === 'cancelled'
             ? 'Execution was cancelled before completion.'
-            : 'Runner encountered an error before completing steps.')
+            : 'Target website did not match the expected behavior.')
         return (
           <div className="rounded-xl border border-rose-500/30 bg-[var(--surface)] p-4 space-y-1.5">
-            <div className="text-[13px] font-semibold text-rose-400">
-              Failure Reason · {stepTitle}
+            <div className="text-[13px] font-semibold text-rose-500">
+              Target Website Failure · {stepTitle}
             </div>
-            <p className="text-[13px] text-[var(--text)] font-mono break-words">
+            <p className="text-[13px] text-[var(--text)] break-words">
               {errorMsg}
             </p>
           </div>
@@ -200,87 +230,173 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
           </h2>
 
           {run?.stepLogs && run.stepLogs.length > 0 ? (
-            <div className="space-y-2.5">
-              {run.stepLogs.map((log: any, idx: number) => {
-                const num = String(idx + 1).padStart(2, '0')
-                const isExpanded = expandedSteps[num] !== false
-                const badgeCls =
-                  log.status === 'passed'
-                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                    : log.status === 'skipped'
-                    ? 'bg-neutral-500/10 text-neutral-400 border-neutral-500/20'
-                    : 'bg-rose-500/10 text-rose-400 border-rose-500/20'
-                const badgeLabel =
-                  log.status === 'passed'
-                    ? '✓ Passed'
-                    : log.status === 'skipped'
-                    ? 'Skipped'
-                    : '✕ Failed'
-                const rawShot = log.responseSummary?.screenshot
-                const shotRel =
-                  typeof rawShot === 'string'
-                    ? rawShot.includes('/sentinel-shots/')
-                      ? rawShot.split('/sentinel-shots/').pop()
-                      : rawShot.split('/').pop()
-                    : undefined
-                const shotUrl =
-                  log.status !== 'passed' && shotRel
-                    ? `${apiBase}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
-                    : null
+            <div className="space-y-4">
+              {(() => {
+                const groups: Array<{
+                  key: string
+                  title: string
+                  expectedOutcome?: string | null
+                  logs: any[]
+                }> = []
+                const map = new Map<string, (typeof groups)[number]>()
+                for (const log of run.stepLogs) {
+                  const key = log.caseId || log.caseTitle || 'default'
+                  const title = log.caseTitle || 'Test Case'
+                  const expectedOutcome = (log as any).caseExpectedOutcome || null
+                  let g = map.get(key)
+                  if (!g) {
+                    g = { key, title, expectedOutcome, logs: [] }
+                    map.set(key, g)
+                    groups.push(g)
+                  }
+                  g.logs.push(log)
+                }
 
-                return (
-                  <div
-                    key={log.id}
-                    className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/50 p-3"
-                  >
+                return groups.map((group, gIdx) => {
+                  const groupPassed = group.logs.filter((l) => l.status === 'passed').length
+                  const groupFailed = group.logs.filter((l) => l.status === 'failed').length
+
+                  return (
                     <div
-                      className="flex items-center justify-between gap-2 cursor-pointer"
-                      onClick={() => toggleStep(num)}
+                      key={group.key}
+                      className="rounded-lg border border-[var(--border)] overflow-hidden"
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        {isExpanded ? (
-                          <ChevronDown className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
-                        ) : (
-                          <ChevronRight className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
-                        )}
-                        <span className="font-mono text-[11px] font-semibold text-[var(--text-muted)] shrink-0">
-                          {num}
-                        </span>
-                        <span className="text-[13px] font-medium text-[var(--text)] truncate">
-                          {log.caseTitle || log.action || log.checkPerformed}
-                        </span>
+                      <div className="px-3.5 py-2.5 bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-[var(--text)] truncate">
+                            {gIdx + 1}. {group.title}
+                          </span>
+                          <span
+                            className={`text-[11.5px] font-mono shrink-0 ${
+                              groupFailed > 0 ? 'text-[var(--danger)]' : 'text-[var(--success)]'
+                            }`}
+                          >
+                            {groupPassed}/{group.logs.length} passed
+                          </span>
+                        </div>
+                        {groupFailed === 0 &&
+                          groupPassed === group.logs.length &&
+                          group.expectedOutcome && (
+                            <p className="text-[12px] text-[var(--success)]">
+                              ✓ {group.expectedOutcome}
+                            </p>
+                          )}
                       </div>
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        <span className="text-[11px] text-[var(--text-muted)] font-mono">
-                          {log.durationMs}ms
-                        </span>
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border ${badgeCls}`}
-                        >
-                          {badgeLabel}
-                        </span>
+
+                      <div className="divide-y divide-[var(--border)]/60">
+                        {group.logs.map((log: any, sIdx: number) => {
+                          const num = `${gIdx + 1}.${sIdx + 1}`
+                          const isExpanded = expandedSteps[num] !== false
+                          const badgeCls =
+                            log.status === 'passed'
+                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                              : log.status === 'skipped'
+                              ? 'bg-neutral-500/10 text-neutral-500 border-neutral-500/20'
+                              : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20'
+                          const badgeLabel =
+                            log.status === 'passed'
+                              ? '✓ Passed'
+                              : log.status === 'skipped'
+                              ? 'Skipped'
+                              : '✕ Failed'
+                          const cleanStepTitle = (
+                            log.checkPerformed ||
+                            log.action ||
+                            log.caseTitle ||
+                            ''
+                          ).replace(
+                            /\s*\((route_check|content_rule|redirect|heading)(?:,\s*healed)?\)\s*$/i,
+                            ''
+                          )
+                          const rawShot = log.responseSummary?.screenshot
+                          const shotRel =
+                            typeof rawShot === 'string'
+                              ? rawShot.includes('/sentinel-shots/')
+                                ? rawShot.split('/sentinel-shots/').pop()
+                                : rawShot.split('/').pop()
+                              : undefined
+                          const shotUrl =
+                            log.status !== 'passed' && shotRel
+                              ? `${apiBase}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
+                              : null
+
+                          return (
+                            <div key={log.id} className="p-3 bg-[var(--bg)]/40">
+                              <div
+                                className="flex items-start justify-between gap-2 cursor-pointer"
+                                onClick={() => toggleStep(num)}
+                              >
+                                <div className="flex items-start gap-2 min-w-0">
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-4 w-4 text-[var(--text-muted)] shrink-0 mt-0.5" />
+                                  ) : (
+                                    <ChevronRight className="h-4 w-4 text-[var(--text-muted)] shrink-0 mt-0.5" />
+                                  )}
+                                  <span className="font-mono text-[11px] font-semibold text-[var(--text-muted)] shrink-0 mt-0.5">
+                                    {num}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <span className="text-[13px] font-medium text-[var(--text)] block">
+                                      {cleanStepTitle}
+                                    </span>
+                                    {log.status === 'passed' && (log as any).verifiedSummary && (
+                                      <span className="text-[12px] text-[var(--text-muted)] block mt-0.5">
+                                        ✓ {(log as any).verifiedSummary}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  <span className="text-[11px] text-[var(--text-muted)] font-mono">
+                                    {log.durationMs}ms
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border ${badgeCls}`}
+                                  >
+                                    {badgeLabel}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {isExpanded && (log.errorMessage || shotUrl) && (
+                                <div className="mt-2.5 pt-2.5 border-t border-[var(--border)] space-y-2 text-[12px]">
+                                  {log.errorMessage && (
+                                    <p
+                                      className={`break-words ${
+                                        log.failureSource === 'config_or_tool'
+                                          ? 'text-amber-700 dark:text-amber-300'
+                                          : 'text-rose-500'
+                                      }`}
+                                    >
+                                      {log.failureSource === 'config_or_tool'
+                                        ? `Setup / Config: ${log.errorMessage}`
+                                        : `Website Issue: ${log.errorMessage}`}
+                                    </p>
+                                  )}
+                                  {shotUrl && (
+                                    <a
+                                      href={shotUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="block"
+                                    >
+                                      <img
+                                        src={shotUrl}
+                                        alt={`Step ${num} screenshot`}
+                                        className="w-full max-h-56 object-contain rounded-[6px] border border-[var(--border)] bg-[var(--bg)]"
+                                      />
+                                    </a>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
                       </div>
                     </div>
-
-                    {isExpanded && (log.errorMessage || shotUrl) && (
-                      <div className="mt-2.5 pt-2.5 border-t border-[var(--border)] space-y-2 text-[12px]">
-                        {log.errorMessage && (
-                          <p className="text-rose-400 font-mono break-words">{log.errorMessage}</p>
-                        )}
-                        {shotUrl && (
-                          <a href={shotUrl} target="_blank" rel="noreferrer" className="block">
-                            <img
-                              src={shotUrl}
-                              alt={`Step ${num} screenshot`}
-                              className="w-full max-h-56 object-contain rounded-[6px] border border-[var(--border)] bg-[var(--bg)]"
-                            />
-                          </a>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
+                  )
+                })
+              })()}
             </div>
           ) : (
             <p className="text-[13px] text-[var(--text-muted)] py-6 text-center">

@@ -61,3 +61,11 @@ websitesRouter.post('/:id/restore', requireRole('admin', 'qa_lead'), async (req,
   }
 })
 
+websitesRouter.delete('/:id', requireRole('admin', 'qa_lead'), async (req, res, next) => {
+  try {
+    res.json({ data: await websitesService.remove(String(req.params.id), req.user!) })
+  } catch (err) {
+    next(err)
+  }
+})
+

@@ -172,6 +172,11 @@ const realClient = {
     request<any>(`/websites/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
   archiveWebsite: (id: string) => request<any>(`/websites/${id}/archive`, { method: 'POST' }),
   restoreWebsite: (id: string) => request<any>(`/websites/${id}/restore`, { method: 'POST' }),
+  deleteWebsite: (id: string) =>
+    request<{ deleted: boolean; id: string; deletedTasks: number; deletedReports: number }>(
+      `/websites/${id}`,
+      { method: 'DELETE' }
+    ),
 
   // Configs
   getConfigByWebsiteId: (websiteId: string) => request<any>(`/websites/${websiteId}/config`),
