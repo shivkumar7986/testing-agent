@@ -14,7 +14,52 @@ interface FormField {
   kind: 'email' | 'password' | 'number' | 'text'
   required: boolean
   minLength: number | null
+  maxLength: number | null
   hasLabel: boolean
+}
+
+export async function readVisiblePageError(page: Page): Promise<string | null> {
+  return page
+    .evaluate(() => {
+      const selectors = [
+        '[role="alert"]',
+        '[data-sonner-toast]',
+        '.Toastify__toast',
+        '.swal2-html-container',
+        '.swal2-title',
+        '.ant-message-notice',
+        '.el-message__content',
+        '.alert-danger',
+        '.alert-error',
+        '.invalid-feedback',
+        '.error-message',
+        '.form-error',
+        '.text-danger',
+        '[class*="toast"]',
+        '[class*="error"]',
+        '[class*="danger"]',
+        '[class*="rose"]',
+        '[class*="red-"]',
+      ]
+      const seen = new Set<string>()
+      const candidates: string[] = []
+      for (const sel of selectors) {
+        const nodes = Array.from(document.querySelectorAll(sel))
+        for (const node of nodes) {
+          const el = node as HTMLElement
+          const rect = el.getBoundingClientRect()
+          const style = window.getComputedStyle(el)
+          if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) continue
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+          if (txt.length >= 3 && txt.length <= 240 && !seen.has(txt)) {
+            seen.add(txt)
+            candidates.push(txt)
+          }
+        }
+      }
+      return candidates[0] || null
+    })
+    .catch(() => null)
 }
 
 async function detectForm(page: Page): Promise<{
@@ -50,6 +95,7 @@ async function detectForm(page: Page): Promise<{
       else if (type === 'number') kind = 'number'
 
       const minLenAttr = el.getAttribute('minlength')
+      const maxLenAttr = el.getAttribute('maxlength')
       const hasLabel = Boolean(
         el.getAttribute('aria-label') ||
           el.getAttribute('aria-labelledby') ||
@@ -63,6 +109,7 @@ async function detectForm(page: Page): Promise<{
         kind,
         required: el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
         minLength: minLenAttr ? Number(minLenAttr) : null,
+        maxLength: maxLenAttr ? Number(maxLenAttr) : null,
         hasLabel,
       }
     })
@@ -93,41 +140,47 @@ async function checkSubmissionBlocked(
   submitSelector: string,
   targetSelector: string,
   startUrl: string
-): Promise<{ ok: boolean; reason: string }> {
+): Promise<{ ok: boolean; reason: string; pageError: string | null }> {
   await page.locator(submitSelector).first().click({ timeout: 3000 }).catch(() => {})
-  await page.waitForTimeout(300)
+  await page.waitForTimeout(450)
 
-  const check = await page.evaluate((sel) => {
-    const el = document.querySelector(sel) as HTMLInputElement | null
-    const nativeInvalid = el?.validity ? !el.validity.valid : false
-    const nativeMsg = el?.validationMessage || ''
-    const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
-    const errNodes = Array.from(
-      document.querySelectorAll(
-        '[role="alert"], .error, .invalid-feedback, [class*="error"], [class*="danger"], [class*="rose"], [class*="red-"]'
-      )
-    )
-    const visibleError = errNodes
-      .map((n) => (n.textContent || '').trim())
-      .find((t) => t.length > 2 && t.length < 220)
-    return {
-      url: window.location.href,
-      nativeInvalid,
-      nativeMsg,
-      ariaInvalid,
-      visibleError: visibleError || null,
+  const [nativeState, pageError] = await Promise.all([
+    page.evaluate((sel) => {
+      const el = document.querySelector(sel) as HTMLInputElement | null
+      const nativeInvalid = el?.validity ? !el.validity.valid : false
+      const nativeMsg = el?.validationMessage || ''
+      const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
+      return {
+        url: window.location.href,
+        nativeInvalid,
+        nativeMsg,
+        ariaInvalid,
+      }
+    }, targetSelector),
+    readVisiblePageError(page),
+  ])
+
+  const normalizePath = (rawUrl: string) => {
+    try {
+      return new URL(rawUrl).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+    } catch {
+      return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
     }
-  }, targetSelector)
-
-  const stayed = check.url.split('?')[0] === startUrl.split('?')[0]
+  }
+  const stayed = normalizePath(nativeState.url) === normalizePath(startUrl)
   if (!stayed) {
     await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
-    return { ok: false, reason: `Form submitted and navigated to ${check.url}` }
+    return {
+      ok: false,
+      reason: `Form submitted and navigated to ${nativeState.url}`,
+      pageError,
+    }
   }
-  const signal = check.visibleError || check.nativeMsg || (check.ariaInvalid ? 'aria-invalid' : '')
+  const signal = pageError || nativeState.nativeMsg || (nativeState.ariaInvalid ? 'aria-invalid' : '')
   return {
-    ok: Boolean(check.nativeInvalid || check.ariaInvalid || check.visibleError),
-    reason: signal || 'No validation error message displayed',
+    ok: Boolean(nativeState.nativeInvalid || nativeState.ariaInvalid || pageError),
+    reason: signal || 'No validation error message displayed on the website',
+    pageError,
   }
 }
 
@@ -216,24 +269,69 @@ export async function runFormStandardChecks(
     })
   }
 
-  // 5. Password min length (when DOM minlength is defined)
+  // 5. Short password / Min length check
   for (const pf of passwordFields) {
-    if (pf.minLength && pf.minLength > 1) {
-      const t0 = Date.now()
-      if (textOrEmail) {
-        await page.locator(textOrEmail.selector).first().fill('qa.test@example.com').catch(() => {})
-      }
-      await page.locator(pf.selector).first().fill('a').catch(() => {})
-      const res = await checkSubmissionBlocked(page, submitSelector, pf.selector, startUrl)
+    const t0 = Date.now()
+    if (textOrEmail) {
+      await page.locator(textOrEmail.selector).first().fill('qa.test@example.com').catch(() => {})
+    }
+    await page.locator(pf.selector).first().fill('a').catch(() => {})
+    const res = await checkSubmissionBlocked(page, submitSelector, pf.selector, startUrl)
+    await emit({
+      ruleId: 'STD-PWD-MINLEN',
+      ruleName: pf.minLength
+        ? `Password min length (${pf.minLength}) enforced`
+        : 'Short password rejected',
+      status: res.ok ? 'passed' : 'failed',
+      ms: Date.now() - t0,
+      verifiedSummary: res.ok ? `Verified short password rejected (${res.reason})` : undefined,
+      error: res.ok ? undefined : res.reason,
+    })
+  }
+
+  // 6. Over-max-length input handled safely (truncated by maxlength or rejected cleanly)
+  if (textOrEmail) {
+    const t0 = Date.now()
+    const maxLim = textOrEmail.maxLength || 255
+    const longText = 'a'.repeat(maxLim + 20)
+    const loc = page.locator(textOrEmail.selector).first()
+    await loc.fill(longText).catch(() => {})
+    const actualVal = await loc.inputValue().catch(() => '')
+    if (actualVal.length <= maxLim) {
       await emit({
-        ruleId: 'STD-PWD-MINLEN',
-        ruleName: `Password min length (${pf.minLength}) enforced`,
+        ruleId: 'STD-MAXLEN',
+        ruleName: `Max length (${maxLim}) enforced`,
+        status: 'passed',
+        ms: Date.now() - t0,
+        verifiedSummary: `Verified input capped at ${actualVal.length} chars (max ${maxLim})`,
+      })
+    } else {
+      const res = await checkSubmissionBlocked(page, submitSelector, textOrEmail.selector, startUrl)
+      await emit({
+        ruleId: 'STD-MAXLEN',
+        ruleName: 'Over-max-length input handled',
         status: res.ok ? 'passed' : 'failed',
         ms: Date.now() - t0,
-        verifiedSummary: res.ok ? `Verified short password rejected (${res.reason})` : undefined,
+        verifiedSummary: res.ok ? `Verified oversized input rejected (${res.reason})` : undefined,
         error: res.ok ? undefined : res.reason,
       })
     }
+  }
+
+  // 7. Wrong credentials rejected (when login/auth form has both username/email & password)
+  if (textOrEmail && passwordFields.length > 0) {
+    const t0 = Date.now()
+    await page.locator(textOrEmail.selector).first().fill('wrong.user@example.com').catch(() => {})
+    await page.locator(passwordFields[0].selector).first().fill('WrongPass@999').catch(() => {})
+    const res = await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl)
+    await emit({
+      ruleId: 'STD-WRONG-CREDS',
+      ruleName: 'Invalid credentials rejected',
+      status: res.ok ? 'passed' : 'failed',
+      ms: Date.now() - t0,
+      verifiedSummary: res.ok ? `Verified invalid credentials blocked (${res.reason})` : undefined,
+      error: res.ok ? undefined : res.reason,
+    })
   }
 
   // Reset page cleanly so the main test plan starts with an untouched form

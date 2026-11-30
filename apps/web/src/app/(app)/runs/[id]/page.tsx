@@ -8,7 +8,6 @@ import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { StatusBadge, type StatusValue } from '@/components/domain/StatusBadge'
-import { StepLogDrawer } from '@/components/domain/StepLogDrawer'
 import { useRunSocket } from '@/lib/socket'
 import { apiClient } from "@/lib/apiClient"
 import { mockSocket } from '@/mocks/mockSocket'
@@ -19,7 +18,8 @@ import { toast } from 'sonner'
 export default function RunPage({ params }: { params: { id: string } }) {
   const router = useRouter()
   const { run, isLive, setRun, liveFrame } = useRunSocket(params.id)
-  const [selectedLog, setSelectedLog] = useState<StepLog | null>(null)
+  const [selectedLogId, setSelectedLogId] = useState<string | null>(null)
+  const [noteText, setNoteText] = useState('')
 
   // Start simulation only in mock mode
   useEffect(() => {
@@ -74,13 +74,14 @@ export default function RunPage({ params }: { params: { id: string } }) {
     toast.info('Run execution stopped')
   }
 
-  function handleAddNote(note: string) {
-    if (!selectedLog) return
-    apiClient.addQaNoteToStepLog(run!.id, selectedLog.id, note, 'QA Engineer').then((updated) => {
+  function handleAddNote(e: React.FormEvent, stepId: string) {
+    e.preventDefault()
+    if (!noteText.trim()) return
+    const text = noteText.trim()
+    setNoteText('')
+    apiClient.addQaNoteToStepLog(run!.id, stepId, text, 'QA Engineer').then((updated) => {
       setRun({ ...updated })
-      const found = updated.stepLogs.find((l) => l.id === selectedLog.id)
-      if (found) setSelectedLog(found)
-      toast.success('Audit note saved')
+      toast.success('Note saved')
     })
   }
 
@@ -216,143 +217,259 @@ export default function RunPage({ params }: { params: { id: string } }) {
         )
       })()}
 
-      {/* Test Steps Grouped by Test Case */}
-      <Card className="p-0 overflow-hidden">
-        <div className="px-4 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-[13px] font-semibold text-[var(--text)]">
-              Test Steps
-            </span>
-            <span className="text-[12px] text-[var(--text-muted)]">
-              ({run.stepLogs.length})
-            </span>
-          </div>
-          <span className="text-[12px] text-[var(--text-muted)]">
-            Click any step for details
-          </span>
-        </div>
+      {/* 50/50 Split: Left Test Steps (Standards always #1) | Right Selected Step Details */}
+      {(() => {
+        const groups: Array<{
+          key: string
+          title: string
+          expectedOutcome?: string | null
+          logs: StepLog[]
+        }> = []
+        const map = new Map<string, (typeof groups)[number]>()
+        for (const log of run.stepLogs) {
+          const key = log.caseId || log.caseTitle || 'default'
+          const title = log.caseTitle || 'Test Case'
+          const expectedOutcome = (log as any).caseExpectedOutcome || null
+          let g = map.get(key)
+          if (!g) {
+            g = { key, title, expectedOutcome, logs: [] }
+            map.set(key, g)
+            groups.push(g)
+          }
+          g.logs.push(log)
+        }
+        groups.sort((a, b) => {
+          const aStd = a.key === '00000000-0000-4000-8000-000000000001' ? 0 : 1
+          const bStd = b.key === '00000000-0000-4000-8000-000000000001' ? 0 : 1
+          return aStd - bStd
+        })
 
-        {run.stepLogs.length === 0 ? (
-          <div className="py-8 text-center text-[13px] text-[var(--text-muted)]">
-            No step events recorded yet.
-          </div>
-        ) : (
-          <div className="divide-y divide-[var(--border)]">
-            {(() => {
-              const groups: Array<{ key: string; title: string; expectedOutcome?: string | null; logs: StepLog[] }> = []
-              const map = new Map<string, { key: string; title: string; expectedOutcome?: string | null; logs: StepLog[] }>()
-              for (const log of run.stepLogs) {
-                const key = log.caseId || log.caseTitle || 'default'
-                const title = log.caseTitle || 'Test Case'
-                const expectedOutcome = (log as any).caseExpectedOutcome || null
-                let g = map.get(key)
-                if (!g) {
-                  g = { key, title, expectedOutcome, logs: [] }
-                  map.set(key, g)
-                  groups.push(g)
-                }
-                g.logs.push(log)
-              }
+        const selectedLog =
+          run.stepLogs.find((l) => l.id === selectedLogId) ||
+          run.stepLogs.find((l) => l.status === 'failed') ||
+          run.stepLogs[0] ||
+          null
 
-              return groups.map((group, gIdx) => {
-                const groupPassed = group.logs.filter((l) => l.status === 'passed').length
-                const groupFailed = group.logs.filter((l) => l.status === 'failed').length
-                return (
-                  <div key={group.key}>
-                    {/* Group Header */}
-                    <div className="px-4 py-2.5 bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] flex flex-col gap-1">
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-[13px] font-semibold text-[var(--text)] truncate">
-                          {gIdx + 1}. {group.title}
-                        </span>
-                        <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] shrink-0 mono-data">
-                          <span>{group.logs.length} {group.logs.length === 1 ? 'step' : 'steps'}</span>
-                          <span>·</span>
-                          <span className={groupFailed > 0 ? 'text-[var(--danger)] font-medium' : 'text-[var(--success)] font-medium'}>
-                            {groupPassed}/{group.logs.length} passed
-                          </span>
+        const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
+        const rawShot = (selectedLog as any)?.responseSummary?.screenshot
+        const shotRel =
+          typeof rawShot === 'string'
+            ? rawShot.includes('/sentinel-shots/')
+              ? rawShot.split('/sentinel-shots/').pop()
+              : rawShot.split('/').pop()
+            : undefined
+        const shotUrl = shotRel
+          ? `${apiBase}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
+          : null
+
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Left: Grouped Test Steps */}
+            <Card className="lg:col-span-6 p-0 overflow-hidden">
+              <div className="px-4 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-[var(--text)]">
+                    Test Steps
+                  </span>
+                  <span className="text-[12px] text-[var(--text-muted)]">
+                    ({run.stepLogs.length})
+                  </span>
+                </div>
+                <span className="text-[12px] text-[var(--text-muted)]">
+                  Select a step to view details
+                </span>
+              </div>
+
+              {run.stepLogs.length === 0 ? (
+                <div className="py-8 text-center text-[13px] text-[var(--text-muted)]">
+                  No step events recorded yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-[var(--border)] max-h-[620px] overflow-y-auto">
+                  {groups.map((group, gIdx) => {
+                    const groupPassed = group.logs.filter((l) => l.status === 'passed').length
+                    const groupFailed = group.logs.filter((l) => l.status === 'failed').length
+                    return (
+                      <div key={group.key}>
+                        <div className="px-4 py-2.5 bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] flex flex-col gap-1">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-[13px] font-semibold text-[var(--text)] truncate">
+                              {gIdx + 1}. {group.title}
+                            </span>
+                            <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] shrink-0 mono-data">
+                              <span>
+                                {group.logs.length} {group.logs.length === 1 ? 'step' : 'steps'}
+                              </span>
+                              <span>·</span>
+                              <span
+                                className={
+                                  groupFailed > 0
+                                    ? 'text-[var(--danger)] font-medium'
+                                    : 'text-[var(--success)] font-medium'
+                                }
+                              >
+                                {groupPassed}/{group.logs.length} passed
+                              </span>
+                            </div>
+                          </div>
+                          {groupFailed === 0 &&
+                            groupPassed === group.logs.length &&
+                            group.expectedOutcome && (
+                              <p className="text-[12px] text-[var(--success)]">
+                                ✓ {group.expectedOutcome}
+                              </p>
+                            )}
                         </div>
-                      </div>
-                      {groupFailed === 0 && groupPassed === group.logs.length && group.expectedOutcome && (
-                        <p className="text-[12px] text-[var(--success)]">
-                          ✓ {group.expectedOutcome}
-                        </p>
-                      )}
-                    </div>
 
-                    {/* Group Steps */}
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-[13px]">
-                        <tbody className="divide-y divide-[var(--border)]/60">
+                        <div className="divide-y divide-[var(--border)]/60">
                           {group.logs.map((log, sIdx) => {
                             const cleanAction = (log.action || '').replace(
                               /\s*\((route_check|content_rule|redirect|heading)(?:,\s*healed)?\)\s*$/i,
                               ''
                             )
-                            const stepError = log.errorMessage || (log as any).error
-                            const verifiedSummary = (log as any).verifiedSummary as string | undefined
+                            const isSelected = selectedLog?.id === log.id
                             return (
-                              <tr
+                              <button
                                 key={log.id}
-                                onClick={() => setSelectedLog(log)}
-                                className={`cursor-pointer transition-colors ${
-                                  selectedLog?.id === log.id
-                                    ? 'bg-[var(--surface-elevated)]'
+                                type="button"
+                                onClick={() => setSelectedLogId(log.id)}
+                                className={`w-full text-left px-4 py-2.5 flex items-start justify-between gap-3 transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-[var(--primary-tint)]/60 border-l-2 border-l-[var(--primary)]'
                                     : 'hover:bg-[var(--hover-row)]'
                                 }`}
                               >
-                                <td className="py-2.5 px-4 mono-data text-[12px] text-[var(--text-muted)] w-14 align-top">
-                                  {gIdx + 1}.{sIdx + 1}
-                                </td>
-                                <td className="py-2.5 px-4 w-32 align-top">
-                                  <StatusBadge status={log.status as StatusValue} />
-                                </td>
-                                <td className="py-2.5 px-4">
-                                  <div className="font-medium text-[var(--text)]">
-                                    {cleanAction}
+                                <div className="flex items-start gap-2.5 min-w-0">
+                                  <span className="mono-data text-[12px] text-[var(--text-muted)] shrink-0 mt-0.5">
+                                    {gIdx + 1}.{sIdx + 1}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="text-[13px] font-medium text-[var(--text)] truncate">
+                                      {cleanAction}
+                                    </div>
                                   </div>
-                                  {log.status === 'passed' && verifiedSummary && (
-                                    <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-                                      ✓ {verifiedSummary}
-                                    </p>
-                                  )}
-                                  {log.status === 'failed' && stepError && (
-                                    <p
-                                      className={`mt-1 text-[12px] line-clamp-2 ${
-                                        (log as any).failureSource === 'config_or_tool'
-                                          ? 'text-amber-700 dark:text-amber-300'
-                                          : 'text-[var(--danger)]'
-                                      }`}
-                                    >
-                                      {(log as any).failureSource === 'config_or_tool'
-                                        ? `Setup / Config: ${stepError}`
-                                        : `Website Issue: ${stepError}`}
-                                    </p>
-                                  )}
-                                </td>
-                                <td className="py-2.5 px-4 text-right mono-data text-[var(--text-muted)] w-28 align-top">
-                                  {formatDuration(log.durationMs)}
-                                </td>
-                              </tr>
+                                </div>
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  <span className="mono-data text-[11.5px] text-[var(--text-muted)]">
+                                    {formatDuration(log.durationMs)}
+                                  </span>
+                                  <StatusBadge status={log.status as StatusValue} />
+                                </div>
+                              </button>
                             )
                           })}
-                        </tbody>
-                      </table>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </Card>
+
+            {/* Right: Selected Step Details */}
+            <Card className="lg:col-span-6 p-5 space-y-4 lg:sticky lg:top-20">
+              {selectedLog ? (
+                <>
+                  <div className="flex items-start justify-between gap-3 border-b border-[var(--border)] pb-3">
+                    <div className="space-y-1 min-w-0">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        {selectedLog.caseTitle || 'Test Step Details'}
+                      </span>
+                      <h3 className="text-[15px] font-semibold text-[var(--text)]">
+                        {(selectedLog.action || '').replace(
+                          /\s*\((route_check|content_rule|redirect|heading)(?:,\s*healed)?\)\s*$/i,
+                          ''
+                        )}
+                      </h3>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="mono-data text-[12px] text-[var(--text-muted)]">
+                        {formatDuration(selectedLog.durationMs)}
+                      </span>
+                      <StatusBadge status={selectedLog.status as StatusValue} />
                     </div>
                   </div>
-                )
-              })
-            })()}
-          </div>
-        )}
-      </Card>
 
-      {/* Diagnostics Drawer */}
-      <StepLogDrawer
-        log={selectedLog}
-        onClose={() => setSelectedLog(null)}
-        onAddNote={handleAddNote}
-      />
+                  {selectedLog.status === 'passed' && (selectedLog as any).verifiedSummary && (
+                    <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3.5 text-[13px] text-[var(--success)]">
+                      ✓ {(selectedLog as any).verifiedSummary}
+                    </div>
+                  )}
+
+                  {selectedLog.status === 'failed' &&
+                    (selectedLog.errorMessage || (selectedLog as any).error) && (
+                      <div
+                        className={`rounded-lg border p-3.5 space-y-1 text-[13px] ${
+                          (selectedLog as any).failureSource === 'config_or_tool'
+                            ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                            : 'border-rose-500/30 bg-rose-500/10 text-[var(--danger)]'
+                        }`}
+                      >
+                        <div className="font-semibold text-[12px] uppercase tracking-wider">
+                          {(selectedLog as any).failureSource === 'config_or_tool'
+                            ? 'Setup / Configuration Issue'
+                            : 'Website Issue'}
+                        </div>
+                        <p className="break-words">
+                          {selectedLog.errorMessage || (selectedLog as any).error}
+                        </p>
+                      </div>
+                    )}
+
+                  {shotUrl && (
+                    <div className="space-y-1.5">
+                      <div className="text-[12px] font-medium text-[var(--text-muted)]">
+                        Screenshot
+                      </div>
+                      <a href={shotUrl} target="_blank" rel="noreferrer" className="block">
+                        <img
+                          src={shotUrl}
+                          alt="Step screenshot"
+                          className="w-full max-h-64 object-contain rounded-lg border border-[var(--border)] bg-[var(--bg)]"
+                        />
+                      </a>
+                    </div>
+                  )}
+
+                  {/* QA Notes */}
+                  <div className="space-y-2 border-t border-[var(--border)] pt-3">
+                    <div className="text-[12px] font-semibold text-[var(--text)]">Notes</div>
+                    {(selectedLog.qaNotes || []).length > 0 && (
+                      <div className="space-y-1.5">
+                        {(selectedLog.qaNotes || []).map((n) => (
+                          <div
+                            key={n.id}
+                            className="text-[12px] rounded-md border border-[var(--border)] bg-[var(--surface-elevated)]/50 px-3 py-2"
+                          >
+                            <span className="font-semibold text-[var(--text)]">{n.author}: </span>
+                            <span className="text-[var(--text-muted)]">{n.note}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <form onSubmit={(e) => handleAddNote(e, selectedLog.id)} className="flex gap-2">
+                      <input
+                        type="text"
+                        value={noteText}
+                        onChange={(e) => setNoteText(e.target.value)}
+                        placeholder="Add a note on this step..."
+                        className="flex-1 h-9 px-3 text-[12.5px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
+                      />
+                      <Button type="submit" variant="secondary" size="sm">
+                        Save Note
+                      </Button>
+                    </form>
+                  </div>
+                </>
+              ) : (
+                <div className="py-12 text-center text-[13px] text-[var(--text-muted)]">
+                  Select any step on the left to inspect its details.
+                </div>
+              )}
+            </Card>
+          </div>
+        )
+      })()}
     </div>
   )
 }

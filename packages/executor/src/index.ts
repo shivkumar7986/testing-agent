@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { StandardCheckResult } from './standardsRunner'
-import { runFormStandardChecks } from './standardsRunner'
+import { runFormStandardChecks, readVisiblePageError } from './standardsRunner'
 import { chromium, type BrowserContext, type Locator, type Page, type Request } from 'playwright'
 import type { Expect, PlaywrightPlan, PlaywrightStep, Target } from '@testing-agent/shared'
 export {
@@ -716,6 +716,8 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
           caseFailed = true
           const freshBlocked = blocked.slice(blockedBefore)
           const { category, message, detail } = classifyError(e as Error, freshBlocked)
+          const pageError = await readVisiblePageError(page)
+          const enrichedMessage = pageError ? `${message} — Website error: "${pageError}"` : message
 
           const shotName = `${safeName(s.id)}.png`
           const shot = path.join(shotDir, shotName)
@@ -726,9 +728,9 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
           await emit({
             id: s.id, caseId: c.id, title: s.title, status: 'failed',
             ms: Math.round(performance.now() - t0), check: s.expect.type, healed,
-            error: vault.scrub(message),
+            error: vault.scrub(enrichedMessage),
             errorCategory: category,
-            errorDetail: vault.scrub(detail),
+            errorDetail: vault.scrub(pageError ? `${detail}\nWebsite error: ${pageError}` : detail),
             screenshot: shot,
             ...(ambiguous ? { warning: 'ambiguous_locator' as const } : {}),
           })
