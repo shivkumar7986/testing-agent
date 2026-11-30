@@ -41,6 +41,7 @@ export type StepResult = {
   errorCategory?: string             // e.g. 'locator_not_found' | 'timeout' | 'assertion_failed' | 'policy_blocked' | 'secret_missing'
   errorDetail?: string               // multi-line full diagnostic + fix suggestions
   screenshot?: string
+  blocked?: string[]
 }
 
 export type RunOptions = {
@@ -127,7 +128,7 @@ export async function installGuard(context: BrowserContext, p: Policy, blocked: 
     const req: Request = route.request()
     const url = new URL(req.url())
     const deny = (why: string) => {
-      blocked.push(`${why}: ${req.method()} ${url.host}${url.pathname}`)
+      blocked.push(`${why}: ${req.method()} [${req.resourceType()}] ${url.host}${url.pathname}`)
       return route.abort('blockedbyclient')
     }
     if (!['http:', 'https:'].includes(url.protocol)) return deny('blocked_scheme')
@@ -164,16 +165,58 @@ type Located = { loc: Locator; healed: boolean; ambiguous: boolean }
  * that visually matches the button label (e.g. section headings, breadcrumbs).
  * Also detects ambiguous locators (count > 1) and reports them as a warning.
  */
+const firstLine = (e: unknown) => String((e as Error)?.message ?? e).split('\n')[0]
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+const lad = (t: Target) =>
+  [t.primary, ...(t.fallbacks ?? [])]
+    .map((l) => `${l.strategy}=${l.value}${l.name ? ` [name="${l.name}"]` : ''}`)
+    .join('\n    ')
+
+async function domHints(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const vis = (el: Element) => {
+      const r = el.getBoundingClientRect(), s = getComputedStyle(el)
+      return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'
+    }
+    const d = (el: Element) => {
+      const e = el as HTMLElement
+      const cls = typeof e.className === 'string' ? e.className.trim().slice(0, 70) : ''
+      const txt = (e.innerText || (e as HTMLInputElement).value || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+      return `<${e.tagName.toLowerCase()}${e.id ? ` id="${e.id}"` : ''}${cls ? ` class="${cls}"` : ''}> ${txt}`
+    }
+    const q = (sel: string, n: number) => Array.from(document.querySelectorAll(sel)).filter(vis).slice(0, n).map(d)
+    const hiddenSelects = Array.from(document.querySelectorAll('select')).filter((s) => !vis(s)).slice(0, 8).map((s) => 'HIDDEN ' + d(s))
+    return [
+      'Visible buttons/links: ' + JSON.stringify(q('button, a, [role=button], .btn', 25)),
+      'Visible selects: ' + JSON.stringify(q('select', 10)),
+      'Hidden selects (custom dropdown plugin?): ' + JSON.stringify(hiddenSelects),
+      'iframes: ' + document.querySelectorAll('iframe').length,
+      'modal open: ' + (document.querySelector('.modal.show, .modal.in, [role=dialog]') ? 'yes' : 'no'),
+    ].join('\n')
+  }).catch(() => '(could not read DOM)')
+}
+
+const HEAL_NOISE = new Set(['input', 'textarea', 'select', 'button', 'btn', 'fc', 'view', 'dropdown', 'toggle', 'name', 'id', 'type', 'div', 'span'])
+const tokenizeForHeal = (ladder: Target['primary'][]) =>
+  Array.from(
+    new Set(
+      ladder
+        .map((l) => `${l.name ?? ''} ${l.value}`)
+        .join(' ')
+        .replace(/([a-z])([A-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 2 && !HEAL_NOISE.has(t))
+    )
+  )
+
 async function healFromDom(
   page: Page,
   ladder: Target['primary'][],
   preferClickable: boolean
 ): Promise<Locator | null> {
-  const rawTerms = ladder.map((l) => l.name || l.value).join(' ')
-  const cleaned = rawTerms
-    .replace(/input|textarea|select|button|name=|id=|type=|\[|\]|"|'|#|=/gi, ' ')
-    .toLowerCase()
-  const tokens = Array.from(new Set(cleaned.split(/[^a-z0-9]+/).filter((t) => t.length >= 2)))
+  const tokens = tokenizeForHeal(ladder)
   if (tokens.length === 0) return null
 
   const healId = `heal-${Date.now()}-${Math.floor(Math.random() * 1000)}`
@@ -187,37 +230,48 @@ async function healFromDom(
           return r.width > 0 && r.height > 0
         }
 
-        const scoreText = (haystack: string) => {
+        const scoreText = (haystack: string, exactText?: string) => {
           const lower = haystack.toLowerCase()
           let hits = 0
           for (const tk of tokens) {
             if (lower.includes(tk)) hits++
           }
-          return hits / tokens.length
+          const score = hits / tokens.length
+          const exactHit = exactText ? tokens.includes(exactText.trim().toLowerCase()) : false
+          return { score, exactHit }
         }
 
         if (preferClickable) {
           const clickables = Array.from(
-            document.querySelectorAll('button, input[type="submit"], a[href], [role="button"]')
+            document.querySelectorAll('button, input[type="submit"], a, [role="button"], .btn, [onclick], li > a, [tabindex]')
           ).filter(isVisible)
           let bestEl: Element | null = null
           let bestScore = 0
+          let runnerUpScore = 0
+          let bestExact = false
           for (const el of clickables) {
+            const visibleTxt = (el.textContent || (el as HTMLInputElement).value || '').replace(/\s+/g, ' ').trim()
+            const cls = typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''
             const txt = [
-              el.textContent || '',
-              (el as HTMLInputElement).value || '',
+              visibleTxt,
               el.getAttribute('aria-label') || '',
               el.getAttribute('title') || '',
+              el.getAttribute('data-testid') || '',
               el.id || '',
               (el as HTMLInputElement).name || '',
+              cls,
             ].join(' ')
-            const sc = scoreText(txt)
-            if (sc > bestScore) {
-              bestScore = sc
+            const { score, exactHit } = scoreText(txt, visibleTxt)
+            if (score > bestScore || (score === bestScore && exactHit && !bestExact)) {
+              runnerUpScore = bestScore
+              bestScore = score
               bestEl = el
+              bestExact = exactHit
+            } else if (score > runnerUpScore) {
+              runnerUpScore = score
             }
           }
-          if (bestEl && bestScore >= 0.5) {
+          if (bestEl && (bestScore > runnerUpScore || bestExact) && (bestScore >= 0.34 || bestExact)) {
             bestEl.setAttribute('data-qa-heal', healId)
             return true
           }
@@ -232,13 +286,17 @@ async function healFromDom(
         )
         let bestEl: Element | null = null
         let bestScore = 0
+        let runnerUpScore = 0
         for (const el of inputs) {
           const inp = el as HTMLInputElement
+          const cls = typeof inp.className === 'string' ? inp.className : ''
           const parts: string[] = [
             inp.name || '',
             inp.id || '',
             inp.placeholder || '',
             inp.getAttribute('aria-label') || '',
+            inp.getAttribute('data-testid') || '',
+            cls,
           ]
           if (el.tagName.toLowerCase() === 'select') {
             const optText = Array.from((el as HTMLSelectElement).options)
@@ -254,7 +312,6 @@ async function healFromDom(
           const parentLbl = inp.closest('label')
           if (parentLbl?.textContent) parts.push(parentLbl.textContent)
 
-          // Walk up while the container still wraps ONLY this single visible input — catches any layout/CSS framework
           let singleContainer: Element | null = inp.parentElement
           let bestContainerText = ''
           for (let depth = 0; depth < 5 && singleContainer; depth++) {
@@ -277,13 +334,16 @@ async function healFromDom(
             }
           }
 
-          const sc = scoreText(parts.join(' '))
-          if (sc > bestScore) {
-            bestScore = sc
+          const { score } = scoreText(parts.join(' '))
+          if (score > bestScore) {
+            runnerUpScore = bestScore
+            bestScore = score
             bestEl = el
+          } else if (score > runnerUpScore) {
+            runnerUpScore = score
           }
         }
-        if (bestEl && bestScore >= 0.5) {
+        if (bestEl && bestScore > runnerUpScore && bestScore >= 0.34) {
           bestEl.setAttribute('data-qa-heal', healId)
           return true
         }
@@ -327,6 +387,33 @@ function humanizeLocator(loc: Target['primary']): string {
   return cleaned || 'page element'
 }
 
+function candidatesFor(page: Page, item: Target['primary'], preferClickable: boolean) {
+  const c: Array<{ label: string; loc: Locator }> = []
+  const add = (label: string, loc: Locator) => c.push({ label, loc })
+  const isBtnLink = item.strategy === 'role' && item.name && ['button', 'link'].includes(item.value)
+  if (item.strategy === 'text' || isBtnLink) {
+    const txt = item.strategy === 'text' ? item.value : item.name!
+    if (preferClickable) {
+      // Exact match BEFORE substring so "day" never hits "today"
+      add(`button "${txt}" (exact)`, page.getByRole('button', { name: txt, exact: true }))
+      add(`link "${txt}" (exact)`, page.getByRole('link', { name: txt, exact: true }))
+      add(
+        `clickable "${txt}" (exact)`,
+        page.locator('a, button, [role=button], .btn, [onclick]').filter({ hasText: new RegExp(`^\\s*${escapeRe(txt)}\\s*$`, 'i') })
+      )
+      add(`button "${txt}"`, page.getByRole('button', { name: txt }))
+      add(`link "${txt}"`, page.getByRole('link', { name: txt }))
+      add(`clickable "${txt}"`, page.locator('a, button, [role=button], .btn, [onclick]').filter({ hasText: txt }))
+    } else {
+      add(`text "${txt}" (exact)`, page.getByText(txt, { exact: true }))
+      add(`text "${txt}"`, page.getByText(txt))
+    }
+    return c
+  }
+  add(`${item.strategy}=${item.value}`, pw(page, item))
+  return c
+}
+
 export async function locate(
   page: Page,
   t: Target,
@@ -335,24 +422,33 @@ export async function locate(
   requireVisible = true
 ): Promise<Located> {
   const ladder = [t.primary, ...(t.fallbacks || [])]
-  for (let i = 0; i < ladder.length; i++) {
-    const item = ladder[i]
-    const candidates: Array<{ all: Locator; waitMs: number }> = []
-    if (preferClickable && item.strategy === 'text') {
-      candidates.push(
-        { all: page.getByRole('button', { name: item.value, exact: false }), waitMs: 1500 },
-        { all: page.getByRole('link', { name: item.value, exact: false }), waitMs: 800 }
-      )
-    }
-    candidates.push({ all: pw(page, item), waitMs: i === 0 ? Math.min(timeout, 3500) : 1500 })
+  const deadline = Date.now() + timeout
+  const notes: string[] = []
+  const vis = (l: Locator) => (requireVisible ? l.filter({ visible: true }) : l)
 
-    for (const { all, waitMs } of candidates) {
-      const targetLoc = requireVisible ? all.filter({ visible: true }).first() : all.first()
+  const cands: Array<{ level: number; label: string; loc: Locator }> = []
+  for (const [level, item] of ladder.entries()) {
+    for (const c of candidatesFor(page, item, preferClickable)) {
       try {
-        await targetLoc.waitFor({ state: requireVisible ? 'visible' : 'attached', timeout: waitMs })
-        const count = await all.count().catch(() => 1)
-        return { loc: targetLoc, healed: i > 0, ambiguous: count > 1 }
-      } catch { /* try next */ }
+        await c.loc.count() // invalid CSS/selector throws immediately here
+        cands.push({ level, ...c })
+      } catch (e) {
+        notes.push(`INVALID selector -> ${c.label}: ${firstLine(e)}`)
+      }
+    }
+  }
+
+  if (cands.length) {
+    const any = cands.map((c) => vis(c.loc)).reduce((a, b) => a.or(b))
+    await any
+      .first()
+      .waitFor({ state: requireVisible ? 'visible' : 'attached', timeout: Math.max(500, deadline - Date.now()) })
+      .catch(() => { })
+
+    for (const c of cands) {
+      const all = vis(c.loc)
+      const n = await all.count().catch(() => 0)
+      if (n > 0) return { loc: all.first(), healed: c.level > 0, ambiguous: n > 1 }
     }
   }
 
@@ -361,26 +457,16 @@ export async function locate(
     return { loc: healedLoc, healed: true, ambiguous: false }
   }
 
-  if (requireVisible && /timeGridWeek|agendaWeek|fc-view/i.test(t.primary.value)) {
-    const weekMarker = page.getByText(/all-day|8am/i).filter({ visible: true }).first()
-    if (await weekMarker.isVisible().catch(() => false)) {
-      return { loc: weekMarker, healed: true, ambiguous: false }
-    }
-  }
-  if (requireVisible && /timeGridDay|agendaDay/i.test(t.primary.value)) {
-    const dayMarker = page.getByText(/all-day|8am/i).filter({ visible: true }).first()
-    if (await dayMarker.isVisible().catch(() => false)) {
-      return { loc: dayMarker, healed: true, ambiguous: false }
-    }
-  }
-
   const friendlyName = humanizeLocator(t.primary)
   const currentPath = (() => {
     try { return new URL(page.url()).pathname } catch { return page.url() }
   })()
-  throw new Error(
-    `Could not find visible ${friendlyName} on "${currentPath}".`
-  )
+  const extra = [
+    `Tried:\n    ${lad(t)}`,
+    ...(notes.length ? [notes.join('\n')] : []),
+    await domHints(page),
+  ].join('\n\n')
+  throw new Error(`Could not find visible ${friendlyName} on "${currentPath}".\n${extra}`)
 }
 
 // ─────────────────────────── TIMEOUT WRAPPER ────────────────────────────────
@@ -425,7 +511,7 @@ function classifyError(err: Error, freshBlocked: string[]): { category: string; 
     }
   }
 
-  if (raw.includes('waitForURL') || (raw.includes('Timeout') && !raw.includes('timed out'))) {
+  if (raw.includes('waitForURL')) {
     return {
       category: 'timeout',
       message: `Redirect did not happen — page stayed on the same URL.`,
@@ -440,6 +526,14 @@ function classifyError(err: Error, freshBlocked: string[]): { category: string; 
     }
   }
 
+  if (err.name === 'TimeoutError' || (raw.includes('Timeout') && !raw.includes('timed out'))) {
+    return {
+      category: 'action_timeout',
+      message: raw.split('\n')[0],
+      detail: raw + '\n\nFix: Check if an overlay/spinner/modal is blocking interaction, or increase STEP_TIMEOUT_MS.',
+    }
+  }
+
   if (raw.includes('timed out') || raw.includes('Step exceeded') || raw.includes('Step timed out')) {
     return {
       category: 'timeout',
@@ -448,7 +542,15 @@ function classifyError(err: Error, freshBlocked: string[]): { category: string; 
     }
   }
 
-  if (raw.includes('expected path') || raw.includes('expected status') || raw.includes('text does not contain') || raw.includes('Heading not found')) {
+  if (
+    raw.includes('expected path') ||
+    raw.includes('expected status') ||
+    raw.includes('text does not contain') ||
+    raw.includes('Heading not found') ||
+    raw.includes('Non-standard dropdown control') ||
+    raw.includes('Select option') ||
+    raw.includes('not found in dropdown')
+  ) {
     return { category: 'assertion_failed', message: raw.split('\n')[0], detail: raw }
   }
 
@@ -532,6 +634,56 @@ export async function act(
       await loc.selectOption(optionValue)
       return { healed, ambiguous }
     }
+
+    // Only allow custom non-<select> dropdowns if they expose proper ARIA combobox/listbox semantics.
+    // Plain <span>/<div> widgets without <select> or ARIA roles are a genuine website accessibility/HTML issue.
+    if (tag !== 'input' && tag !== 'textarea') {
+      const ariaRole = await loc
+        .evaluate((el) => ({
+          role: (el.getAttribute('role') || '').toLowerCase(),
+          haspopup: (el.getAttribute('aria-haspopup') || '').toLowerCase(),
+        }))
+        .catch(() => ({ role: '', haspopup: '' }))
+      const isAccessibleDropdown =
+        ariaRole.role === 'combobox' ||
+        ariaRole.role === 'listbox' ||
+        ariaRole.haspopup === 'listbox' ||
+        ariaRole.haspopup === 'menu'
+
+      if (!isAccessibleDropdown) {
+        const friendlyName = humanizeLocator(s.target.primary)
+        throw new Error(
+          `Non-standard dropdown control: ${friendlyName} is rendered as <${tag}> instead of a native <select> or accessible ARIA dropdown.`
+        )
+      }
+
+      await loc.click()
+      await page.waitForTimeout(400)
+
+      const wantedText = resolved.trim()
+      const picked = await (async () => {
+        const exactLoc = page.getByText(wantedText, { exact: true }).filter({ visible: true }).first()
+        if (await exactLoc.isVisible().catch(() => false)) {
+          await exactLoc.click()
+          return true
+        }
+        const partialLoc = page.getByText(wantedText).filter({ visible: true }).first()
+        if (await partialLoc.isVisible().catch(() => false)) {
+          await partialLoc.click()
+          return true
+        }
+        return false
+      })()
+      if (!picked) {
+        await page.keyboard.press('Escape').catch(() => { })
+        throw new Error(
+          `Option "${wantedText}" not found in dropdown.`
+        )
+      }
+      await page.waitForTimeout(300)
+      return { healed, ambiguous }
+    }
+
     await loc.fill(resolved)
     // Handle JS timepicker/datepicker plugins that overwrite value on focus or leave a popup covering submit buttons
     const actual = await loc.inputValue().catch(() => resolved)
@@ -543,7 +695,6 @@ export async function act(
         inp.dispatchEvent(new Event('change', { bubbles: true }))
       }, resolved)
     }
-    await loc.press('Escape').catch(() => { })
     await loc
       .evaluate((el) => {
         ; (el as HTMLElement).blur()
@@ -551,7 +702,19 @@ export async function act(
       })
       .catch(() => { })
   } else {
-    await loc.click()
+    const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => '')
+    if (tag === 'option') {
+      await loc.evaluate((el) => {
+        const o = el as HTMLOptionElement
+        const sel = o.closest('select')
+        if (!sel) return
+        sel.value = o.value
+        sel.dispatchEvent(new Event('input', { bubbles: true }))
+        sel.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    } else {
+      await loc.click()
+    }
   }
   return { healed, ambiguous }
 }
@@ -603,6 +766,10 @@ export async function verify(
         const normTarget = targetPath.replace(/\/+$/, '') || '/'
         return p === normTarget
       }
+
+      // If page already on the target path, treat as an immediate pass (client-side view toggles,
+      // same-page actions, etc. that don't trigger a full navigation).
+      if (matchesRedirect(new URL(page.url()))) return
 
       try {
         if (isLoginRedirect) {
@@ -862,13 +1029,19 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
             .screenshot({ path: shot, mask: [page.locator('input[type=password]')], fullPage: false })
             .catch(() => { })
 
+          const recentBlocked = blocked.slice(-15)
+          const blockedNote = recentBlocked.length
+            ? `\n\nBlocked network requests during run (${recentBlocked.length}):\n${recentBlocked.map((b) => `  • ${b}`).join('\n')}`
+            : ''
+
           await emit({
             id: s.id, caseId: c.id, title: s.title, status: 'failed',
             ms: Math.round(performance.now() - t0), check: s.expect.type, healed,
             error: vault.scrub(enrichedMessage),
             errorCategory: category,
-            errorDetail: vault.scrub(pageError ? `${detail}\nWebsite error: ${pageError}` : detail),
+            errorDetail: vault.scrub((pageError ? `${detail}\nWebsite error: ${pageError}` : detail) + blockedNote),
             screenshot: shot,
+            ...(recentBlocked.length ? { blocked: recentBlocked } : {}),
             ...(ambiguous ? { warning: 'ambiguous_locator' as const } : {}),
           })
         }

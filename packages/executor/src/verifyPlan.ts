@@ -1,6 +1,6 @@
 import { chromium } from 'playwright'
 import type { PlaywrightPlan, PlaywrightStep, Target } from '@testing-agent/shared'
-import { act, installGuard, locate, SecretVault, type Policy } from './index'
+import { act, installGuard, locate, resolveTargetUrl, SecretVault, type Policy } from './index'
 
 export interface VerifyWarning {
   stepId: string
@@ -95,7 +95,7 @@ export async function verifyAndHealPlan(
 
         try {
           if (step.op === 'goto') {
-            const targetUrl = new URL(step.value ?? '/', policy.baseUrl).toString()
+            const targetUrl = resolveTargetUrl(step.value ?? '/', policy.baseUrl)
             const res = await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout })
             if ((res?.status() ?? 0) >= 400) {
               warnings.push({
