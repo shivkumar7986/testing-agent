@@ -442,6 +442,12 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
                           : 'Website Issue'}
                       </div>
                       <p className="break-words">{selectedStep.errorMessage}</p>
+                      {(selectedStep as any).requestSummary?.detail &&
+                        (selectedStep as any).requestSummary.detail !== selectedStep.errorMessage && (
+                          <p className="text-[12px] opacity-85 whitespace-pre-line break-words pt-1 border-t border-current/15">
+                            {(selectedStep as any).requestSummary.detail}
+                          </p>
+                        )}
                     </div>
                   )}
 

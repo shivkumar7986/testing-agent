@@ -67,14 +67,23 @@ async function detectForm(page: Page): Promise<{
   submitSelector: string | null
 }> {
   return page.evaluate(() => {
-    const inputs = Array.from(document.querySelectorAll('input, textarea'))
-      .filter((el) => {
-        const html = el as HTMLElement
-        const style = window.getComputedStyle(html)
-        if (style.display === 'none' || style.visibility === 'hidden') return false
-        const t = (el.getAttribute('type') || 'text').toLowerCase()
-        return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
-      })
+    const forms = Array.from(document.querySelectorAll('form')).filter((f) => {
+      const style = window.getComputedStyle(f)
+      const rect = f.getBoundingClientRect()
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.height > 0
+    })
+    if (forms.length === 0) return { fields: [], submitSelector: null }
+
+    const targetForm = forms[0]
+    const inputs = Array.from(targetForm.querySelectorAll('input, textarea')).filter((el) => {
+      const html = el as HTMLInputElement
+      const style = window.getComputedStyle(html)
+      const rect = html.getBoundingClientRect()
+      if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) return false
+      if (html.disabled || html.readOnly) return false
+      const t = (el.getAttribute('type') || 'text').toLowerCase()
+      return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+    })
 
     const fields: FormField[] = inputs.map((el, idx) => {
       const tag = el.tagName.toLowerCase()
@@ -86,8 +95,8 @@ async function detectForm(page: Page): Promise<{
 
       let selector = ''
       if (id) selector = `#${CSS.escape(id)}`
-      else if (name) selector = `${tag}[name="${name.replace(/"/g, '\\"')}"]`
-      else selector = `${tag}:nth-of-type(${idx + 1})`
+      else if (name) selector = `form ${tag}[name="${name.replace(/"/g, '\\"')}"]`
+      else selector = `form ${tag}:nth-of-type(${idx + 1})`
 
       let kind: FormField['kind'] = 'text'
       if (type === 'password') kind = 'password'
@@ -115,8 +124,8 @@ async function detectForm(page: Page): Promise<{
     })
 
     const submitEl =
-      document.querySelector('button[type="submit"], input[type="submit"]') ||
-      Array.from(document.querySelectorAll('button')).find((b) =>
+      targetForm.querySelector('button[type="submit"], input[type="submit"]') ||
+      Array.from(targetForm.querySelectorAll('button')).find((b) =>
         /sign\s*in|log\s*in|sign\s*up|register|submit|save|create/i.test(b.textContent || '')
       )
 
@@ -125,9 +134,9 @@ async function detectForm(page: Page): Promise<{
       const sid = submitEl.getAttribute('id')
       const stype = submitEl.getAttribute('type')
       if (sid) submitSelector = `#${CSS.escape(sid)}`
-      else if (stype === 'submit') submitSelector = `${submitEl.tagName.toLowerCase()}[type="submit"]`
+      else if (stype === 'submit') submitSelector = `form ${submitEl.tagName.toLowerCase()}[type="submit"]`
       else if (submitEl.textContent?.trim()) {
-        submitSelector = `button:has-text("${submitEl.textContent.trim().slice(0, 40)}")`
+        submitSelector = `form button:has-text("${submitEl.textContent.trim().slice(0, 40)}")`
       }
     }
 

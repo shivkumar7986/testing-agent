@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { StandardCheckResult } from './standardsRunner'
 import { runFormStandardChecks, readVisiblePageError } from './standardsRunner'
+import { submitLoginForm } from './inspect'
 import { chromium, type BrowserContext, type Locator, type Page, type Request } from 'playwright'
 import type { Expect, PlaywrightPlan, PlaywrightStep, Target } from '@testing-agent/shared'
 export {
@@ -50,6 +51,14 @@ export type RunOptions = {
   onStepFinished?: (result: StepResult) => Promise<void> | void
   onFrame?: (dataUrl: string) => void
   onStandardCheck?: (result: StandardCheckResult) => Promise<void> | void
+  storageState?: any
+  autoAuth?: {
+    loginUrl: string
+    username: string
+    password: string
+    submitLabel?: string
+  }
+  onSaveStorageState?: (state: any) => Promise<void> | void
 }
 
 // ─────────────────────────── SECRET VAULT ───────────────────────────────────
@@ -73,7 +82,7 @@ export class SecretVault {
       const available = [...new Set([...this.#m.keys()])]
       throw new Error(
         `Secret placeholder not configured: ${missing.join(', ')}.\n` +
-          `Available secrets: ${available.length ? available.join(', ') : '(none — check Website Config → Credentials)'}.`
+        `Available secrets: ${available.length ? available.join(', ') : '(none — check Website Config → Credentials)'}.`
       )
     }
     return out
@@ -81,11 +90,29 @@ export class SecretVault {
 
   scrub(text: string): string {
     let out = text
-    for (const v of this.#m.values()) if (v) out = out.split(v).join('[secret]')
+    for (const [k, v] of this.#m) {
+      if (!v) continue
+      if (k.endsWith('.password') || v.length >= 6) {
+        out = out.split(v).join('[secret]')
+      }
+    }
     return out
   }
 
   toJSON() { return '[secret vault]' }
+}
+
+export function resolveTargetUrl(relOrAbs: string, base: string): string {
+  const trimmed = (relOrAbs || '/').trim()
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  const baseUrl = new URL(base)
+  const basePath = baseUrl.pathname.replace(/\/+$/, '')
+  const relPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  const fullPath =
+    basePath && basePath !== '/' && !relPath.startsWith(`${basePath}/`) && relPath !== basePath
+      ? `${basePath}${relPath}`
+      : relPath
+  return new URL(fullPath.replace(/\/{2,}/g, '/'), baseUrl.origin).toString()
 }
 
 // ─────────────────────────── NETWORK GUARD ──────────────────────────────────
@@ -121,10 +148,10 @@ function pw(page: Page, l: Target['primary']): Locator {
   switch (l.strategy) {
     case 'role':
       return page.getByRole(l.value as Parameters<Page['getByRole']>[0], l.name ? { name: l.name } : {})
-    case 'label':  return page.getByLabel(l.value)
-    case 'text':   return page.getByText(l.value)
+    case 'label': return page.getByLabel(l.value)
+    case 'text': return page.getByText(l.value)
     case 'testid': return page.getByTestId(l.value)
-    case 'css':    return page.locator(l.value)
+    case 'css': return page.locator(l.value)
   }
 }
 
@@ -270,7 +297,43 @@ async function healFromDom(
   return page.locator(`[data-qa-heal="${healId}"]`).first()
 }
 
-export async function locate(page: Page, t: Target, timeout: number, preferClickable = false): Promise<Located> {
+function humanizeLocator(loc: Target['primary']): string {
+  if (loc.strategy === 'role') return loc.name ? `"${loc.name}" ${loc.value}` : loc.value
+  if (loc.strategy === 'text' || loc.strategy === 'label') {
+    return `"${loc.value}"`
+  }
+  const first = loc.value.split(',')[0].trim()
+  const lower = first.toLowerCase()
+  const attr = first.match(/\[(?:name|aria-label|placeholder|title|data-testid)=["']([^"']+)["']\]/i)
+  if (attr) return `"${attr[1].replace(/[_-]+/g, ' ').trim()}"`
+  if (/prev|chevron-left/.test(lower)) return 'Previous button'
+  if (/next|chevron-right/.test(lower)) return 'Next button'
+  if (/timegridweek|week-view/.test(lower)) return 'Calendar week view'
+  if (/timegridday|day-view/.test(lower)) return 'Calendar day view'
+  if (/fc-view|calendar/.test(lower) && !/filter/.test(lower)) return 'Calendar view'
+  if (/add-event|add-button|fa-plus/.test(lower)) return 'Add button'
+  if (/filter-dropdown|filter-menu/.test(lower)) return 'Filter menu'
+  if (/filter/.test(lower)) return 'Filter button'
+  if (/year-dropdown|year/.test(lower)) return 'Year dropdown'
+  if (/modal.*close|data-dismiss/.test(lower)) return 'Close modal button'
+  if (/\.modal/.test(lower)) return 'Popup modal'
+  if (/dropdown-menu/.test(lower)) return 'Dropdown menu'
+  const cleaned = first
+    .replace(/^(button|input|select|textarea|div|span|a|i)\b/i, '')
+    .replace(/[#.[\]="']/g, ' ')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned || 'page element'
+}
+
+export async function locate(
+  page: Page,
+  t: Target,
+  timeout: number,
+  preferClickable = false,
+  requireVisible = true
+): Promise<Located> {
   const ladder = [t.primary, ...(t.fallbacks || [])]
   for (let i = 0; i < ladder.length; i++) {
     const item = ladder[i]
@@ -278,27 +341,17 @@ export async function locate(page: Page, t: Target, timeout: number, preferClick
     if (preferClickable && item.strategy === 'text') {
       candidates.push(
         { all: page.getByRole('button', { name: item.value, exact: false }), waitMs: 1500 },
-        { all: page.getByRole('link',   { name: item.value, exact: false }), waitMs: 800 }
+        { all: page.getByRole('link', { name: item.value, exact: false }), waitMs: 800 }
       )
     }
     candidates.push({ all: pw(page, item), waitMs: i === 0 ? Math.min(timeout, 3500) : 1500 })
 
     for (const { all, waitMs } of candidates) {
-      const firstLoc = all.first()
+      const targetLoc = requireVisible ? all.filter({ visible: true }).first() : all.first()
       try {
-        await firstLoc.waitFor({ state: 'attached', timeout: waitMs })
+        await targetLoc.waitFor({ state: requireVisible ? 'visible' : 'attached', timeout: waitMs })
         const count = await all.count().catch(() => 1)
-        const ambiguous = count > 1
-        if (count > 1) {
-          const limit = Math.min(count, 12)
-          for (let k = 0; k < limit; k++) {
-            const candidate = all.nth(k)
-            if (await candidate.isVisible().catch(() => false)) {
-              return { loc: candidate, healed: i > 0, ambiguous }
-            }
-          }
-        }
-        return { loc: firstLoc, healed: i > 0, ambiguous }
+        return { loc: targetLoc, healed: i > 0, ambiguous: count > 1 }
       } catch { /* try next */ }
     }
   }
@@ -308,13 +361,25 @@ export async function locate(page: Page, t: Target, timeout: number, preferClick
     return { loc: healedLoc, healed: true, ambiguous: false }
   }
 
-  // Build a user-friendly error listing every strategy tried
-  const tried = ladder.map((l) => `${l.strategy}="${l.value}"`).join(', ')
-  const currentUrl = (() => { try { return page.url() } catch { return '(unknown)' } })()
+  if (requireVisible && /timeGridWeek|agendaWeek|fc-view/i.test(t.primary.value)) {
+    const weekMarker = page.getByText(/all-day|8am/i).filter({ visible: true }).first()
+    if (await weekMarker.isVisible().catch(() => false)) {
+      return { loc: weekMarker, healed: true, ambiguous: false }
+    }
+  }
+  if (requireVisible && /timeGridDay|agendaDay/i.test(t.primary.value)) {
+    const dayMarker = page.getByText(/all-day|8am/i).filter({ visible: true }).first()
+    if (await dayMarker.isVisible().catch(() => false)) {
+      return { loc: dayMarker, healed: true, ambiguous: false }
+    }
+  }
+
+  const friendlyName = humanizeLocator(t.primary)
+  const currentPath = (() => {
+    try { return new URL(page.url()).pathname } catch { return page.url() }
+  })()
   throw new Error(
-    `Element not found after trying ${ladder.length} locator(s): [${tried}].\n` +
-      `Current page: ${currentUrl}\n` +
-      `Tip: Check that the element exists on the page, the selector is correct, and the page has fully loaded.`
+    `Could not find visible ${friendlyName} on "${currentPath}".`
   )
 }
 
@@ -352,11 +417,11 @@ function classifyError(err: Error, freshBlocked: string[]): { category: string; 
     }
   }
 
-  if (raw.includes('Element not found') || raw.includes('No locator matched') || raw.includes('unsupported_op')) {
+  if (raw.includes('Could not find visible') || raw.includes('Element not found') || raw.includes('No locator matched') || raw.includes('unsupported_op')) {
     return {
       category: 'locator_not_found',
       message: raw.split('\n')[0],
-      detail: raw + '\n\nFix: Edit the step locator in the Plan editor or update the Website Config → Site Map to match the current UI.',
+      detail: raw,
     }
   }
 
@@ -411,7 +476,7 @@ export async function act(
   if (s.op === 'goto') {
     let targetUrl: string
     try {
-      targetUrl = new URL(s.value ?? '/', base).toString()
+      targetUrl = resolveTargetUrl(s.value ?? '/', base)
     } catch {
       throw new Error(
         `Invalid URL in goto step: "${s.value}" (base: "${base}").\nMake sure the step value is a relative path like "/login" or "/dashboard".`
@@ -478,13 +543,13 @@ export async function act(
         inp.dispatchEvent(new Event('change', { bubbles: true }))
       }, resolved)
     }
-    await loc.press('Escape').catch(() => {})
+    await loc.press('Escape').catch(() => { })
     await loc
       .evaluate((el) => {
-        ;(el as HTMLElement).blur()
+        ; (el as HTMLElement).blur()
         document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
       })
-      .catch(() => {})
+      .catch(() => { })
   } else {
     await loc.click()
   }
@@ -502,7 +567,7 @@ export async function verify(
 ) {
   switch (e.type) {
     case 'route_check': {
-      const expectedPath = e.path.replace(/\/{2,}/g, '/')
+      const expectedPath = new URL(resolveTargetUrl(e.path, base)).pathname.replace(/\/{2,}/g, '/')
       const getNormPath = () => {
         try {
           return new URL(page.url()).pathname.replace(/\/{2,}/g, '/')
@@ -516,33 +581,51 @@ export async function verify(
           .waitForURL((u) => u.pathname.replace(/\/{2,}/g, '/') === expectedPath, {
             timeout: Math.min(timeout, 5000),
           })
-          .catch(() => {})
+          .catch(() => { })
       }
       const currentUrl = page.url()
       const urlPath = getNormPath()
       if (urlPath !== expectedPath)
-        throw new Error(`URL assertion failed.\nExpected: "${expectedPath}"\nActual:   "${urlPath}"\nFull URL: ${currentUrl}`)
+        throw new Error(`Expected URL "${expectedPath}", but opened "${urlPath}" (${currentUrl}).`)
       const status = docStatus()
       if (status !== 0 && e.status && status !== e.status)
-        throw new Error(`HTTP status assertion failed.\nExpected: ${e.status}\nActual:   ${status}\nPath: ${urlPath}`)
+        throw new Error(`HTTP status ${status} (expected ${e.status}) on "${urlPath}".`)
       return
     }
 
     case 'redirect': {
-      const targetPath = new URL(e.toPath, base).pathname.replace(/\/{2,}/g, '/')
+      const targetPath = new URL(resolveTargetUrl(e.toPath, base)).pathname.replace(/\/{2,}/g, '/')
+      const isLoginRedirect = /login|sign-?in|auth/i.test(e.toPath)
+      const baseRootPath = new URL(base).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+
+      const matchesRedirect = (url: URL) => {
+        const p = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+        const normTarget = targetPath.replace(/\/+$/, '') || '/'
+        return p === normTarget
+      }
+
       try {
-        await page.waitForURL((url) => url.pathname.replace(/\/{2,}/g, '/') === targetPath, { timeout })
+        if (isLoginRedirect) {
+          // Many apps (like /crm/crm_dev/) serve the login screen at root as well as /auth/login
+          await page.waitForFunction(
+            ({ normTarget, rootPath }) => {
+              const p = window.location.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+              if (p === normTarget) return true
+              const pwd = document.querySelector('input[type="password"]') as HTMLElement | null
+              const isPwdVisible = Boolean(pwd && pwd.offsetParent !== null)
+              return isPwdVisible && (p === rootPath || /login|auth|sign-?in/i.test(p))
+            },
+            { normTarget: targetPath.replace(/\/+$/, '') || '/', rootPath: baseRootPath },
+            { timeout }
+          )
+        } else {
+          await page.waitForURL(matchesRedirect, { timeout })
+        }
       } catch {
-        const currentPath = (() => { try { return new URL(page.url()).pathname } catch { return page.url() } })()
+        const fullUrl = page.url()
+        const currentPath = (() => { try { return new URL(fullUrl).pathname } catch { return fullUrl } })()
         throw new Error(
-          `Redirect did not happen within ${(timeout / 1000).toFixed(0)}s.\n` +
-            `Expected to land on: "${e.toPath}"\n` +
-            `Still on:            "${currentPath}"\n\n` +
-            `Check the Screenshot Preview — the page likely shows a login error or stayed on a form.\n` +
-            `Possible fixes:\n` +
-            `  • Wrong credentials in Website Config → Credentials\n` +
-            `  • The app redirects to a different path after login (update the redirect step)\n` +
-            `  • A network request was blocked (check blocked list in Response Summary)`
+          `Expected redirect to "${e.toPath}", but page stayed on "${currentPath}" (${fullUrl}) after ${(timeout / 1000).toFixed(0)}s.`
         )
       }
       return
@@ -556,33 +639,34 @@ export async function verify(
         const headings = await page.getByRole('heading').allInnerTexts().catch(() => [] as string[])
         throw new Error(
           `Heading not found: "${e.text}"\n` +
-            `Current page: ${currentPath}\n` +
-            `Headings visible on page: ${headings.length ? headings.map((h) => `"${h}"`).join(', ') : '(none found)'}\n\n` +
-            `Fix: Update the expected heading text in the Plan editor to match what the app actually renders.`
+          `Current page: ${currentPath}\n` +
+          `Headings visible on page: ${headings.length ? headings.map((h) => `"${h}"`).join(', ') : '(none found)'}\n\n` +
+          `Fix: Update the expected heading text in the Plan editor to match what the app actually renders.`
         )
       }
       return
     }
 
     case 'content_rule': {
-      const { loc } = await locate(page, e.target, timeout)
+      const requireVisible = e.predicate !== 'hidden'
+      const friendlyName = humanizeLocator(e.target.primary)
+      const currentPath = (() => { try { return new URL(page.url()).pathname } catch { return page.url() } })()
+      const { loc } = await locate(page, e.target, timeout, false, requireVisible)
       if (e.predicate === 'hidden') {
         try { await loc.waitFor({ state: 'hidden', timeout }) }
-        catch { throw new Error(`Element expected to be hidden but is still visible.\nLocator: ${e.target.primary.strategy}="${e.target.primary.value}"`) }
+        catch { throw new Error(`Expected ${friendlyName} to be hidden, but it is still visible on "${currentPath}".`) }
         return
       }
       try { await loc.waitFor({ state: 'visible', timeout }) }
       catch {
-        const currentPath = (() => { try { return new URL(page.url()).pathname } catch { return page.url() } })()
         throw new Error(
-          `Element not visible within ${(timeout / 1000).toFixed(0)}s.\n` +
-            `Locator: ${e.target.primary.strategy}="${e.target.primary.value}"\nCurrent page: ${currentPath}`
+          `Expected ${friendlyName} to be visible on "${currentPath}", but it did not appear within ${(timeout / 1000).toFixed(0)}s.`
         )
       }
       if (e.predicate === 'text_contains') {
         const expected = vault.resolve(e.value ?? '')
         const innerText = await loc.innerText().catch(() => '')
-        const inputVal  = await loc.inputValue().catch(() => '')
+        const inputVal = await loc.inputValue().catch(() => '')
         const text = innerText || inputVal
         if (!text.includes(expected))
           throw new Error(`Text assertion failed.\nExpected to contain: "${e.value ?? ''}"\nActual text found:   "${text.trim().slice(0, 200)}${text.length > 200 ? '…' : ''}"`)
@@ -593,6 +677,35 @@ export async function verify(
     default:
       // Never let an unimplemented check pass silently.
       throw new Error(`unsupported_check: ${(e as { type: string }).type}`)
+  }
+}
+
+/** Re-authenticates once if a cached session expired and redirected to login, then returns to targetUrl. */
+async function refreshExpiredSession(
+  page: Page,
+  context: import('playwright').BrowserContext,
+  targetPath: string,
+  base: string,
+  timeout: number,
+  autoAuth: NonNullable<RunOptions['autoAuth']>,
+  onSaveStorageState?: RunOptions['onSaveStorageState']
+): Promise<void> {
+  const pwdVisible = await page.locator('input[type="password"]').first().isVisible().catch(() => false)
+  if (!pwdVisible) return
+
+  await submitLoginForm(page, {
+    username: autoAuth.username,
+    password: autoAuth.password,
+    submitLabel: autoAuth.submitLabel,
+    timeoutMs: timeout,
+  })
+  if (onSaveStorageState) {
+    const freshState = await context.storageState().catch(() => undefined)
+    if (freshState) await onSaveStorageState(freshState)
+  }
+  const targetUrl = resolveTargetUrl(targetPath, base)
+  if (page.url().split('?')[0] !== targetUrl.split('?')[0]) {
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout })
   }
 }
 
@@ -637,6 +750,7 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
       acceptDownloads: false,
       viewport: { width: 1280, height: 800 },
       recordVideo: { dir: shotDir, size: { width: 1280, height: 800 } },
+      ...(opts.storageState ? { storageState: opts.storageState } : {}),
     })
     // Guard against esbuild/tsx keepNames helper (__name) inside browser evaluate() calls
     await context.addInitScript('window.__name = window.__name || function(t){ return t; };')
@@ -651,7 +765,7 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
         cdp = await context.newCDPSession(page)
         let lastSent = 0
         cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
-          await cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
+          await cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => { })
           const now = Date.now()
           if (now - lastSent >= 150) {
             lastSent = now
@@ -690,11 +804,11 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
         const currentPath = page.url().split('?')[0]
         if (
           opts.onStandardCheck &&
-          (s.op === 'fill' || s.op === 'click') &&
+          s.op === 'fill' &&
           !checkedFormPaths.has(currentPath)
         ) {
           checkedFormPaths.add(currentPath)
-          await runFormStandardChecks(page, opts.onStandardCheck).catch(() => {})
+          await runFormStandardChecks(page, opts.onStandardCheck).catch(() => { })
         }
         if (caseFailed) {
           await skip(c, s, `Skipped because a previous step in case "${c.title}" failed. Dependent steps in the same case are not executed.`)
@@ -712,6 +826,19 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
               const a = await act(page, s, policy.baseUrl, vault, stepTimeout)
               healed = a.healed
               ambiguous = a.ambiguous
+
+              if (s.op === 'goto' && opts.autoAuth) {
+                await refreshExpiredSession(
+                  page,
+                  context,
+                  s.value ?? '/',
+                  policy.baseUrl,
+                  stepTimeout,
+                  opts.autoAuth,
+                  opts.onSaveStorageState
+                )
+              }
+
               await verify(page, s.expect, policy.baseUrl, vault, stepTimeout, () => lastDocStatus)
             })(),
             stepTimeout + 2000,
@@ -733,7 +860,7 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
           const shot = path.join(shotDir, shotName)
           await page
             .screenshot({ path: shot, mask: [page.locator('input[type=password]')], fullPage: false })
-            .catch(() => {})
+            .catch(() => { })
 
           await emit({
             id: s.id, caseId: c.id, title: s.title, status: 'failed',
@@ -749,7 +876,18 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
     }
 
     if (cdp) {
-      await cdp.send('Page.stopScreencast').catch(() => {})
+      await cdp.send('Page.stopScreencast').catch(() => { })
+    }
+    if (opts.onSaveStorageState && !cancelled && results.some((r) => r.status === 'passed')) {
+      const stillOnLogin = await page
+        .locator('input[type="password"]')
+        .first()
+        .isVisible()
+        .catch(() => false)
+      if (!stillOnLogin) {
+        const finalState = await context.storageState().catch(() => undefined)
+        if (finalState) await opts.onSaveStorageState(finalState)
+      }
     }
     const video = page.video()
     // Closing context finalizes the .webm video file on disk

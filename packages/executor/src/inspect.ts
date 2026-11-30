@@ -408,13 +408,45 @@ export interface AuthenticatedInspectOptions {
 }
 
 export type AuthenticatedInspectResult =
-  | { ok: true; pages: InspectedPage[]; loggedIn: boolean }
+  | { ok: true; pages: InspectedPage[]; loggedIn: boolean; storageState?: any }
   | { ok: false; reason: string; detail?: string }
 
 /**
  * Safely logs in once using SecretVault (read-only except login POST) and inspects
  * the login page, post-login landing page, and up to 4 relevant module pages.
  */
+/** Shared helper to fill and submit a standard login form on the current page. */
+export async function submitLoginForm(
+  page: Page,
+  opts: { username: string; password: string; submitLabel?: string; timeoutMs?: number }
+): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? 8000
+  const userLoc = page
+    .locator(
+      'input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="text"]'
+    )
+    .first()
+  const passLoc = page.locator('input[type="password"]').first()
+
+  await userLoc.waitFor({ state: 'visible', timeout: 3000 })
+  await userLoc.fill(opts.username)
+  await passLoc.waitFor({ state: 'visible', timeout: 3000 })
+  await passLoc.fill(opts.password)
+
+  const submitBtn = opts.submitLabel
+    ? page
+        .getByRole('button', { name: opts.submitLabel, exact: false })
+        .or(page.locator('button[type="submit"], input[type="submit"]'))
+        .first()
+    : page.locator('button[type="submit"], input[type="submit"], button').first()
+
+  await Promise.all([
+    page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {}),
+    submitBtn.click({ timeout: 4000 }),
+  ])
+  await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {})
+}
+
 export async function inspectAuthenticatedSite(
   opts: AuthenticatedInspectOptions
 ): Promise<AuthenticatedInspectResult> {
@@ -499,27 +531,12 @@ export async function inspectAuthenticatedSite(
       const usernameVal = opts.vault.resolve(`{{secret:${opts.usernameKey}}}`)
       const passwordVal = opts.vault.resolve(`{{secret:${opts.passwordKey}}}`)
 
-      const userLoc = page
-        .locator(
-          'input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="text"]'
-        )
-        .first()
-      const passLoc = page.locator('input[type="password"]').first()
-
-      await userLoc.waitFor({ state: 'visible', timeout: 3000 })
-      await userLoc.fill(usernameVal)
-      await passLoc.waitFor({ state: 'visible', timeout: 3000 })
-      await passLoc.fill(passwordVal)
-
-      const submitBtn = opts.submitLabel
-        ? page.getByRole('button', { name: opts.submitLabel, exact: false }).or(page.locator('button[type="submit"], input[type="submit"]')).first()
-        : page.locator('button[type="submit"], input[type="submit"], button').first()
-
-      await Promise.all([
-        page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {}),
-        submitBtn.click({ timeout: 4000 }),
-      ])
-      await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {})
+      await submitLoginForm(page, {
+        username: usernameVal,
+        password: passwordVal,
+        submitLabel: opts.submitLabel,
+        timeoutMs,
+      })
 
       const postPath = new URL(page.url()).pathname.replace(/\/{2,}/g, '/')
       if (postPath !== loginPathNorm) {
@@ -551,7 +568,10 @@ export async function inspectAuthenticatedSite(
       }
     }
 
-    return { ok: true, pages, loggedIn }
+    const storageState = loggedIn
+      ? await context.storageState().catch(() => undefined)
+      : undefined
+    return { ok: true, pages, loggedIn, storageState }
   } catch (err: any) {
     if (opts.signal?.aborted) return { ok: false, reason: 'cancelled', detail: 'Inspection cancelled' }
     return { ok: false, reason: 'navigation_failed', detail: String(err?.message || err).split('\n')[0] }

@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
-type Theme = 'light' | 'dark' | 'system'
+type Theme = 'light' | 'dark'
 export type FormDrawerType =
   | 'add-website'
   | 'create-task'
@@ -40,13 +40,13 @@ interface UIState {
 export const useUIStore = create<UIState>()(
   persist(
     (set) => ({
-      theme: 'system',
+      theme: 'light',
       sidebarCollapsed: false,
       commandMenuOpen: false,
       formDrawer: null,
       formDrawerData: null,
       deleteUserModal: null,
-      setTheme: (theme) => set({ theme }),
+      setTheme: (theme) => set({ theme: theme === 'dark' ? 'dark' : 'light' }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
       setCommandMenuOpen: (commandMenuOpen) => set({ commandMenuOpen }),
       openFormDrawer: (formDrawer, formDrawerData = null) => set({ formDrawer, formDrawerData: formDrawerData ?? null }),

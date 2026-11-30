@@ -11,16 +11,8 @@ function ThemeSync() {
     const root = document.documentElement;
     if (theme === "dark") {
       root.classList.add("dark");
-    } else if (theme === "light") {
-      root.classList.remove("dark");
     } else {
-      const mq = window.matchMedia("(prefers-color-scheme: dark)");
-      const apply = (e: MediaQueryListEvent | MediaQueryList) => {
-        e.matches ? root.classList.add("dark") : root.classList.remove("dark");
-      };
-      apply(mq);
-      mq.addEventListener("change", apply);
-      return () => mq.removeEventListener("change", apply);
+      root.classList.remove("dark");
     }
   }, [theme]);
   return null;

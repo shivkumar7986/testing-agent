@@ -413,6 +413,13 @@ export default function RunPage({ params }: { params: { id: string } }) {
                         <p className="break-words">
                           {selectedLog.errorMessage || (selectedLog as any).error}
                         </p>
+                        {(selectedLog as any).requestSummary?.detail &&
+                          (selectedLog as any).requestSummary.detail !==
+                            (selectedLog.errorMessage || (selectedLog as any).error) && (
+                            <p className="text-[12px] opacity-85 whitespace-pre-line break-words pt-1 border-t border-current/15">
+                              {(selectedLog as any).requestSummary.detail}
+                            </p>
+                          )}
                       </div>
                     )}
 

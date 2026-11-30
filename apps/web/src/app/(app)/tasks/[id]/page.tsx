@@ -19,14 +19,51 @@ const STAGE_LABEL: Record<string, string> = {
   saving: 'Saving plan…',
 }
 
+function humanizeCssSelector(raw: string): string {
+  const first = raw.split(',')[0].trim()
+  const lower = first.toLowerCase()
+
+  // Extract quoted attribute value like [name="username"] or [aria-label="prev"]
+  const attrMatch = first.match(/\[(?:name|aria-label|placeholder|title|data-testid)=["']([^"']+)["']\]/i)
+  if (attrMatch) {
+    const label = attrMatch[1].replace(/[_-]+/g, ' ').trim()
+    if (/^(button|btn)|prev|next|close|submit/i.test(lower)) return `${label} button`
+    if (lower.startsWith('select')) return `${label} dropdown`
+    return `${label} field`
+  }
+
+  if (/prev|chevron-left/.test(lower)) return 'Previous button'
+  if (/next|chevron-right/.test(lower)) return 'Next button'
+  if (/timegridweek|week-view/.test(lower)) return 'Calendar week view'
+  if (/timegridday|day-view/.test(lower)) return 'Calendar day view'
+  if (/fc-view|calendar/.test(lower) && !/filter/.test(lower)) return 'Calendar view'
+  if (/add-event|add-button|fa-plus/.test(lower)) return 'Add button'
+  if (/filter-dropdown|filter-menu/.test(lower)) return 'Filter menu'
+  if (/filter/.test(lower)) return 'Filter button'
+  if (/year-dropdown|year/.test(lower)) return 'Year dropdown'
+  if (/modal.*close|data-dismiss/.test(lower)) return 'Close modal button'
+  if (/\.modal/.test(lower)) return 'Popup modal'
+  if (/dropdown-menu/.test(lower)) return 'Dropdown menu'
+
+  // Fallback: turn ".my-widget_name" or "#login-btn" into "My widget name"
+  const cleaned = first
+    .replace(/^(button|input|select|textarea|div|span|a|i)\b/i, '')
+    .replace(/[#.[\]="']/g, ' ')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return 'page element'
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+}
+
 function friendlyTarget(loc: any): string {
   const primary = loc?.primary || loc
-  if (!primary?.value) return 'element'
-  if (primary.strategy === 'role') return primary.name ? `${primary.value} "${primary.name}"` : primary.value
+  if (!primary?.value) return 'page element'
+  if (primary.strategy === 'role') return primary.name ? `"${primary.name}" ${primary.value}` : primary.value
   if (primary.strategy === 'label') return `"${primary.value}" field`
-  if (primary.strategy === 'placeholder') return `"${primary.value}" input`
+  if (primary.strategy === 'placeholder') return `"${primary.value}" field`
   if (primary.strategy === 'text') return `"${primary.value}"`
-  return primary.value
+  return humanizeCssSelector(String(primary.value))
 }
 
 function friendlyValue(val?: string): string {
@@ -51,7 +88,10 @@ function formatStepDetails(s: any): { opLabel: string; opTone: string; actionTex
     actionText = `Open ${val || '/'}`
   } else if (op === 'fill') {
     opLabel = 'Input'
-    actionText = `Enter ${friendlyValue(val)} into ${friendlyTarget(loc)}`
+    const tgt = friendlyTarget(loc)
+    actionText = tgt.toLowerCase().includes('dropdown')
+      ? `Select ${friendlyValue(val)} in ${tgt}`
+      : `Enter ${friendlyValue(val)} into ${tgt}`
   } else if (op === 'click') {
     opLabel = 'Click'
     actionText = `Click ${friendlyTarget(loc)}`
@@ -66,10 +106,11 @@ function formatStepDetails(s: any): { opLabel: string; opTone: string; actionTex
     expectText = `Heading "${exp.text}" is visible`
   } else if (exp.type === 'content_rule') {
     const tgt = friendlyTarget(exp.target)
-    expectText =
-      exp.predicate === 'text_contains'
-        ? `${tgt} contains "${exp.value || ''}"`
-        : `${tgt} is ${exp.predicate || 'visible'}`
+    if (exp.predicate === 'text_contains') {
+      expectText = exp.value ? `${tgt} contains "${exp.value}"` : `${tgt} is displayed`
+    } else {
+      expectText = `${tgt} is ${exp.predicate || 'visible'}`
+    }
   }
 
   return { opLabel, opTone: 'bg-[var(--hover-subtle)] text-[var(--text-muted)] border border-[var(--border)]', actionText, expectText, mutates: Boolean(t.mutates || s.mutates) }

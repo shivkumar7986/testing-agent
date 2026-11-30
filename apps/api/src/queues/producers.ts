@@ -13,6 +13,7 @@ import {
   inspectAuthenticatedSite,
   verifyAndHealPlan,
   assertSafeTarget,
+  resolveTargetUrl,
   SecretVault,
   type Policy,
   type StepResult,
@@ -28,7 +29,14 @@ import {
 } from '@testing-agent/shared'
 import { env } from '../config/env'
 import { decryptSecret } from '../utils/crypto'
+import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
+
+function isAuthTaskGoal(title: string, prompt: string): boolean {
+  return /\b(login|log\s*in|sign\s*in|sign\s*up|register|logout|log\s*out|unauthori[sz]ed|invalid\s+credentials)\b/i.test(
+    `${title} ${prompt}`
+  )
+}
 import { emitJobEvent, emitRunEvent } from '../realtime/eventBridge'
 
 type ValidationType =
@@ -301,7 +309,7 @@ async function processGeneratePlan({
 
     const allowPrivate = process.env.ALLOW_PRIVATE_TARGETS === 'true' || Boolean(task.website.isInternal)
     const baseParsed = await assertSafeTarget(task.website.baseUrl, { allowPrivate })
-    const loginFullUrl = new URL(task.website.loginUrl || '/', baseParsed).toString()
+    const loginFullUrl = resolveTargetUrl(task.website.loginUrl || '/', task.website.baseUrl)
     await assertSafeTarget(loginFullUrl, { allowPrivate })
 
     setStage('inspecting')
@@ -366,6 +374,9 @@ async function processGeneratePlan({
         })
         if (authRes.ok && authRes.pages.length > 0) {
           inspectedPages = authRes.pages
+          if (authRes.storageState) {
+            saveSessionState(task.websiteId, roleSlug, authRes.storageState)
+          }
           inspectCache.set(cacheKey, { pages: authRes.pages, expiresAt: Date.now() + 5 * 60_000 })
         } else if (!authRes.ok) {
           logger.warn({ taskId, reason: authRes.reason, detail: authRes.detail }, 'Authenticated DOM inspection failed, falling back')
@@ -402,12 +413,21 @@ async function processGeneratePlan({
       }
       : null
 
+    const detectedLandingPath =
+      role?.landingPath ||
+      (inspectedPages.length > 1 ? inspectedPages[1].pathname : undefined) ||
+      '/'
+    const hasSavedSession =
+      !isAuthTaskGoal(task.title, task.prompt) &&
+      Boolean(loadSavedSession(task.websiteId, roleSlug))
+
     const siteCtx: SiteContext = {
       baseUrl: task.website.baseUrl,
       allowedHost: baseParsed.host,
       readOnly: task.website.environment === 'production',
       role: roleName,
-      landingPath: role?.landingPath || '/',
+      landingPath: detectedLandingPath,
+      hasSavedSession,
       secretKeys: { username: `${roleSlug}.username`, password: `${roleSlug}.password` },
       loginPath: new URL(loginFullUrl).pathname.replace(/\/{2,}/g, '/'),
       usernameLabel: authFlow.usernameLabel || authFlow.usernameSelector || 'Email',
@@ -652,12 +672,28 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       })),
     }
 
+    const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
+    const authGoal = isAuthTaskGoal(run.task.title, run.task.prompt)
+    const savedStorageState = !authGoal
+      ? loadSavedSession(run.task.websiteId, runRoleSlug)
+      : undefined
+    const primaryCred = creds[0]
+      ? {
+          loginUrl: run.task.website.loginUrl || '/',
+          username: decryptSecret(creds[0].usernameEncrypted),
+          password: decryptSecret(creds[0].passwordEncrypted),
+        }
+      : undefined
+
     const stepResults: StepResult[] = []
     const runOut = await runPlan(pwPlan, policy, vault, {
       runId,
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir: process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots',
       shouldCancel: () => signal.aborted,
+      storageState: savedStorageState,
+      autoAuth: !authGoal ? primaryCred : undefined,
+      onSaveStorageState: (st) => saveSessionState(run.task.websiteId, runRoleSlug, st),
       onStandardCheck: async (stdRes) => {
         const now = new Date()
         const stepLog = await prisma.stepLog.create({
