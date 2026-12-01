@@ -19,7 +19,6 @@ export default function RunPage({ params }: { params: { id: string } }) {
   const router = useRouter()
   const { run, isLive, setRun, liveFrame } = useRunSocket(params.id)
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null)
-  const [noteText, setNoteText] = useState('')
 
   // Start simulation only in mock mode
   useEffect(() => {
@@ -72,17 +71,6 @@ export default function RunPage({ params }: { params: { id: string } }) {
     }
     mockSocket.stopRunSimulation(run!.id)
     toast.info('Run execution stopped')
-  }
-
-  function handleAddNote(e: React.FormEvent, stepId: string) {
-    e.preventDefault()
-    if (!noteText.trim()) return
-    const text = noteText.trim()
-    setNoteText('')
-    apiClient.addQaNoteToStepLog(run!.id, stepId, text, 'QA Engineer').then((updated) => {
-      setRun({ ...updated })
-      toast.success('Note saved')
-    })
   }
 
   return (
@@ -437,36 +425,6 @@ export default function RunPage({ params }: { params: { id: string } }) {
                       </a>
                     </div>
                   )}
-
-                  {/* QA Notes */}
-                  <div className="space-y-2 border-t border-[var(--border)] pt-3">
-                    <div className="text-[12px] font-semibold text-[var(--text)]">Notes</div>
-                    {(selectedLog.qaNotes || []).length > 0 && (
-                      <div className="space-y-1.5">
-                        {(selectedLog.qaNotes || []).map((n) => (
-                          <div
-                            key={n.id}
-                            className="text-[12px] rounded-md border border-[var(--border)] bg-[var(--surface-elevated)]/50 px-3 py-2"
-                          >
-                            <span className="font-semibold text-[var(--text)]">{n.author}: </span>
-                            <span className="text-[var(--text-muted)]">{n.note}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <form onSubmit={(e) => handleAddNote(e, selectedLog.id)} className="flex gap-2">
-                      <input
-                        type="text"
-                        value={noteText}
-                        onChange={(e) => setNoteText(e.target.value)}
-                        placeholder="Add a note on this step..."
-                        className="flex-1 h-9 px-3 text-[12.5px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
-                      />
-                      <Button type="submit" variant="secondary" size="sm">
-                        Save Note
-                      </Button>
-                    </form>
-                  </div>
                 </>
               ) : (
                 <div className="py-12 text-center text-[13px] text-[var(--text-muted)]">

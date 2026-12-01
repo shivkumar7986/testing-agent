@@ -213,12 +213,12 @@ Rules:
 8. For buttons/links, use strategy "role" (value: "button" or "link", name: exact text) or "text" — NEVER use strategy "label" for buttons.
 9. When <inspected_dom> is provided, use the exact input selectors, exact button text, and exact visible headings from <inspected_dom> instead of guessing. NEVER invent library-specific CSS class names (like .fc-timeGridWeek-view, .modal-dialog, .dropdown-menu) that are not in <inspected_dom> — for visibility assertions, prefer visible text/headings (strategy "text" or "heading") or exact selectors from <inspected_dom>.
 10. After clicking a login/submit button that navigates to another page, use expect.type = "redirect" (not "route_check").
-11. Keep plans concise: at most 10 cases and at most 15 steps per case. However, when <goal> explicitly asks to test "each", "all", or "every" item/submenu/option, include ALL matching items found in <inspected_dom> (check the "group" field on <links> to find every submenu link belonging to a parent menu, and visit all of them — splitting into multiple cases if needed to stay within 15 steps per case). All cases share one browser session unless explicitly testing logout/login. Do NOT repeat "goto" to the dashboard or starting page between cases when navigating via persistent global navigation (such as a sidebar or header menu that remains visible on every page).
+11. Keep plans concise: at most 10 cases and at most 30 steps per case. However, when <goal> explicitly asks to test "each", "all", or "every" item/submenu/option, include ALL matching items found in <inspected_dom> (check the "group" field on <links> to find every submenu link belonging to a parent menu, and visit all of them — splitting into multiple cases if needed to stay within 30 steps per case). All cases share one browser session unless explicitly testing logout/login. Do NOT repeat "goto" to the dashboard or starting page between cases when navigating via persistent global navigation (such as a sidebar or header menu that remains visible on every page).
 12. Client-side UI toggles (such as tab switches, calendar month/week/day buttons, or in-page view switches) do NOT navigate to a new URL — verify them using expect.type="content_rule" with visible text (e.g. "all-day" for time-grid views, or month/year text for month view) or an exact selector from <inspected_dom>, NEVER expect.type="redirect". Use expect.type="heading" only when a heading element/role is confirmed in <inspected_dom>; otherwise use expect.type="content_rule" with strategy="text".
 13. When testing that clicking a sidebar, dropdown, notification bell, or launcher trigger opens a submenu/panel, NEVER verify the clicked element's own label or css "body" (which is always visible). Instead, verify that a child item from <inspected_dom> (check matching "group" on <links>) or a menu/panel container (css "ul ul, .sub-menu, .submenu, .nav-second-level, .treeview-menu, .dropdown-menu, .collapse.show, .collapse.in, [role=\\"menu\\"], [data-state=\\"open\\"], [aria-expanded=\\"true\\"]") becomes visible.`
 
 const STRATEGY_RULES: Record<PlanStrategy, string> = {
-  comprehensive: 'Cover main user flow and key assertions clearly.',
+  comprehensive: 'Cover every instruction, user flow, and assertion accurately and completely.',
   smoke: 'Smoke mode: at most 3 cases, happy paths only, read-only steps where possible.',
   regression: 'Regression mode: include one case per module in <modules> plus the main goal.',
   negative: 'Negative mode: test invalid/empty form submissions and access checks (never append suffixes to {{secret:...}} keys).',
@@ -229,7 +229,7 @@ function formatDomBlock(inspectedPage: InspectedPageSummary | null | undefined):
   return inspectedPage
     ? `\n<inspected_dom url="${escXml(clip(inspectedPage.url, 300))}" pathname="${escXml(clip(inspectedPage.pathname, 200))}" title="${escXml(clip(inspectedPage.title, 200))}">
   <headings>${escJson(inspectedPage.headings, 1500)}</headings>
-  <inputs>${escJson(inspectedPage.inputs, 3500)}</inputs>
+  <inputs>${escJson(inspectedPage.inputs, 5000)}</inputs>
   <buttons>${escJson(inspectedPage.buttons, 1500)}</buttons>
   <links>${escJson(inspectedPage.links, 3000)}</links>${inspectedPage.ariaSnapshot ? `\n  <aria_snapshot>${escXml(clip(inspectedPage.ariaSnapshot, 1500))}</aria_snapshot>` : ''
     }
@@ -346,20 +346,25 @@ export function lintPlaywrightPlan(plan: PlaywrightPlan, c: LintContext): string
 
       if (s.op === 'fill' && s.value !== undefined) {
         const val = s.value.trim()
+        const isLoginStep = /login|sign.?in|auth/i.test(`${cs.title} ${s.title}`)
         const isNegativeTest = /invalid|wrong|empty|space|negative|bad|fake|dummy|incorrect/i.test(
           `${cs.title} ${s.title}`
         )
-        const isDummyValue = /^(wrong|invalid|bad|fake|dummy|test)/i.test(val) || val === ''
-        if (/\S+@\S+\.\S+/.test(val) && !val.includes('{{secret:') && !isNegativeTest && !isDummyValue) {
-          issues.push(`${s.id}: literal email address not allowed; use {{secret:...}} placeholder`)
+        const isDummyValue =
+          /^(wrong|invalid|bad|fake|dummy|test|qa)/i.test(val) ||
+          /@example\.(com|org|net)$/i.test(val) ||
+          val === ''
+        if (isLoginStep && /\S+@\S+\.\S+/.test(val) && !val.includes('{{secret:') && !isNegativeTest && !isDummyValue) {
+          issues.push(`${s.id}: literal email address not allowed in login; use {{secret:...}} placeholder`)
         }
         if (
+          isLoginStep &&
           /password|passcode/i.test(s.target?.primary.value ?? '') &&
           !val.startsWith('{{secret:') &&
           !isNegativeTest &&
           !isDummyValue
         ) {
-          issues.push(`${s.id}: password must use a {{secret:...}} placeholder`)
+          issues.push(`${s.id}: login password must use a {{secret:...}} placeholder`)
         }
       }
 

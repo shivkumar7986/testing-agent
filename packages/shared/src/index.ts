@@ -94,7 +94,7 @@ export const PlaywrightCaseSchema = z.object({
   objective: z.string().optional(),
   expected_outcome: z.string().optional().default(''),
   is_optional: z.boolean().optional().default(false),
-  steps: z.array(PlaywrightStepSchema).min(1).max(15),
+  steps: z.array(PlaywrightStepSchema).min(1).max(30),
 })
 export type PlaywrightCase = z.infer<typeof PlaywrightCaseSchema>
 

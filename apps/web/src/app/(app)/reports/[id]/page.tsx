@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { apiClient } from '@/lib/apiClient'
+import { formatStepDetails } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Task } from '@/mocks/data/tasks.mock'
@@ -421,6 +422,30 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
                       {selectedStep.durationMs}ms
                     </span>
                   </div>
+
+                  {(() => {
+                    const stepTarget = (selectedStep as any).stepTarget
+                    const stepExpected = (selectedStep as any).stepExpected
+                    if (!stepTarget && !stepExpected) return null
+                    const details = formatStepDetails({ target: stepTarget, expected: stepExpected })
+                    if (!details.actionText && !details.expectText) return null
+                    return (
+                      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 p-3 space-y-1 text-[12.5px]">
+                        {details.actionText && (
+                          <div className="text-[var(--text)]">
+                            <span className="font-semibold text-[var(--text-muted)]">Action: </span>
+                            {details.actionText}
+                          </div>
+                        )}
+                        {details.expectText && (
+                          <div className="text-[var(--text)]">
+                            <span className="font-semibold text-[var(--text-muted)]">Verify: </span>
+                            {details.expectText}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
 
                   {selectedStep.status === 'passed' && (selectedStep as any).verifiedSummary && (
                     <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3.5 text-[13px] text-[var(--success)]">

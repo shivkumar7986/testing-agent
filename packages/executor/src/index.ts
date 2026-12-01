@@ -188,15 +188,18 @@ const tokenizeForHeal = (ladder: Target['primary'][]) =>
 async function healFromDom(
   page: Page,
   ladder: Target['primary'][],
-  preferClickable: boolean
+  preferClickable: boolean,
+  allowContentFallback = false,
+  fillValue?: string
 ): Promise<Locator | null> {
   const tokens = tokenizeForHeal(ladder)
   if (tokens.length === 0) return null
+  const preferSelect = ladder.some((l) => l.strategy === 'css' && /^\s*select\b/i.test(l.value))
 
   const healId = `heal-${Date.now()}-${Math.floor(Math.random() * 1000)}`
   const matched = await page
     .evaluate(
-      ({ tokens, preferClickable, healId }) => {
+      ({ tokens, preferClickable, healId, allowContentFallback, preferSelect, fillValue }) => {
         const isVisible = (el: Element) => {
           const s = window.getComputedStyle(el)
           if (s.display === 'none' || s.visibility === 'hidden') return false
@@ -246,7 +249,7 @@ async function healFromDom(
 
           const clickables = Array.from(
             document.querySelectorAll(
-              'button, input[type="submit"], a, [role="button"], .btn, [onclick], [data-toggle="dropdown"], [data-bs-toggle="dropdown"], li > a, [tabindex], [class*="launcher" i], [class*="grid" i], [class*="dots" i], [class*="notif" i], [class*="bell" i], [class*="app" i], [id*="switch" i], span:has(> i > svg), header span:has(svg), .navbar span:has(svg), [class*="header" i] span:has(svg), [class*="topbar" i] span:has(svg), img[alt], img[src*="grid" i], img[src*="app" i], img[src*="dot" i]'
+              'button, input[type="submit"], a, [role="button"], .btn, [onclick], [data-toggle="dropdown"], [data-bs-toggle="dropdown"], li > a, [tabindex], [class*="launcher" i], [class*="grid" i], [class*="dots" i], [class*="noti" i], [id*="noti" i], [class*="bell" i], [class*="app" i], [id*="switch" i], span:has(> i > svg), header span:has(svg), .navbar span:has(svg), [class*="header" i] span:has(svg), [class*="topbar" i] span:has(svg), img[alt], img[src*="grid" i], img[src*="app" i], img[src*="dot" i]'
             )
           ).filter(isVisible)
           let bestEl: Element | null = null
@@ -280,7 +283,7 @@ async function healFromDom(
               parentCls,
               parentId,
             ].join(' ')
-            let txt = /notif/i.test(rawTxt) && !/bell/i.test(rawTxt) ? `${rawTxt} bell` : rawTxt
+            let txt = /noti/i.test(rawTxt) && !/bell/i.test(rawTxt) ? `${rawTxt} bell` : rawTxt
             if (/\b(apps?|grid|launcher|control-sidebar|waffle|th-large|th|dots|switch|switcher|modules?)\b/i.test(rawTxt)) {
               txt += ' th grid launcher apps'
             }
@@ -335,6 +338,9 @@ async function healFromDom(
           const parentLbl = inp.closest('label')
           if (parentLbl?.textContent) parts.push(parentLbl.textContent)
 
+          const fieldGroupLabel = inp.closest('.form-group, .field-group, [class*="col-"]')?.querySelector('label')?.textContent
+          if (fieldGroupLabel) parts.push(fieldGroupLabel)
+
           let singleContainer: Element | null = inp.parentElement
           let bestContainerText = ''
           for (let depth = 0; depth < 5 && singleContainer; depth++) {
@@ -352,12 +358,23 @@ async function healFromDom(
 
           let p: Element | null = inp
           for (let d = 0; d < 4 && p; d++, p = p.parentElement) {
-            if (p.previousElementSibling?.textContent) {
-              parts.push(p.previousElementSibling.textContent)
+            const sib = p.previousElementSibling
+            // Never steal another input's column/field label
+            if (sib?.textContent && !sib.querySelector('input, textarea, select')) {
+              parts.push(sib.textContent)
             }
           }
 
-          const { score } = scoreText(parts.join(' '))
+          let { score } = scoreText(parts.join(' '))
+          const elTag = el.tagName.toLowerCase()
+          if (preferSelect && elTag === 'select') score += 0.25
+          if (elTag === 'select' && fillValue) {
+            const wanted = fillValue.trim().toLowerCase()
+            const hasOpt = Array.from((el as HTMLSelectElement).options).some(
+              (o) => o.text.trim().toLowerCase() === wanted || o.value.trim().toLowerCase() === wanted
+            )
+            if (hasOpt) score += 0.4
+          }
           if (score > bestScore) {
             runnerUpScore = bestScore
             bestScore = score
@@ -370,6 +387,8 @@ async function healFromDom(
           bestEl.setAttribute('data-qa-heal', healId)
           return true
         }
+
+        if (!allowContentFallback) return false
 
         // Fallback for content_rule visibility checks: match visible containers, headings, or filter/menu options
         const contentEls = Array.from(
@@ -394,7 +413,7 @@ async function healFromDom(
         }
         return false
       },
-      { tokens, preferClickable, healId }
+      { tokens, preferClickable, healId, allowContentFallback, preferSelect, fillValue }
     )
     .catch(() => false)
 
@@ -492,7 +511,9 @@ export async function locate(
   timeout: number,
   preferClickable = false,
   requireVisible = true,
-  scopeHint?: string
+  scopeHint?: string,
+  allowContentFallback = false,
+  fillValue?: string
 ): Promise<Located> {
   const ladder = [t.primary, ...(t.fallbacks || [])]
   const deadline = Date.now() + timeout
@@ -528,7 +549,7 @@ export async function locate(
     }
   }
 
-  const healedLoc = await healFromDom(page, ladder, preferClickable)
+  const healedLoc = await healFromDom(page, ladder, preferClickable, allowContentFallback, fillValue)
   if (healedLoc) {
     return { loc: healedLoc, healed: true, ambiguous: false }
   }
@@ -643,6 +664,7 @@ function classifyError(err: Error, freshBlocked: string[]): { category: string; 
     raw.includes('expected status') ||
     raw.includes('text does not contain') ||
     raw.includes('Heading not found') ||
+    raw.includes('Wrong redirect:') ||
     raw.includes('Non-standard dropdown control') ||
     raw.includes('Select option') ||
     raw.includes('not found in dropdown')
@@ -687,10 +709,19 @@ export async function act(
   if (!s.target) throw new Error(
     `Step "${s.title}" (op: ${s.op}) is missing a target locator.\nEdit this step in the Plan editor to add a valid selector.`
   )
-  const { loc, healed, ambiguous } = await locate(page, s.target, timeout, s.op === 'click', true, s.title)
+  const fillVal = s.op === 'fill' ? vault.resolve(s.value ?? '') : undefined
+  let { loc, healed, ambiguous } = await locate(page, s.target, timeout, s.op === 'click', true, s.title, false, fillVal)
   if (s.op === 'fill') {
     const resolved = vault.resolve(s.value ?? '')
-    const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input')
+    let tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input')
+    if (tag !== 'select' && tag !== 'input' && tag !== 'textarea') {
+      const recovered = await healFromDom(page, [s.target.primary, { strategy: 'text', value: s.title }], false, false, resolved)
+      if (recovered) {
+        loc = recovered
+        tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input')
+        healed = true
+      }
+    }
     if (tag === 'select') {
       const deadline = Date.now() + Math.min(timeout, 5000)
       let optionValue: string | null = null
@@ -780,7 +811,17 @@ export async function act(
       return { healed, ambiguous }
     }
 
-    await loc.fill(resolved)
+    const isReadOnly = await loc.evaluate((el) => Boolean((el as HTMLInputElement).readOnly)).catch(() => false)
+    if (isReadOnly) {
+      await loc.evaluate((el, val) => {
+        const inp = el as HTMLInputElement
+        inp.value = val
+        inp.dispatchEvent(new Event('input', { bubbles: true }))
+        inp.dispatchEvent(new Event('change', { bubbles: true }))
+      }, resolved)
+    } else {
+      await loc.fill(resolved)
+    }
     // Handle JS timepicker/datepicker plugins that overwrite value on focus or leave a popup covering submit buttons
     const actual = await loc.inputValue().catch(() => resolved)
     if (actual !== resolved) {
@@ -809,7 +850,27 @@ export async function act(
         sel.dispatchEvent(new Event('change', { bubbles: true }))
       })
     } else {
-      await loc.click()
+      // If a card's title/text is outside its <a href> (e.g. avatar link + sibling <h4>Name</h4>), click the card's link
+      const cardHref = await loc
+        .evaluate((el) => {
+          if (el.closest('a, button, [role="button"], [onclick], input, select, textarea')) return null
+          let p: Element | null = el.parentElement
+          for (let d = 0; d < 3 && p; d++, p = p.parentElement) {
+            const links = Array.from(p.querySelectorAll('a[href]')).filter((a) => {
+              const h = (a.getAttribute('href') || '').trim()
+              return h && h !== '#' && !h.startsWith('javascript:')
+            })
+            if (links.length === 1) return links[0].getAttribute('href')
+            if (links.length > 1) break
+          }
+          return null
+        })
+        .catch(() => null)
+      if (cardHref) {
+        await page.locator(`a[href="${cardHref.replace(/"/g, '\\"')}"]`).filter({ visible: true }).first().click()
+      } else {
+        await loc.click()
+      }
     }
   }
   return { healed, ambiguous }
@@ -886,9 +947,12 @@ export async function verify(
         }
       } catch {
         const fullUrl = page.url()
-        const currentPath = (() => { try { return new URL(fullUrl).pathname } catch { return fullUrl } })()
+        const currentPath = (() => { try { return new URL(fullUrl).pathname.replace(/\/{2,}/g, '/') } catch { return fullUrl } })()
         throw new Error(
-          `Expected redirect to "${e.toPath}", but page stayed on "${currentPath}" (${fullUrl}) after ${(timeout / 1000).toFixed(0)}s.`
+          `Wrong redirect: expected "${targetPath}", but landed on "${currentPath}".\n` +
+          `Expected redirect: ${targetPath}\n` +
+          `Actual URL: ${currentPath} (${fullUrl})\n` +
+          `Fix: Check if the app redirected to the wrong page, or update the expected redirect path.`
         )
       }
       return
@@ -931,7 +995,7 @@ export async function verify(
         }
         return
       }
-      const { loc } = await locate(page, e.target, timeout, false, requireVisible)
+      const { loc } = await locate(page, e.target, timeout, false, requireVisible, undefined, true)
       try { await loc.waitFor({ state: 'visible', timeout }) }
       catch {
         throw new Error(
@@ -940,9 +1004,21 @@ export async function verify(
       }
       if (e.predicate === 'text_contains') {
         const expected = vault.resolve(e.value ?? '')
-        const innerText = await loc.innerText().catch(() => '')
-        const inputVal = await loc.inputValue().catch(() => '')
-        const text = innerText || inputVal
+        const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => '')
+        let text = ''
+        if (tag === 'select') {
+          text = await loc
+            .evaluate((el) => {
+              const sel = el as HTMLSelectElement
+              const opt = sel.options[sel.selectedIndex]
+              return opt ? `${opt.text} ${opt.value}` : sel.value
+            })
+            .catch(() => '')
+        } else {
+          const innerText = await loc.innerText().catch(() => '')
+          const inputVal = await loc.inputValue().catch(() => '')
+          text = inputVal || innerText
+        }
         if (!text.includes(expected))
           throw new Error(`Text assertion failed.\nExpected to contain: "${e.value ?? ''}"\nActual text found:   "${text.trim().slice(0, 200)}${text.length > 200 ? '…' : ''}"`)
       }

@@ -133,15 +133,8 @@ function mapExpectType(type: Expect['type']): ValidationType {
   return 'custom'
 }
 
-function inferStrategyFromPrompt(prompt: string): PlanStrategy {
-  const p = prompt.toLowerCase()
-  const hasNegative = /\b(invalid|wrong|empty|missing|error|validation|boundary|min|max|negative|403|404|fail|reject)\b/.test(p)
-  const hasPositive = /\b(valid|success|redirect|dashboard|login|submit|create|add|verify)\b/.test(p)
-  const isMultiStep = /\b1\.|\b2\.|\b3\./.test(p) || prompt.length > 260 || /\b(comprehensive|all|end-to-end|e2e|suite)\b/.test(p)
-
-  if (hasNegative && !hasPositive && !isMultiStep) return 'negative'
-  if (hasNegative || isMultiStep) return 'comprehensive'
-  return 'smoke'
+function inferStrategyFromPrompt(_prompt: string): PlanStrategy {
+  return 'comprehensive'
 }
 
 function createInProcessQueue<T>(

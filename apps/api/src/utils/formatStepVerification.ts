@@ -102,6 +102,8 @@ export function enrichStepLogsWithPlan(stepLogs: any[], plan?: any) {
       action: l.checkPerformed,
       caseTitle: planCase?.title || l.caseTitle || 'Test Case',
       caseExpectedOutcome: planCase?.expectedOutcome || null,
+      stepTarget: planStep?.target ?? null,
+      stepExpected: planStep?.expected ?? null,
       verifiedSummary,
       failureSource,
     }

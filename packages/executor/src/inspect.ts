@@ -321,7 +321,7 @@ async function extractDomFromPage(page: Page) {
         const iconMatch = iconCls.match(/\b(?:fa|bi|mdi|ti|icon)-([a-z0-9-]+)\b/i)
         if (iconMatch) return `icon:${iconMatch[1]}`
         const selfMeta = `${el.id || ''} ${typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''}`
-        const metaMatch = selfMeta.match(/\b(bell|notif[a-z]*|alert|launcher|grid|apps?|switch[a-z]*|profile|user|settings?)\b/i)
+        const metaMatch = selfMeta.match(/\b(bell|noti[a-z]*|alert|launcher|grid|apps?|switch[a-z]*|profile|user|settings?)\b/i)
         return metaMatch ? `icon:${metaMatch[1].toLowerCase()}` : ''
       }
 
