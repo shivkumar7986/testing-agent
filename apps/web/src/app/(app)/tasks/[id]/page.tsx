@@ -290,7 +290,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
               <X className="h-3.5 w-3.5" /> Cancel
             </Button>
           </div>
-        ) : (
+        ) : plans.length === 0 ? (
           <Button
             variant="primary"
             size="sm"
@@ -299,7 +299,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
           >
             <Sparkles className="h-3.5 w-3.5" /> Generate plan
           </Button>
-        )}
+        ) : null}
       </div>
 
       {/* Main Grid: Equal 50/50 Width */}
@@ -398,14 +398,16 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                 </h2>
                 <span className="text-[12px] text-[var(--text-muted)] font-mono">({plans.length})</span>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={Boolean(generatingStage)}
-                onClick={() => handleGeneratePlan()}
-              >
-                + New version
-              </Button>
+              {plans.length > 0 && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={Boolean(generatingStage)}
+                  onClick={() => handleGeneratePlan()}
+                >
+                  + New plan
+                </Button>
+              )}
             </div>
 
             {plans.length > 0 ? (

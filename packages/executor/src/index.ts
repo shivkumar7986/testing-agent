@@ -168,36 +168,10 @@ type Located = { loc: Locator; healed: boolean; ambiguous: boolean }
 const firstLine = (e: unknown) => String((e as Error)?.message ?? e).split('\n')[0]
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-const lad = (t: Target) =>
-  [t.primary, ...(t.fallbacks ?? [])]
-    .map((l) => `${l.strategy}=${l.value}${l.name ? ` [name="${l.name}"]` : ''}`)
-    .join('\n    ')
-
-async function domHints(page: Page): Promise<string> {
-  return page.evaluate(() => {
-    const vis = (el: Element) => {
-      const r = el.getBoundingClientRect(), s = getComputedStyle(el)
-      return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'
-    }
-    const d = (el: Element) => {
-      const e = el as HTMLElement
-      const cls = typeof e.className === 'string' ? e.className.trim().slice(0, 70) : ''
-      const txt = (e.innerText || (e as HTMLInputElement).value || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 40)
-      return `<${e.tagName.toLowerCase()}${e.id ? ` id="${e.id}"` : ''}${cls ? ` class="${cls}"` : ''}> ${txt}`
-    }
-    const q = (sel: string, n: number) => Array.from(document.querySelectorAll(sel)).filter(vis).slice(0, n).map(d)
-    const hiddenSelects = Array.from(document.querySelectorAll('select')).filter((s) => !vis(s)).slice(0, 8).map((s) => 'HIDDEN ' + d(s))
-    return [
-      'Visible buttons/links: ' + JSON.stringify(q('button, a, [role=button], .btn', 25)),
-      'Visible selects: ' + JSON.stringify(q('select', 10)),
-      'Hidden selects (custom dropdown plugin?): ' + JSON.stringify(hiddenSelects),
-      'iframes: ' + document.querySelectorAll('iframe').length,
-      'modal open: ' + (document.querySelector('.modal.show, .modal.in, [role=dialog]') ? 'yes' : 'no'),
-    ].join('\n')
-  }).catch(() => '(could not read DOM)')
-}
-
-const HEAL_NOISE = new Set(['input', 'textarea', 'select', 'button', 'btn', 'fc', 'view', 'dropdown', 'toggle', 'name', 'id', 'type', 'div', 'span'])
+const HEAL_NOISE = new Set([
+  'input', 'textarea', 'select', 'button', 'btn', 'fc', 'fa', 'fas', 'far', 'fab', 'fal',
+  'bi', 'mdi', 'ti', 'glyphicon', 'icon', 'view', 'dropdown', 'toggle', 'name', 'id', 'type', 'div', 'span',
+])
 const tokenizeForHeal = (ladder: Target['primary'][]) =>
   Array.from(
     new Set(
@@ -271,7 +245,9 @@ async function healFromDom(
           }
 
           const clickables = Array.from(
-            document.querySelectorAll('button, input[type="submit"], a, [role="button"], .btn, [onclick], li > a, [tabindex]')
+            document.querySelectorAll(
+              'button, input[type="submit"], a, [role="button"], .btn, [onclick], [data-toggle="dropdown"], [data-bs-toggle="dropdown"], li > a, [tabindex], [class*="launcher" i], [class*="grid" i], [class*="dots" i], [class*="notif" i], [class*="bell" i], [class*="app" i], [id*="switch" i], span:has(> i > svg), header span:has(svg), .navbar span:has(svg), [class*="header" i] span:has(svg), [class*="topbar" i] span:has(svg), img[alt], img[src*="grid" i], img[src*="app" i], img[src*="dot" i]'
+            )
           ).filter(isVisible)
           let bestEl: Element | null = null
           let bestScore = 0
@@ -280,15 +256,34 @@ async function healFromDom(
           for (const el of clickables) {
             const visibleTxt = (el.textContent || (el as HTMLInputElement).value || '').replace(/\s+/g, ' ').trim()
             const cls = typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''
-            const txt = [
+            const childMeta = Array.from(el.querySelectorAll('i, svg, span, img'))
+              .map((c) => {
+                const cCls = typeof (c as HTMLElement).className === 'string' ? (c as HTMLElement).className : ''
+                return [cCls, c.getAttribute('alt') || '', c.getAttribute('src') || '', c.getAttribute('data-icon') || '', c.getAttribute('aria-label') || ''].join(' ')
+              })
+              .join(' ')
+            const parentEl = el.parentElement
+            const parentCls = parentEl && typeof (parentEl as HTMLElement).className === 'string' ? (parentEl as HTMLElement).className : ''
+            const parentId = parentEl?.id || ''
+            const rawTxt = [
               visibleTxt,
               el.getAttribute('aria-label') || '',
               el.getAttribute('title') || '',
               el.getAttribute('data-testid') || '',
+              el.getAttribute('data-toggle') || '',
+              el.getAttribute('data-target') || '',
+              el.getAttribute('src') || '',
               el.id || '',
               (el as HTMLInputElement).name || '',
               cls,
+              childMeta,
+              parentCls,
+              parentId,
             ].join(' ')
+            let txt = /notif/i.test(rawTxt) && !/bell/i.test(rawTxt) ? `${rawTxt} bell` : rawTxt
+            if (/\b(apps?|grid|launcher|control-sidebar|waffle|th-large|th|dots|switch|switcher|modules?)\b/i.test(rawTxt)) {
+              txt += ' th grid launcher apps'
+            }
             const { score, exactHit } = scoreText(txt, visibleTxt)
             if (score > bestScore || (score === bestScore && exactHit && !bestExact)) {
               runnerUpScore = bestScore
@@ -429,6 +424,8 @@ function humanizeLocator(loc: Target['primary']): string {
   if (/year-dropdown|year/.test(lower)) return 'Year dropdown'
   if (/modal.*close|data-dismiss/.test(lower)) return 'Close modal button'
   if (/\.modal/.test(lower)) return 'Popup modal'
+  if (/fa-bell|bell/.test(lower)) return 'Notification bell button'
+  if (/fa-th|launcher|grid/.test(lower)) return 'App launcher button'
   if (/ul ul|sub-menu|submenu|nav-second-level|treeview-menu|aria-expanded|data-state="open"/i.test(lower)) return 'Submenu items'
   if (/dropdown-menu/.test(lower)) return 'Dropdown menu'
   const cleaned = first
@@ -518,7 +515,7 @@ export async function locate(
     const any = cands.map((c) => vis(c.loc)).reduce((a, b) => a.or(b))
     await any
       .first()
-      .waitFor({ state: requireVisible ? 'visible' : 'attached', timeout: Math.max(500, deadline - Date.now()) })
+      .waitFor({ state: requireVisible ? 'visible' : 'attached', timeout: Math.min(5000, Math.max(500, deadline - Date.now())) })
       .catch(() => { })
 
     for (const c of cands) {
@@ -536,11 +533,11 @@ export async function locate(
     return { loc: healedLoc, healed: true, ambiguous: false }
   }
 
-  // Global framework-agnostic submenu fallback (nested <ul>, Bootstrap/MetisMenu, Radix/Shadcn, ARIA, <details>)
-  if (requireVisible && /ul ul|sub-menu|submenu|nav-second-level|treeview-menu|aria-expanded|data-state="open"/i.test(t.primary.value)) {
+  // Global framework-agnostic submenu/popup fallback (nested <ul>, Bootstrap/MetisMenu, Radix/Shadcn, ARIA, <details>, switchers)
+  if (requireVisible && /ul ul|sub-menu|submenu|nav-second-level|treeview-menu|dropdown-menu|aria-expanded|data-state="open"/i.test(t.primary.value)) {
     const subLoc = page
       .locator(
-        'ul ul, .nav-second-level, .treeview-menu, .sub-menu, .submenu, [class*="submenu" i], [class*="sub-menu" i], .collapse.show, .collapse.in, [role="menu"], [data-state="open"], details[open] > :not(summary)'
+        'ul ul, .nav-second-level, .treeview-menu, .sub-menu, .submenu, [class*="submenu" i], [class*="sub-menu" i], .dropdown-menu, .switcher, [class*="switcher" i], .collapse.show, .collapse.in, [role="menu"], [data-state="open"], details[open] > :not(summary)'
       )
       .filter({ visible: true })
       .first()

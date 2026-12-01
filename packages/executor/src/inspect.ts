@@ -321,12 +321,12 @@ async function extractDomFromPage(page: Page) {
         const iconMatch = iconCls.match(/\b(?:fa|bi|mdi|ti|icon)-([a-z0-9-]+)\b/i)
         if (iconMatch) return `icon:${iconMatch[1]}`
         const selfMeta = `${el.id || ''} ${typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''}`
-        const metaMatch = selfMeta.match(/\b(bell|notif[a-z]*|alert|launcher|grid|apps?|profile|user|settings?)\b/i)
+        const metaMatch = selfMeta.match(/\b(bell|notif[a-z]*|alert|launcher|grid|apps?|switch[a-z]*|profile|user|settings?)\b/i)
         return metaMatch ? `icon:${metaMatch[1].toLowerCase()}` : ''
       }
 
       const seenBtns = new Set<string>()
-      const allButtons = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]'))
+      const allButtons = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], span[id]:has(svg), div[id]:has(> i > svg)'))
         .filter(visible)
         .map((el) => {
           const btn = el as HTMLButtonElement | HTMLInputElement
@@ -354,8 +354,11 @@ async function extractDomFromPage(page: Page) {
 
       const isNavSubLink = (el: Element) => {
         const href = (el.getAttribute('href') || '').trim()
-        if (!href || href === '#' || href.startsWith('javascript:')) return false
-        return Boolean(el.closest('ul ul, .nav-second-level, .sub-menu, .submenu, .treeview-menu, .collapse, .dropdown-menu, aside, nav'))
+        if (!href) return false
+        if (href === '#' || href.startsWith('javascript:')) {
+          return Boolean(el.closest('.switcher, [id*="switch" i], .dropdown-menu, ul ul, .sub-menu, .submenu'))
+        }
+        return Boolean(el.closest('ul ul, .nav-second-level, .sub-menu, .submenu, .treeview-menu, .collapse, .dropdown-menu, .switcher, aside, nav'))
       }
 
       const seenLinks = new Set<string>()
@@ -373,12 +376,14 @@ async function extractDomFromPage(page: Page) {
           }
           const testId = getTestId(el)
           let group = ''
-          const subContainer = el.closest('ul ul, .nav-second-level, .sub-menu, .submenu, .treeview-menu, .collapse, .dropdown-menu')
+          const subContainer = el.closest('ul ul, .nav-second-level, .sub-menu, .submenu, .treeview-menu, .collapse, .dropdown-menu, .switcher, [id*="switch" i]')
           if (subContainer) {
-            const parentLi = subContainer.closest('li, .dropdown, .btn-group')
+            const parentLi = subContainer.closest('li, .dropdown, .btn-group, span[id], div[id]')
             const trigger = parentLi?.querySelector(':scope > a, :scope > button, :scope > span, :scope > div')
             if (trigger && trigger !== el) {
-              group = clip(norm(trigger.textContent || '') || getIconHint(trigger), 40)
+              group = clip(norm(trigger.textContent || '') || getIconHint(trigger) || parentLi?.id || '', 40)
+            } else if (parentLi?.id) {
+              group = clip(parentLi.id, 40)
             }
           }
           const linkText = clip(norm(el.textContent || '') || getIconHint(el), 80)
@@ -390,7 +395,8 @@ async function extractDomFromPage(page: Page) {
           }
         })
         .filter((l): l is NonNullable<typeof l> => {
-          if (!l || !l.text || !l.href || l.href.startsWith('javascript:')) return false
+          if (!l || !l.text || !l.href) return false
+          if (l.href.startsWith('javascript:') && !l.group) return false
           const k = `${l.text}|${l.href}`
           if (seenLinks.has(k)) return false
           seenLinks.add(k)
