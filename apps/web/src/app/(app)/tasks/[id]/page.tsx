@@ -43,6 +43,9 @@ function humanizeCssSelector(raw: string): string {
   if (/year-dropdown|year/.test(lower)) return 'Year dropdown'
   if (/modal.*close|data-dismiss/.test(lower)) return 'Close modal button'
   if (/\.modal/.test(lower)) return 'Popup modal'
+  if (/ul ul|sub-menu|submenu|nav-second-level|treeview-menu|aria-expanded|data-state="open"/i.test(lower)) return 'Submenu items'
+  if (/fa-bell|bell/.test(lower)) return 'Notification bell button'
+  if (/fa-th|launcher|grid/.test(lower)) return 'App launcher button'
   if (/dropdown-menu/.test(lower)) return 'Dropdown menu'
 
   // Fallback: turn ".my-widget_name" or "#login-btn" into "My widget name"
@@ -58,12 +61,13 @@ function humanizeCssSelector(raw: string): string {
 
 function friendlyTarget(loc: any): string {
   const primary = loc?.primary || loc
-  if (!primary?.value) return 'page element'
-  if (primary.strategy === 'role') return primary.name ? `"${primary.name}" ${primary.value}` : primary.value
-  if (primary.strategy === 'label') return `"${primary.value}" field`
-  if (primary.strategy === 'placeholder') return `"${primary.value}" field`
-  if (primary.strategy === 'text') return `"${primary.value}"`
-  return humanizeCssSelector(String(primary.value))
+  const val = String(primary?.value ?? '').trim()
+  if (!val) return 'page element'
+  if (primary.strategy === 'role') return primary.name?.trim() ? `"${primary.name.trim()}" ${val}` : val
+  if (primary.strategy === 'label') return `"${val}" field`
+  if (primary.strategy === 'placeholder') return `"${val}" field`
+  if (primary.strategy === 'text') return `"${val}"`
+  return humanizeCssSelector(val)
 }
 
 function friendlyValue(val?: string): string {
@@ -478,14 +482,24 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                                 Regenerate
                               </Button>
                               {!isApproved && (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  disabled={isBusy}
-                                  onClick={() => handleApprovePlan(p.id)}
-                                >
-                                  Approve plan
-                                </Button>
+                                <>
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={isBusy}
+                                    onClick={() => handleApprovePlan(p.id)}
+                                  >
+                                    Approve plan
+                                  </Button>
+                                  <Button
+                                    variant="danger"
+                                    size="sm"
+                                    disabled={isBusy}
+                                    onClick={() => handleDeletePlan(p.id)}
+                                  >
+                                    Delete
+                                  </Button>
+                                </>
                               )}
                               {isApproved && (
                                 <Button

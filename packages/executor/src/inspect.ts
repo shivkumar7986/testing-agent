@@ -28,6 +28,7 @@ export interface InspectedLink {
   text: string
   href: string
   testId?: string
+  group?: string
 }
 
 export interface InspectedPage {
@@ -305,6 +306,25 @@ async function extractDomFromPage(page: Page) {
           }
         })
 
+      const getIconHint = (el: Element) => {
+        const aria = el.getAttribute('aria-label') || el.getAttribute('title') || ''
+        if (aria) return norm(aria)
+        const imgAlt = el.querySelector('img[alt]')?.getAttribute('alt') || ''
+        if (imgAlt) return norm(imgAlt)
+        const svg = el.querySelector('svg')
+        const svgHint = svg?.getAttribute('aria-label') || svg?.getAttribute('data-icon') || ''
+        if (svgHint) return norm(svgHint)
+        const iconEl = el.querySelector('i[class], span[class*="icon" i], span[class*="fa-" i]')
+        const iconCls = iconEl && typeof (iconEl as HTMLElement).className === 'string'
+          ? (iconEl as HTMLElement).className
+          : ''
+        const iconMatch = iconCls.match(/\b(?:fa|bi|mdi|ti|icon)-([a-z0-9-]+)\b/i)
+        if (iconMatch) return `icon:${iconMatch[1]}`
+        const selfMeta = `${el.id || ''} ${typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''}`
+        const metaMatch = selfMeta.match(/\b(bell|notif[a-z]*|alert|launcher|grid|apps?|profile|user|settings?)\b/i)
+        return metaMatch ? `icon:${metaMatch[1].toLowerCase()}` : ''
+      }
+
       const seenBtns = new Set<string>()
       const allButtons = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]'))
         .filter(visible)
@@ -314,8 +334,7 @@ async function extractDomFromPage(page: Page) {
             el.tagName.toLowerCase() === 'input'
               ? (el as HTMLInputElement).value
               : norm(el.textContent || '')
-          const aria = el.getAttribute('aria-label') || ''
-          const finalText = clip(text || aria, 80)
+          const finalText = clip(text || getIconHint(el), 80)
           const testId = getTestId(el)
           return {
             text: finalText,
@@ -333,9 +352,15 @@ async function extractDomFromPage(page: Page) {
           return true
         })
 
+      const isNavSubLink = (el: Element) => {
+        const href = (el.getAttribute('href') || '').trim()
+        if (!href || href === '#' || href.startsWith('javascript:')) return false
+        return Boolean(el.closest('ul ul, .nav-second-level, .sub-menu, .submenu, .treeview-menu, .collapse, .dropdown-menu, aside, nav'))
+      }
+
       const seenLinks = new Set<string>()
       const allLinks = Array.from(document.querySelectorAll('a[href]'))
-        .filter(visible)
+        .filter((el) => visible(el) || isNavSubLink(el))
         .map((el) => {
           const rawHref = el.getAttribute('href') || ''
           let pathname = rawHref
@@ -347,10 +372,21 @@ async function extractDomFromPage(page: Page) {
             return null
           }
           const testId = getTestId(el)
+          let group = ''
+          const subContainer = el.closest('ul ul, .nav-second-level, .sub-menu, .submenu, .treeview-menu, .collapse, .dropdown-menu')
+          if (subContainer) {
+            const parentLi = subContainer.closest('li, .dropdown, .btn-group')
+            const trigger = parentLi?.querySelector(':scope > a, :scope > button, :scope > span, :scope > div')
+            if (trigger && trigger !== el) {
+              group = clip(norm(trigger.textContent || '') || getIconHint(trigger), 40)
+            }
+          }
+          const linkText = clip(norm(el.textContent || '') || getIconHint(el), 80)
           return {
-            text: clip(norm(el.textContent || ''), 80),
+            text: linkText,
             href: clip(pathname, 120),
             ...(testId ? { testId: clip(testId, 80) } : {}),
+            ...(group ? { group } : {}),
           }
         })
         .filter((l): l is NonNullable<typeof l> => {

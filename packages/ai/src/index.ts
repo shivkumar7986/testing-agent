@@ -29,7 +29,7 @@ export interface InspectedPageSummary {
     options?: string[]
   }>
   buttons: Array<{ text: string; type?: string; id?: string; name?: string; testId?: string }>
-  links: Array<{ text: string; href: string; testId?: string }>
+  links: Array<{ text: string; href: string; testId?: string; group?: string }>
   ariaSnapshot?: string
 }
 
@@ -200,7 +200,7 @@ Return one JSON object only, matching this exact structure (no prose, no markdow
 }
 Rules:
 1. op must be one of: "goto", "fill", "click", "none".
-2. target (required for fill/click) has "primary" and optional "fallbacks", each with "strategy" ("role"|"label"|"text"|"testid"|"css"), "value" (string), and optional "name" (string, for role).
+2. target (required for fill/click) has "primary" and optional "fallbacks", each with "strategy" ("role"|"label"|"text"|"testid"|"css"), "value" (non-empty string — NEVER ""), and optional "name" (string, for role). For icon-only buttons/links with no visible text, use strategy "css" (id/class/icon selector from <inspected_dom>) or "role" with non-empty accessible name — NEVER strategy "text" with empty "".
 3. expect must be one of:
    - { "type": "route_check", "path": "/path", "status": 200 }
    - { "type": "redirect", "toPath": "/dashboard" }
@@ -213,8 +213,9 @@ Rules:
 8. For buttons/links, use strategy "role" (value: "button" or "link", name: exact text) or "text" — NEVER use strategy "label" for buttons.
 9. When <inspected_dom> is provided, use the exact input selectors, exact button text, and exact visible headings from <inspected_dom> instead of guessing. NEVER invent library-specific CSS class names (like .fc-timeGridWeek-view, .modal-dialog, .dropdown-menu) that are not in <inspected_dom> — for visibility assertions, prefer visible text/headings (strategy "text" or "heading") or exact selectors from <inspected_dom>.
 10. After clicking a login/submit button that navigates to another page, use expect.type = "redirect" (not "route_check").
-11. Keep plans concise: at most 10 cases and at most 15 steps per case. All cases share one browser session unless explicitly testing logout/login. Do NOT repeat "goto" to the same page at the start of a case when the previous case already ended on that same page (for consecutive tests on the same page such as negative-to-valid login, navigate once in case 1 and reuse the current page).
-12. Client-side UI toggles (such as tab switches, calendar month/week/day buttons, or in-page view switches) do NOT navigate to a new URL — verify them using expect.type="content_rule" with visible text (e.g. "all-day" for time-grid views, or month/year text for month view) or an exact selector from <inspected_dom>, NEVER expect.type="redirect". Use expect.type="heading" only when a heading element/role is confirmed in <inspected_dom>; otherwise use expect.type="content_rule" with strategy="text".`
+11. Keep plans concise: at most 10 cases and at most 15 steps per case. However, when <goal> explicitly asks to test "each", "all", or "every" item/submenu/option, include ALL matching items found in <inspected_dom> (check the "group" field on <links> to find every submenu link belonging to a parent menu, and visit all of them — splitting into multiple cases if needed to stay within 15 steps per case). All cases share one browser session unless explicitly testing logout/login. Do NOT repeat "goto" to the dashboard or starting page between cases when navigating via persistent global navigation (such as a sidebar or header menu that remains visible on every page).
+12. Client-side UI toggles (such as tab switches, calendar month/week/day buttons, or in-page view switches) do NOT navigate to a new URL — verify them using expect.type="content_rule" with visible text (e.g. "all-day" for time-grid views, or month/year text for month view) or an exact selector from <inspected_dom>, NEVER expect.type="redirect". Use expect.type="heading" only when a heading element/role is confirmed in <inspected_dom>; otherwise use expect.type="content_rule" with strategy="text".
+13. When testing that clicking a sidebar, dropdown, notification bell, or launcher trigger opens a submenu/panel, NEVER verify the clicked element's own label or css "body" (which is always visible). Instead, verify that a child item from <inspected_dom> (check matching "group" on <links>) or a menu/panel container (css "ul ul, .sub-menu, .submenu, .nav-second-level, .treeview-menu, .dropdown-menu, .collapse.show, .collapse.in, [role=\\"menu\\"], [data-state=\\"open\\"], [aria-expanded=\\"true\\"]") becomes visible.`
 
 const STRATEGY_RULES: Record<PlanStrategy, string> = {
   comprehensive: 'Cover main user flow and key assertions clearly.',
@@ -230,7 +231,7 @@ function formatDomBlock(inspectedPage: InspectedPageSummary | null | undefined):
   <headings>${escJson(inspectedPage.headings, 1500)}</headings>
   <inputs>${escJson(inspectedPage.inputs, 3500)}</inputs>
   <buttons>${escJson(inspectedPage.buttons, 1500)}</buttons>
-  <links>${escJson(inspectedPage.links, 1500)}</links>${inspectedPage.ariaSnapshot ? `\n  <aria_snapshot>${escXml(clip(inspectedPage.ariaSnapshot, 1500))}</aria_snapshot>` : ''
+  <links>${escJson(inspectedPage.links, 3000)}</links>${inspectedPage.ariaSnapshot ? `\n  <aria_snapshot>${escXml(clip(inspectedPage.ariaSnapshot, 1500))}</aria_snapshot>` : ''
     }
 </inspected_dom>`
     : '\n<inspected_dom unavailable="true"/>'
@@ -314,6 +315,10 @@ export function lintPlaywrightPlan(plan: PlaywrightPlan, c: LintContext): string
     for (const s of cs.steps) {
       if (seenIds.has(s.id)) issues.push(`Duplicate step id: ${s.id}`)
       seenIds.add(s.id)
+
+      if ((s.op === 'click' || s.op === 'fill') && (!s.target?.primary?.value || !s.target.primary.value.trim())) {
+        issues.push(`${s.id}: target.primary.value must not be empty (use a css selector or non-empty text)`)
+      }
 
       if (s.op === 'goto' && s.value) {
         const v = s.value.trim()

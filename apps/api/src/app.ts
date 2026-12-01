@@ -58,6 +58,7 @@ export function createApp() {
         }
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
         res.setHeader('Content-Type', 'video/webm')
+        res.setHeader('Cache-Control', 'public, max-age=86400')
         if (req.query.download === '1') {
             res.setHeader('Content-Disposition', `attachment; filename="run-${safeDir}.webm"`)
         }
@@ -75,31 +76,7 @@ export function createApp() {
             return
         }
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
-        res.sendFile(fullPath)
-    })
-    app.get('/api/v1/videos/:runDir/:filename', (req, res) => {
-        const safeDir = path.basename(req.params.runDir)
-        const safeName = path.basename(req.params.filename)
-        if (
-            safeDir !== req.params.runDir ||
-            safeName !== req.params.filename ||
-            !/^[a-zA-Z0-9._-]+$/.test(safeDir) ||
-            !/^[a-zA-Z0-9._@-]+\.webm$/.test(safeName)
-        ) {
-            res.status(400).json({ error: { code: 'INVALID_FILENAME', message: 'Invalid video path' } })
-            return
-        }
-        const shotRoot = process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots'
-        const fullPath = path.join(shotRoot, safeDir, safeName)
-        if (!fs.existsSync(fullPath)) {
-            res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Video not found' } })
-            return
-        }
-        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
-        res.setHeader('Content-Type', 'video/webm')
-        if (req.query.download === '1') {
-            res.setHeader('Content-Disposition', `attachment; filename="run-${safeDir}.webm"`)
-        }
+        res.setHeader('Cache-Control', 'public, max-age=86400')
         res.sendFile(fullPath)
     })
     app.use('/api/v1', apiRouter)

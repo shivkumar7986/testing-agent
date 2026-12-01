@@ -48,9 +48,16 @@ export async function verifyAndHealPlan(
   inputPlan: PlaywrightPlan,
   policy: Policy,
   vault: SecretVault,
-  opts: { stepTimeoutMs?: number; signal?: AbortSignal } = {}
+  opts: {
+    stepTimeoutMs?: number
+    maxVerifyMs?: number
+    storageState?: any
+    signal?: AbortSignal
+  } = {}
 ): Promise<VerifyPlanResult> {
-  const timeout = opts.stepTimeoutMs ?? 6000
+  const timeout = opts.stepTimeoutMs ?? 2500
+  const maxVerifyMs = opts.maxVerifyMs ?? 25_000
+  const verifyDeadline = Date.now() + maxVerifyMs
   const plan: PlaywrightPlan = structuredClone(inputPlan)
   const warnings: VerifyWarning[] = []
   let healedCount = 0
@@ -73,6 +80,7 @@ export async function verifyAndHealPlan(
       serviceWorkers: 'block',
       acceptDownloads: false,
       viewport: { width: 1280, height: 800 },
+      ...(opts.storageState ? { storageState: opts.storageState } : {}),
     })
     await context.addInitScript('window.__name = window.__name || function(t){ return t; };')
     await installGuard(context, policy, blocked)
@@ -80,8 +88,9 @@ export async function verifyAndHealPlan(
     page.setDefaultTimeout(timeout)
 
     for (const c of plan.cases) {
+      if (opts.signal?.aborted || Date.now() > verifyDeadline) break
       for (const step of c.steps as PlaywrightStep[]) {
-        if (opts.signal?.aborted) break
+        if (opts.signal?.aborted || Date.now() > verifyDeadline) break
         checkedSteps++
 
         const curPath = (() => {
@@ -126,9 +135,13 @@ export async function verifyAndHealPlan(
 
             // Only actually execute if non-mutating OR we are on the login page
             if (!step.mutates || onLoginPage) {
-              await act(page, step, policy.baseUrl, vault, timeout)
+              if (step.op === 'click') {
+                await loc.click().catch(() => {})
+              } else {
+                await act(page, step, policy.baseUrl, vault, timeout)
+              }
             } else {
-              await loc.waitFor({ state: 'visible', timeout: 2500 }).catch(() => {})
+              await loc.waitFor({ state: 'visible', timeout: 1500 }).catch(() => {})
             }
           }
 

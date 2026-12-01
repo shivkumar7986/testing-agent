@@ -242,6 +242,34 @@ async function healFromDom(
         }
 
         if (preferClickable) {
+          // If a modal/dialog is open and we're looking for a close/dismiss button, check modal close icons first
+          const isCloseIntent = tokens.some((t) => ['close', 'dismiss', 'cancel', 'modal'].includes(t))
+          if (isCloseIntent) {
+            const openModal = document.querySelector('.jconfirm.jconfirm-open, .modal.show, .modal.in, [role="dialog"]')
+            if (openModal && isVisible(openModal)) {
+              const closeBtn = Array.from(
+                openModal.querySelectorAll('.jconfirm-closeIcon, .close, .btn-close, [data-dismiss="modal"], [data-bs-dismiss="modal"], button[aria-label*="close" i], button, a, span')
+              ).find((el) => {
+                if (!isVisible(el)) return false
+                const t = (el.textContent || '').trim().toLowerCase()
+                const cls = typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className.toLowerCase() : ''
+                return (
+                  cls.includes('close') ||
+                  el.hasAttribute('data-dismiss') ||
+                  el.hasAttribute('data-bs-dismiss') ||
+                  t === '×' ||
+                  t === 'x' ||
+                  t === 'close' ||
+                  t === 'cancel'
+                )
+              })
+              if (closeBtn) {
+                closeBtn.setAttribute('data-qa-heal', healId)
+                return true
+              }
+            }
+          }
+
           const clickables = Array.from(
             document.querySelectorAll('button, input[type="submit"], a, [role="button"], .btn, [onclick], li > a, [tabindex]')
           ).filter(isVisible)
@@ -347,6 +375,28 @@ async function healFromDom(
           bestEl.setAttribute('data-qa-heal', healId)
           return true
         }
+
+        // Fallback for content_rule visibility checks: match visible containers, headings, or filter/menu options
+        const contentEls = Array.from(
+          document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="dialog"], [role="menu"], [role="listbox"], .dropdown-menu, ul, div[id], div[class*="filter" i], div[class*="menu" i], button[id*="filter" i]:not([id*="Btn" i])')
+        ).filter((el) => isVisible(el) && !(el.tagName === 'BUTTON' && /btn/i.test(el.id)))
+
+        let bestContentEl: Element | null = null
+        let bestContentScore = 0
+        for (const el of contentEls) {
+          const cls = typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''
+          const visibleTxt = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200)
+          const hay = [el.id || '', cls, el.getAttribute('aria-label') || '', visibleTxt].join(' ')
+          const { score, exactHit } = scoreText(hay, visibleTxt)
+          if (score > bestContentScore || (score === bestContentScore && exactHit)) {
+            bestContentScore = score
+            bestContentEl = el
+          }
+        }
+        if (bestContentEl && bestContentScore >= 0.5) {
+          bestContentEl.setAttribute('data-qa-heal', healId)
+          return true
+        }
         return false
       },
       { tokens, preferClickable, healId }
@@ -358,9 +408,11 @@ async function healFromDom(
 }
 
 function humanizeLocator(loc: Target['primary']): string {
-  if (loc.strategy === 'role') return loc.name ? `"${loc.name}" ${loc.value}` : loc.value
+  const val = (loc.value || '').trim()
+  if (!val) return 'page element'
+  if (loc.strategy === 'role') return loc.name?.trim() ? `"${loc.name.trim()}" ${val}` : val
   if (loc.strategy === 'text' || loc.strategy === 'label') {
-    return `"${loc.value}"`
+    return `"${val}"`
   }
   const first = loc.value.split(',')[0].trim()
   const lower = first.toLowerCase()
@@ -377,6 +429,7 @@ function humanizeLocator(loc: Target['primary']): string {
   if (/year-dropdown|year/.test(lower)) return 'Year dropdown'
   if (/modal.*close|data-dismiss/.test(lower)) return 'Close modal button'
   if (/\.modal/.test(lower)) return 'Popup modal'
+  if (/ul ul|sub-menu|submenu|nav-second-level|treeview-menu|aria-expanded|data-state="open"/i.test(lower)) return 'Submenu items'
   if (/dropdown-menu/.test(lower)) return 'Dropdown menu'
   const cleaned = first
     .replace(/^(button|input|select|textarea|div|span|a|i)\b/i, '')
@@ -401,9 +454,11 @@ function candidatesFor(page: Page, item: Target['primary'], preferClickable: boo
         `clickable "${txt}" (exact)`,
         page.locator('a, button, [role=button], .btn, [onclick]').filter({ hasText: new RegExp(`^\\s*${escapeRe(txt)}\\s*$`, 'i') })
       )
+      add(`text "${txt}" (exact)`, page.getByText(txt, { exact: true }))
       add(`button "${txt}"`, page.getByRole('button', { name: txt }))
       add(`link "${txt}"`, page.getByRole('link', { name: txt }))
       add(`clickable "${txt}"`, page.locator('a, button, [role=button], .btn, [onclick]').filter({ hasText: txt }))
+      add(`text "${txt}"`, page.getByText(txt))
     } else {
       add(`text "${txt}" (exact)`, page.getByText(txt, { exact: true }))
       add(`text "${txt}"`, page.getByText(txt))
@@ -414,12 +469,33 @@ function candidatesFor(page: Page, item: Target['primary'], preferClickable: boo
   return c
 }
 
+async function pickBestMatch(all: Locator, n: number, preferClickable: boolean, scopeHint?: string): Promise<Locator> {
+  if (n <= 1 || !preferClickable) return all.first()
+  const wantSidebar = /sidebar|menu|nav/i.test(scopeHint || '')
+  if (!wantSidebar) return all.first()
+
+  const limit = Math.min(n, 8)
+  for (let i = 0; i < limit; i++) {
+    const candidate = all.nth(i)
+    const inMenu = await candidate
+      .evaluate((el) => {
+        const isBrand = Boolean(el.closest('.logo, .brand, .navbar-brand, [class*="brand" i]'))
+        if (isBrand) return false
+        return Boolean(el.closest('li, aside, [class*="sidebar" i], [id*="sidebar" i], [id*="side-menu" i], nav'))
+      })
+      .catch(() => false)
+    if (inMenu) return candidate
+  }
+  return all.first()
+}
+
 export async function locate(
   page: Page,
   t: Target,
   timeout: number,
   preferClickable = false,
-  requireVisible = true
+  requireVisible = true,
+  scopeHint?: string
 ): Promise<Located> {
   const ladder = [t.primary, ...(t.fallbacks || [])]
   const deadline = Date.now() + timeout
@@ -448,7 +524,10 @@ export async function locate(
     for (const c of cands) {
       const all = vis(c.loc)
       const n = await all.count().catch(() => 0)
-      if (n > 0) return { loc: all.first(), healed: c.level > 0, ambiguous: n > 1 }
+      if (n > 0) {
+        const picked = await pickBestMatch(all, n, preferClickable, scopeHint)
+        return { loc: picked, healed: c.level > 0, ambiguous: n > 1 }
+      }
     }
   }
 
@@ -457,16 +536,30 @@ export async function locate(
     return { loc: healedLoc, healed: true, ambiguous: false }
   }
 
+  // Global framework-agnostic submenu fallback (nested <ul>, Bootstrap/MetisMenu, Radix/Shadcn, ARIA, <details>)
+  if (requireVisible && /ul ul|sub-menu|submenu|nav-second-level|treeview-menu|aria-expanded|data-state="open"/i.test(t.primary.value)) {
+    const subLoc = page
+      .locator(
+        'ul ul, .nav-second-level, .treeview-menu, .sub-menu, .submenu, [class*="submenu" i], [class*="sub-menu" i], .collapse.show, .collapse.in, [role="menu"], [data-state="open"], details[open] > :not(summary)'
+      )
+      .filter({ visible: true })
+      .first()
+    if (await subLoc.isVisible().catch(() => false)) {
+      return { loc: subLoc, healed: true, ambiguous: false }
+    }
+  }
+
   const friendlyName = humanizeLocator(t.primary)
   const currentPath = (() => {
     try { return new URL(page.url()).pathname } catch { return page.url() }
   })()
-  const extra = [
-    `Tried:\n    ${lad(t)}`,
-    ...(notes.length ? [notes.join('\n')] : []),
-    await domHints(page),
-  ].join('\n\n')
-  throw new Error(`Could not find visible ${friendlyName} on "${currentPath}".\n${extra}`)
+  if (notes.length) {
+    console.warn(`[locate] invalid selector notes on ${currentPath}:`, notes.join('; '))
+  }
+  throw new Error(
+    `Could not find visible ${friendlyName} on "${currentPath}".\n` +
+    `Fix: Verify the element is visible on the page or update the step locator.`
+  )
 }
 
 // ─────────────────────────── TIMEOUT WRAPPER ────────────────────────────────
@@ -527,10 +620,16 @@ function classifyError(err: Error, freshBlocked: string[]): { category: string; 
   }
 
   if (err.name === 'TimeoutError' || (raw.includes('Timeout') && !raw.includes('timed out'))) {
+    const cleanDetail = raw.replace(/\u001b\[[0-9;]*m/g, '').trim()
+    const isBlockedByOverlay = /intercepts pointer events/i.test(cleanDetail)
     return {
       category: 'action_timeout',
-      message: raw.split('\n')[0],
-      detail: raw + '\n\nFix: Check if an overlay/spinner/modal is blocking interaction, or increase STEP_TIMEOUT_MS.',
+      message: isBlockedByOverlay
+        ? 'Cannot click element because an open popup, modal, or overlay is covering it.'
+        : 'Action timed out — the element was not ready or could not be interacted with in time.',
+      detail: isBlockedByOverlay
+        ? 'An open modal, dialog, or overlay intercepted the click.\nFix: Close any open modal/popup before this step.'
+        : 'The element did not become ready within the timeout.\nFix: Verify the element is visible and enabled, or increase STEP_TIMEOUT_MS.',
     }
   }
 
@@ -591,7 +690,7 @@ export async function act(
   if (!s.target) throw new Error(
     `Step "${s.title}" (op: ${s.op}) is missing a target locator.\nEdit this step in the Plan editor to add a valid selector.`
   )
-  const { loc, healed, ambiguous } = await locate(page, s.target, timeout, s.op === 'click')
+  const { loc, healed, ambiguous } = await locate(page, s.target, timeout, s.op === 'click', true, s.title)
   if (s.op === 'fill') {
     const resolved = vault.resolve(s.value ?? '')
     const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input')
@@ -818,12 +917,24 @@ export async function verify(
       const requireVisible = e.predicate !== 'hidden'
       const friendlyName = humanizeLocator(e.target.primary)
       const currentPath = (() => { try { return new URL(page.url()).pathname } catch { return page.url() } })()
-      const { loc } = await locate(page, e.target, timeout, false, requireVisible)
       if (e.predicate === 'hidden') {
-        try { await loc.waitFor({ state: 'hidden', timeout }) }
-        catch { throw new Error(`Expected ${friendlyName} to be hidden, but it is still visible on "${currentPath}".`) }
+        const isModalCheck = /modal|dialog|popup|jconfirm/i.test(e.target.primary.value)
+        if (isModalCheck) {
+          const openDialog = page.locator('.jconfirm.jconfirm-open, .modal.show, .modal.in, [role="dialog"]').filter({ visible: true }).first()
+          if (await openDialog.isVisible().catch(() => false)) {
+            try { await openDialog.waitFor({ state: 'hidden', timeout }) }
+            catch { throw new Error(`Expected ${friendlyName} to be hidden, but it is still visible on "${currentPath}".`) }
+            return
+          }
+        }
+        const { loc } = await locate(page, e.target, timeout, false, false).catch(() => ({ loc: null }))
+        if (loc) {
+          try { await loc.waitFor({ state: 'hidden', timeout }) }
+          catch { throw new Error(`Expected ${friendlyName} to be hidden, but it is still visible on "${currentPath}".`) }
+        }
         return
       }
+      const { loc } = await locate(page, e.target, timeout, false, requireVisible)
       try { await loc.waitFor({ state: 'visible', timeout }) }
       catch {
         throw new Error(
@@ -931,20 +1042,21 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
       try {
         cdp = await context.newCDPSession(page)
         let lastSent = 0
+        let lastFrameData = ''
         cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
           await cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => { })
           const now = Date.now()
-          if (now - lastSent >= 150) {
-            lastSent = now
-            opts.onFrame?.(`data:image/jpeg;base64,${data}`)
-          }
+          if (now - lastSent < 200 || data === lastFrameData) return
+          lastSent = now
+          lastFrameData = data
+          opts.onFrame?.(`data:image/jpeg;base64,${data}`)
         })
         await cdp.send('Page.startScreencast', {
           format: 'jpeg',
-          quality: 65,
+          quality: 62,
           maxWidth: 1280,
           maxHeight: 800,
-          everyNthFrame: 2,
+          everyNthFrame: 3,
         })
       } catch {
         cdp = undefined

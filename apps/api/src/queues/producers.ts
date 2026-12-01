@@ -417,9 +417,10 @@ async function processGeneratePlan({
       role?.landingPath ||
       (inspectedPages.length > 1 ? inspectedPages[1].pathname : undefined) ||
       '/'
-    const hasSavedSession =
-      !isAuthTaskGoal(task.title, task.prompt) &&
-      Boolean(loadSavedSession(task.websiteId, roleSlug))
+    const savedSession = !isAuthTaskGoal(task.title, task.prompt)
+      ? loadSavedSession(task.websiteId, roleSlug)
+      : undefined
+    const hasSavedSession = Boolean(savedSession)
 
     const siteCtx: SiteContext = {
       baseUrl: task.website.baseUrl,
@@ -468,7 +469,9 @@ async function processGeneratePlan({
         allowedMutations: [{ method: 'POST', path: loginPathNorm }],
       }
       const verified = await verifyAndHealPlan(result.plan, verifyPolicy, vault, {
-        stepTimeoutMs: 6000,
+        stepTimeoutMs: 2500,
+        maxVerifyMs: 25_000,
+        storageState: savedSession,
         signal: sig,
       })
       finalPlan = verified.plan
