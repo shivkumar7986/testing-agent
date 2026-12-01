@@ -32,6 +32,9 @@ export function CreateTaskDrawer({
   const [instruction, setInstruction] = useState('')
   const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P1')
   const [role, setRole] = useState('Admin')
+  const [mode, setMode] = useState<'planned' | 'autonomous'>('planned')
+  const [startPath, setStartPath] = useState('')
+  const [maxSteps, setMaxSteps] = useState(25)
   const [loading, setLoading] = useState(false)
 
   const editingTask = formDrawerData?.task as any | undefined
@@ -58,12 +61,18 @@ export function CreateTaskDrawer({
         setInstruction(editingTask.prompt || editingTask.instruction || '')
         setPriority(editingTask.priority || 'P1')
         setRole(editingTask.roleName || editingTask.role || 'Admin')
+        setMode(editingTask.mode === 'autonomous' ? 'autonomous' : 'planned')
+        setStartPath(editingTask.autonomousConfig?.startPath || '')
+        setMaxSteps(editingTask.autonomousConfig?.budget?.maxSteps || 25)
         if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
       } else {
         setTitle('')
         setInstruction('')
         setPriority('P1')
         setRole('Admin')
+        setMode('planned')
+        setStartPath('')
+        setMaxSteps(25)
         if (formDrawerData?.websiteId) {
           setSelectedWebsiteId(formDrawerData.websiteId)
         }
@@ -89,18 +98,34 @@ export function CreateTaskDrawer({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!title.trim() || !instruction.trim()) {
+    const effectiveInstruction =
+      instruction.trim() ||
+      (mode === 'autonomous'
+        ? `Thoroughly test "${title.trim()}"${startPath.trim() ? ` starting at ${startPath.trim()}` : ''}: explore relevant pages, UI, forms, validations, console errors, and network requests.`
+        : '')
+    if (!title.trim() || !effectiveInstruction) {
       toast.error('Please fill in all required fields')
       return
     }
+
+    const autonomousConfig =
+      mode === 'autonomous'
+        ? {
+            goal: effectiveInstruction,
+            ...(startPath.trim() ? { startPath: startPath.trim() } : {}),
+            budget: { maxSteps: Math.max(5, Math.min(80, Number(maxSteps) || 25)) },
+          }
+        : undefined
 
     setLoading(true)
     try {
       if (editingTask) {
         await apiClient.updateTask(editingTask.id, {
           title: title.trim(),
-          prompt: instruction.trim(),
-          instruction: instruction.trim(),
+          prompt: effectiveInstruction,
+          instruction: effectiveInstruction,
+          mode,
+          ...(autonomousConfig ? { autonomousConfig } : {}),
         })
         toast.success('Task updated')
         if (typeof window !== 'undefined') {
@@ -116,11 +141,13 @@ export function CreateTaskDrawer({
         websiteId: selectedWebsiteId,
         websiteName: selectedSite?.name || 'Logistics Portal',
         title,
-        instruction,
-        prompt: instruction,
+        instruction: effectiveInstruction,
+        prompt: effectiveInstruction,
         priority,
         role,
         roleName: role,
+        mode,
+        ...(autonomousConfig ? { autonomousConfig } : {}),
         status: 'draft',
       })
       toast.success('Task created successfully')
@@ -214,15 +241,86 @@ export function CreateTaskDrawer({
               />
             </div>
 
+            {/* Execution Mode */}
+            <div className="space-y-1.5">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
+                Execution Mode
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMode('planned')}
+                  className={cn(
+                    'px-3 py-2 rounded-lg border text-left transition-all',
+                    mode === 'planned'
+                      ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--text)]'
+                      : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                  )}
+                >
+                  <div className="text-[12.5px] font-semibold">Planned</div>
+                  <div className="text-[11px] opacity-80">Generate & approve steps</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('autonomous')}
+                  className={cn(
+                    'px-3 py-2 rounded-lg border text-left transition-all',
+                    mode === 'autonomous'
+                      ? 'border-emerald-500 bg-emerald-500/10 text-[var(--text)]'
+                      : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                  )}
+                >
+                  <div className="text-[12.5px] font-semibold flex items-center gap-1">
+                    Autonomous Agent
+                  </div>
+                  <div className="text-[11px] opacity-80">Auto-explore & test goal</div>
+                </button>
+              </div>
+            </div>
+
+            {mode === 'autonomous' && (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[var(--text-muted)]">
+                    Start Path (optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="/admin/staff"
+                    value={startPath}
+                    onChange={(e) => setStartPath(e.target.value)}
+                    className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[var(--text-muted)]">
+                    Max Steps
+                  </label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={80}
+                    value={maxSteps}
+                    onChange={(e) => setMaxSteps(Number(e.target.value) || 25)}
+                    className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                  />
+                </div>
+              </div>
+            )}
+
             {/* Instructions */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Instructions
+                {mode === 'autonomous' ? 'Goal / What to Test (optional)' : 'Instructions'}
               </label>
               <textarea
-                rows={6}
-                required
-                placeholder="Describe step-by-step what should be tested..."
+                rows={5}
+                required={mode !== 'autonomous'}
+                placeholder={
+                  mode === 'autonomous'
+                    ? 'Optional: add extra details, or leave empty to test based on Title & Start Path'
+                    : 'Describe step-by-step what should be tested...'
+                }
                 value={instruction}
                 onChange={(e) => setInstruction(e.target.value)}
                 className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all resize-none"

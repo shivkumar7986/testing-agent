@@ -247,9 +247,14 @@ async function healFromDom(
             }
           }
 
+          const isInputTarget =
+            ladder.some((l) => l.strategy === 'css' && /\binput\b|checkbox|radio|same/i.test(l.value)) ||
+            tokens.some((t) => ['checkbox', 'radio', 'same'].includes(t))
           const clickables = Array.from(
             document.querySelectorAll(
-              'button, input[type="submit"], a, [role="button"], .btn, [onclick], [data-toggle="dropdown"], [data-bs-toggle="dropdown"], li > a, [tabindex], [class*="launcher" i], [class*="grid" i], [class*="dots" i], [class*="noti" i], [id*="noti" i], [class*="bell" i], [class*="app" i], [id*="switch" i], span:has(> i > svg), header span:has(svg), .navbar span:has(svg), [class*="header" i] span:has(svg), [class*="topbar" i] span:has(svg), img[alt], img[src*="grid" i], img[src*="app" i], img[src*="dot" i]'
+              isInputTarget
+                ? 'input[type="checkbox"], input[type="radio"], label:has(input[type="checkbox"]), label:has(input[type="radio"])'
+                : 'button, input[type="submit"], input[type="checkbox"], input[type="radio"], label:has(input[type="checkbox"]), label:has(input[type="radio"]), a, [role="button"], .btn, [onclick], [data-toggle="dropdown"], [data-bs-toggle="dropdown"], li > a, [tabindex], [class*="launcher" i], [class*="grid" i], [class*="dots" i], [class*="noti" i], [id*="noti" i], [class*="bell" i], [class*="app" i], [id*="switch" i], span:has(> i > svg), header span:has(svg), .navbar span:has(svg), [class*="header" i] span:has(svg), [class*="topbar" i] span:has(svg), img[alt], img[src*="grid" i], img[src*="app" i], img[src*="dot" i]'
             )
           ).filter(isVisible)
           let bestEl: Element | null = null
@@ -257,7 +262,11 @@ async function healFromDom(
           let runnerUpScore = 0
           let bestExact = false
           for (const el of clickables) {
-            const visibleTxt = (el.textContent || (el as HTMLInputElement).value || '').replace(/\s+/g, ' ').trim()
+            const isCheckOrRadio = el.tagName === 'INPUT' && ['checkbox', 'radio'].includes((el as HTMLInputElement).type)
+            const checkLabel = isCheckOrRadio
+              ? (el.closest('label')?.textContent || el.parentElement?.textContent || '')
+              : ''
+            const visibleTxt = (checkLabel || el.textContent || (el as HTMLInputElement).value || '').replace(/\s+/g, ' ').trim()
             const cls = typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''
             const childMeta = Array.from(el.querySelectorAll('i, svg, span, img'))
               .map((c) => {
@@ -366,6 +375,13 @@ async function healFromDom(
           }
 
           let { score } = scoreText(parts.join(' '))
+          // Specificity tie-breaker: prefer exact/shorter label/placeholder (e.g. "Correspondence Number" over "Alternate Correspondence Number")
+          const primaryLabel = (inp.placeholder || fieldGroupLabel || '').replace(/[^a-z0-9]+/gi, ' ').trim().toLowerCase()
+          if (primaryLabel) {
+            const labelWords = primaryLabel.split(/\s+/).filter((w: string) => w.length >= 2)
+            const extraWords = labelWords.filter((w: string) => !tokens.includes(w)).length
+            score = score - Math.min(0.05, extraWords * 0.01)
+          }
           const elTag = el.tagName.toLowerCase()
           if (preferSelect && elTag === 'select') score += 0.25
           if (elTag === 'select' && fillValue) {
@@ -413,7 +429,7 @@ async function healFromDom(
         }
         return false
       },
-      { tokens, preferClickable, healId, allowContentFallback, preferSelect, fillValue }
+      { tokens, preferClickable, healId, allowContentFallback, preferSelect, fillValue, ladder }
     )
     .catch(() => false)
 
@@ -850,10 +866,11 @@ export async function act(
         sel.dispatchEvent(new Event('change', { bubbles: true }))
       })
     } else {
-      // If a card's title/text is outside its <a href> (e.g. avatar link + sibling <h4>Name</h4>), click the card's link
+      // If a card's title/text is outside its <a href> (e.g. avatar link + sibling <h4>Name</h4>), click the card's link.
+      // Never run this inside a <form> or on a <label> (where clicking should toggle the associated input, not a Back link).
       const cardHref = await loc
         .evaluate((el) => {
-          if (el.closest('a, button, [role="button"], [onclick], input, select, textarea')) return null
+          if (el.closest('a, button, [role="button"], [onclick], input, select, textarea, label, form')) return null
           let p: Element | null = el.parentElement
           for (let d = 0; d < 3 && p; d++, p = p.parentElement) {
             const links = Array.from(p.querySelectorAll('a[href]')).filter((a) => {
@@ -1060,32 +1077,27 @@ async function refreshExpiredSession(
   }
 }
 
-// ─────────────────────────── MAIN RUNNER ────────────────────────────────────
-export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: SecretVault, opts: RunOptions = {}) {
+// ─────────────────────────── SESSION BOOTSTRAP ──────────────────────────────
+export interface ExecutorSession {
+  browser: import('playwright').Browser
+  context: BrowserContext
+  page: Page
+  blocked: string[]
+  shotDir: string
+  stepTimeout: number
+  lastDocStatus: () => number
+  close: (opts?: { saveStorageState?: boolean; onSaveStorageState?: RunOptions['onSaveStorageState'] }) => Promise<string | undefined>
+}
+
+export async function launchSession(
+  policy: Policy,
+  opts: Pick<RunOptions, 'runId' | 'stepTimeoutMs' | 'shotDir' | 'onFrame' | 'storageState'> = {}
+): Promise<ExecutorSession> {
   const stepTimeout = opts.stepTimeoutMs ?? 8000
-  // Per-run subdirectory keeps screenshots from different runs from overwriting each other
   const shotDir = path.join(opts.shotDir ?? '/tmp/sentinel-shots', safeName(opts.runId ?? 'local'))
   fs.mkdirSync(shotDir, { recursive: true })
 
   const blocked: string[] = []
-  const results: StepResult[] = []
-  let cancelled = false
-
-  // A failing callback (DB or socket down) must never change a step's result or crash the run.
-  const emit = async (r: StepResult) => {
-    results.push(r)
-    try { await opts.onStepFinished?.(r) }
-    catch (err) { console.error(`onStepFinished failed for ${r.id}:`, (err as Error).message) }
-  }
-
-  const skip = async (c: { id?: string; title?: string }, s: PlaywrightStep, reason?: string) =>
-    emit({
-      id: s.id, caseId: c.id, title: s.title, status: 'skipped',
-      ms: 0, check: s.expect.type, healed: false,
-      errorCategory: 'skipped',
-      errorDetail: reason,
-    })
-
   const headless = process.env.PLAYWRIGHT_HEADLESS !== 'false'
   const browser = await chromium.launch({
     headless,
@@ -1094,7 +1106,6 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
   })
 
-  let videoPath: string | undefined
   try {
     const context = await browser.newContext({
       serviceWorkers: 'block',
@@ -1137,12 +1148,81 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
     }
 
     // Only the main frame's document counts; iframes must not overwrite the status.
-    let lastDocStatus = 0
+    let docStatus = 0
     page.on('response', (r) => {
       const q = r.request()
-      if (q.resourceType() === 'document' && q.frame() === page.mainFrame()) lastDocStatus = r.status()
+      if (q.resourceType() === 'document' && q.frame() === page.mainFrame()) docStatus = r.status()
     })
 
+    let closed = false
+    const close = async (closeOpts?: { saveStorageState?: boolean; onSaveStorageState?: RunOptions['onSaveStorageState'] }) => {
+      if (closed) return undefined
+      closed = true
+      let videoPath: string | undefined
+      try {
+        if (cdp) {
+          await cdp.send('Page.stopScreencast').catch(() => { })
+        }
+        if (closeOpts?.saveStorageState && closeOpts.onSaveStorageState) {
+          const stillOnLogin = await page
+            .locator('input[type="password"]')
+            .first()
+            .isVisible()
+            .catch(() => false)
+          if (!stillOnLogin) {
+            const finalState = await context.storageState().catch(() => undefined)
+            if (finalState) await closeOpts.onSaveStorageState(finalState)
+          }
+        }
+        const video = page.video()
+        await context.close()
+        videoPath = await video?.path().catch(() => undefined)
+      } finally {
+        await browser.close()
+      }
+      return videoPath
+    }
+
+    return {
+      browser,
+      context,
+      page,
+      blocked,
+      shotDir,
+      stepTimeout,
+      lastDocStatus: () => docStatus,
+      close,
+    }
+  } catch (err) {
+    await browser.close().catch(() => { })
+    throw err
+  }
+}
+
+// ─────────────────────────── MAIN RUNNER ────────────────────────────────────
+export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: SecretVault, opts: RunOptions = {}) {
+  const results: StepResult[] = []
+  let cancelled = false
+
+  // A failing callback (DB or socket down) must never change a step's result or crash the run.
+  const emit = async (r: StepResult) => {
+    results.push(r)
+    try { await opts.onStepFinished?.(r) }
+    catch (err) { console.error(`onStepFinished failed for ${r.id}:`, (err as Error).message) }
+  }
+
+  const skip = async (c: { id?: string; title?: string }, s: PlaywrightStep, reason?: string) =>
+    emit({
+      id: s.id, caseId: c.id, title: s.title, status: 'skipped',
+      ms: 0, check: s.expect.type, healed: false,
+      errorCategory: 'skipped',
+      errorDetail: reason,
+    })
+
+  const session = await launchSession(policy, opts)
+  const { context, page, blocked, shotDir, stepTimeout, lastDocStatus } = session
+  let videoPath: string | undefined
+  try {
     const checkedFormPaths = new Set<string>()
     for (const c of plan.cases) {
       let caseFailed = false
@@ -1191,7 +1271,7 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
                 )
               }
 
-              await verify(page, s.expect, policy.baseUrl, vault, stepTimeout, () => lastDocStatus)
+              await verify(page, s.expect, policy.baseUrl, vault, stepTimeout, lastDocStatus)
             })(),
             stepTimeout + 2000,
             s.title
@@ -1233,28 +1313,16 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
       }
     }
 
-    if (cdp) {
-      await cdp.send('Page.stopScreencast').catch(() => { })
-    }
-    if (opts.onSaveStorageState && !cancelled && results.some((r) => r.status === 'passed')) {
-      const stillOnLogin = await page
-        .locator('input[type="password"]')
-        .first()
-        .isVisible()
-        .catch(() => false)
-      if (!stillOnLogin) {
-        const finalState = await context.storageState().catch(() => undefined)
-        if (finalState) await opts.onSaveStorageState(finalState)
-      }
-    }
-    const video = page.video()
-    // Closing context finalizes the .webm video file on disk
-    await context.close()
-    videoPath = await video?.path().catch(() => undefined)
   } finally {
-    await browser.close()
+    videoPath = await session.close({
+      saveStorageState: !cancelled && results.some((r) => r.status === 'passed'),
+      onSaveStorageState: opts.onSaveStorageState,
+    })
   }
 
   return { results, blocked, cancelled, videoPath }
 }
 export * from './standardsRunner'
+export * from './autonomousRunner'
+export { observe, serializeObservation } from './autonomous/observe'
+

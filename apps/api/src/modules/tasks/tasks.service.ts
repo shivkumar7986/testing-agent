@@ -48,8 +48,14 @@ export const tasksService = {
       throw new AppError(400, 'WEBSITE_ARCHIVED', 'Cannot create tasks for an archived website')
     }
 
-    const mappedProvider: 'ollama' | 'gemini' =
-      input.providerKind || (input.engine === 'gemini' ? 'gemini' : 'ollama')
+    let mappedProvider: 'ollama' | 'gemini' | undefined =
+      input.providerKind || (input.engine === 'gemini' ? 'gemini' : input.engine === 'ollama' ? 'ollama' : undefined)
+    if (!mappedProvider) {
+      const defaultProvider =
+        (await prisma.aiProvider.findFirst({ where: { isDefault: true, isEnabled: true } })) ||
+        (await prisma.aiProvider.findFirst({ where: { isEnabled: true } }))
+      mappedProvider = defaultProvider?.kind ?? 'ollama'
+    }
     const mappedPriority: 'high' | 'medium' | 'low' =
       input.priority === 'P0' || input.priority === 'P1' || input.priority === 'high'
         ? 'high'
@@ -73,6 +79,8 @@ export const tasksService = {
         model: input.model ?? null,
         priority: mappedPriority,
         tags: input.tags ?? [],
+        mode: input.mode === 'autonomous' ? 'autonomous' : 'planned',
+        ...(input.autonomousConfig ? { autonomousConfig: input.autonomousConfig } : {}),
         createdById: actor.sub,
       },
       include: { website: true },
@@ -94,7 +102,7 @@ export const tasksService = {
 
   async update(
     id: string,
-    input: { title?: string; prompt?: string; instruction?: string },
+    input: { title?: string; prompt?: string; instruction?: string; mode?: 'planned' | 'autonomous'; autonomousConfig?: Record<string, unknown> },
     actor: { sub: string; name: string; role: string }
   ) {
     const existing = await prisma.task.findUnique({ where: { id } })
@@ -106,6 +114,8 @@ export const tasksService = {
       data: {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.autonomousConfig !== undefined ? { autonomousConfig: input.autonomousConfig as any } : {}),
       },
       include: { website: true },
     })

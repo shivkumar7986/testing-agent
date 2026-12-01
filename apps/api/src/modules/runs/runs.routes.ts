@@ -46,10 +46,23 @@ runsRouter.post('/plans/:id/runs', async (req, res, next) => {
   }
 })
 
+runsRouter.post('/tasks/:id/autonomous-runs', async (req, res, next) => {
+  try {
+    const key = req.headers['idempotency-key'] as string | undefined
+    const run = await runsService.triggerAutonomousRun(req.params.id, req.body, key, req.user!, 'manual')
+    res.status(202).json({ data: run })
+  } catch (err) {
+    next(err)
+  }
+})
+
 runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
   try {
     const prev = await runsService.getById(req.params.id)
-    const run = await runsService.triggerRun(prev.planId, undefined, req.user!, 'rerun')
+    const run =
+      prev.mode === 'autonomous' || !prev.planId
+        ? await runsService.triggerAutonomousRun(prev.taskId, { goal: prev.goal ?? undefined }, undefined, req.user!, 'rerun')
+        : await runsService.triggerRun(prev.planId, undefined, req.user!, 'rerun')
     res.status(202).json({ data: run })
   } catch (err) {
     next(err)

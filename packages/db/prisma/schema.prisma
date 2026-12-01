@@ -76,6 +76,11 @@ enum RunTrigger {
   schedule
 }
 
+enum RunMode {
+  planned
+  autonomous
+}
+
 enum ValidationType {
   route_check
   form_structure
@@ -244,10 +249,12 @@ model Task {
   roleId        String?        @db.Char(36)
   providerKind  ProviderKind
   model         String?        @db.VarChar(120)
-  priority      Priority       @default(medium)
-  tags          Json           // string[]
-  status        TaskStatus     @default(draft)
-  createdById   String         @db.Char(36)
+  priority         Priority       @default(medium)
+  tags             Json           // string[]
+  status           TaskStatus     @default(draft)
+  mode             RunMode        @default(planned)
+  autonomousConfig Json?
+  createdById      String         @db.Char(36)
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
   website       Website        @relation(fields: [websiteId], references: [id])
@@ -328,27 +335,48 @@ model TestStep {
 }
 
 model Run {
-  id             String          @id @default(uuid()) @db.Char(36)
-  planId         String          @db.Char(36)
-  taskId         String          @db.Char(36)
-  runNumber      Int
-  idempotencyKey String?         @unique @db.VarChar(128)
-  trigger        RunTrigger      @default(manual)
-  status         RunStatus       @default(queued)
-  executor       String          @default("http") @db.VarChar(30)
-  startedAt      DateTime?
-  finishedAt     DateTime?
-  durationMs     Int?
-  triggeredById  String          @db.Char(36)
-  plan           TestPlan        @relation(fields: [planId], references: [id], onDelete: Restrict)
-  task           Task            @relation(fields: [taskId], references: [id], onDelete: Restrict)
-  triggeredBy    User            @relation(fields: [triggeredById], references: [id])
-  caseResults    RunCaseResult[]
-  stepLogs       StepLog[]
-  report         Report?
+  id                String          @id @default(uuid()) @db.Char(36)
+  planId            String?         @db.Char(36)
+  taskId            String          @db.Char(36)
+  runNumber         Int
+  idempotencyKey    String?         @unique @db.VarChar(128)
+  trigger           RunTrigger      @default(manual)
+  mode              RunMode         @default(planned)
+  goal              String?         @db.Text
+  testScope         Json?
+  budgetState       Json?
+  terminationReason String?         @db.VarChar(60)
+  status            RunStatus       @default(queued)
+  executor          String          @default("http") @db.VarChar(30)
+  startedAt         DateTime?
+  finishedAt        DateTime?
+  durationMs        Int?
+  triggeredById     String          @db.Char(36)
+  plan              TestPlan?       @relation(fields: [planId], references: [id], onDelete: Restrict)
+  task              Task            @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  triggeredBy       User            @relation(fields: [triggeredById], references: [id])
+  caseResults       RunCaseResult[]
+  stepLogs          StepLog[]
+  findings          RunFinding[]
+  report            Report?
 
   @@index([taskId, startedAt])
   @@index([status])
+}
+
+model RunFinding {
+  id        String   @id @default(uuid()) @db.Char(36)
+  runId     String   @db.Char(36)
+  stepId    String?  @db.VarChar(64)
+  category  String   @db.VarChar(40)
+  severity  String   @db.VarChar(20)
+  title     String   @db.VarChar(200)
+  detail    String   @db.Text
+  evidence  String?  @db.Text
+  createdAt DateTime @default(now())
+  run       Run      @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
 }
 
 model RunCaseResult {

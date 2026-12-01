@@ -9,6 +9,8 @@ const UpdateTaskBodySchema = z.object({
   title: z.string().min(2).max(200).optional(),
   prompt: z.string().min(5).max(4000).optional(),
   instruction: z.string().min(5).max(4000).optional(),
+  mode: z.enum(['planned', 'autonomous']).optional(),
+  autonomousConfig: z.record(z.unknown()).optional(),
 })
 
 export const tasksRouter = Router()

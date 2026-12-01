@@ -31,6 +31,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null)
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null)
   const [generatingStage, setGeneratingStage] = useState<string | null>(null)
+  const [runningAutonomous, setRunningAutonomous] = useState(false)
   const genAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -119,6 +120,25 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
     }
   }
 
+  async function handleRunAutonomous() {
+    if (!task || runningAutonomous) return
+    setRunningAutonomous(true)
+    try {
+      const cfg = (task.autonomousConfig as any) || {}
+      const newRun = await apiClient.triggerAutonomousRun(task.id, {
+        goal: task.prompt || task.instruction || task.title,
+        ...(cfg.startPath ? { startUrl: cfg.startPath } : {}),
+        ...(cfg.budget?.maxSteps ? { maxSteps: cfg.budget.maxSteps } : {}),
+      })
+      toast.success('Autonomous agent run started!')
+      router.push(`/runs/${newRun.id}`)
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to start autonomous run')
+    } finally {
+      setRunningAutonomous(false)
+    }
+  }
+
   async function handleDeletePlan(planId: string) {
     setBusyPlanId(planId)
     try {
@@ -168,13 +188,35 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
 
   return (
     <div className="space-y-6 animate-enter">
-      {/* Top Header: Task Title + 1-Click Generate Plan */}
+      {/* Top Header: Task Title + 1-Click Generate Plan or Run Autonomous */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <h1 className="text-[22px] font-bold text-[var(--text)] tracking-tight">
-          {task.title}
-        </h1>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-[22px] font-bold text-[var(--text)] tracking-tight">
+            {task.title}
+          </h1>
+          {task.mode === 'autonomous' && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30">
+              Autonomous Agent
+            </span>
+          )}
+        </div>
 
-        {generatingStage ? (
+        {task.mode === 'autonomous' ? (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={runningAutonomous}
+            onClick={handleRunAutonomous}
+            className="gap-1.5 self-start sm:self-auto"
+          >
+            {runningAutonomous ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
+            {runningAutonomous ? 'Starting…' : 'Run Autonomous Test'}
+          </Button>
+        ) : generatingStage ? (
           <div className="flex items-center gap-2 self-start sm:self-auto">
             <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />

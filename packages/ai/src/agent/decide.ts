@@ -1,0 +1,60 @@
+import { AgentDecision, type TestScope } from '@testing-agent/shared'
+import type { LLMProvider } from '../index'
+import type { AgentHint, StepSummary } from './memory'
+import { DECIDE_SYSTEM_PROMPT } from './prompts'
+
+export interface DecideContext {
+  goal: string
+  scope: TestScope
+  observationText: string
+  recentSteps: StepSummary[]
+  findingTitles: string[]
+  triedActionsCount: number
+  stepsLeft: number
+  msLeft: number
+  hints: AgentHint[]
+  notes: string[]
+  screenshotBase64?: string
+  model?: string
+  signal?: AbortSignal
+}
+
+export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
+  const checklistText = ctx.scope.items
+    .map((i) => `- [${i.status}] ${i.id} (${i.risk}): ${i.title}`)
+    .join('\n')
+
+  const recentText = ctx.recentSteps.length
+    ? ctx.recentSteps
+        .map((s) => `${s.stepId}: ${s.actions.join(', ')} -> ${s.verdict} (${s.thought})`)
+        .join('\n')
+    : '(none yet)'
+
+  const userContent = [
+    `<goal>${ctx.goal}</goal>`,
+    `<budget stepsLeft="${ctx.stepsLeft}" msLeft="${ctx.msLeft}" triedActions="${ctx.triedActionsCount}"/>`,
+    `<checklist>\n${checklistText}\n</checklist>`,
+    `<recent_steps>\n${recentText}\n</recent_steps>`,
+    ctx.findingTitles.length ? `<findings>\n${ctx.findingTitles.slice(-10).join('\n')}\n</findings>` : '',
+    ctx.hints.length ? `<hints>${ctx.hints.join(', ')}</hints>` : '',
+    ctx.notes.length ? `<notes>\n${ctx.notes.join('\n')}\n</notes>` : '',
+    `<observation>\n${ctx.observationText}\n</observation>`,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+
+  return provider.generateStructured({
+    purpose: 'step',
+    system: DECIDE_SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: userContent }],
+    schema: AgentDecision,
+    images:
+      ctx.screenshotBase64 && provider.capabilities.vision
+        ? [{ mimeType: 'image/jpeg', base64: ctx.screenshotBase64 }]
+        : undefined,
+    model: ctx.model,
+    signal: ctx.signal,
+    temperature: 0.1,
+  })
+}
+

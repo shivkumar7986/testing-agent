@@ -12,7 +12,7 @@ import { useRunSocket } from '@/lib/socket'
 import { apiClient } from "@/lib/apiClient"
 import { mockSocket } from '@/mocks/mockSocket'
 import type { StepLog } from '@/mocks/data/runs.mock'
-import { formatDuration } from '@/lib/format'
+import { formatDuration, formatStepDetails } from '@/lib/format'
 import { toast } from 'sonner'
 
 export default function RunPage({ params }: { params: { id: string } }) {
@@ -26,7 +26,8 @@ export default function RunPage({ params }: { params: { id: string } }) {
       process.env.NEXT_PUBLIC_USE_MOCKS !== 'false' &&
       run &&
       run.status === 'running' &&
-      run.stepLogs.length === 0
+      run.stepLogs.length === 0 &&
+      run.planId
     ) {
       apiClient.getPlanById(run.planId).then((plan) => {
         if (plan) {
@@ -50,7 +51,7 @@ export default function RunPage({ params }: { params: { id: string } }) {
 
   async function handleRerun() {
     try {
-      const newRun = await apiClient.triggerRun(run!.planId)
+      const newRun = await apiClient.rerunRun(run!.id)
       toast.success('New run started!')
       router.push(`/runs/${newRun.id}`)
     } catch {
@@ -128,6 +129,135 @@ export default function RunPage({ params }: { params: { id: string } }) {
           />
         </div>
       </Card>
+
+      {/* Autonomous Agent Panel: Goal, Budget, Checklist & Findings */}
+      {run.mode === 'autonomous' && (
+        <div className="space-y-4">
+          <Card className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-500">
+                  Autonomous Browser Agent
+                </div>
+                <div className="text-[13.5px] font-medium text-[var(--text)]">
+                  {run.goal || run.testScope?.goal || run.taskTitle}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 mono-data text-[12px] text-[var(--text-muted)]">
+                {run.budgetState && (
+                  <>
+                    <span>
+                      Steps:{' '}
+                      <b className="text-[var(--text)]">
+                        {run.budgetState.stepsUsed ?? 0}/{run.budgetState.maxSteps ?? 25}
+                      </b>
+                    </span>
+                    {typeof run.budgetState.tokensUsed === 'number' && (
+                      <span>
+                        Tokens: <b className="text-[var(--text)]">{run.budgetState.tokensUsed}</b>
+                      </span>
+                    )}
+                  </>
+                )}
+                {run.terminationReason && (
+                  <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] text-[var(--text)]">
+                    {run.terminationReason}
+                  </span>
+                )}
+              </div>
+            </div>
+          </Card>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Checklist */}
+            <Card className="p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-[13px] font-semibold text-[var(--text)]">
+                  Test Checklist ({run.testScope?.items?.length ?? 0})
+                </h3>
+                {run.testScope?.startPath && (
+                  <span className="mono-data text-[11px] text-[var(--text-muted)]">
+                    {run.testScope.startPath}
+                  </span>
+                )}
+              </div>
+              {!run.testScope?.items?.length ? (
+                <p className="text-[12.5px] text-[var(--text-muted)]">
+                  {isLive ? 'Observing page and drafting checklist…' : 'No checklist recorded.'}
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
+                  {run.testScope.items.map((item) => {
+                    const pillClass =
+                      item.status === 'passed'
+                        ? 'bg-emerald-500/15 text-emerald-500'
+                        : item.status === 'failed'
+                          ? 'bg-red-500/15 text-red-500'
+                          : item.status === 'in_progress'
+                            ? 'bg-blue-500/15 text-blue-500'
+                            : item.status === 'blocked'
+                              ? 'bg-amber-500/15 text-amber-500'
+                              : 'bg-[var(--surface-elevated)] text-[var(--text-muted)]'
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex items-start justify-between gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-[12.5px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--text)]">{item.title}</div>
+                          <div className="text-[11px] text-[var(--text-muted)] mono-data">
+                            {item.area} · {item.risk}
+                          </div>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded text-[11px] font-semibold shrink-0 ${pillClass}`}>
+                          {item.status}
+                        </span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </Card>
+
+            {/* Findings */}
+            <Card className="p-4 space-y-2.5">
+              <h3 className="text-[13px] font-semibold text-[var(--text)]">
+                Findings ({run.findings?.length ?? 0})
+              </h3>
+              {!run.findings?.length ? (
+                <p className="text-[12.5px] text-[var(--text-muted)]">
+                  No issues detected yet.
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
+                  {run.findings.map((f) => {
+                    const sevClass =
+                      f.severity === 'critical'
+                        ? 'bg-red-500/15 text-red-500'
+                        : f.severity === 'major'
+                          ? 'bg-amber-500/15 text-amber-500'
+                          : 'bg-blue-500/15 text-blue-500'
+                    return (
+                      <div
+                        key={f.id}
+                        className="rounded-lg border border-[var(--border)] px-3 py-2 space-y-1 text-[12.5px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--text)] truncate">{f.title}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold uppercase shrink-0 ${sevClass}`}>
+                            {f.severity}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] text-[var(--text-muted)]">{f.detail}</p>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </Card>
+          </div>
+        </div>
+      )}
 
       {/* Separate Setup / Configuration Error Notice (not a target website bug) */}
       {configErrors.length > 0 && (
@@ -377,6 +507,54 @@ export default function RunPage({ params }: { params: { id: string } }) {
                       <StatusBadge status={selectedLog.status as StatusValue} />
                     </div>
                   </div>
+
+                  {(() => {
+                    const reqSummary = (selectedLog as any)?.requestSummary
+                    if (!reqSummary?.thought) return null
+                    return (
+                      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 p-3 space-y-1.5 text-[12.5px]">
+                        <div className="text-[var(--text)]">
+                          <span className="font-semibold text-[var(--text-muted)]">Agent Thought: </span>
+                          {reqSummary.thought}
+                        </div>
+                        {Array.isArray(reqSummary.actions) && reqSummary.actions.length > 0 && (
+                          <div className="text-[var(--text)]">
+                            <span className="font-semibold text-[var(--text-muted)]">Actions: </span>
+                            {reqSummary.actions.join('; ')}
+                          </div>
+                        )}
+                        {reqSummary.preUrl && reqSummary.postUrl && (
+                          <div className="text-[11.5px] text-[var(--text-muted)] mono-data truncate">
+                            {reqSummary.preUrl} → {reqSummary.postUrl}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
+
+                  {(() => {
+                    const stepTarget = (selectedLog as any).stepTarget
+                    const stepExpected = (selectedLog as any).stepExpected
+                    if (!stepTarget && !stepExpected) return null
+                    const details = formatStepDetails({ target: stepTarget, expected: stepExpected })
+                    if (!details.actionText && !details.expectText) return null
+                    return (
+                      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 p-3 space-y-1 text-[12.5px]">
+                        {details.actionText && (
+                          <div className="text-[var(--text)]">
+                            <span className="font-semibold text-[var(--text-muted)]">Action: </span>
+                            {details.actionText}
+                          </div>
+                        )}
+                        {details.expectText && (
+                          <div className="text-[var(--text)]">
+                            <span className="font-semibold text-[var(--text-muted)]">Verify: </span>
+                            {details.expectText}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
 
                   {selectedLog.status === 'passed' && (selectedLog as any).verifiedSummary && (
                     <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3.5 text-[13px] text-[var(--success)]">

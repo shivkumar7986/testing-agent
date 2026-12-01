@@ -43,6 +43,7 @@ export const runsService = {
         triggeredBy: { select: { name: true } },
         report: true,
         caseResults: true,
+        findings: { orderBy: { createdAt: 'asc' } },
         plan: {
           include: {
             cases: {
@@ -119,6 +120,60 @@ export const runsService = {
       })
 
       await tx.task.update({ where: { id: plan.taskId }, data: { status: 'running' } })
+      return created
+    })
+
+    await runQueue.add('execute_run', { runId: run.id }, { jobId: `run-${run.id}` })
+    return run
+  },
+
+  async triggerAutonomousRun(
+    taskId: string,
+    overrides:
+      | {
+          goal?: string
+          startUrl?: string
+          maxSteps?: number
+          maxWallMs?: number
+          allowDestructive?: boolean
+        }
+      | undefined,
+    idempotencyKey: string | undefined,
+    actor: { sub: string; name: string; role: string },
+    trigger: 'manual' | 'rerun' = 'manual'
+  ) {
+    if (idempotencyKey) {
+      const existing = await prisma.run.findUnique({ where: { idempotencyKey } })
+      if (existing) return existing
+    }
+
+    const task = await prisma.task.findUnique({ where: { id: taskId }, include: { website: true } })
+    if (!task) throw new AppError(404, 'NOT_FOUND', 'Task not found')
+
+    const goal = overrides?.goal?.trim() || task.prompt || task.title
+    const run = await prisma.$transaction(async (tx) => {
+      const lastRun = await tx.run.findFirst({
+        where: { taskId },
+        orderBy: { runNumber: 'desc' },
+      })
+      const runNumber = (lastRun?.runNumber ?? 0) + 1
+
+      const created = await tx.run.create({
+        data: {
+          planId: null,
+          taskId,
+          runNumber,
+          idempotencyKey,
+          trigger,
+          mode: 'autonomous',
+          goal,
+          budgetState: overrides ? (overrides as any) : undefined,
+          status: 'queued',
+          triggeredById: actor.sub,
+        },
+      })
+
+      await tx.task.update({ where: { id: taskId }, data: { status: 'running' } })
       return created
     })
 

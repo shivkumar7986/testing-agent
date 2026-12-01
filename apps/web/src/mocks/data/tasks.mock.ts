@@ -15,6 +15,8 @@ export interface Task {
   engineDisplay?: string
   priority?: 'P0' | 'P1' | 'P2' | 'P3' | 'high' | 'medium' | 'low'
   tags?: string[]
+  mode?: 'planned' | 'autonomous'
+  autonomousConfig?: Record<string, any> | null
   status: 'draft' | 'in_review' | 'plan_generated' | 'approved' | 'running' | 'completed' | 'failed' | 'archived'
   lastRunId?: string
   lastRunPassRate?: number

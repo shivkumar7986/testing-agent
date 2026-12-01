@@ -211,9 +211,12 @@ new Worker(
       allowedMutations: [{ method: 'POST', path: loginPath }],
     }
 
+    if (!run.plan) throw new Error('Run has no test plan')
+    const plan = run.plan
+
     const pwPlan: PlaywrightPlan = {
-      summary: run.plan.summary || '',
-      cases: run.plan.cases.map((c) => ({
+      summary: plan.summary || '',
+      cases: plan.cases.map((c) => ({
         id: c.id,
         title: c.title,
         objective: c.objective ?? undefined,
@@ -244,7 +247,7 @@ new Worker(
         const stepLog = await prisma.stepLog.create({
           data: {
             runId,
-            caseId: res.caseId || run.plan.cases[0]?.id || '',
+            caseId: res.caseId || plan.cases[0]?.id || '',
             stepId: res.id,
             status: res.status,
             startedAt: new Date(now.getTime() - res.ms),
@@ -261,7 +264,7 @@ new Worker(
     })
 
     let allRequiredPassed = true
-    for (const c of run.plan.cases) {
+    for (const c of plan.cases) {
       const cSteps = stepResults.filter((r) => r.caseId === c.id)
       const caseFailed = cSteps.some((r) => r.status === 'failed')
       if (caseFailed && !c.isOptional) allRequiredPassed = false

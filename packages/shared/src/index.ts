@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { AutonomousConfig, RunMode } from './agent'
 
 export const PlatformRoleSchema = z.enum(['admin', 'qa_lead', 'qa_engineer'])
 export type PlatformRole = z.infer<typeof PlatformRoleSchema>
@@ -134,6 +135,8 @@ export const CreateTaskSchema = z.object({
   model: z.string().max(120).optional().nullable(),
   priority: z.enum(['high', 'medium', 'low', 'P0', 'P1', 'P2', 'P3']).optional().default('medium'),
   tags: z.array(z.string()).optional().default([]),
+  mode: RunMode.optional().default('planned'),
+  autonomousConfig: AutonomousConfig.partial().optional(),
 })
 
 export const PlanStrategySchema = z.enum(['comprehensive', 'smoke', 'regression', 'negative', 'exhaustive'])
@@ -229,4 +232,6 @@ export const ErrorCodes = {
   RUN_ALREADY_FINISHED: 'RUN_ALREADY_FINISHED',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const
+
+export * from './agent'
 

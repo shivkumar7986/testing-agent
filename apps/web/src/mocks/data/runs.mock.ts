@@ -31,13 +31,45 @@ export interface StepLog {
 
 export interface Run {
   id: string
-  planId: string
+  planId?: string | null
   taskId: string
   taskTitle: string
   websiteName: string
   environment: 'dev' | 'staging' | 'qa' | 'production'
   runNumber: number
   trigger: 'manual' | 'rerun' | 'schedule'
+  mode?: 'planned' | 'autonomous'
+  goal?: string | null
+  testScope?: {
+    goal?: string
+    startPath?: string
+    items?: Array<{
+      id: string
+      area: string
+      title: string
+      scenarios?: string[]
+      risk: string
+      status: string
+      evidenceStepIds?: string[]
+    }>
+  } | null
+  budgetState?: {
+    stepsUsed?: number
+    maxSteps?: number
+    elapsedMs?: number
+    maxWallMs?: number
+    tokensUsed?: number
+  } | null
+  terminationReason?: string | null
+  findings?: Array<{
+    id: string
+    stepId?: string | null
+    category: string
+    severity: string
+    title: string
+    detail: string
+    evidence?: string | null
+  }>
   status: StatusValue
   executor: string
   startedAt: string

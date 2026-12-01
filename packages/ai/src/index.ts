@@ -5,6 +5,7 @@ import {
   type PlaywrightPlan,
   type ProviderKind,
 } from '@testing-agent/shared'
+import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 
 export interface ChatMsg {
@@ -69,9 +70,34 @@ export interface ChatResponse {
   tokensOut?: number
 }
 
+export interface LLMCapabilities {
+  vision: boolean
+  structuredOutput: 'native' | 'json_mode'
+  maxContextTokens: number
+}
+
+export interface StructuredRequest<T> {
+  purpose: 'scope' | 'step' | 'summary'
+  system: string
+  messages: { role: 'user' | 'assistant'; content: string }[]
+  schema: z.ZodType<T>
+  images?: { mimeType: 'image/jpeg'; base64: string }[]
+  temperature?: number
+  maxOutputTokens?: number
+  model?: string
+  signal?: AbortSignal
+}
+
+export interface StructuredResult<T> {
+  data: T
+  usage: { inputTokens: number; outputTokens: number }
+}
+
 export interface LLMProvider {
   readonly kind: ProviderKind
+  readonly capabilities: LLMCapabilities
   chat(messages: ChatMsg[], opts?: ChatOptions | string): Promise<ChatResponse>
+  generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResult<T>>
   health(): Promise<{ ok: boolean; latencyMs: number; detail?: string }>
   listModels(): Promise<string[]>
 }
@@ -506,12 +532,21 @@ function normalizeChatOpts(opts?: ChatOptions | string): ChatOptions {
 
 export class OllamaProvider implements LLMProvider {
   readonly kind: ProviderKind = 'ollama'
+  readonly capabilities: LLMCapabilities = {
+    vision: false,
+    structuredOutput: 'json_mode',
+    maxContextTokens: Number(process.env.OLLAMA_NUM_CTX) || 8192,
+  }
   private baseUrl: string
   private defaultModel: string
 
   constructor(baseUrl: string, defaultModel: string) {
     this.baseUrl = baseUrl
     this.defaultModel = defaultModel
+  }
+
+  async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResult<T>> {
+    return runStructuredGeneration(this, req)
   }
 
   async chat(messages: ChatMsg[], optsOrModel?: ChatOptions | string): Promise<ChatResponse> {
@@ -587,12 +622,21 @@ export class OllamaProvider implements LLMProvider {
 
 export class GeminiProvider implements LLMProvider {
   readonly kind: ProviderKind = 'gemini'
+  readonly capabilities: LLMCapabilities = {
+    vision: true,
+    structuredOutput: 'native',
+    maxContextTokens: 128_000,
+  }
   private apiKey: string
   private defaultModel: string
 
   constructor(apiKey: string, defaultModel: string) {
     this.apiKey = apiKey
     this.defaultModel = defaultModel
+  }
+
+  async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResult<T>> {
+    return runStructuredGeneration(this, req)
   }
 
   async chat(messages: ChatMsg[], optsOrModel?: ChatOptions | string): Promise<ChatResponse> {
@@ -727,4 +771,52 @@ export class GeminiProvider implements LLMProvider {
   }
 }
 
+async function runStructuredGeneration<T>(
+  provider: LLMProvider,
+  req: StructuredRequest<T>
+): Promise<StructuredResult<T>> {
+  const jsonSchema =
+    provider.kind === 'ollama'
+      ? (zodToJsonSchema(req.schema as any, { $refStrategy: 'none' }) as Record<string, unknown>)
+      : undefined
+
+  let messages: ChatMsg[] = [
+    { role: 'system', content: req.system },
+    ...req.messages.map((m) => ({ role: m.role, content: m.content })),
+  ]
+  let totalIn = 0
+  let totalOut = 0
+  let lastError = 'Invalid structured response'
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await provider.chat(messages, {
+      model: req.model,
+      signal: req.signal,
+      jsonSchema,
+      temperature: req.temperature ?? (attempt === 0 ? 0.1 : 0.2),
+    })
+    totalIn += res.tokensIn || 0
+    totalOut += res.tokensOut || 0
+
+    try {
+      const parsed = req.schema.safeParse(extractJson(res.text))
+      if (parsed.success) {
+        return { data: parsed.data, usage: { inputTokens: totalIn, outputTokens: totalOut } }
+      }
+      lastError = parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`).slice(0, 6).join('; ')
+    } catch (e: any) {
+      lastError = e?.message || 'Malformed JSON'
+    }
+
+    messages = [
+      ...messages,
+      { role: 'assistant', content: res.text.slice(0, 2000) },
+      { role: 'user', content: `Your JSON failed schema validation (${lastError}). Return ONLY corrected valid JSON.` },
+    ]
+  }
+
+  throw new GenerationError('SCHEMA_REPAIR_EXHAUSTED', `Structured generation failed: ${lastError}`)
+}
+
 export { PlanDraftSchema }
+export * from './agent'

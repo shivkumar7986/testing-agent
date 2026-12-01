@@ -610,6 +610,49 @@ export const mockClient = {
     return newRun
   },
 
+  triggerAutonomousRun: async (
+    taskId: string,
+    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean }
+  ): Promise<Run> => {
+    const task = await mockClient.getTaskById(taskId)
+    const runId = `run-${Date.now()}`
+    const newRun: Run = {
+      id: runId,
+      planId: null,
+      taskId,
+      taskTitle: task?.title || 'Autonomous Task',
+      websiteName: task?.websiteName || 'Target',
+      environment: 'staging',
+      runNumber: Math.floor(Math.random() * 900) + 100,
+      trigger: 'manual',
+      mode: 'autonomous',
+      goal: body?.goal || task?.prompt || task?.title || 'Autonomous check',
+      status: 'passed',
+      executor: 'playwright',
+      startedAt: new Date().toISOString(),
+      durationMs: 1200,
+      passRate: 100,
+      triggeredByName: 'Current User',
+      totalCases: 0,
+      passedCases: 0,
+      failedCases: 0,
+      stepLogs: [],
+    }
+    const runsMap = loadState(STORAGE_KEYS.runs, INITIAL_RUNS)
+    runsMap[runId] = newRun
+    saveState(STORAGE_KEYS.runs, runsMap)
+    return newRun
+  },
+
+  rerunRun: async (id: string): Promise<Run> => {
+    const prev = await mockClient.getRunById(id)
+    if (!prev) throw new Error('Run not found')
+    if (prev.mode === 'autonomous' || !prev.planId) {
+      return mockClient.triggerAutonomousRun(prev.taskId, { goal: prev.goal ?? undefined })
+    }
+    return mockClient.triggerRun(prev.planId)
+  },
+
   addQaNoteToStepLog: async (runId: string, logId: string, noteText: string, author: string): Promise<Run> => {
     const runsMap = loadState(STORAGE_KEYS.runs, INITIAL_RUNS)
     const run = runsMap[runId]

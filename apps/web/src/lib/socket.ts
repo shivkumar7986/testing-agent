@@ -75,6 +75,31 @@ export function useRunSocket(runId: string) {
         setLiveFrame(payload.image)
       }
     })
+    socket.on('run.scope', (payload: any) => {
+      if (mounted) {
+        setRun((prev) => (prev ? { ...prev, testScope: payload } : prev))
+      }
+    })
+    socket.on('run.checklist', (payload: any) => {
+      if (mounted) {
+        setRun((prev) => (prev ? { ...prev, testScope: payload } : prev))
+      }
+    })
+    socket.on('run.budget', (payload: any) => {
+      if (mounted) {
+        setRun((prev) => (prev ? { ...prev, budgetState: payload } : prev))
+      }
+    })
+    socket.on('run.finding', (payload: any) => {
+      if (mounted && payload) {
+        setRun((prev) => {
+          if (!prev) return prev
+          const existing = prev.findings || []
+          if (payload.id && existing.some((f) => f.id === payload.id)) return prev
+          return { ...prev, findings: [...existing, payload] }
+        })
+      }
+    })
     socket.on('run.finished', (payload: Run) => {
       if (mounted) {
         setIsLive(false)

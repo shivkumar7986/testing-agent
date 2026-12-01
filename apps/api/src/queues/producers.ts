@@ -4,11 +4,14 @@ import {
   OllamaProvider,
   GeminiProvider,
   compilePlaywrightPlan,
+  draftTestScope,
   type SiteContext,
   type LLMProvider,
 } from '@testing-agent/ai'
 import {
   runPlan,
+  runAutonomous,
+  observeForScope,
   inspectPage,
   inspectAuthenticatedSite,
   verifyAndHealPlan,
@@ -20,6 +23,7 @@ import {
   type InspectedPage,
 } from '@testing-agent/executor'
 import {
+  AutonomousConfig,
   deserializeStep,
   secretKey,
   serializeStep,
@@ -592,6 +596,257 @@ async function processGeneratePlan({
   }
 }
 
+async function executeAutonomousRun(params: {
+  run: any
+  startedAt: Date
+  signal: AbortSignal
+  policy: Policy
+  vault: SecretVault
+  savedStorageState: any
+  primaryCred?: { loginUrl: string; username: string; password: string }
+  runRoleSlug: string
+}) {
+  const { run, startedAt, signal, policy, vault, savedStorageState, primaryCred, runRoleSlug } = params
+  const runId: string = run.id
+
+  const [defaultRow, taskRow] = await Promise.all([
+    prisma.aiProvider.findFirst({ where: { isDefault: true, isEnabled: true } }).then(
+      async (r) => r || prisma.aiProvider.findFirst({ where: { isEnabled: true } })
+    ),
+    prisma.aiProvider.findUnique({ where: { kind: run.task.providerKind } }),
+  ])
+  const aiRow = !run.task.model && defaultRow ? defaultRow : taskRow?.isEnabled ? taskRow : defaultRow || taskRow
+  const activeKind = (aiRow?.kind || run.task.providerKind) as 'ollama' | 'gemini'
+  const provider = buildProvider(activeKind, aiRow, run.task.model || undefined)
+
+  const taskCfg = (run.task.autonomousConfig as Record<string, any> | null) || {}
+  const runOverrides = (run.budgetState as Record<string, any> | null) || {}
+
+  const config = AutonomousConfig.parse({
+    goal: run.goal || run.task.prompt || run.task.title,
+    startPath: runOverrides.startUrl || runOverrides.startPath || taskCfg.startPath || taskCfg.startUrl,
+    budget: {
+      ...(taskCfg.budget || {}),
+      ...(runOverrides.maxSteps ? { maxSteps: Number(runOverrides.maxSteps) } : {}),
+      ...(runOverrides.maxWallMs ? { maxWallMs: Number(runOverrides.maxWallMs) } : {}),
+    },
+    safety: {
+      ...(taskCfg.safety || {}),
+      ...(runOverrides.allowDestructive !== undefined
+        ? { allowDestructive: Boolean(runOverrides.allowDestructive) }
+        : {}),
+    },
+    vision: taskCfg.vision || 'off',
+  })
+
+  const startUrl = resolveTargetUrl(config.startPath || '/', policy.baseUrl)
+  const startPath = new URL(startUrl).pathname
+
+  const initialObs = await observeForScope(policy, startUrl, {
+    storageState: savedStorageState,
+    autoAuth: primaryCred,
+    vault,
+    stepTimeoutMs: env.STEP_TIMEOUT_MS,
+  })
+
+  const scopeRes = await draftTestScope(provider, {
+    goal: config.goal,
+    startPath,
+    observationText: initialObs.observationText,
+    model: run.task.model || undefined,
+    signal,
+  })
+
+  const scope = {
+    ...scopeRes.data,
+    assumptions: scopeRes.data.assumptions ?? [],
+    items: scopeRes.data.items.map((item) => ({
+      ...item,
+      status: item.status ?? 'pending',
+      evidenceStepIds: item.evidenceStepIds ?? [],
+    })),
+  }
+
+  await prisma.run.update({ where: { id: runId }, data: { testScope: scope as any } })
+  emitRunEvent(runId, 'run.scope', scope)
+
+  const AUTO_CASE_ID = '00000000-0000-4000-8000-000000000002'
+  let criticalFindings = 0
+  let totalSteps = 0
+  let passedSteps = 0
+
+  const result = await runAutonomous(
+    {
+      runId,
+      config,
+      scope,
+      policy,
+      vault,
+      provider,
+      model: run.task.model || undefined,
+      startUrl,
+      storageState: savedStorageState,
+      autoAuth: primaryCred,
+      stepTimeoutMs: env.STEP_TIMEOUT_MS,
+      shotDir: process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots',
+      onSaveStorageState: (st) => saveSessionState(run.task.websiteId, runRoleSlug, st),
+      onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
+    },
+    {
+      shouldCancel: () => signal.aborted,
+      onChecklist: async (updatedScope) => {
+        await prisma.run.update({ where: { id: runId }, data: { testScope: updatedScope as any } }).catch(() => {})
+        emitRunEvent(runId, 'run.checklist', updatedScope)
+      },
+      onBudget: async (snap) => {
+        await prisma.run.update({ where: { id: runId }, data: { budgetState: snap as any } }).catch(() => {})
+        emitRunEvent(runId, 'run.budget', snap)
+      },
+      onFinding: async (f) => {
+        if (f.severity === 'critical') criticalFindings++
+        const row = await prisma.runFinding.create({
+          data: {
+            runId,
+            stepId: f.stepId,
+            category: f.category,
+            severity: f.severity,
+            title: f.title.slice(0, 200),
+            detail: f.detail,
+            evidence: f.evidence ? JSON.stringify(f.evidence) : null,
+          },
+        })
+        emitRunEvent(runId, 'run.finding', row)
+      },
+      onStandardCheck: async (stdRes) => {
+        const now = new Date()
+        const stepLog = await prisma.stepLog.create({
+          data: {
+            runId,
+            caseId: AUTO_CASE_ID,
+            stepId: crypto.randomUUID(),
+            status: stdRes.status,
+            startedAt: new Date(now.getTime() - (stdRes.ms || 0)),
+            endedAt: now,
+            durationMs: stdRes.ms || 0,
+            checkPerformed: stdRes.ruleName,
+            responseSummary: stdRes.verifiedSummary
+              ? ({ verifiedSummary: stdRes.verifiedSummary } as any)
+              : undefined,
+            errorCategory: stdRes.status === 'failed' ? 'assertion_failed' : undefined,
+            errorMessage: stdRes.error,
+          },
+        })
+        emitRunEvent(runId, 'step.finished', stepLog)
+      },
+      onStep: async (ev) => {
+        totalSteps++
+        const status = ev.verify.verdict === 'not_met' ? 'failed' : 'passed'
+        if (status === 'passed') passedSteps++
+        const now = new Date()
+        const stepLog = await prisma.stepLog.create({
+          data: {
+            runId,
+            caseId: AUTO_CASE_ID,
+            stepId: crypto.randomUUID(),
+            status,
+            startedAt: new Date(now.getTime() - ev.durationMs),
+            endedAt: now,
+            durationMs: ev.durationMs,
+            checkPerformed: `${ev.stepId}: ${ev.actionSummaries.join('; ') || ev.decision.thought}`.slice(0, 1000),
+            requestSummary: {
+              autonomousStepId: ev.stepId,
+              thought: ev.decision.thought,
+              actions: ev.actionSummaries,
+              blockedReasons: ev.blockedReasons,
+              expect: ev.decision.expect,
+              preUrl: ev.preUrl,
+              postUrl: ev.postUrl,
+            } as any,
+            responseSummary: {
+              verdict: ev.verify.verdict,
+              detail: ev.verify.detail,
+              ...(ev.screenshotPath ? { screenshot: ev.screenshotPath } : {}),
+            } as any,
+            errorCategory: status === 'failed' ? 'assertion_failed' : undefined,
+            errorMessage: status === 'failed' ? ev.verify.detail : undefined,
+          },
+        })
+        emitRunEvent(runId, 'step.finished', stepLog)
+      },
+    }
+  )
+
+  const finishedAt = new Date()
+  const totalItems = result.scope.items.length
+  const passedItems = result.scope.items.filter((i) => i.status === 'passed').length
+  const failedItems = result.scope.items.filter((i) => i.status === 'failed').length
+  const passRate = totalItems
+    ? Math.round((passedItems / totalItems) * 10000) / 100
+    : result.reason === 'goal_complete'
+      ? 100
+      : 0
+
+  const finalStatus =
+    signal.aborted || result.reason === 'cancelled'
+      ? 'cancelled'
+      : result.reason === 'goal_complete' && failedItems === 0 && criticalFindings === 0
+        ? 'passed'
+        : 'failed'
+
+  const finishedRun = await prisma.run.update({
+    where: { id: runId },
+    data: {
+      status: finalStatus,
+      terminationReason: result.reason,
+      budgetState: result.budget as any,
+      testScope: result.scope as any,
+      finishedAt,
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+    },
+    include: { stepLogs: true, findings: true },
+  })
+
+  await prisma.task.update({
+    where: { id: run.taskId },
+    data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
+  })
+
+  const videoFilename = result.videoPath ? result.videoPath.split('/').pop() : undefined
+  const videoUrl = videoFilename
+    ? `/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}`
+    : undefined
+
+  await prisma.report.create({
+    data: {
+      runId,
+      summary: {
+        mode: 'autonomous',
+        terminationReason: result.reason,
+        totalItems,
+        passedItems,
+        failedItems,
+        totalSteps,
+        passedSteps,
+        findingsCount: finishedRun.findings.length,
+        ...(videoUrl ? { videoUrl } : {}),
+      },
+      passRate,
+      shareToken: crypto.randomBytes(16).toString('hex'),
+    },
+  })
+
+  emitRunEvent(runId, 'run.finished', {
+    ...finishedRun,
+    taskTitle: run.task.title,
+    websiteName: run.task.website.name,
+    environment: run.task.website.environment,
+    passRate,
+    ...(videoUrl ? { videoUrl } : {}),
+  })
+
+  return { ok: true, mode: 'autonomous', reason: result.reason }
+}
+
 async function processExecuteRun({ data, signal }: { jobId: string; data: RunJobData; signal: AbortSignal }) {
   const { runId } = data
   const run = await prisma.run.findUnique({
@@ -649,6 +904,42 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
     }
 
     const loginPath = new URL(run.task.website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')
+    const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
+    const authGoal = isAuthTaskGoal(run.task.title, run.task.prompt)
+    const savedStorageState = !authGoal
+      ? loadSavedSession(run.task.websiteId, runRoleSlug)
+      : undefined
+    const primaryCred = creds[0]
+      ? {
+          loginUrl: run.task.website.loginUrl || '/',
+          username: decryptSecret(creds[0].usernameEncrypted),
+          password: decryptSecret(creds[0].passwordEncrypted),
+        }
+      : undefined
+
+    if (run.mode === 'autonomous') {
+      const policy: Policy = {
+        baseUrl: run.task.website.baseUrl,
+        allowedHosts: [baseParsed.host],
+        readOnly: false,
+        allowedMutations: [{ method: 'POST', path: loginPath }],
+      }
+      return await executeAutonomousRun({
+        run,
+        startedAt,
+        signal,
+        policy,
+        vault,
+        savedStorageState,
+        primaryCred: !authGoal ? primaryCred : undefined,
+        runRoleSlug,
+      })
+    }
+
+    if (!run.plan) {
+      throw new Error('Planned run is missing its test plan')
+    }
+
     const policy: Policy = {
       baseUrl: run.task.website.baseUrl,
       allowedHosts: [baseParsed.host],
@@ -667,19 +958,6 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         steps: c.steps.map(deserializeStep),
       })),
     }
-
-    const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
-    const authGoal = isAuthTaskGoal(run.task.title, run.task.prompt)
-    const savedStorageState = !authGoal
-      ? loadSavedSession(run.task.websiteId, runRoleSlug)
-      : undefined
-    const primaryCred = creds[0]
-      ? {
-          loginUrl: run.task.website.loginUrl || '/',
-          username: decryptSecret(creds[0].usernameEncrypted),
-          password: decryptSecret(creds[0].passwordEncrypted),
-        }
-      : undefined
 
     const stepResults: StepResult[] = []
     const runOut = await runPlan(pwPlan, policy, vault, {
@@ -717,7 +995,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       onStepFinished: async (res) => {
         stepResults.push(res)
         const now = new Date()
-        const caseId = res.caseId || run.plan.cases[0]?.id
+        const caseId = res.caseId || run.plan!.cases[0]?.id
         if (!caseId) return
         const stepLog = await prisma.stepLog.create({
           data: {
@@ -758,7 +1036,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
     }
 
     let allRequiredPassed = true
-    const caseRows = run.plan.cases.map((c) => {
+    const caseRows = run.plan!.cases.map((c) => {
       const cSteps = stepResults.filter((r) => r.caseId === c.id)
       const executed = cSteps.filter((r) => r.status !== 'skipped')
       const status =
@@ -787,7 +1065,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       include: { stepLogs: true, caseResults: true },
     })
 
-    const totalCases = run.plan.cases.length
+    const totalCases = run.plan!.cases.length
     const passedCases = caseRows.filter((r) => r.status === 'passed').length
     const passRate = totalCases ? Math.round((passedCases / totalCases) * 10000) / 100 : 0
 
@@ -832,10 +1110,29 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   } catch (err: any) {
     logger.error({ err, runId }, 'Playwright run execution errored')
     const finishedAt = new Date()
+    const errMsg = publicErrorMessage(err)
+    if (run.mode === 'autonomous') {
+      await prisma.runFinding
+        .create({
+          data: {
+            runId,
+            category: 'console_error',
+            severity: 'critical',
+            title: 'Autonomous Run Error',
+            detail: `${errMsg}${err?.message && err.message !== errMsg ? ` (${String(err.message).slice(0, 300)})` : ''}`,
+          },
+        })
+        .catch(() => {})
+    }
     const erroredRun = await prisma.run.update({
       where: { id: runId },
-      data: { status: 'error', finishedAt, durationMs: finishedAt.getTime() - startedAt.getTime() },
-      include: { stepLogs: true, caseResults: true },
+      data: {
+        status: 'error',
+        terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
+        finishedAt,
+        durationMs: finishedAt.getTime() - startedAt.getTime(),
+      },
+      include: { stepLogs: true, caseResults: true, findings: true },
     })
     await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
     emitRunEvent(runId, 'run.finished', {

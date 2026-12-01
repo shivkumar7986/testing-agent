@@ -17,7 +17,7 @@ export class ApiError extends Error {
 }
 
 let refreshInFlight: Promise<boolean> | null = null
-function refreshSession(): Promise<boolean> {
+export function refreshSession(): Promise<boolean> {
   refreshInFlight ??= (async () => {
     try {
       const r = await fetch(`${API_BASE}/auth/refresh`, { method: 'POST', credentials: 'include' })
@@ -272,6 +272,15 @@ const realClient = {
   getRuns: () => request<any[]>('/runs'),
   getRunById: (id: string) => request<any>(`/runs/${id}`),
   triggerRun: (planId: string) => request<any>(`/plans/${planId}/runs`, { method: 'POST' }),
+  triggerAutonomousRun: (
+    taskId: string,
+    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean }
+  ) =>
+    request<any>(`/tasks/${encodeURIComponent(taskId)}/autonomous-runs`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  rerunRun: (id: string) => request<any>(`/runs/${encodeURIComponent(id)}/rerun`, { method: 'POST' }),
   cancelRun: (id: string) => request<any>(`/runs/${id}/cancel`, { method: 'POST' }),
   addQaNoteToStepLog: (_runId: string, logId: string, note: string) =>
     request<any>(`/step-logs/${logId}/notes`, { method: 'POST', body: JSON.stringify({ note }) }),
