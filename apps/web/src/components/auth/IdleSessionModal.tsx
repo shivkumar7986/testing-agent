@@ -12,6 +12,20 @@ const IDLE_TIMEOUT_MS =
   Number(process.env.NEXT_PUBLIC_IDLE_TIMEOUT_MS) || 15 * 60 * 1000 // 15 minutes
 const PROACTIVE_REFRESH_BUFFER_MS = 2 * 60 * 1000 // refresh 2 mins before expiry if active
 const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
+const LAST_ACTIVITY_KEY = 'testing-agent-last-activity'
+
+function formatIdleDuration(totalMinutes: number): string {
+  const mins = Math.max(1, Math.round(totalMinutes))
+  if (mins < 60) return `${mins} min`
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  if (hours < 24) {
+    return remMins > 0 ? `${hours} hr ${remMins} min` : `${hours} hr`
+  }
+  const days = Math.floor(hours / 24)
+  const remHours = hours % 24
+  return remHours > 0 ? `${days}d ${remHours} hr` : `${days}d`
+}
 
 function getTokenExpiryMs(token: string | null): number | null {
   if (!token || token.startsWith('mock-token-')) return null
@@ -22,6 +36,24 @@ function getTokenExpiryMs(token: string | null): number | null {
     return typeof decoded.exp === 'number' ? decoded.exp * 1000 : null
   } catch {
     return null
+  }
+}
+
+function readStoredActivity(): number | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_ACTIVITY_KEY)
+    const num = raw ? Number(raw) : NaN
+    return Number.isFinite(num) && num > 0 ? num : null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredActivity(ts: number) {
+  try {
+    window.localStorage.setItem(LAST_ACTIVITY_KEY, String(ts))
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -36,6 +68,7 @@ export function IdleSessionModal() {
   const lastActivityRef = useRef<number>(Date.now())
   const lastThrottleRef = useRef<number>(0)
   const openRef = useRef<boolean>(false)
+  const prevTokenRef = useRef<string | null>(null)
 
   useEffect(() => {
     openRef.current = open
@@ -44,24 +77,46 @@ export function IdleSessionModal() {
   useEffect(() => {
     if (!user) return
 
-    lastActivityRef.current = Date.now()
+    const nowInit = Date.now()
+    const stored = readStoredActivity()
+    const expOnMount = !USE_MOCKS ? getTokenExpiryMs(accessToken) : null
+
+    // If token changed because user just logged in or resumed, record fresh activity
+    if (accessToken && accessToken !== prevTokenRef.current) {
+      prevTokenRef.current = accessToken
+      if (!expOnMount || expOnMount > nowInit) {
+        lastActivityRef.current = nowInit
+        writeStoredActivity(nowInit)
+      }
+    } else if (stored) {
+      lastActivityRef.current = stored
+    } else {
+      lastActivityRef.current = nowInit
+      writeStoredActivity(nowInit)
+    }
 
     const checkSessionState = async () => {
       if (openRef.current) return
       const now = Date.now()
-      const idleFor = now - lastActivityRef.current
+      const lastAct = readStoredActivity() ?? lastActivityRef.current
+      lastActivityRef.current = lastAct
+      const idleFor = now - lastAct
+      const expMs = !USE_MOCKS ? getTokenExpiryMs(useAuthStore.getState().accessToken) : null
 
-      if (idleFor >= IDLE_TIMEOUT_MS) {
+      // Show modal if user was idle >= 15m OR if token already expired while away (>= 60s idle)
+      if (idleFor >= IDLE_TIMEOUT_MS || (expMs !== null && expMs <= now && idleFor >= 60_000)) {
         setIdleMinutes(Math.max(1, Math.round(idleFor / 60000)))
         setOpen(true)
         return
       }
 
       // If user is active and JWT is about to expire, silently refresh
-      if (!USE_MOCKS) {
-        const expMs = getTokenExpiryMs(useAuthStore.getState().accessToken)
-        if (expMs && expMs - now <= PROACTIVE_REFRESH_BUFFER_MS) {
-          await refreshSession()
+      if (expMs !== null && expMs - now <= PROACTIVE_REFRESH_BUFFER_MS) {
+        const ok = await refreshSession()
+        if (ok) {
+          const ts = Date.now()
+          lastActivityRef.current = ts
+          writeStoredActivity(ts)
         }
       }
     }
@@ -69,15 +124,18 @@ export function IdleSessionModal() {
     const markActive = () => {
       if (openRef.current) return
       const now = Date.now()
-      // If user was away longer than IDLE_TIMEOUT_MS before moving mouse/clicking, show modal first!
-      if (now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
-        setIdleMinutes(Math.max(1, Math.round((now - lastActivityRef.current) / 60000)))
+      const lastAct = readStoredActivity() ?? lastActivityRef.current
+      const expMs = !USE_MOCKS ? getTokenExpiryMs(useAuthStore.getState().accessToken) : null
+
+      if (now - lastAct >= IDLE_TIMEOUT_MS || (expMs !== null && expMs <= now && now - lastAct >= 60_000)) {
+        setIdleMinutes(Math.max(1, Math.round((now - lastAct) / 60000)))
         setOpen(true)
         return
       }
       if (now - lastThrottleRef.current >= 5000) {
         lastThrottleRef.current = now
         lastActivityRef.current = now
+        writeStoredActivity(now)
       }
     }
 
@@ -86,6 +144,9 @@ export function IdleSessionModal() {
         void checkSessionState()
       }
     }
+
+    // Run immediate check on mount (handles reopened / discarded tabs)
+    void checkSessionState()
 
     const events: Array<keyof WindowEventMap> = [
       'mousemove',
@@ -102,7 +163,7 @@ export function IdleSessionModal() {
 
     const timer = window.setInterval(() => {
       void checkSessionState()
-    }, 15_000)
+    }, 10_000)
 
     return () => {
       for (const ev of events) {
@@ -127,8 +188,10 @@ export function IdleSessionModal() {
           return
         }
       }
-      lastActivityRef.current = Date.now()
-      lastThrottleRef.current = Date.now()
+      const now = Date.now()
+      lastActivityRef.current = now
+      lastThrottleRef.current = now
+      writeStoredActivity(now)
       setOpen(false)
       toast.success('Welcome back — session resumed')
     } finally {
@@ -182,8 +245,10 @@ export function IdleSessionModal() {
               </h2>
               <p className="text-[13px] text-[var(--text-muted)] leading-relaxed">
                 You&apos;ve been inactive for about{' '}
-                <span className="font-semibold text-[var(--text)]">{idleMinutes} min</span>. Your
-                session was paused to keep your workspace secure.
+                <span className="font-semibold text-[var(--text)]">
+                  {formatIdleDuration(idleMinutes)}
+                </span>
+                . Your session was paused to keep your workspace secure.
               </p>
             </div>
           </div>

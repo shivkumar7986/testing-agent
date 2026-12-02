@@ -78,13 +78,16 @@ export interface AutonomousRunResult {
 
 async function maybeAutoLogin(page: import('playwright').Page, autoAuth?: RunOptions['autoAuth']): Promise<boolean> {
   if (!autoAuth) return false
+  let currentPath = ''
+  let loginPath = ''
   try {
-    const currentPath = new URL(page.url()).pathname.replace(/\/+$/, '').toLowerCase()
-    const loginPath = new URL(autoAuth.loginUrl, page.url()).pathname.replace(/\/+$/, '').toLowerCase()
-    const isLoginPage =
-      currentPath === loginPath || /\/(login|signin|sign-in|auth\/login)$/i.test(currentPath)
-    if (!isLoginPage) return false
+    currentPath = new URL(page.url()).pathname.replace(/\/+$/, '').toLowerCase()
+    loginPath = new URL(autoAuth.loginUrl, page.url()).pathname.replace(/\/+$/, '').toLowerCase()
   } catch {
+    return false
+  }
+  // Never mistake an authenticated create/edit/profile form (like /admin/staff/add) for a login page
+  if (/\/(add|edit|create|update|profile|change[-_]?password|reset[-_]?password)(\/|$)/i.test(currentPath)) {
     return false
   }
   const hasPassword = await page
@@ -92,6 +95,17 @@ async function maybeAutoLogin(page: import('playwright').Page, autoAuth?: RunOpt
     .count()
     .catch(() => 0)
   if (hasPassword === 0) return false
+
+  const isExplicitLoginPath =
+    currentPath === loginPath || /\/(login|signin|sign-in|auth\/login)$/i.test(currentPath)
+  const hasLoginSubmit = await page
+    .locator(
+      'button:has-text("Sign In"), button:has-text("Log In"), button:has-text("Login"), input[type="submit"][value*="Sign" i], input[type="submit"][value*="Login" i]'
+    )
+    .count()
+    .catch(() => 0)
+  if (!isExplicitLoginPath && hasLoginSubmit === 0) return false
+
   await submitLoginForm(page, autoAuth).catch(() => {})
   return true
 }
@@ -213,19 +227,39 @@ export async function runAutonomous(
       const stepId = `step_${String(stepIndex + 1).padStart(3, '0')}`
       const obsText = serializeObservation(obs)
 
-      const llmRes = await decideStep(opts.provider, {
-        goal: opts.config.goal,
-        scope: memory.scope,
-        observationText: obsText,
-        recentSteps: memory.recentSteps,
-        findingTitles: memory.findingTitles,
-        triedActionsCount: memory.triedActionKeys.size,
-        stepsLeft: budget.stepsLeft(),
-        msLeft: budget.msLeft(),
-        hints: pendingHints,
-        notes: pendingNotes,
-        model: opts.model,
-      })
+      let llmRes: Awaited<ReturnType<typeof decideStep>>
+      try {
+        llmRes = await decideStep(opts.provider, {
+          goal: opts.config.goal,
+          scope: memory.scope,
+          observationText: obsText,
+          recentSteps: memory.recentSteps,
+          findingTitles: memory.findingTitles,
+          triedActionsCount: memory.triedActionKeys.size,
+          stepsLeft: budget.stepsLeft(),
+          msLeft: budget.msLeft(),
+          hints: pendingHints,
+          notes: pendingNotes,
+          model: opts.model,
+        })
+      } catch (err: any) {
+        reason = 'llm_failure'
+        await emitUniqueFindings([
+          {
+            id: `llm-${stepId}`,
+            stepId,
+            category: 'console_network',
+            severity: 'major',
+            source: 'detector',
+            url: obs.url,
+            fingerprint: obs.fingerprint,
+            title: 'Agent step decision failed',
+            detail: String(err?.message || err).slice(0, 300),
+            evidence: {},
+          },
+        ])
+        break
+      }
 
       pendingHints = []
       pendingNotes = []
@@ -245,7 +279,11 @@ export async function runAutonomous(
       const finishAction = decision.actions.find((a) => a.type === 'finish')
       if (finishAction) {
         const post = await observe(session.page, telemetry, opts.vault)
-        const verify = await verifyExpectation(session.page, decision.expect, obs, post, stepId)
+        const verify: VerifyOutcome = {
+          verdict: 'met',
+          detail: finishAction.type === 'finish' ? finishAction.summary : 'Completed',
+          findings: [],
+        }
         memory.record(obs.fingerprint, [finishAction], post.fingerprint, verify.verdict, decision, stepId, post.url)
         await hooks.onStep?.({
           stepId,
@@ -268,9 +306,10 @@ export async function runAutonomous(
       const actionSummaries: string[] = []
       const blockedReasons: string[] = []
       let currentObs = obs
+      let mutatedInTurn = false
 
       for (const action of decision.actions) {
-        if (memory.alreadyTried(currentObs.fingerprint, action)) {
+        if (!mutatedInTurn && memory.alreadyTried(currentObs.fingerprint, action)) {
           blockedReasons.push(`Already tried ${action.type} in this state`)
           pendingNotes.push(`Skipped duplicate ${action.type}; choose a different element or approach.`)
           continue
@@ -311,6 +350,9 @@ export async function runAutonomous(
 
         if (res.error) {
           pendingNotes.push(`Action error: ${res.error}. Try another element, value, or mark item blocked/failed and move on.`)
+        }
+        if (action.type === 'fill' || action.type === 'select' || action.type === 'check') {
+          mutatedInTurn = true
         }
         executedActions.push(action)
         actionSummaries.push(res.summary)

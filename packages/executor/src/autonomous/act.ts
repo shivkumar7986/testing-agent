@@ -160,11 +160,20 @@ async function executeAction(
         return { stale: false, summary: `Selected "${opt}" in "${label}"` }
       }
       // fill
-      const rawVal = action.valueRef
+      let rawVal = action.valueRef
         ? vault.resolve(`{{${action.valueRef}}}`)
         : action.value ?? ''
-      const isReadOnly = await loc.evaluate((el) => Boolean((el as HTMLInputElement).readOnly)).catch(() => false)
-      if (isReadOnly) {
+      const inputMeta = await loc
+        .evaluate((el) => ({
+          readOnly: Boolean((el as HTMLInputElement).readOnly),
+          inputType: ((el as HTMLInputElement).type || '').toLowerCase(),
+        }))
+        .catch(() => ({ readOnly: false, inputType: '' }))
+      if (inputMeta.inputType === 'number' && !/^-?\d+(\.\d+)?$/.test(rawVal.trim())) {
+        const digits = rawVal.replace(/[^0-9.-]/g, '')
+        rawVal = /^-?\d+(\.\d+)?$/.test(digits) ? digits : '9901'
+      }
+      if (inputMeta.readOnly) {
         await loc.evaluate((el, v) => {
           const inp = el as HTMLInputElement
           inp.value = v

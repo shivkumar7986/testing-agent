@@ -35,6 +35,7 @@ export const reportsService = {
               },
             },
             stepLogs: { orderBy: { startedAt: 'asc' } },
+            findings: { orderBy: { createdAt: 'asc' } },
           },
         },
       },

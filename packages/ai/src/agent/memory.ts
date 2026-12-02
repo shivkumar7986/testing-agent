@@ -16,6 +16,7 @@ export class RunMemory {
   readonly triedActionKeys = new Set<string>()
   readonly findingTitles: string[] = []
   readonly recentSteps: StepSummary[] = []
+  private readonly failedStepIds = new Set<string>()
   private consecutiveStalls = 0
   private forcedChanges = 0
   private activeItemId: string | undefined
@@ -75,6 +76,9 @@ export class RunMemory {
       this.consecutiveStalls++
     }
 
+    if (verdict === 'not_met') {
+      this.failedStepIds.add(stepId)
+    }
     if (decision.checklistItemId) {
       this.activeItemId = decision.checklistItemId
       const item = this.item(decision.checklistItemId)
@@ -100,8 +104,12 @@ export class RunMemory {
     for (const u of updates) {
       const item = this.item(u.itemId)
       if (!item) continue
-      // Only allow marking passed if there is at least one evidence step recorded
-      if (u.status === 'passed' && item.evidenceStepIds.length === 0) continue
+      // Only allow marking passed if there is at least one evidence step and the latest evidence step did not fail
+      const lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+      if (u.status === 'passed' && (!lastStepId || this.failedStepIds.has(lastStepId))) {
+        if (item.status === 'pending') item.status = 'in_progress'
+        continue
+      }
       item.status = u.status
     }
   }

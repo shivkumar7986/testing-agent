@@ -799,7 +799,16 @@ async function runStructuredGeneration<T>(
     totalOut += res.tokensOut || 0
 
     try {
-      const parsed = req.schema.safeParse(extractJson(res.text))
+      const rawJson = extractJson(res.text)
+      if (rawJson && typeof rawJson === 'object' && Array.isArray((rawJson as any).actions)) {
+        for (const a of (rawJson as any).actions) {
+          if (a && typeof a === 'object' && a.type === 'select' && !a.option) {
+            const fallback = a.value ?? a.label ?? a.text
+            if (fallback !== undefined) a.option = String(fallback)
+          }
+        }
+      }
+      const parsed = req.schema.safeParse(rawJson)
       if (parsed.success) {
         return { data: parsed.data, usage: { inputTokens: totalIn, outputTokens: totalOut } }
       }

@@ -18,6 +18,7 @@ export interface ObservedElement {
   inDialog: boolean
   occluded: boolean
   nonSemantic: boolean
+  options?: string[]
   sig: string
 }
 
@@ -41,6 +42,8 @@ export async function observe(
   telemetry: TelemetryCollector,
   vault?: SecretVault
 ): Promise<Observation> {
+  await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
+  await page.waitForSelector('body', { timeout: 5000 }).catch(() => {})
   const raw = await page.evaluate(() => {
     const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
     const isVis = (el: Element): boolean => {
@@ -54,7 +57,7 @@ export async function observe(
       document.querySelectorAll('[role="dialog"], dialog[open], .jconfirm.jconfirm-open, .modal.show, .modal.in')
     ).find(isVis) || null
 
-    const rootForElements: Element = activeDialog || document.body
+    const rootForElements: Element | null = activeDialog || document.body || document.documentElement
 
     // Clear previous stamps
     for (const prev of Array.from(document.querySelectorAll('[data-agent-id]'))) {
@@ -66,7 +69,8 @@ export async function observe(
 
     const seen = new Set<Element>()
     const candidates: Element[] = []
-    const collect = (root: Element | ShadowRoot) => {
+    const collect = (root: Element | ShadowRoot | null) => {
+      if (!root) return
       for (const el of Array.from(root.querySelectorAll('*'))) {
         if (el.shadowRoot) collect(el.shadowRoot)
         if (seen.has(el)) continue
@@ -160,6 +164,14 @@ export async function observe(
             : inp.value.slice(0, 80)
           : undefined
 
+      const options =
+        tag === 'select'
+          ? Array.from((el as HTMLSelectElement).options)
+              .map((o) => norm(o.text || o.value).slice(0, 40))
+              .filter((t) => t && !/^select(\s+here)?$/i.test(t))
+              .slice(0, 8)
+          : undefined
+
       elements.push({
         id: agentId,
         tag,
@@ -175,6 +187,7 @@ export async function observe(
         inDialog: Boolean(activeDialog),
         occluded,
         nonSemantic,
+        ...(options && options.length ? { options } : {}),
         sig: `${baseSig}|${occ}`,
       })
     }
@@ -186,12 +199,14 @@ export async function observe(
       .slice(0, 12)
 
     const alerts = Array.from(
-      document.querySelectorAll('[role="alert"], [role="status"], .alert, .toast, .swal2-html-container')
+      document.querySelectorAll(
+        '[role="alert"], [role="status"], .alert, .toast, .swal2-html-container, .text-danger, .invalid-feedback, .help-block'
+      )
     )
       .filter(isVis)
-      .map((a) => norm(a.textContent || '').slice(0, 160))
+      .map((a) => norm(a.textContent || '').slice(0, 120))
       .filter(Boolean)
-      .slice(0, 6)
+      .slice(0, 12)
 
     const forms = Array.from(document.querySelectorAll('form'))
       .filter(isVis)
@@ -300,6 +315,7 @@ export function serializeObservation(obs: Observation): string {
       e.state.checked !== undefined ? `checked=${e.state.checked}` : '',
       e.state.expanded !== undefined ? `expanded=${e.state.expanded}` : '',
       e.state.value !== undefined && e.state.value !== '' ? `value="${e.state.value}"` : '',
+      e.options && e.options.length ? `opts=[${e.options.join(', ')}]` : '',
     ]
       .filter(Boolean)
       .join(' ')

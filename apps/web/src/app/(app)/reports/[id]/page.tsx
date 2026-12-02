@@ -56,12 +56,34 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
   const targetTaskTitle = run?.taskTitle || task?.title || 'Test Execution Report'
   const targetWebsiteName = run?.websiteName || task?.websiteName || 'Target Website'
 
+  const isAutonomous = run?.mode === 'autonomous'
+  const checklistItems = run?.testScope?.items ?? []
+  const passedChecklistItems = checklistItems.filter((i) => i.status === 'passed').length
+  const totalChecklistItems = checklistItems.length
+  const findingsList = [...(run?.findings || [])].sort((a, b) => {
+    const order: Record<string, number> = { critical: 0, major: 1, minor: 2, info: 3 }
+    return (order[a.severity] ?? 9) - (order[b.severity] ?? 9)
+  })
+
   const passRateDisplay = run ? `${run.passRate ?? 0}%` : '0%'
-  const totalCases = run?.totalCases ?? (run as any)?.caseResults?.length ?? 0
-  const passedCases = run?.passedCases ?? 0
+  const totalCases = isAutonomous
+    ? totalChecklistItems
+    : (run?.totalCases ?? (run as any)?.caseResults?.length ?? 0)
+  const passedCases = isAutonomous ? passedChecklistItems : (run?.passedCases ?? 0)
   const durationDisplay = run?.durationMs ? `${(run.durationMs / 1000).toFixed(2)}s` : '—'
   const totalSteps = run?.stepLogs?.length ?? 0
   const passedSteps = run?.stepLogs?.filter((s) => s.status === 'passed').length ?? 0
+
+  const terminationLabel: Record<string, string> = {
+    goal_complete: 'All checklist goals completed',
+    budget_steps: 'Max step limit reached',
+    budget_time: 'Max time limit reached',
+    budget_tokens: 'Token budget reached',
+    stuck: 'Agent stopped (no further progress)',
+    auth_lost: 'Authentication session lost',
+    llm_failure: 'AI step decision failed',
+    cancelled: 'Stopped by user',
+  }
 
   const rawVideoUrl =
     (run as any)?.report?.summary?.videoUrl ||
@@ -83,6 +105,11 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
             <h1 className="text-[22px] font-bold text-[var(--text)] tracking-tight">
               {targetTaskTitle}
             </h1>
+            {isAutonomous && (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25">
+                Autonomous Agent
+              </span>
+            )}
             {isRunning ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-sky-500/10 text-sky-400 border border-sky-500/20">
                 <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" /> Running
@@ -106,6 +133,11 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
           <Button variant="secondary" size="sm" asChild>
             <Link href="/reports">← Reports</Link>
           </Button>
+          {run?.id && (
+            <Button variant="secondary" size="sm" asChild>
+              <Link href={`/runs/${run.id}`}>View Run</Link>
+            </Button>
+          )}
           {targetTaskId && (
             <Button variant="secondary" size="sm" asChild>
               <Link href={`/tasks/${targetTaskId}`}>View Task</Link>
@@ -132,7 +164,7 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
 
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <div className="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
-            CASES
+            {isAutonomous ? 'CHECKLIST ITEMS' : 'CASES'}
           </div>
           <div className="text-[24px] font-bold text-[var(--text)] mt-1">
             {passedCases} / {totalCases}
@@ -159,9 +191,163 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
           <div className="text-[24px] font-bold text-[var(--text)] font-mono mt-1">
             {durationDisplay}
           </div>
-          <div className="text-[11px] text-[var(--text-muted)] mt-0.5">Execution time</div>
+          <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+            {isAutonomous && run?.budgetState
+              ? `${run.budgetState.stepsUsed ?? totalSteps}/${run.budgetState.maxSteps ?? 25} agent steps`
+              : 'Execution time'}
+          </div>
         </div>
       </div>
+
+      {/* Autonomous QA Summary, Checklist & Findings */}
+      {isAutonomous && (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1 max-w-3xl">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-500">
+                  Autonomous QA Summary
+                </div>
+                <p className="text-[13.5px] font-medium text-[var(--text)] whitespace-pre-line">
+                  {run?.goal || run?.testScope?.goal || targetTaskTitle}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                {run?.terminationReason && (
+                  <span className="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] font-medium text-[var(--text)]">
+                    {terminationLabel[run.terminationReason] || run.terminationReason}
+                  </span>
+                )}
+                {typeof run?.budgetState?.tokensUsed === 'number' && (
+                  <span className="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] font-mono text-[var(--text-muted)]">
+                    {run.budgetState.tokensUsed.toLocaleString()} tokens
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {findingsList.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-[11.5px]">
+                <span className="text-[var(--text-muted)] font-medium">Findings breakdown:</span>
+                {(['critical', 'major', 'minor', 'info'] as const).map((sev) => {
+                  const count = findingsList.filter((f) => f.severity === sev).length
+                  if (!count) return null
+                  const cls =
+                    sev === 'critical'
+                      ? 'bg-rose-500/10 text-rose-500 border-rose-500/25'
+                      : sev === 'major'
+                        ? 'bg-amber-500/10 text-amber-500 border-amber-500/25'
+                        : sev === 'minor'
+                          ? 'bg-sky-500/10 text-sky-500 border-sky-500/25'
+                          : 'bg-neutral-500/10 text-[var(--text-muted)] border-[var(--border)]'
+                  return (
+                    <span key={sev} className={`px-2 py-0.5 rounded-full border font-semibold capitalize ${cls}`}>
+                      {count} {sev}
+                    </span>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Checklist Breakdown */}
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[14px] font-semibold text-[var(--text)]">
+                  Checklist Coverage ({passedChecklistItems}/{totalChecklistItems} Passed)
+                </h2>
+                {run?.testScope?.startPath && (
+                  <span className="text-[11.5px] font-mono text-[var(--text-muted)]">
+                    {run.testScope.startPath}
+                  </span>
+                )}
+              </div>
+              {checklistItems.length === 0 ? (
+                <p className="text-[13px] text-[var(--text-muted)]">No checklist recorded.</p>
+              ) : (
+                <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1">
+                  {checklistItems.map((item) => {
+                    const pill =
+                      item.status === 'passed'
+                        ? 'bg-emerald-500/15 text-emerald-500'
+                        : item.status === 'failed'
+                          ? 'bg-rose-500/15 text-rose-500'
+                          : item.status === 'blocked'
+                            ? 'bg-amber-500/15 text-amber-500'
+                            : 'bg-[var(--surface-elevated)] text-[var(--text-muted)]'
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-lg border border-[var(--border)] p-3 space-y-1.5 text-[12.5px]"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="font-semibold text-[var(--text)]">{item.title}</div>
+                          <span className={`px-2 py-0.5 rounded text-[11px] font-semibold shrink-0 capitalize ${pill}`}>
+                            {item.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-[var(--text-muted)]">
+                          {item.area} · {item.risk}
+                        </div>
+                        {Array.isArray(item.scenarios) && item.scenarios.length > 0 && (
+                          <ul className="list-disc pl-4 space-y-0.5 text-[11.5px] text-[var(--text-muted)]">
+                            {item.scenarios.map((sc, idx) => (
+                              <li key={idx}>{sc}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Findings Breakdown */}
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+              <h2 className="text-[14px] font-semibold text-[var(--text)]">
+                Issues &amp; Observations ({findingsList.length})
+              </h2>
+              {findingsList.length === 0 ? (
+                <p className="text-[13px] text-[var(--text-muted)]">
+                  No console, network, or UI issues were detected.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1">
+                  {findingsList.map((f) => {
+                    const sevCls =
+                      f.severity === 'critical'
+                        ? 'bg-rose-500/15 text-rose-500'
+                        : f.severity === 'major'
+                          ? 'bg-amber-500/15 text-amber-500'
+                          : f.severity === 'minor'
+                            ? 'bg-sky-500/15 text-sky-500'
+                            : 'bg-[var(--surface-elevated)] text-[var(--text-muted)]'
+                    return (
+                      <div
+                        key={f.id}
+                        className="rounded-lg border border-[var(--border)] p-3 space-y-1 text-[12.5px]"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-semibold text-[var(--text)]">{f.title}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold uppercase shrink-0 ${sevCls}`}>
+                            {f.severity}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] text-[var(--text-muted)]">{f.detail}</p>
+                        <div className="text-[10.5px] font-mono text-[var(--text-muted)]">
+                          {f.category}{f.stepId ? ` · ${f.stepId}` : ''}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Separate Setup / Configuration Notice (not a target website bug) */}
       {(() => {
@@ -424,6 +610,30 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
                   </div>
 
                   {(() => {
+                    const reqSummary = (selectedStep as any)?.requestSummary
+                    if (!reqSummary?.thought) return null
+                    return (
+                      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 p-3 space-y-1.5 text-[12.5px]">
+                        <div className="text-[var(--text)]">
+                          <span className="font-semibold text-[var(--text-muted)]">Agent Thought: </span>
+                          {reqSummary.thought}
+                        </div>
+                        {Array.isArray(reqSummary.actions) && reqSummary.actions.length > 0 && (
+                          <div className="text-[var(--text)]">
+                            <span className="font-semibold text-[var(--text-muted)]">Actions: </span>
+                            {reqSummary.actions.join('; ')}
+                          </div>
+                        )}
+                        {reqSummary.preUrl && reqSummary.postUrl && (
+                          <div className="text-[11.5px] text-[var(--text-muted)] font-mono truncate">
+                            {reqSummary.preUrl} → {reqSummary.postUrl}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
+
+                  {(() => {
                     const stepTarget = (selectedStep as any).stepTarget
                     const stepExpected = (selectedStep as any).stepExpected
                     if (!stepTarget && !stepExpected) return null
@@ -447,11 +657,15 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
                     )
                   })()}
 
-                  {selectedStep.status === 'passed' && (selectedStep as any).verifiedSummary && (
-                    <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3.5 text-[13px] text-[var(--success)]">
-                      ✓ {(selectedStep as any).verifiedSummary}
-                    </div>
-                  )}
+                  {selectedStep.status === 'passed' &&
+                    ((selectedStep as any).verifiedSummary ||
+                      (selectedStep as any).responseSummary?.detail) && (
+                      <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3.5 text-[13px] text-[var(--success)]">
+                        ✓{' '}
+                        {(selectedStep as any).verifiedSummary ||
+                          (selectedStep as any).responseSummary?.detail}
+                      </div>
+                    )}
 
                   {selectedStep.status === 'failed' && selectedStep.errorMessage && (
                     <div
