@@ -8,6 +8,10 @@ import { Button } from "@/components/ui/button";
 import { StatusBadge, type StatusValue } from "@/components/domain/StatusBadge";
 import { EnvBadge, type EnvValue } from "@/components/domain/EnvBadge";
 import { Pagination, TableRowsSelect } from "@/components/data/Pagination";
+import {
+  RunningInBackgroundCard,
+  RunningNowKpiCard,
+} from "@/components/dashboard/RunningInBackgroundCard";
 import { apiClient } from "@/lib/apiClient";
 import type { PaginationMeta } from "@/lib/pagination";
 import type { Website } from "@/mocks/data/websites.mock";
@@ -29,6 +33,7 @@ export function AdminDashboard({
   tasks,
   runs,
   loading,
+  onReload,
 }: AdminDashboardProps) {
   const [runsPage, setRunsPage] = useState(1);
   const [runsLimit, setRunsLimit] = useState(5);
@@ -79,8 +84,14 @@ export function AdminDashboard({
         </p>
       </div>
 
-      {/* 3 Clickable Metric Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      {/* Clickable Metric Cards (4 columns when live runs are active) */}
+      <div
+        className={`grid grid-cols-1 gap-4 ${
+          runs.some((r) => r.status === "running" || r.status === "queued")
+            ? "sm:grid-cols-2 lg:grid-cols-4"
+            : "sm:grid-cols-3"
+        }`}
+      >
         <Link href="/websites" className="group block">
           <Card className="p-4 flex flex-col justify-between h-[105px] hover:border-[var(--primary)]/50 hover:shadow-sm transition-all cursor-pointer">
             <div className="flex items-center justify-between">
@@ -137,7 +148,17 @@ export function AdminDashboard({
             </div>
           </Card>
         </Link>
+
+        <RunningNowKpiCard runs={runs} />
       </div>
+
+      {/* Running in Background */}
+      <RunningInBackgroundCard
+        runs={runs}
+        onRunCompleted={() => {
+          onReload?.();
+        }}
+      />
 
       {/* Recent Runs */}
       <Card className="p-0 overflow-hidden">

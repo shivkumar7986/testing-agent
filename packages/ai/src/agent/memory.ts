@@ -49,7 +49,7 @@ export class RunMemory {
   }
 
   alreadyTried(fingerprint: string, a: AgentAction): boolean {
-    if (a.type === 'scroll') return this.consecutiveScrolls >= 2
+    if (a.type === 'scroll') return this.consecutiveScrolls >= 8
     if (a.type === 'finish' || a.type === 'goBack') return false
     return this.triedActionKeys.has(this.actionKey(fingerprint, a))
   }

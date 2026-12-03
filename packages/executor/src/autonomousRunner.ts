@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import path from 'node:path'
+import type { Page } from 'playwright'
 import type {
   AgentAction,
   AgentDecision,
@@ -148,6 +149,17 @@ async function maybeAutoLogin(page: import('playwright').Page, autoAuth?: RunOpt
 /**
  * Passive single-page observation used before drafting the autonomous TestScope.
  */
+async function gotoWithFallback(page: Page, target: string, timeoutMs = 30_000): Promise<void> {
+  try {
+    await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
+  } catch (err: any) {
+    if (!/timeout/i.test(String(err?.message || err))) throw err
+    // Fallback to 'commit' in case a slow third-party script delays domcontentloaded
+    await page.goto(target, { waitUntil: 'commit', timeout: 15_000 })
+    await page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => {})
+  }
+}
+
 export async function observeForScope(
   policy: Policy,
   startUrl: string,
@@ -166,10 +178,10 @@ export async function observeForScope(
   try {
     const telemetry = attachTelemetry(session.page)
     const target = resolveTargetUrl(startUrl, policy.baseUrl)
-    await session.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 15000 })
+    await gotoWithFallback(session.page, target, 30_000)
     await session.page.waitForTimeout(400)
     if (await maybeAutoLogin(session.page, opts.autoAuth)) {
-      await session.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
+      await gotoWithFallback(session.page, target, 30_000).catch(() => {})
       await session.page.waitForTimeout(400)
     }
     const observation = await observe(session.page, telemetry, opts.vault)
@@ -211,11 +223,11 @@ export async function runAutonomous(
   try {
     const telemetry = attachTelemetry(session.page)
     const target = resolveTargetUrl(opts.startUrl, opts.policy.baseUrl)
-    await session.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 15000 })
+    await gotoWithFallback(session.page, target, 30_000)
     await session.page.waitForTimeout(400)
 
     if (await maybeAutoLogin(session.page, opts.autoAuth)) {
-      await session.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
+      await gotoWithFallback(session.page, target, 30_000).catch(() => {})
       await session.page.waitForTimeout(400)
     }
 
@@ -478,13 +490,27 @@ export async function runAutonomous(
         }
         if (!mutatedInTurn && memory.alreadyTried(currentObs.fingerprint, action)) {
           const targetId = 'agentId' in action && action.agentId ? action.agentId : ''
+          const targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
+          const humanTarget =
+            targetEl?.name?.trim() ||
+            targetEl?.actionHint?.trim() ||
+            (action.type === 'navigate' ? action.path : '') ||
+            action.type
           const detail =
             action.type === 'navigate'
               ? `${action.type}(${action.path})`
               : targetId
                 ? `${action.type}(${targetId})`
                 : action.type
-          blockedReasons.push(`Already tried ${detail} in this state`)
+          const shortReason =
+            action.type === 'click'
+              ? `Click "${humanTarget}" skipped — page did not change`
+              : action.type === 'fill'
+                ? `Fill "${humanTarget}" skipped — already entered`
+                : action.type === 'navigate'
+                  ? `Open ${action.path} skipped — already on this page`
+                  : `${action.type} "${humanTarget}" skipped — no page change`
+          blockedReasons.push(shortReason)
           const altIds = cachedFrontier.untriedElementIds.filter((id) => id !== targetId).slice(0, 6)
           pendingNotes.push(
             action.type === 'scroll'
@@ -577,6 +603,13 @@ export async function runAutonomous(
         } else {
           if (action.type === 'fill' || action.type === 'select' || action.type === 'check' || action.type === 'upload') {
             mutatedInTurn = true
+            // Form values changed: allow re-clicking submit/next buttons on this page state
+            const clickPrefix = `${currentObs.fingerprint}|click|`
+            for (const key of Array.from(memory.triedActionKeys)) {
+              if (key.startsWith(clickPrefix)) {
+                memory.triedActionKeys.delete(key)
+              }
+            }
           }
           if (action.type === 'upload') {
             memory.hasUploadedImage = true

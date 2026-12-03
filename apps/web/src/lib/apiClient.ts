@@ -260,15 +260,23 @@ const realClient = {
   createTask: (data: any) => request<any>('/tasks', { method: 'POST', body: JSON.stringify(data) }),
   updateTask: (id: string, updates: any) =>
     request<any>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
-  suggestTaskGoal: (data: {
-    websiteId?: string
-    title: string
-    startPath?: string
-    currentGoal?: string
-  }) =>
+  deleteTask: (id: string) =>
+    request<{ deleted: boolean; id: string; deletedRuns: number }>(`/tasks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  suggestTaskGoal: (
+    data: {
+      websiteId?: string
+      title: string
+      startPath?: string
+      currentGoal?: string
+    },
+    signal?: AbortSignal
+  ) =>
     request<{ suggestion: string; source: 'ai' | 'fallback' }>('/tasks/suggest-goal', {
       method: 'POST',
       body: JSON.stringify(data),
+      signal,
     }),
 
   // Plans
@@ -359,6 +367,10 @@ const realClient = {
       body: JSON.stringify(body || {}),
     }),
   rerunRun: (id: string) => request<any>(`/runs/${encodeURIComponent(id)}/rerun`, { method: 'POST' }),
+  deleteRun: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/runs/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   cancelRun: (id: string) => request<any>(`/runs/${id}/cancel`, { method: 'POST' }),
   respondToApproval: (runId: string, approvalId: string, approved: boolean) =>
     request<{ runId: string; approvalId: string; approved: boolean }>(

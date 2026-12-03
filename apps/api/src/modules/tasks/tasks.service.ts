@@ -1,9 +1,13 @@
 import { prisma } from '@testing-agent/db'
 import { OllamaProvider, GeminiProvider } from '@testing-agent/ai'
 import { env } from '../../config/env'
+import { markRunCancelled } from '../../queues/producers'
 import { decryptSecret } from '../../utils/crypto'
 import { AppError } from '../../utils/errors'
 import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
+
+const goalSuggestCache = new Map<string, { suggestion: string; source: 'ai' | 'fallback'; ts: number }>()
+const GOAL_SUGGEST_TTL_MS = 5 * 60_000
 
 export const tasksService = {
   async list(filters: {
@@ -197,15 +201,90 @@ export const tasksService = {
     return prisma.task.update({ where: { id }, data: { status: 'archived' } })
   },
 
-  async suggestGoal(input: {
-    websiteId?: string
-    title: string
-    startPath?: string
-    currentGoal?: string
-  }): Promise<{ suggestion: string; source: 'ai' | 'fallback' }> {
+  async delete(id: string, actor: { sub: string; name: string; role: string }) {
+    const existing = await prisma.task.findUnique({ where: { id } })
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Task not found')
+
+    const activeRuns = await prisma.run.findMany({
+      where: { taskId: id, status: { in: ['queued', 'running'] } },
+      select: { id: true },
+    })
+    for (const r of activeRuns) {
+      markRunCancelled(r.id)
+    }
+
+    return prisma.$transaction(async (tx) => {
+      const runs = await tx.run.findMany({ where: { taskId: id }, select: { id: true } })
+      const runIds = runs.map((r) => r.id)
+
+      const plans = await tx.testPlan.findMany({ where: { taskId: id }, select: { id: true } })
+      const planIds = plans.map((p) => p.id)
+
+      const cases = planIds.length
+        ? await tx.testCase.findMany({ where: { planId: { in: planIds } }, select: { id: true } })
+        : []
+      const caseIds = cases.map((c) => c.id)
+
+      if (runIds.length > 0) {
+        const stepLogs = await tx.stepLog.findMany({
+          where: { runId: { in: runIds } },
+          select: { id: true },
+        })
+        const stepLogIds = stepLogs.map((l) => l.id)
+        if (stepLogIds.length > 0) {
+          await tx.qaNote.deleteMany({ where: { stepLogId: { in: stepLogIds } } })
+        }
+        await tx.stepLog.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.runCaseResult.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.runFinding.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.report.deleteMany({ where: { runId: { in: runIds } } })
+        await tx.run.deleteMany({ where: { id: { in: runIds } } })
+      }
+
+      if (caseIds.length > 0) {
+        await tx.testStep.deleteMany({ where: { caseId: { in: caseIds } } })
+      }
+      if (planIds.length > 0) {
+        await tx.testCase.deleteMany({ where: { planId: { in: planIds } } })
+        await tx.testPlan.deleteMany({ where: { id: { in: planIds } } })
+      }
+
+      await tx.aiGeneration.deleteMany({ where: { taskId: id } })
+      await tx.task.delete({ where: { id } })
+
+      await tx.auditLog.create({
+        data: {
+          userId: actor.sub,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'task.deleted',
+          entityType: 'task',
+          entityId: id,
+          before: existing as any,
+        },
+      })
+
+      return { deleted: true, id, deletedRuns: runIds.length }
+    })
+  },
+
+  async suggestGoal(
+    input: {
+      websiteId?: string
+      title: string
+      startPath?: string
+      currentGoal?: string
+    },
+    clientSignal?: AbortSignal
+  ): Promise<{ suggestion: string; source: 'ai' | 'fallback' }> {
     const title = input.title.trim()
     const startPath = input.startPath?.trim() || ''
     const currentGoal = input.currentGoal?.trim() || ''
+    const cacheKey = `${input.websiteId || ''}::${title}::${startPath}::${currentGoal}`
+    const cached = goalSuggestCache.get(cacheKey)
+    if (cached && Date.now() - cached.ts < GOAL_SUGGEST_TTL_MS) {
+      return { suggestion: cached.suggestion, source: cached.source }
+    }
 
     const website = input.websiteId
       ? await prisma.website.findUnique({
@@ -256,27 +335,60 @@ export const tasksService = {
         .filter(Boolean)
         .join('\n')
 
+      const sig = clientSignal
+        ? AbortSignal.any([clientSignal, AbortSignal.timeout(12_000)])
+        : AbortSignal.timeout(12_000)
+
       const res = await provider.chat(
         [
           {
             role: 'system',
             content:
-              'You are an expert QA engineer helping a user write a precise autonomous web-testing goal. Return ONLY 1 concise, plain-text paragraph (2 to 4 sentences, max 420 chars). No markdown bullets, no quotes, no headings, no preamble. Mention specific user actions, input/validation edge cases if relevant, and expected outcome verification.',
+              'You are an expert QA engineer helping a user write a precise autonomous web-testing goal. Return ONLY 1 concise, plain-text paragraph (2 to 4 sentences, max 420 chars). Do NOT return JSON, curly braces, keys, markdown bullets, quotes, headings, or preamble. Mention specific user actions, input/validation edge cases if relevant, and expected outcome verification.',
           },
           { role: 'user', content: userPrompt },
         ],
-        { temperature: 0.35 }
+        { temperature: 0.35, signal: sig }
       )
 
-      const cleaned = (res.text || '')
+      let rawText = (res.text || '')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim()
+
+      if (rawText.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawText) as Record<string, unknown>
+          if (parsed && typeof parsed === 'object') {
+            const extracted =
+              parsed.goal ??
+              parsed.suggestion ??
+              parsed.text ??
+              Object.values(parsed).find((v) => typeof v === 'string')
+            if (typeof extracted === 'string') {
+              rawText = extracted
+            }
+          }
+        } catch {
+          const match = rawText.match(/^\{\s*"[^"]+"\s*:\s*"([\s\S]*?)"\s*\}?$/)
+          if (match?.[1]) {
+            rawText = match[1]
+          }
+        }
+      }
+
+      const cleaned = rawText
         .trim()
         .replace(/^["'`]+|["'`]+$/g, '')
         .replace(/\s+/g, ' ')
       if (cleaned.length >= 15) {
+        if (goalSuggestCache.size > 100) goalSuggestCache.clear()
+        goalSuggestCache.set(cacheKey, { suggestion: cleaned, source: 'ai', ts: Date.now() })
         return { suggestion: cleaned, source: 'ai' }
       }
     } catch {
-      // Fall back gracefully if provider is unreachable or unconfigured
+      // Fall back gracefully if provider is unreachable, aborted, or times out
     }
 
     return { suggestion: fallbackSuggestion, source: 'fallback' }

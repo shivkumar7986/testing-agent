@@ -685,7 +685,7 @@ async function executeAutonomousRun(params: {
         ? Boolean((runOverrides as any).recordVideo)
         : taskCfg.recordVideo !== undefined
           ? Boolean(taskCfg.recordVideo)
-          : true,
+          : false,
     routing: taskCfg.routing,
   })
 
@@ -834,6 +834,8 @@ async function executeAutonomousRun(params: {
         const status = ev.verify.verdict === 'not_met' ? 'failed' : 'passed'
         if (status === 'passed') passedSteps++
         const now = new Date()
+        const stepSummary =
+          ev.actionSummaries.join('; ') || ev.blockedReasons[0] || ev.decision.thought
         const stepLog = await prisma.stepLog.create({
           data: {
             runId,
@@ -843,7 +845,7 @@ async function executeAutonomousRun(params: {
             startedAt: new Date(now.getTime() - ev.durationMs),
             endedAt: now,
             durationMs: ev.durationMs,
-            checkPerformed: `${ev.stepId}: ${ev.actionSummaries.join('; ') || ev.decision.thought}`.slice(0, 1000),
+            checkPerformed: `${ev.stepId}: ${stepSummary}`.slice(0, 240),
             requestSummary: {
               autonomousStepId: ev.stepId,
               thought: ev.decision.thought,
@@ -859,7 +861,7 @@ async function executeAutonomousRun(params: {
               ...(ev.screenshotPath ? { screenshot: ev.screenshotPath } : {}),
             } as any,
             errorCategory: status === 'failed' ? 'assertion_failed' : undefined,
-            errorMessage: status === 'failed' ? ev.verify.detail : undefined,
+            errorMessage: status === 'failed' ? ev.verify.detail.slice(0, 140) : undefined,
           },
         })
         emitRunEvent(runId, 'step.finished', stepLog)

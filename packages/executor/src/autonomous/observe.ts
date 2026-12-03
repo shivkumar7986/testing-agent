@@ -39,6 +39,14 @@ export interface Observation {
   formState: string[]
   pager: string
   hasCanvasOrSvgChart: boolean
+  scroll?: {
+    scrollY: number
+    maxScrollY: number
+    pct: number
+    atBottom: boolean
+    hasFooter: boolean
+    footerInView: boolean
+  }
   crossOriginFrames: string[]
   fingerprint: string
   telemetry: TelemetrySnapshot
@@ -80,7 +88,7 @@ async function observeFrameElements(
 ) {
   return frame.evaluate(
     ({ startIdx: initIdx, framePath: fPath, includeSummary: withSummary }) => {
-      const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
+      const norm = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim()
       const isVis = (el: Element): boolean => {
         if (el.matches('select.select2-hidden-accessible')) return true
         const s = window.getComputedStyle(el)
@@ -145,11 +153,23 @@ async function observeFrameElements(
       }
       collect(rootForElements)
 
+      const inViewCandidates: Element[] = []
+      const offViewCandidates: Element[] = []
+      for (const el of candidates) {
+        const r = el.getBoundingClientRect()
+        if (r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) {
+          inViewCandidates.push(el)
+        } else {
+          offViewCandidates.push(el)
+        }
+      }
+      const orderedCandidates = [...inViewCandidates, ...offViewCandidates]
+
       const elements: ObservedElement[] = []
       const sigCounts = new Map<string, number>()
       let idx = initIdx
 
-      for (const el of candidates) {
+      for (const el of orderedCandidates) {
         if (elements.length >= 150) break
         const tag = el.tagName.toLowerCase()
         if (tag === 'input' && (el as HTMLInputElement).type === 'hidden') continue
@@ -204,17 +224,31 @@ async function observeFrameElements(
                 ? el.parentElement.querySelector('label')?.textContent || el.parentElement.textContent || ''
                 : '')
             : ''
+        const containerLabel =
+          !forLabel && !parentLabel && (tag === 'input' || tag === 'textarea' || tag === 'select')
+            ? el
+                .closest('.form-group, .field, .mb-3, .col, td, div')
+                ?.querySelector('label, .form-label, .control-label')
+                ?.textContent || ''
+            : ''
+        const safePlaceholder =
+          inp.placeholder && !/^[•*·.\-\s]+$/.test(inp.placeholder.trim())
+            ? inp.placeholder
+            : ''
         const rawName =
           el.getAttribute('aria-label') ||
           el.getAttribute('title') ||
           forLabel ||
           parentLabel ||
           siblingOrWrapperLabel ||
-          inp.placeholder ||
+          containerLabel ||
+          safePlaceholder ||
           (tag === 'input' && typeAttr === 'submit' ? inp.value : '') ||
           (tag === 'select' ? '' : el.textContent || '') ||
           inp.name ||
-          idAttr
+          idAttr ||
+          inp.placeholder ||
+          ''
         const name = norm(rawName).slice(0, 80)
 
         const hasUploadedImg = Boolean(
@@ -256,7 +290,7 @@ async function observeFrameElements(
             : tag === 'input' || tag === 'textarea'
               ? isPwd
                 ? inp.value
-                  ? '****'
+                  ? '[password filled]'
                   : ''
                 : inp.value.slice(0, 260)
               : undefined
@@ -478,6 +512,19 @@ async function observeFrameElements(
       const hasCanvasOrSvgChart = Boolean(
         document.querySelector('canvas, svg[class*="chart" i], [data-chart]')
       )
+      const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0)
+      const maxScrollY = Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - window.innerHeight))
+      const pct = maxScrollY > 0 ? Math.min(100, Math.round((scrollY / maxScrollY) * 100)) : 100
+      const atBottom = maxScrollY <= 20 || scrollY >= maxScrollY - 30
+      const footerEl = document.querySelector('footer, [role="contentinfo"], #footer, .footer')
+      const hasFooter = Boolean(footerEl)
+      const footerRect = footerEl ? footerEl.getBoundingClientRect() : null
+      const footerInView = Boolean(
+        footerRect &&
+          footerRect.height > 10 &&
+          footerRect.top < window.innerHeight &&
+          footerRect.bottom > 0
+      )
 
       return {
         url: window.location.href,
@@ -494,6 +541,7 @@ async function observeFrameElements(
         formState,
         pager,
         hasCanvasOrSvgChart,
+        scroll: { scrollY, maxScrollY, pct, atBottom, hasFooter, footerInView },
       }
     },
     { startIdx, framePath, includeSummary }
@@ -559,6 +607,7 @@ export async function observe(
     headings: mainRaw.headings.slice(0, 5),
     tables: mainRaw.tables.map((t) => [t.rowCount, h(JSON.stringify(t.sampleRows))]),
     pager: mainRaw.pager,
+    scrollBucket: Math.floor((mainRaw.scroll?.scrollY || 0) / 400),
     form: h(mainRaw.formState.join(',')),
     alerts: h(mergedAlerts.join('~')),
     els: allElements
@@ -584,6 +633,7 @@ export async function observe(
     formState: mainRaw.formState,
     pager: mainRaw.pager,
     hasCanvasOrSvgChart: mainRaw.hasCanvasOrSvgChart,
+    scroll: mainRaw.scroll,
     crossOriginFrames,
     fingerprint,
     telemetry: telemetrySnap,
@@ -616,6 +666,13 @@ export function serializeObservation(obs: Observation): string {
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const lines: string[] = [
     `URL ${esc(obs.pathname)} · "${esc(obs.title)}" · headings: ${obs.headings.map(esc).join(' | ') || 'none'}`,
+    ...(obs.scroll
+      ? [
+          `SCROLL y=${obs.scroll.scrollY}/${obs.scroll.maxScrollY} (${obs.scroll.pct}%)${
+            obs.scroll.atBottom ? ' [at_bottom]' : ''
+          }${obs.scroll.footerInView ? ' [footer_in_view]' : obs.scroll.hasFooter ? ' [footer_below]' : ''}`,
+        ]
+      : []),
     `DIALOG ${obs.dialogs.length ? obs.dialogs.map((d) => esc(d.title)).join(', ') : 'none'} · ALERTS ${obs.alerts.map(esc).join(' | ') || 'none'}`,
   ]
   if (obs.crossOriginFrames.length) {

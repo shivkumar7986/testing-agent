@@ -304,12 +304,33 @@ export const mockClient = {
     return newTask
   },
 
-  suggestTaskGoal: async (data: {
-    websiteId?: string
-    title: string
-    startPath?: string
-    currentGoal?: string
-  }): Promise<{ suggestion: string; source: 'ai' | 'fallback' }> => {
+  deleteTask: async (id: string): Promise<{ deleted: boolean; id: string; deletedRuns: number }> => {
+    const tasks = loadState<Task[]>(STORAGE_KEYS.tasks, INITIAL_TASKS)
+    saveState(
+      STORAGE_KEYS.tasks,
+      tasks.filter((t) => t.id !== id)
+    )
+    const runsMap = loadState<Record<string, Run>>(STORAGE_KEYS.runs, INITIAL_RUNS)
+    let deletedRuns = 0
+    for (const [runId, r] of Object.entries(runsMap)) {
+      if (r.taskId === id) {
+        delete runsMap[runId]
+        deletedRuns++
+      }
+    }
+    saveState(STORAGE_KEYS.runs, runsMap)
+    return { deleted: true, id, deletedRuns }
+  },
+
+  suggestTaskGoal: async (
+    data: {
+      websiteId?: string
+      title: string
+      startPath?: string
+      currentGoal?: string
+    },
+    _signal?: AbortSignal
+  ): Promise<{ suggestion: string; source: 'ai' | 'fallback' }> => {
     const title = data.title.trim()
     const path = data.startPath?.trim()
     const draft = data.currentGoal?.trim()
@@ -783,6 +804,13 @@ export const mockClient = {
       return mockClient.triggerAutonomousRun(prev.taskId, { goal: prev.goal ?? undefined })
     }
     return mockClient.triggerRun(prev.planId)
+  },
+
+  deleteRun: async (id: string): Promise<{ deleted: boolean; id: string }> => {
+    const runsMap = loadState<Record<string, Run>>(STORAGE_KEYS.runs, INITIAL_RUNS)
+    delete runsMap[id]
+    saveState(STORAGE_KEYS.runs, runsMap)
+    return { deleted: true, id }
   },
 
   addQaNoteToStepLog: async (runId: string, logId: string, noteText: string, author: string): Promise<Run> => {

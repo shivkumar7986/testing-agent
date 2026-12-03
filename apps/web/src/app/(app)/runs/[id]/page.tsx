@@ -551,7 +551,7 @@ export default function RunPage({ params }: { params: { id: string } }) {
     <div className="animate-enter space-y-5">
       <PageHeader
         title={`Run #${run.runNumber} — ${run.taskTitle || run.taskId}`}
-        description={`Target Website: ${run.websiteName || 'Target'} (${(run.environment || 'dev').toUpperCase()})`}
+        description={`Target Website: ${run.websiteName || 'Target'}`}
         action={
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="sm" asChild>
@@ -638,7 +638,7 @@ export default function RunPage({ params }: { params: { id: string } }) {
         >
           All steps ({run.stepLogs.length})
         </button>
-        {(isLive || fullVideoUrl) && (
+        {!isLive && fullVideoUrl && (
           <button
             type="button"
             onClick={() => setActiveTab('video')}
@@ -648,8 +648,7 @@ export default function RunPage({ params }: { params: { id: string } }) {
                 : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text)]'
             }`}
           >
-            <span>{isLive ? 'Live stream' : 'Video'}</span>
-            {isLive && <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />}
+            <span>Video</span>
           </button>
         )}
       </div>
@@ -1386,52 +1385,28 @@ export default function RunPage({ params }: { params: { id: string } }) {
           )
         })()}
 
-      {/* ==================== TAB 3: VIDEO / LIVE STREAM ==================== */}
-      {activeTab === 'video' && (isLive || fullVideoUrl) && (
+      {/* ==================== TAB 3: VIDEO ==================== */}
+      {activeTab === 'video' && !isLive && fullVideoUrl && (
         <Card className="p-5 space-y-4">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="text-[13px] font-semibold text-[var(--text)]">
-                {isLive ? 'Live Chromium Execution Stream' : 'Recorded Execution Video'}
-              </span>
-              {isLive && (
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/15 text-rose-500 border border-rose-500/30">
-                  <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
-                  LIVE
-                </span>
-              )}
-            </div>
-            {!isLive && fullVideoUrl && (
-              <a
-                href={`${fullVideoUrl}?download=1`}
-                download={`run-${run.runNumber}.webm`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] text-[12px] font-medium bg-[var(--primary)] text-white hover:opacity-90 transition-opacity"
-              >
-                Save Video (.webm)
-              </a>
-            )}
+            <span className="text-[13px] font-semibold text-[var(--text)]">
+              Recorded Execution Video
+            </span>
+            <a
+              href={`${fullVideoUrl}?download=1`}
+              download={`run-${run.runNumber}.webm`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] text-[12px] font-medium bg-[var(--primary)] text-white hover:opacity-90 transition-opacity"
+            >
+              Save Video (.webm)
+            </a>
           </div>
 
-          {isLive ? (
-            liveFrame ? (
-              <img
-                src={liveFrame}
-                alt="Live Chromium execution"
-                className="w-full max-w-[900px] max-h-[540px] object-contain rounded-lg border border-[var(--border)] bg-black"
-              />
-            ) : (
-              <div className="w-full max-w-[900px] h-72 rounded-lg border border-[var(--border)] bg-[var(--bg)] flex items-center justify-center text-[12.5px] text-[var(--text-muted)]">
-                Connecting to live Chromium stream...
-              </div>
-            )
-          ) : fullVideoUrl ? (
-            <video
-              src={fullVideoUrl}
-              controls
-              playsInline
-              className="w-full max-w-[900px] max-h-[540px] rounded-lg border border-[var(--border)] bg-black"
-            />
-          ) : null}
+          <video
+            src={fullVideoUrl}
+            controls
+            playsInline
+            className="w-full max-w-[900px] max-h-[540px] rounded-lg border border-[var(--border)] bg-black"
+          />
         </Card>
       )}
     </div>

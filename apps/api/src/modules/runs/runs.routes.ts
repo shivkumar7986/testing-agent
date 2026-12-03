@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { requireAuth } from '../../middleware/auth'
+import { requireRole } from '../../middleware/requireRole'
 import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { runsService } from './runs.service'
 
@@ -106,6 +107,14 @@ runsRouter.post('/runs/:id/export-plan', async (req, res, next) => {
 runsRouter.post('/step-logs/:id/notes', async (req, res, next) => {
   try {
     res.status(201).json({ data: await runsService.addQaNote(req.params.id, req.body.note, req.user!.sub) })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.delete('/runs/:id', requireRole('admin', 'qa_lead', 'qa_engineer'), async (req, res, next) => {
+  try {
+    res.json({ data: await runsService.deleteRun(String(req.params.id), req.user!) })
   } catch (err) {
     next(err)
   }

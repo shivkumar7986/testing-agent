@@ -7,6 +7,7 @@ import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { EnvBadge, type EnvValue } from '@/components/domain/EnvBadge'
 import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
+import { RunningInBackgroundCard } from '@/components/dashboard/RunningInBackgroundCard'
 import { paginateArray } from '@/lib/pagination'
 import { cn } from '@/lib/utils'
 import { useUIStore } from '@/stores/ui.store'
@@ -504,6 +505,9 @@ export function QALeadDashboard({
           </Card>
         </div>
       </div>
+
+      {/* Running in Background */}
+      <RunningInBackgroundCard runs={runs} onRunCompleted={onReload} />
 
       {/* Row 3: Recent Team Runs (8 cols) & 14-Day Stability (4 cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

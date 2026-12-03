@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
+import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import {
@@ -11,6 +12,9 @@ import {
   FileEdit,
   ChevronDown,
   Layers,
+  Trash2,
+  AlertTriangle,
+  X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
@@ -40,6 +44,26 @@ function TasksPageContent() {
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [selectedWebsite, setSelectedWebsite] = useState('all')
   const [selectedStatus, setSelectedStatus] = useState('all')
+  const [deleteTarget, setDeleteTarget] = useState<Task | null>(null)
+  const [deleting, setDeleting] = useState(false)
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return
+    setDeleting(true)
+    try {
+      await apiClient.deleteTask(deleteTarget.id)
+      toast.success(`Deleted "${deleteTarget.title}"`)
+      setDeleteTarget(null)
+      setReloadTick((t) => t + 1)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('testing_agent_tasks_changed'))
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to delete task')
+    } finally {
+      setDeleting(false)
+    }
+  }
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -222,7 +246,7 @@ function TasksPageContent() {
                   <th className="text-left py-3.5 px-4 font-semibold">WEBSITE</th>
                   <th className="text-left py-3.5 px-4 font-semibold w-32">MODE</th>
                   <th className="text-left py-3.5 px-4 font-semibold w-36">STATUS</th>
-                  <th className="text-right py-3.5 px-6 font-semibold w-40">ACTION</th>
+                  <th className="text-right py-3.5 px-6 font-semibold w-48">ACTION</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
@@ -296,14 +320,27 @@ function TasksPageContent() {
                             <Link href={`/tasks/${task.id}`}>Open</Link>
                           </Button>
                           {canCreate && (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              type="button"
-                              onClick={() => openFormDrawer('create-task', { task })}
-                            >
-                              Edit
-                            </Button>
+                            <>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                type="button"
+                                onClick={() => openFormDrawer('create-task', { task })}
+                              >
+                                Edit
+                              </Button>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                type="button"
+                                onClick={() => setDeleteTarget(task)}
+                                className="text-[var(--danger)] hover:bg-[var(--danger-tint)] px-2"
+                                title="Delete task"
+                                aria-label={`Delete ${task.title}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </>
                           )}
                         </div>
                       </td>
@@ -323,6 +360,79 @@ function TasksPageContent() {
           />
         </div>
       </StateView>
+
+      {deleteTarget &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4">
+            <div
+              className="fixed inset-0 bg-black/45 backdrop-blur-[5px] animate-fade-in"
+              onClick={() => !deleting && setDeleteTarget(null)}
+              aria-hidden="true"
+            />
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="relative z-10 w-full max-w-[440px] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-2xl space-y-4 animate-fade-in"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="h-9 w-9 rounded-lg bg-[var(--danger-tint)] flex items-center justify-center text-[var(--danger)] shrink-0">
+                    <AlertTriangle className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-[16px] font-semibold text-[var(--text)]">
+                      Delete Task
+                    </h2>
+                    <p className="text-[12px] text-[var(--text-muted)]">
+                      This action cannot be undone.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => !deleting && setDeleteTarget(null)}
+                  className="text-[var(--text-muted)] hover:text-[var(--text)] p-1 rounded cursor-pointer"
+                  aria-label="Close modal"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)]/60 p-3.5 space-y-1.5 text-[13px]">
+                <p className="text-[var(--text)]">
+                  Are you sure you want to delete{' '}
+                  <span className="font-semibold">{deleteTarget.title}</span>?
+                </p>
+                <p className="text-[12.5px] text-[var(--text-muted)] leading-relaxed">
+                  All associated test plans, execution runs, step logs, and reports for this task will also be permanently deleted.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => setDeleteTarget(null)}
+                  disabled={deleting}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  type="button"
+                  onClick={handleConfirmDelete}
+                  disabled={deleting}
+                >
+                  {deleting ? 'Deleting...' : 'Delete Task'}
+                </Button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

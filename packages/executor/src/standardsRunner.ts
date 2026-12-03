@@ -39,6 +39,32 @@ interface SemanticInventory {
   summary: string
 }
 
+const FILL_TIMEOUT_MS = 1500
+const BLUR_TIMEOUT_MS = 1000
+
+function visibleLocator(page: Page, selector: string) {
+  return page.locator(selector).locator('visible=true').first()
+}
+
+async function safeFill(page: Page, selector: string, value: string): Promise<boolean> {
+  try {
+    await visibleLocator(page, selector).fill(value, { timeout: FILL_TIMEOUT_MS })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function safeBlur(page: Page, selector: string): Promise<void> {
+  await visibleLocator(page, selector).blur({ timeout: BLUR_TIMEOUT_MS }).catch(() => {})
+}
+
+async function safeInputValue(page: Page, selector: string): Promise<string> {
+  return visibleLocator(page, selector)
+    .inputValue({ timeout: BLUR_TIMEOUT_MS })
+    .catch(() => '')
+}
+
 export async function readVisiblePageError(page: Page): Promise<string | null> {
   return page
     .evaluate(() => {
@@ -108,7 +134,14 @@ async function detectForm(
     const isVisibleEl = (node: Element) => {
       const style = window.getComputedStyle(node)
       const rect = node.getBoundingClientRect()
-      return style.display !== 'none' && style.visibility !== 'hidden' && rect.height > 0
+      return (
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        style.opacity !== '0' &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        (style.position === 'fixed' || (node as HTMLElement).offsetParent !== null)
+      )
     }
     const countVisibleInputs = (root: Element) =>
       Array.from(root.querySelectorAll('input, textarea, select')).filter((el) => {
@@ -186,9 +219,9 @@ async function detectForm(
       const labelFor = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null
       const closestLabel = el.closest('label')
       const containerLabel =
-        el.closest('.form-group, .field, .input-group, .mb-3, .col, td, div')?.querySelector(
-          'label, .form-label, .control-label'
-        ) || null
+        (
+          el.closest('.form-group, .field, .mb-3, .col, td') || el.closest('div')
+        )?.querySelector('label, .form-label, .control-label') || null
       const rawLabel =
         el.getAttribute('aria-label') ||
         labelFor?.textContent ||
@@ -197,12 +230,13 @@ async function detectForm(
         placeholder ||
         ''
       const cleanedPlaceholder = cleanText(placeholder).replace(/^(enter|type|input)\s+(your\s+)?/i, '')
+      const safePlaceholder = /^[•*·.\-\s]+$/.test(cleanedPlaceholder) ? '' : cleanedPlaceholder
       const labelName =
         cleanText(el.getAttribute('aria-label')) ||
         cleanText(labelFor?.textContent) ||
         cleanText(closestLabel?.textContent) ||
         cleanText(containerLabel?.textContent) ||
-        cleanedPlaceholder ||
+        safePlaceholder ||
         humanize(name || id || `Field ${idx + 1}`)
       const isReq =
         el.hasAttribute('required') ||
@@ -380,22 +414,22 @@ async function checkSubmissionBlocked(
   allowDisabledSubmit = false,
   waitMs = 280
 ): Promise<{ ok: boolean; reason: string; pageError: string | null }> {
-  const isSubmitDisabled = await page
-    .locator(submitSelector)
-    .first()
+  const isSubmitDisabled = await visibleLocator(page, submitSelector)
     .evaluate(
       (el) =>
         Boolean((el as HTMLButtonElement).disabled) ||
         el.getAttribute('aria-disabled') === 'true' ||
         el.classList.contains('disabled') ||
-        window.getComputedStyle(el).pointerEvents === 'none'
+        window.getComputedStyle(el).pointerEvents === 'none',
+      undefined,
+      { timeout: 1500 } as any
     )
     .catch(() => false)
 
   if (!isSubmitDisabled) {
-    await page.locator(submitSelector).first().click({ timeout: 3000 }).catch(() => {})
+    await visibleLocator(page, submitSelector).click({ timeout: 2000 }).catch(() => {})
   } else {
-    await page.locator(targetSelector).first().blur().catch(() => {})
+    await safeBlur(page, targetSelector)
   }
   await page.waitForTimeout(waitMs)
 
@@ -471,7 +505,7 @@ function dummyForField(f: FormField): string {
 async function fillValidBaseline(page: Page, fields: FormField[], excludeSelector?: string) {
   for (const f of fields) {
     if (excludeSelector && f.selector === excludeSelector) continue
-    await page.locator(f.selector).first().fill(dummyForField(f)).catch(() => {})
+    await safeFill(page, f.selector, dummyForField(f))
   }
 }
 
@@ -511,7 +545,7 @@ export async function runFormStandardChecks(
   {
     const t0 = Date.now()
     for (const f of fields) {
-      await page.locator(f.selector).first().fill('').catch(() => {})
+      await safeFill(page, f.selector, '')
     }
     const emptyAll = await checkSubmissionBlocked(page, submitSelector, fields[0].selector, startUrl, true, 260)
     const testedNames: string[] = []
@@ -525,11 +559,11 @@ export async function runFormStandardChecks(
       await fillValidBaseline(page, fields)
       for (const rf of perFieldTargets) {
         testedNames.push(rf.labelName)
-        await page.locator(rf.selector).first().fill('').catch(() => {})
-        await page.locator(rf.selector).first().blur().catch(() => {})
+        await safeFill(page, rf.selector, '')
+        await safeBlur(page, rf.selector)
         const res = await checkSubmissionBlocked(page, submitSelector, rf.selector, startUrl, true, 220)
         if (!res.ok) failedEmpty.push(`${rf.labelName} (${res.reason})`)
-        await page.locator(rf.selector).first().fill(dummyForField(rf)).catch(() => {})
+        await safeFill(page, rf.selector, dummyForField(rf))
       }
     }
 
@@ -556,10 +590,8 @@ export async function runFormStandardChecks(
     const failedMask: string[] = []
     for (const pf of passwordFields) {
       testedNames.push(pf.labelName)
-      const inputType = await page
-        .locator(pf.selector)
-        .first()
-        .getAttribute('type')
+      const inputType = await visibleLocator(page, pf.selector)
+        .getAttribute('type', { timeout: BLUR_TIMEOUT_MS })
         .catch(() => null)
       if ((inputType || '').toLowerCase() !== 'password') {
         failedMask.push(`${pf.labelName} (type="${inputType}")`)
@@ -587,8 +619,8 @@ export async function runFormStandardChecks(
     await fillValidBaseline(page, fields)
 
     if (passwordFields.length >= 2) {
-      await page.locator(passwordFields[0].selector).first().fill('QaPass@123').catch(() => {})
-      await page.locator(passwordFields[1].selector).first().fill('qapass@123').catch(() => {})
+      await safeFill(page, passwordFields[0].selector, 'QaPass@123')
+      await safeFill(page, passwordFields[1].selector, 'qapass@123')
       const mismatchRes = await checkSubmissionBlocked(page, submitSelector, passwordFields[1].selector, startUrl, true, 240)
       testedNames.push(passwordFields[0].labelName, passwordFields[1].labelName)
       if (!mismatchRes.ok) {
@@ -596,9 +628,9 @@ export async function runFormStandardChecks(
       }
     } else if (passwordFields.length === 1) {
       testedNames.push(passwordFields[0].labelName)
-      await page.locator(passwordFields[0].selector).first().fill('lowercaseonly').catch(() => {})
+      await safeFill(page, passwordFields[0].selector, 'lowercaseonly')
       await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl, true, 180)
-      await page.locator(passwordFields[0].selector).first().fill('UPPERCASEONLY').catch(() => {})
+      await safeFill(page, passwordFields[0].selector, 'UPPERCASEONLY')
       await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl, true, 180)
     }
 
@@ -607,10 +639,10 @@ export async function runFormStandardChecks(
       if (!testedNames.includes(tf.labelName)) testedNames.push(tf.labelName)
       const lowerSample = tf.kind === 'email' ? 'qatest@example.com' : 'qatestuser'
       const upperSample = tf.kind === 'email' ? 'QATEST@EXAMPLE.COM' : 'QATESTUSER'
-      await page.locator(tf.selector).first().fill(lowerSample).catch(() => {})
-      await page.locator(tf.selector).first().blur().catch(() => {})
-      await page.locator(tf.selector).first().fill(upperSample).catch(() => {})
-      await page.locator(tf.selector).first().blur().catch(() => {})
+      await safeFill(page, tf.selector, lowerSample)
+      await safeBlur(page, tf.selector)
+      await safeFill(page, tf.selector, upperSample)
+      await safeBlur(page, tf.selector)
     }
 
     const ok = caseFailures.length === 0
@@ -638,22 +670,22 @@ export async function runFormStandardChecks(
 
     for (const pf of passwordFields) {
       testedNames.push(pf.minLength ? `${pf.labelName} (min ${pf.minLength})` : pf.labelName)
-      await page.locator(pf.selector).first().fill('a').catch(() => {})
+      await safeFill(page, pf.selector, 'a')
       const res = await checkSubmissionBlocked(page, submitSelector, pf.selector, startUrl, true, 240)
       if (!res.ok) lenFailures.push(`${pf.labelName} accepted 1-char password`)
-      await page.locator(pf.selector).first().fill(dummyForField(pf)).catch(() => {})
+      await safeFill(page, pf.selector, dummyForField(pf))
     }
 
     const minLenOthers = fields.filter((f) => f.kind !== 'password' && (f.minLength || f.kind === 'phone')).slice(0, 4)
     for (const mf of minLenOthers) {
       const tagLabel = mf.minLength ? `${mf.labelName} (min ${mf.minLength})` : mf.labelName
       if (!testedNames.includes(tagLabel)) testedNames.push(tagLabel)
-      await page.locator(mf.selector).first().fill(mf.kind === 'phone' ? '12' : 'a').catch(() => {})
+      await safeFill(page, mf.selector, mf.kind === 'phone' ? '12' : 'a')
       const res = await checkSubmissionBlocked(page, submitSelector, mf.selector, startUrl, true, 200)
       if (mf.minLength && !res.ok) {
         lenFailures.push(`${mf.labelName} violated minlength=${mf.minLength}`)
       }
-      await page.locator(mf.selector).first().fill(dummyForField(mf)).catch(() => {})
+      await safeFill(page, mf.selector, dummyForField(mf))
     }
 
     const maxTargets = fields.filter((f) => f.kind !== 'number' || f.maxLength).slice(0, 8)
@@ -661,14 +693,13 @@ export async function runFormStandardChecks(
       const maxLim = xf.maxLength || 255
       const tagLabel = xf.maxLength ? `${xf.labelName} (max ${maxLim})` : xf.labelName
       if (!testedNames.some((n) => n.startsWith(xf.labelName))) testedNames.push(tagLabel)
-      const loc = page.locator(xf.selector).first()
-      await loc.fill('a'.repeat(maxLim + 20)).catch(() => {})
-      const actualVal = await loc.inputValue().catch(() => '')
+      await safeFill(page, xf.selector, 'a'.repeat(maxLim + 20))
+      const actualVal = await safeInputValue(page, xf.selector)
       if (actualVal.length > maxLim && xf.maxLength) {
         const res = await checkSubmissionBlocked(page, submitSelector, xf.selector, startUrl, true, 200)
         if (!res.ok) lenFailures.push(`${xf.labelName} exceeded maxlength=${maxLim}`)
       }
-      await loc.fill(dummyForField(xf)).catch(() => {})
+      await safeFill(page, xf.selector, dummyForField(xf))
     }
 
     const ok = lenFailures.length === 0
@@ -696,21 +727,21 @@ export async function runFormStandardChecks(
 
     for (const ef of emailFields) {
       testedNames.push(ef.labelName)
-      await page.locator(ef.selector).first().fill('invalid-email').catch(() => {})
+      await safeFill(page, ef.selector, 'invalid-email')
       const res = await checkSubmissionBlocked(page, submitSelector, ef.selector, startUrl, true, 240)
       if (!res.ok) fmtFailures.push(`${ef.labelName} accepted invalid email ("invalid-email")`)
-      await page.locator(ef.selector).first().fill(dummyForField(ef)).catch(() => {})
+      await safeFill(page, ef.selector, dummyForField(ef))
     }
 
     for (const ph of phoneFields) {
       testedNames.push(ph.labelName)
-      await page.locator(ph.selector).first().fill('abcd-invalid').catch(() => {})
-      const actual = await page.locator(ph.selector).first().inputValue().catch(() => '')
+      await safeFill(page, ph.selector, 'abcd-invalid')
+      const actual = await safeInputValue(page, ph.selector)
       if (actual === 'abcd-invalid') {
         const res = await checkSubmissionBlocked(page, submitSelector, ph.selector, startUrl, true, 220)
         if (!res.ok && ph.required) fmtFailures.push(`${ph.labelName} accepted non-numeric letters`)
       }
-      await page.locator(ph.selector).first().fill(dummyForField(ph)).catch(() => {})
+      await safeFill(page, ph.selector, dummyForField(ph))
     }
 
     const ok = fmtFailures.length === 0
@@ -742,10 +773,10 @@ export async function runFormStandardChecks(
 
     for (const sf of spaceTargets) {
       testedNames.push(sf.labelName)
-      await page.locator(sf.selector).first().fill('   ').catch(() => {})
+      await safeFill(page, sf.selector, '   ')
       const res = await checkSubmissionBlocked(page, submitSelector, sf.selector, startUrl, true, 200)
       if (!res.ok) spaceFailures.push(`${sf.labelName} accepted spaces-only`)
-      await page.locator(sf.selector).first().fill(dummyForField(sf)).catch(() => {})
+      await safeFill(page, sf.selector, dummyForField(sf))
     }
 
     const ok = spaceFailures.length === 0
@@ -807,8 +838,8 @@ export async function runFormStandardChecks(
   // 8. Wrong credentials rejected (only on compact login/auth forms)
   if (textOrEmail && passwordFields.length === 1 && fields.length <= 4) {
     const t0 = Date.now()
-    await page.locator(textOrEmail.selector).first().fill('wrong.user@example.com').catch(() => {})
-    await page.locator(passwordFields[0].selector).first().fill('WrongPass@999').catch(() => {})
+    await safeFill(page, textOrEmail.selector, 'wrong.user@example.com')
+    await safeFill(page, passwordFields[0].selector, 'WrongPass@999')
     const res = await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl)
     await emit({
       ruleId: 'STD-WRONG-CREDS',
@@ -824,12 +855,12 @@ export async function runFormStandardChecks(
   }
 
   if (resetByReload) {
-    await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+    await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
   } else {
     for (const f of fields) {
-      await page.locator(f.selector).first().fill('').catch(() => {})
+      await safeFill(page, f.selector, '')
     }
-    await page.locator(fields[0].selector).first().blur().catch(() => {})
+    await safeBlur(page, fields[0].selector)
   }
   return results
 }

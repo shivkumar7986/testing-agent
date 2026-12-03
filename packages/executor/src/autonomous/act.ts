@@ -247,19 +247,29 @@ async function executeAction(
 
     case 'navigate': {
       const targetUrl = resolveTargetUrl(action.path, baseUrl)
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 10000 })
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
       await waitForDomQuiet(page)
       return { stale: false, summary: `Opened ${action.path}` }
     }
 
     case 'scroll': {
-      const dy = action.direction === 'down' ? 500 : -500
+      const vh = await page.evaluate(() => window.innerHeight || 800).catch(() => 800)
+      const stepY = Math.max(700, Math.round(vh * 0.85))
+      const dy = action.direction === 'down' ? stepY : -stepY
       if (action.agentId) {
         const elInfo = obs.elements.find((e) => e.id === action.agentId)
         const loc = await resolveHandle(page, action.agentId, elInfo?.framePath)
         if (loc) await loc.evaluate((el, y) => el.scrollBy(0, y), dy).catch(() => {})
       } else {
+        const preY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
         await page.mouse.wheel(0, dy).catch(() => {})
+        await page.waitForTimeout(250)
+        const postY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
+        if (postY === preY) {
+          await page
+            .evaluate((y) => window.scrollBy({ top: y, behavior: 'instant' as ScrollBehavior }), dy)
+            .catch(() => {})
+        }
       }
       await page.waitForTimeout(250)
       return { stale: false, summary: `Scrolled ${action.direction}` }
@@ -285,7 +295,20 @@ async function executeAction(
           summary: `Pressed ${action.key}`,
         }
       }
+      const preY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
       await page.keyboard.press(action.key)
+      if (action.key === 'End' || action.key === 'Home') {
+        await page.waitForTimeout(200)
+        const postY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
+        if (postY === preY) {
+          await page
+            .evaluate(
+              (toEnd) => window.scrollTo(0, toEnd ? document.documentElement.scrollHeight : 0),
+              action.key === 'End'
+            )
+            .catch(() => {})
+        }
+      }
       await waitForDomQuiet(page)
       return { stale: false, summary: `Pressed ${action.key}` }
     }
@@ -554,13 +577,15 @@ async function executeAction(
         }, rawVal)
       } else {
         await loc.fill(rawVal, { timeout: 6000 })
+        await loc
+          .evaluate((el) => {
+            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }))
+            el.dispatchEvent(new Event('change', { bubbles: true }))
+          })
+          .catch(() => {})
       }
       await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
-      const isMasked =
-        inputMeta.inputType === 'password' ||
-        Boolean(action.valueRef) ||
-        /password|secret|token/i.test(label)
-      const displayVal = isMasked ? '****' : rawVal.slice(0, 60)
+      const displayVal = action.valueRef ? '[secret]' : rawVal.slice(0, 60)
       return {
         stale: false,
         locator: captured,

@@ -35,13 +35,14 @@ export function CreateTaskDrawer({
   const [role, setRole] = useState('Admin')
   const [mode, setMode] = useState<'planned' | 'autonomous'>('autonomous')
   const [startPath, setStartPath] = useState('')
-  const [recordVideo, setRecordVideo] = useState(true)
+  const [recordVideo, setRecordVideo] = useState(false)
   const [loading, setLoading] = useState(false)
   const [goalFocused, setGoalFocused] = useState(false)
   const [goalSuggestion, setGoalSuggestion] = useState<string | null>(null)
   const [suggestLoading, setSuggestLoading] = useState(false)
   const [suggestTick, setSuggestTick] = useState(0)
   const [dismissedKey, setDismissedKey] = useState('')
+  const [keptGoalValue, setKeptGoalValue] = useState<string | null>(null)
   const goalTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const suggestSeqRef = useRef(0)
 
@@ -71,7 +72,7 @@ export function CreateTaskDrawer({
         setRole(editingTask.roleName || editingTask.role || 'Admin')
         setMode(editingTask.mode === 'planned' ? 'planned' : 'autonomous')
         setStartPath(editingTask.autonomousConfig?.startPath || '')
-        setRecordVideo(editingTask.autonomousConfig?.recordVideo !== false)
+        setRecordVideo(editingTask.autonomousConfig?.recordVideo === true)
         if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
       } else {
         setTitle('')
@@ -80,7 +81,7 @@ export function CreateTaskDrawer({
         setRole('Admin')
         setMode('autonomous')
         setStartPath('')
-        setRecordVideo(true)
+        setRecordVideo(false)
         if (formDrawerData?.websiteId) {
           setSelectedWebsiteId(formDrawerData.websiteId)
         }
@@ -91,6 +92,7 @@ export function CreateTaskDrawer({
       setSuggestLoading(false)
       setSuggestTick(0)
       setDismissedKey('')
+      setKeptGoalValue(null)
 
       window.addEventListener('testing_agent_websites_changed', loadSites)
       return () => {
@@ -111,43 +113,58 @@ export function CreateTaskDrawer({
     if (dismissedKey === currentSuggestKey && suggestTick === 0) {
       return
     }
+    if (keptGoalValue !== null && trimmedGoal === keptGoalValue && suggestTick === 0) {
+      return
+    }
 
     const seq = ++suggestSeqRef.current
-    const delay = suggestTick > 0 ? 0 : 600
+    const controller = new AbortController()
+    const delay = suggestTick > 0 ? 0 : 900
     const timer = setTimeout(async () => {
       setSuggestLoading(true)
       try {
-        const res = await apiClient.suggestTaskGoal({
-          websiteId: selectedWebsiteId || undefined,
-          title: trimmedTitle,
-          startPath: startPath.trim() || undefined,
-          currentGoal: trimmedGoal || undefined,
-        })
-        if (suggestSeqRef.current !== seq) return
+        const res = await apiClient.suggestTaskGoal(
+          {
+            websiteId: selectedWebsiteId || undefined,
+            title: trimmedTitle,
+            startPath: startPath.trim() || undefined,
+            currentGoal: trimmedGoal || undefined,
+          },
+          controller.signal
+        )
+        if (controller.signal.aborted || suggestSeqRef.current !== seq) return
         const next = res?.suggestion?.trim()
         if (next && next !== trimmedGoal) {
           setGoalSuggestion(next)
         } else {
           setGoalSuggestion(null)
         }
-      } catch {
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return
         if (suggestSeqRef.current === seq) {
           setGoalSuggestion(null)
         }
       } finally {
-        if (suggestSeqRef.current === seq) {
+        if (!controller.signal.aborted && suggestSeqRef.current === seq) {
           setSuggestLoading(false)
         }
       }
     }, delay)
 
-    return () => clearTimeout(timer)
-  }, [isOpen, mode, selectedWebsiteId, title, startPath, instruction, goalFocused, suggestTick, dismissedKey, currentSuggestKey])
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [isOpen, mode, selectedWebsiteId, title, startPath, instruction, goalFocused, suggestTick, dismissedKey, currentSuggestKey, keptGoalValue])
 
   function handleKeepSuggestion() {
     if (!goalSuggestion) return
-    setInstruction(goalSuggestion)
+    const kept = goalSuggestion.trim()
+    setKeptGoalValue(kept)
+    setInstruction(kept)
     setGoalSuggestion(null)
+    setSuggestLoading(false)
+    setSuggestTick(0)
     setDismissedKey('')
     requestAnimationFrame(() => goalTextareaRef.current?.focus())
   }
@@ -347,14 +364,9 @@ export function CreateTaskDrawer({
 
             {/* Record Video Toggle */}
             <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-2.5">
-              <div className="flex items-start gap-2.5 min-w-0">
-                <Video className="h-4 w-4 text-[var(--primary)] shrink-0 mt-0.5" />
-                <div>
-                  <div className="text-[13px] font-medium text-[var(--text)]">Record Video</div>
-                  <div className="text-[11.5px] text-[var(--text-muted)]">
-                    View or download run video after completion (passed or failed)
-                  </div>
-                </div>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Video className="h-4 w-4 text-[var(--primary)] shrink-0" />
+                <span className="text-[13px] font-medium text-[var(--text)]">Record Video</span>
               </div>
               <Switch
                 checked={recordVideo}
@@ -380,37 +392,25 @@ export function CreateTaskDrawer({
 
             {/* Instructions */}
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="block text-[13px] font-medium text-[var(--text)]">
-                  {mode === 'autonomous' ? 'Goal / What to Test (optional)' : 'Instructions'}
-                </label>
-                {mode === 'autonomous' && title.trim().length >= 3 && !suggestLoading && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDismissedKey('')
-                      setSuggestTick((t) => t + 1)
-                    }}
-                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
-                  >
-                    <Sparkles className="h-3 w-3" /> Suggest goal
-                  </button>
-                )}
-              </div>
+              <label className="block text-[13px] font-medium text-[var(--text)]">
+                {mode === 'autonomous' ? 'Goal / What to Test (optional)' : 'Instructions'}
+              </label>
               <textarea
                 ref={goalTextareaRef}
                 rows={5}
                 required={mode !== 'autonomous'}
                 placeholder={
-                  mode === 'autonomous'
-                    ? 'Optional: start typing or focus here for an AI goal suggestion...'
-                    : 'Describe step-by-step what should be tested...'
+                  mode === 'autonomous' ? '' : 'Describe step-by-step what should be tested...'
                 }
                 value={instruction}
                 onFocus={() => setGoalFocused(true)}
                 onChange={(e) => {
-                  setInstruction(e.target.value)
-                  if (goalSuggestion && e.target.value.trim() === goalSuggestion) {
+                  const nextVal = e.target.value
+                  setInstruction(nextVal)
+                  if (keptGoalValue !== null && nextVal.trim() !== keptGoalValue) {
+                    setKeptGoalValue(null)
+                  }
+                  if (goalSuggestion && nextVal.trim() === goalSuggestion) {
                     setGoalSuggestion(null)
                   }
                 }}

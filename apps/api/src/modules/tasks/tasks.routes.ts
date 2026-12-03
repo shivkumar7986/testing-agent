@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { CreateTaskSchema } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
+import { requireRole } from '../../middleware/requireRole'
 import { validateBody } from '../../middleware/validate'
 import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { tasksService } from './tasks.service'
@@ -45,9 +46,14 @@ tasksRouter.get('/', async (req, res, next) => {
 })
 
 tasksRouter.post('/suggest-goal', validateBody(SuggestGoalBodySchema), async (req, res, next) => {
+  const controller = new AbortController()
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort()
+  })
   try {
-    res.json({ data: await tasksService.suggestGoal(req.body) })
+    res.json({ data: await tasksService.suggestGoal(req.body, controller.signal) })
   } catch (err) {
+    if (controller.signal.aborted) return
     next(err)
   }
 })
@@ -87,6 +93,14 @@ tasksRouter.post('/:id/clone', async (req, res, next) => {
 tasksRouter.post('/:id/archive', async (req, res, next) => {
   try {
     res.json({ data: await tasksService.archive(req.params.id) })
+  } catch (err) {
+    next(err)
+  }
+})
+
+tasksRouter.delete('/:id', requireRole('admin', 'qa_lead', 'qa_engineer'), async (req, res, next) => {
+  try {
+    res.json({ data: await tasksService.delete(String(req.params.id), req.user!) })
   } catch (err) {
     next(err)
   }

@@ -381,5 +381,44 @@ export const runsService = {
       needsReview: exported.needsReview,
     }
   },
+
+  async deleteRun(id: string, actor: { sub: string; name: string; role: string }) {
+    const existing = await prisma.run.findUnique({ where: { id } })
+    if (!existing) throw new AppError(404, 'NOT_FOUND', 'Run not found')
+
+    if (existing.status === 'running' || existing.status === 'queued') {
+      markRunCancelled(id)
+    }
+
+    return prisma.$transaction(async (tx) => {
+      const stepLogs = await tx.stepLog.findMany({
+        where: { runId: id },
+        select: { id: true },
+      })
+      const stepLogIds = stepLogs.map((l) => l.id)
+      if (stepLogIds.length > 0) {
+        await tx.qaNote.deleteMany({ where: { stepLogId: { in: stepLogIds } } })
+      }
+      await tx.stepLog.deleteMany({ where: { runId: id } })
+      await tx.runCaseResult.deleteMany({ where: { runId: id } })
+      await tx.runFinding.deleteMany({ where: { runId: id } })
+      await tx.report.deleteMany({ where: { runId: id } })
+      await tx.run.delete({ where: { id } })
+
+      await tx.auditLog.create({
+        data: {
+          userId: actor.sub,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'run.deleted',
+          entityType: 'run',
+          entityId: id,
+          before: existing as any,
+        },
+      })
+
+      return { deleted: true, id }
+    })
+  },
 }
 
