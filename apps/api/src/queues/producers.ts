@@ -500,7 +500,7 @@ async function processGeneratePlan({
     const siteCtx: SiteContext = {
       baseUrl: task.website.baseUrl,
       allowedHost: baseParsed.host,
-      readOnly: task.website.environment === 'production',
+      readOnly: false,
       role: roleName,
       landingPath: detectedLandingPath,
       hasSavedSession,
@@ -540,7 +540,7 @@ async function processGeneratePlan({
       const verifyPolicy: Policy = {
         baseUrl: task.website.baseUrl,
         allowedHosts: [baseParsed.host],
-        readOnly: task.website.environment === 'production',
+        readOnly: false,
         allowedMutations: [{ method: 'POST', path: loginPathNorm }],
       }
       const verified = await verifyAndHealPlan(result.plan, verifyPolicy, vault, {

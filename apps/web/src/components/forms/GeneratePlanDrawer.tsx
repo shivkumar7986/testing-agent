@@ -248,7 +248,7 @@ export function GeneratePlanDrawer({
                   id="generate-plan-drawer-title"
                   className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-2"
                 >
-                  <Sparkles className="h-5 w-5 text-[#6366F1]" />
+                  <Sparkles className="h-5 w-5 text-[#7846b9]" />
                   {isRegenerate ? `Regenerate Test Plan (v${nextVersion})` : 'Generate Test Plan'}
                 </h2>
                 <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
@@ -298,7 +298,7 @@ export function GeneratePlanDrawer({
                   className={cn(
                     'p-3 rounded-lg border cursor-pointer transition-all flex items-start gap-3',
                     strategy === 'comprehensive'
-                      ? 'border-[#6366F1] bg-[#6366F1]/5 dark:bg-[#6366F1]/10 ring-1 ring-[#6366F1]'
+                      ? 'border-[#7846b9] bg-[#7846b9]/5 dark:bg-[#7846b9]/10 ring-1 ring-[#7846b9]'
                       : 'border-[var(--border)] bg-[var(--surface-elevated)] hover:border-[var(--border-hover)]'
                   )}
                 >
@@ -306,7 +306,7 @@ export function GeneratePlanDrawer({
                     className={cn(
                       'mt-0.5 h-4 w-4 rounded-full border flex items-center justify-center shrink-0',
                       strategy === 'comprehensive'
-                        ? 'border-[#6366F1] bg-[#6366F1]'
+                        ? 'border-[#7846b9] bg-[#7846b9]'
                         : 'border-[var(--border)]'
                     )}
                   >
@@ -333,7 +333,7 @@ export function GeneratePlanDrawer({
                   className={cn(
                     'p-3 rounded-lg border cursor-pointer transition-all flex items-start gap-3',
                     strategy === 'smoke'
-                      ? 'border-[#6366F1] bg-[#6366F1]/5 dark:bg-[#6366F1]/10 ring-1 ring-[#6366F1]'
+                      ? 'border-[#7846b9] bg-[#7846b9]/5 dark:bg-[#7846b9]/10 ring-1 ring-[#7846b9]'
                       : 'border-[var(--border)] bg-[var(--surface-elevated)] hover:border-[var(--border-hover)]'
                   )}
                 >
@@ -341,7 +341,7 @@ export function GeneratePlanDrawer({
                     className={cn(
                       'mt-0.5 h-4 w-4 rounded-full border flex items-center justify-center shrink-0',
                       strategy === 'smoke'
-                        ? 'border-[#6366F1] bg-[#6366F1]'
+                        ? 'border-[#7846b9] bg-[#7846b9]'
                         : 'border-[var(--border)]'
                     )}
                   >
@@ -363,7 +363,7 @@ export function GeneratePlanDrawer({
                   className={cn(
                     'p-3 rounded-lg border cursor-pointer transition-all flex items-start gap-3',
                     strategy === 'regression'
-                      ? 'border-[#6366F1] bg-[#6366F1]/5 dark:bg-[#6366F1]/10 ring-1 ring-[#6366F1]'
+                      ? 'border-[#7846b9] bg-[#7846b9]/5 dark:bg-[#7846b9]/10 ring-1 ring-[#7846b9]'
                       : 'border-[var(--border)] bg-[var(--surface-elevated)] hover:border-[var(--border-hover)]'
                   )}
                 >
@@ -371,7 +371,7 @@ export function GeneratePlanDrawer({
                     className={cn(
                       'mt-0.5 h-4 w-4 rounded-full border flex items-center justify-center shrink-0',
                       strategy === 'regression'
-                        ? 'border-[#6366F1] bg-[#6366F1]'
+                        ? 'border-[#7846b9] bg-[#7846b9]'
                         : 'border-[var(--border)]'
                     )}
                   >
@@ -404,7 +404,7 @@ export function GeneratePlanDrawer({
                   className={cn(
                     'h-10 text-[12px] font-medium rounded-lg border transition-all flex items-center justify-center gap-1.5',
                     engine === 'ollama'
-                      ? 'border-[#6366F1] bg-[#6366F1] text-white shadow-sm'
+                      ? 'border-[#7846b9] bg-[#7846b9] text-white shadow-sm'
                       : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] hover:bg-[var(--hover-subtle)]'
                   )}
                 >
@@ -416,7 +416,7 @@ export function GeneratePlanDrawer({
                   className={cn(
                     'h-10 text-[12px] font-medium rounded-lg border transition-all flex items-center justify-center gap-1.5',
                     engine === 'gemini'
-                      ? 'border-[#6366F1] bg-[#6366F1] text-white shadow-sm'
+                      ? 'border-[#7846b9] bg-[#7846b9] text-white shadow-sm'
                       : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] hover:bg-[var(--hover-subtle)]'
                   )}
                 >
@@ -428,7 +428,7 @@ export function GeneratePlanDrawer({
                   className={cn(
                     'h-10 text-[12px] font-medium rounded-lg border transition-all flex items-center justify-center gap-1.5',
                     engine === 'hybrid'
-                      ? 'border-[#6366F1] bg-[#6366F1] text-white shadow-sm'
+                      ? 'border-[#7846b9] bg-[#7846b9] text-white shadow-sm'
                       : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] hover:bg-[var(--hover-subtle)]'
                   )}
                 >
@@ -442,7 +442,7 @@ export function GeneratePlanDrawer({
                 <select
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
-                  className="w-full h-10 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] focus:outline-none focus:border-[#6366F1] focus:ring-1 focus:ring-[#6366F1]"
+                  className="w-full h-10 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] focus:outline-none focus:border-[#7846b9] focus:ring-1 focus:ring-[#7846b9]"
                 >
                   {engine === 'ollama' && (
                     <>
@@ -515,7 +515,7 @@ export function GeneratePlanDrawer({
                     ? 'e.g. Add strict assertion for ZIP MIME type application/zip and verify session token validity before download...'
                     : 'e.g. Ensure all error states are checked, assert the order token header, and verify toast notification message on submit...'
                 }
-                className="w-full h-24 px-3.5 py-2.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all resize-none leading-relaxed"
+                className="w-full h-24 px-3.5 py-2.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all resize-none leading-relaxed"
               />
               <p className="text-[11px] text-[var(--text-muted)]">
                 {isRegenerate
@@ -536,7 +536,7 @@ export function GeneratePlanDrawer({
                     type="checkbox"
                     checked={includeVisualDifs}
                     onChange={(e) => setIncludeVisualDiffs(e.target.checked)}
-                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#047857] focus:ring-[#047857]"
+                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#7846b9] focus:ring-[#7846b9]"
                   />
                   <span>Capture visual screenshots after each DOM state transition</span>
                 </label>
@@ -546,7 +546,7 @@ export function GeneratePlanDrawer({
                     type="checkbox"
                     checked={strictHttpChecks}
                     onChange={(e) => setStrictHttpChecks(e.target.checked)}
-                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#047857] focus:ring-[#047857]"
+                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#7846b9] focus:ring-[#7846b9]"
                   />
                   <span>Strict HTTP status validation (assert 200/201 on API endpoints)</span>
                 </label>
@@ -556,7 +556,7 @@ export function GeneratePlanDrawer({
                     type="checkbox"
                     checked={isolateCookies}
                     onChange={(e) => setIsolateCookies(e.target.checked)}
-                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#047857] focus:ring-[#047857]"
+                    className="h-4 w-4 rounded border-[var(--border)] bg-[var(--surface-elevated)] text-[#7846b9] focus:ring-[#7846b9]"
                   />
                   <span>Isolate session storage and cookies between test cases</span>
                 </label>

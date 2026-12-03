@@ -74,7 +74,7 @@ export default function LoginPage() {
       <div
         className="login-left-panel relative flex-col items-center justify-center px-10 py-12 overflow-hidden"
         style={{
-          backgroundColor: '#ECF8F3',
+          backgroundColor: '#f1edf8',
           backgroundImage:
             'linear-gradient(to right, rgba(207, 229, 219, 0.55) 1px, transparent 1px), linear-gradient(to bottom, rgba(207, 229, 219, 0.55) 1px, transparent 1px)',
           backgroundSize: '32px 32px',
@@ -87,7 +87,7 @@ export default function LoginPage() {
             <div
               aria-hidden="true"
               className="absolute top-[20px] left-[12%] right-[12%] h-[2px]"
-              style={{ backgroundColor: '#CFE5DB' }}
+              style={{ backgroundColor: '#e1dfec' }}
             >
               <div
                 className="login-flow-dot absolute top-1/2 -translate-y-1/2 -translate-x-1/2 h-2.5 w-2.5 rounded-full"
@@ -102,8 +102,8 @@ export default function LoginPage() {
                   <div
                     className={`${step.nodeClass} h-10 w-10 rounded-full border-2 shadow-sm transition-colors`}
                     style={{
-                      backgroundColor: '#CFE5DB',
-                      borderColor: '#CFE5DB',
+                      backgroundColor: '#e1dfec',
+                      borderColor: '#e1dfec',
                     }}
                   />
                   <span
@@ -173,7 +173,7 @@ export default function LoginPage() {
                   required
                   autoComplete="email"
                   autoFocus
-                  className="h-[48px] w-full rounded-xl px-4 text-[14px] bg-white outline-none transition-all border border-[#BFD3CB] text-[#0F2A22] placeholder:text-[#4B635B]/60 focus:border-[#047857] focus:shadow-[0_0_0_4px_rgba(4,120,87,0.14)]"
+                  className="h-[48px] w-full rounded-xl px-4 text-[14px] bg-white outline-none transition-all border border-[#BFD3CB] text-[#0F2A22] placeholder:text-[#4B635B]/60 focus:border-[#7846b9] focus:shadow-[0_0_0_4px_rgba(4,120,87,0.14)]"
                 />
               </div>
 
@@ -198,7 +198,7 @@ export default function LoginPage() {
                     placeholder="Enter your password"
                     required
                     autoComplete="current-password"
-                    className="h-[48px] w-full rounded-xl pl-4 pr-11 text-[14px] bg-white outline-none transition-all border border-[#BFD3CB] text-[#0F2A22] placeholder:text-[#4B635B]/60 focus:border-[#047857] focus:shadow-[0_0_0_4px_rgba(4,120,87,0.14)]"
+                    className="h-[48px] w-full rounded-xl pl-4 pr-11 text-[14px] bg-white outline-none transition-all border border-[#BFD3CB] text-[#0F2A22] placeholder:text-[#4B635B]/60 focus:border-[#7846b9] focus:shadow-[0_0_0_4px_rgba(4,120,87,0.14)]"
                   />
                   <button
                     type="button"
@@ -221,7 +221,7 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={loading}
-              className="mt-[24px] h-[48px] w-full rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-[15px] font-semibold transition-all duration-200 hover:-translate-y-[2px] disabled:opacity-70 disabled:hover:translate-y-0 cursor-pointer"
+              className="mt-[24px] h-[48px] w-full rounded-xl bg-[#7846b9] hover:bg-[#603894] text-white text-[15px] font-semibold transition-all duration-200 hover:-translate-y-[2px] disabled:opacity-70 disabled:hover:translate-y-0 cursor-pointer"
             >
               {loading ? 'Signing in...' : 'Sign in'}
             </button>

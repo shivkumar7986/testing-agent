@@ -1,10 +1,9 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
-import { X, AlertTriangle } from 'lucide-react'
+import { X } from 'lucide-react'
 import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
-import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useUIStore } from '@/stores/ui.store'
 import { useAuthStore } from '@/stores/auth.store'
@@ -29,7 +28,6 @@ export function AddWebsiteDrawer({
   const [name, setName] = useState('')
   const [baseUrl, setBaseUrl] = useState('')
   const [loginUrl, setLoginUrl] = useState('')
-  const [environment, setEnvironment] = useState<'dev' | 'staging' | 'qa' | 'production'>('staging')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
@@ -39,12 +37,10 @@ export function AddWebsiteDrawer({
         setName(editingSite.name || '')
         setBaseUrl(editingSite.baseUrl || '')
         setLoginUrl(editingSite.loginUrl || '')
-        setEnvironment((editingSite.environment as any) || 'staging')
       } else {
         setName('')
         setBaseUrl('')
         setLoginUrl('')
-        setEnvironment('staging')
       }
       setError('')
     }
@@ -63,8 +59,6 @@ export function AddWebsiteDrawer({
   const { user } = useAuthStore()
 
   if (!isOpen || user?.role === 'qa_engineer') return null
-
-  const isHttpOnProduction = environment === 'production' && baseUrl.startsWith('http://')
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -113,18 +107,19 @@ export function AddWebsiteDrawer({
         return
       }
 
+      const defaultEnv = (editingSite?.environment as 'dev' | 'staging' | 'qa' | 'production') || 'staging'
       const saved = editingSite
         ? await apiClient.updateWebsite(editingSite.id, {
             name: trimmedName,
             baseUrl: trimmedBaseUrl,
             loginUrl: trimmedLoginUrl || trimmedBaseUrl + '/login',
-            environment,
+            environment: defaultEnv,
           })
         : await apiClient.createWebsite({
             name: trimmedName,
             baseUrl: trimmedBaseUrl,
             loginUrl: trimmedLoginUrl || trimmedBaseUrl + '/login',
-            environment,
+            environment: defaultEnv,
             status: 'active',
           })
       toast.success(editingSite ? `Updated ${saved.name}` : `Registered ${saved.name}`)
@@ -137,7 +132,6 @@ export function AddWebsiteDrawer({
       setName('')
       setBaseUrl('')
       setLoginUrl('')
-      setEnvironment('staging')
       handleClose()
     } catch (err: any) {
       setError(err.message || (editingSite ? 'Failed to update website' : 'Failed to register website'))
@@ -168,10 +162,10 @@ export function AddWebsiteDrawer({
             <div className="flex items-start justify-between pb-1">
               <div>
                 <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug">
-                  Add website
+                  {editingSite ? 'Edit website' : 'Add website'}
                 </h2>
                 <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
-                  Register a target application environment for test planning.
+                  Register a target application for automated testing.
                 </p>
               </div>
               <button
@@ -201,7 +195,7 @@ export function AddWebsiteDrawer({
                 placeholder="e.g. Logistics Portal"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
                 autoFocus
               />
             </div>
@@ -221,16 +215,9 @@ export function AddWebsiteDrawer({
                   setBaseUrl(url)
                   if (!loginUrl) setLoginUrl(url ? `${url.replace(/\/$/, '')}/login` : '')
                 }}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
               />
             </div>
-
-            {isHttpOnProduction && (
-              <div className="flex items-center gap-2 p-2.5 text-[12px] text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-[6px]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>Warning: Production sites should use HTTPS.</span>
-              </div>
-            )}
 
             {/* Field 3: Login URL */}
             <div className="space-y-1.5">
@@ -242,42 +229,8 @@ export function AddWebsiteDrawer({
                 placeholder="https://staging.logistics.internal/login"
                 value={loginUrl}
                 onChange={(e) => setLoginUrl(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
               />
-            </div>
-
-            {/* Field 4: Environment Segmented Control */}
-            <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-[var(--text)]">
-                Environment
-              </label>
-              <div className="h-11 flex items-center bg-[var(--hover-subtle)] p-1 rounded-lg border border-[var(--border)]">
-                {(
-                  [
-                    { label: 'Dev', value: 'dev' },
-                    { label: 'Staging', value: 'staging' },
-                    { label: 'QA', value: 'qa' },
-                    { label: 'Prod', value: 'production' },
-                  ] as const
-                ).map((env) => {
-                  const isSelected = environment === env.value
-                  return (
-                    <button
-                      key={env.value}
-                      type="button"
-                      onClick={() => setEnvironment(env.value)}
-                      className={cn(
-                        'flex-1 h-9 rounded-md text-[13px] font-medium transition-all select-none',
-                        isSelected
-                          ? 'bg-[var(--surface)] text-[var(--text)] font-semibold shadow-xs'
-                          : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-                      )}
-                    >
-                      {env.label}
-                    </button>
-                  )
-                })}
-              </div>
             </div>
           </div>
 

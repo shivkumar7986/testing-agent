@@ -140,7 +140,7 @@ function TasksPageContent() {
           }}
           className={`gap-1.5 font-medium shrink-0 self-start sm:self-auto rounded-[8px] px-4 py-2 text-[13px] shadow-none ${
             canCreate
-              ? 'bg-[#047857] hover:bg-[#065F46] text-white cursor-pointer'
+              ? 'bg-[#7846b9] hover:bg-[#603894] text-white cursor-pointer'
               : 'bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)] cursor-not-allowed opacity-60'
           }`}
           title={!canCreate ? 'Viewer role is read-only' : undefined}

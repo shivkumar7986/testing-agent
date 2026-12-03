@@ -96,7 +96,7 @@ export function QAEmployeeDashboard({
     } else if (associatedPlan) {
       statusBadge = "✦ Plan Ready";
       badgeClass =
-        "bg-[#ECF8F3] text-[#047857] dark:bg-emerald-950/40 dark:text-emerald-400";
+        "bg-[#f1edf8] text-[#7846b9] dark:bg-emerald-950/40 dark:text-emerald-400";
       actionType = "open";
       actionLabel = "View plan";
     }
@@ -224,7 +224,7 @@ export function QAEmployeeDashboard({
               className={cn(
                 "h-9 px-3.5 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] flex items-center gap-2 transition-colors select-none",
                 envOpen
-                  ? "border-[#047857] ring-2 ring-[#047857]/20"
+                  ? "border-[#7846b9] ring-2 ring-[#7846b9]/20"
                   : "hover:border-[var(--border-hover)]",
               )}
             >
@@ -257,7 +257,7 @@ export function QAEmployeeDashboard({
                         className={cn(
                           "w-full text-left px-3.5 py-2 text-[12px] flex items-center justify-between transition-colors",
                           isSelected
-                            ? "bg-[#ECF8F3] dark:bg-emerald-950/40 text-[#047857] font-semibold"
+                            ? "bg-[#f1edf8] dark:bg-emerald-950/40 text-[#7846b9] font-semibold"
                             : "text-[var(--text)] hover:bg-[var(--hover-row)]",
                         )}
                       >
@@ -288,7 +288,7 @@ export function QAEmployeeDashboard({
             size="md"
             type="button"
             onClick={() => openFormDrawer("create-task")}
-            className="gap-1.5 font-medium bg-[#047857] hover:bg-[#065F46] text-white"
+            className="gap-1.5 font-medium bg-[#7846b9] hover:bg-[#603894] text-white"
           >
             <Plus className="h-3.5 w-3.5" /> Create task
           </Button>
@@ -389,7 +389,7 @@ export function QAEmployeeDashboard({
                         <div className="flex items-center gap-2">
                           <Link
                             href={`/tasks/${task.id}`}
-                            className="font-semibold text-[13px] text-gray-900 dark:text-white hover:text-[#047857] transition-colors truncate"
+                            className="font-semibold text-[13px] text-gray-900 dark:text-white hover:text-[#7846b9] transition-colors truncate"
                           >
                             {task.title}
                           </Link>
@@ -436,7 +436,7 @@ export function QAEmployeeDashboard({
                           onClick={() =>
                             handleRunApprovedPlan(task.title, task.planId)
                           }
-                          className="shrink-0 h-8 px-3.5 text-[12px] font-medium bg-[#047857] hover:bg-[#065F46] text-white gap-1"
+                          className="shrink-0 h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white gap-1"
                         >
                           <Play className="h-3 w-3 fill-current" /> Run plan
                         </Button>
@@ -448,7 +448,7 @@ export function QAEmployeeDashboard({
                           className="shrink-0 h-8 px-3 text-[12px] gap-1 font-medium border-gray-200"
                         >
                           <Link href={`/plans/${task.planId}`}>
-                            <Sparkles className="h-3.5 w-3.5 text-[#047857]" />{" "}
+                            <Sparkles className="h-3.5 w-3.5 text-[#7846b9]" />{" "}
                             Fix & Regenerate
                           </Link>
                         </Button>

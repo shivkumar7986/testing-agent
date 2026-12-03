@@ -185,7 +185,7 @@ export function CreateTaskDrawer({
             {/* Header */}
             <div className="flex items-center justify-between pb-1">
               <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
-                <Sparkles className="h-4 w-4 text-[#047857]" /> {editingTask ? 'Edit Task' : 'Create Task'}
+                <Sparkles className="h-4 w-4 text-[#7846b9]" /> {editingTask ? 'Edit Task' : 'Create Task'}
               </h2>
               <button
                 type="button"
@@ -217,7 +217,7 @@ export function CreateTaskDrawer({
                   'w-full h-11 px-3.5 text-[14px] rounded-lg border transition-all',
                   isWebsiteLocked
                     ? 'border-[var(--border)] bg-[var(--hover-subtle)] text-[var(--text-muted)] cursor-not-allowed select-none opacity-90'
-                    : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 cursor-pointer'
+                    : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 cursor-pointer'
                 )}
               >
                 {websites.map((w) => (
@@ -239,7 +239,7 @@ export function CreateTaskDrawer({
                 placeholder="e.g. Verify login and filter active shipments"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
                 autoFocus
               />
             </div>
@@ -352,7 +352,7 @@ export function CreateTaskDrawer({
                 }
                 value={instruction}
                 onChange={(e) => setInstruction(e.target.value)}
-                className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all resize-none"
+                className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all resize-none"
               />
             </div>
           </div>

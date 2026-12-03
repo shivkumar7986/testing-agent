@@ -138,7 +138,7 @@ export default function UsersPage() {
             size="md"
             type="button"
             onClick={handleOpenInvite}
-            className="gap-1.5 font-medium shrink-0 bg-[#047857] hover:bg-[#065F46] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-10"
+            className="gap-1.5 font-medium shrink-0 bg-[#7846b9] hover:bg-[#603894] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-10"
           >
             <Plus className="h-4 w-4" /> Invite user
           </Button>

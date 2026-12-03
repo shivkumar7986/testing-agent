@@ -109,10 +109,10 @@ export function AddUserDrawer({
   }
 
   const inputClasses =
-    'w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all'
+    'w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all'
 
   const selectClasses =
-    'w-full h-11 px-3.5 pr-10 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] appearance-none focus:outline-none focus:border-[#6366F1] focus:ring-2 focus:ring-[#6366F1]/20 transition-all cursor-pointer'
+    'w-full h-11 px-3.5 pr-10 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] appearance-none focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all cursor-pointer'
 
   return (
     <div className="fixed inset-0 z-[100] flex justify-end">
@@ -190,7 +190,7 @@ export function AddUserDrawer({
                   Password
                 </label>
                 <span className="text-[11px] text-gray-400 dark:text-neutral-500">
-                  Default: <code className="text-[#6366F1] font-mono">password123</code>
+                  Default: <code className="text-[#7846b9] font-mono">password123</code>
                 </span>
               </div>
               <input
@@ -295,7 +295,7 @@ export function AddUserDrawer({
             <button
               type="submit"
               disabled={loading}
-              className="h-10 px-5 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50"
+              className="h-10 px-5 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50"
             >
               {loading ? 'Adding...' : 'Add user'}
             </button>

@@ -194,7 +194,7 @@ export default function ProvidersSettingsPage() {
                   name="defaultEngine"
                   checked={defaultEngine === 'ollama'}
                   onChange={() => handleDefaultEngineChange('ollama')}
-                  className="h-4 w-4 accent-[#047857] text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
+                  className="h-4 w-4 accent-[#7846b9] text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
                 />
                 <span>Default engine</span>
               </label>
@@ -287,7 +287,7 @@ export default function ProvidersSettingsPage() {
                   name="defaultEngine"
                   checked={defaultEngine === 'gemini'}
                   onChange={() => handleDefaultEngineChange('gemini')}
-                  className="h-4 w-4 accent-[#047857] text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
+                  className="h-4 w-4 accent-[#7846b9] text-[var(--primary)] focus:ring-[var(--ai-ring)] cursor-pointer"
                 />
                 <span>Default engine</span>
               </label>
