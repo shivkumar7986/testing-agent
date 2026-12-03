@@ -6,6 +6,8 @@ import { Plus, ChevronDown, RefreshCw, ArrowUpRight, Check, CheckCircle2 } from 
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { EnvBadge, type EnvValue } from '@/components/domain/EnvBadge'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
+import { paginateArray } from '@/lib/pagination'
 import { cn } from '@/lib/utils'
 import { useUIStore } from '@/stores/ui.store'
 import { apiClient } from "@/lib/apiClient"
@@ -43,6 +45,8 @@ export function QALeadDashboard({
   const { openFormDrawer } = useUIStore()
   const [selectedEnv, setSelectedEnv] = useState('All environments')
   const [envOpen, setEnvOpen] = useState(false)
+  const [runsPage, setRunsPage] = useState(1)
+  const [runsLimit, setRunsLimit] = useState(5)
 
   const isAllEnvs = selectedEnv === 'All environments' || selectedEnv === 'all'
   const matchesEnv = (env?: string) => {
@@ -506,13 +510,23 @@ export function QALeadDashboard({
         {/* Left: Recent Team Runs */}
         <div className="lg:col-span-8">
           <Card className="p-0 overflow-hidden">
-            <div className="p-4 border-b border-[var(--border)] flex items-center justify-between">
-              <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
-                Recent Team Runs
-              </h2>
-              <span className="text-[12px] text-gray-400 dark:text-neutral-500">
-                QA Lead has full audit & export access
-              </span>
+            <div className="p-4 border-b border-[var(--border)] bg-[#d1ddee] dark:bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
+                  Recent Team Runs
+                </h2>
+                <span className="hidden sm:inline text-[12px] text-gray-400 dark:text-neutral-500">
+                  QA Lead has full audit & export access
+                </span>
+              </div>
+              <TableRowsSelect
+                limit={runsLimit}
+                pageSizeOptions={[5, 10, 20]}
+                onLimitChange={(nextLimit) => {
+                  setRunsLimit(nextLimit)
+                  setRunsPage(1)
+                }}
+              />
             </div>
 
             <div className="overflow-x-auto">
@@ -535,7 +549,7 @@ export function QALeadDashboard({
                       </td>
                     </tr>
                   ) : (
-                    filteredTeamRuns.map((run) => (
+                    paginateArray(filteredTeamRuns, runsPage, runsLimit).items.map((run) => (
                       <tr
                         key={run.id}
                         className="hover:bg-[var(--hover-row)] transition-colors"
@@ -583,6 +597,19 @@ export function QALeadDashboard({
                 </tbody>
               </table>
             </div>
+            {(() => {
+              const paged = paginateArray(filteredTeamRuns, runsPage, runsLimit)
+              return (
+                <Pagination
+                  page={paged.meta.page}
+                  limit={paged.meta.limit}
+                  total={paged.meta.total}
+                  totalPages={paged.meta.totalPages}
+                  pageSizeOptions={[5, 10, 20]}
+                  onPageChange={setRunsPage}
+                />
+              )
+            })()}
           </Card>
         </div>
 

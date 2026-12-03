@@ -5,8 +5,11 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Play, Sparkles, CheckCircle2, Loader2, X } from 'lucide-react'
 import { apiClient } from '@/lib/apiClient'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
+import type { PaginationMeta } from '@/lib/pagination'
 import { formatStepDetails } from '@/lib/format'
 import type { Task } from '@/mocks/data/tasks.mock'
+import type { Run } from '@/mocks/data/runs.mock'
 import type { TestPlan } from '@/mocks/data/plans.mock'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
@@ -32,7 +35,32 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null)
   const [generatingStage, setGeneratingStage] = useState<string | null>(null)
   const [runningAutonomous, setRunningAutonomous] = useState(false)
+  const [runsPage, setRunsPage] = useState(1)
+  const [runsLimit, setRunsLimit] = useState(10)
+  const [taskRuns, setTaskRuns] = useState<Run[]>([])
+  const [runsMeta, setRunsMeta] = useState<PaginationMeta>({ total: 0, page: 1, limit: 10, totalPages: 1 })
+  const [runsLoading, setRunsLoading] = useState(false)
   const genAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    if (!task?.id || task.mode !== 'autonomous') return
+    let cancelled = false
+    setRunsLoading(true)
+    apiClient
+      .getRunsPaginated({ taskId: task.id, page: runsPage, limit: runsLimit })
+      .then((res) => {
+        if (cancelled) return
+        setTaskRuns(res.items)
+        setRunsMeta(res.meta)
+        if (res.meta.page !== runsPage) setRunsPage(res.meta.page)
+      })
+      .finally(() => {
+        if (!cancelled) setRunsLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [task?.id, task?.mode, runsPage, runsLimit, runningAutonomous])
 
   useEffect(() => {
     loadData()
@@ -245,95 +273,194 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
         ) : null}
       </div>
 
-      {/* Main Grid: Equal 50/50 Width */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* Left Column (1 col): Instructions + Plans */}
-        <div className="space-y-5">
-          {/* Card 1: Clean Instructions */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
-            <div className="flex items-center justify-between">
-              <h2 className="text-[14px] font-semibold text-[var(--text)]">
-                {task.mode === 'autonomous' ? 'Goal / What to Test' : 'Instructions'}
-              </h2>
-              {!editingPrompt && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  className="h-7 px-2.5 text-[12px]"
-                  onClick={() => {
-                    setDraftPrompt(promptText)
-                    setEditingPrompt(true)
-                  }}
-                >
-                  Edit
-                </Button>
-              )}
+      {/* Card 1: Full-width Goal / Instructions */}
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
+        <div className="flex items-center justify-between">
+          <h2 className="text-[14px] font-semibold text-[var(--text)]">
+            {task.mode === 'autonomous' ? 'Goal / What to Test' : 'Instructions'}
+          </h2>
+          {!editingPrompt && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="h-7 px-2.5 text-[12px]"
+              onClick={() => {
+                setDraftPrompt(promptText)
+                setEditingPrompt(true)
+              }}
+            >
+              Edit
+            </Button>
+          )}
+        </div>
+
+        {editingPrompt ? (
+          <div className="mt-3 space-y-2.5">
+            <textarea
+              value={draftPrompt}
+              onChange={(e) => setDraftPrompt(e.target.value)}
+              rows={5}
+              className="w-full rounded-[6px] border border-[var(--border)] bg-[var(--bg)] p-3 text-[13px] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={savingPrompt}
+                onClick={() => setEditingPrompt(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                disabled={savingPrompt || draftPrompt.trim().length < 5}
+                onClick={async () => {
+                  if (!task) return
+                  setSavingPrompt(true)
+                  try {
+                    const updated = await apiClient.updateTask(task.id, {
+                      prompt: draftPrompt.trim(),
+                      instruction: draftPrompt.trim(),
+                    })
+                    setTask((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(updated || {}),
+                            prompt: draftPrompt.trim(),
+                            instruction: draftPrompt.trim(),
+                          }
+                        : prev
+                    )
+                    setEditingPrompt(false)
+                    toast.success('Instructions updated')
+                  } catch (err: any) {
+                    toast.error('Failed to update instructions', { description: err?.message })
+                  } finally {
+                    setSavingPrompt(false)
+                  }
+                }}
+              >
+                {savingPrompt ? 'Saving...' : 'Save'}
+              </Button>
             </div>
-
-            {editingPrompt ? (
-              <div className="mt-3 space-y-2.5">
-                <textarea
-                  value={draftPrompt}
-                  onChange={(e) => setDraftPrompt(e.target.value)}
-                  rows={5}
-                  className="w-full rounded-[6px] border border-[var(--border)] bg-[var(--bg)] p-3 text-[13px] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
-                />
-                <div className="flex items-center justify-end gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={savingPrompt}
-                    onClick={() => setEditingPrompt(false)}
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="sm"
-                    disabled={savingPrompt || draftPrompt.trim().length < 5}
-                    onClick={async () => {
-                      if (!task) return
-                      setSavingPrompt(true)
-                      try {
-                        const updated = await apiClient.updateTask(task.id, {
-                          prompt: draftPrompt.trim(),
-                          instruction: draftPrompt.trim(),
-                        })
-                        setTask((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                ...(updated || {}),
-                                prompt: draftPrompt.trim(),
-                                instruction: draftPrompt.trim(),
-                              }
-                            : prev
-                        )
-                        setEditingPrompt(false)
-                        toast.success('Instructions updated')
-                      } catch (err: any) {
-                        toast.error('Failed to update instructions', { description: err?.message })
-                      } finally {
-                        setSavingPrompt(false)
-                      }
-                    }}
-                  >
-                    {savingPrompt ? 'Saving...' : 'Save'}
-                  </Button>
-                </div>
-              </div>
-            ) : (
-              <p className="text-[13px] text-[var(--text)] leading-relaxed mt-3 whitespace-pre-wrap">
-                {promptText}
-              </p>
-            )}
           </div>
+        ) : (
+          <p className="text-[13px] text-[var(--text)] leading-relaxed mt-3 whitespace-pre-wrap">
+            {promptText}
+          </p>
+        )}
+      </div>
 
+      {/* Autonomous Mode: Full-width Autonomous Runs Table */}
+      {task.mode === 'autonomous' ? (
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
+          <div className="px-6 py-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-[14px] font-semibold text-[var(--text)]">
+              Autonomous Runs ({runsMeta.total || ((task as any).runs || []).length})
+            </h2>
+            <TableRowsSelect
+              limit={runsLimit}
+              pageSizeOptions={[5, 10, 20]}
+              loading={runsLoading}
+              onLimitChange={(nextLimit) => {
+                setRunsLimit(nextLimit)
+                setRunsPage(1)
+              }}
+            />
+          </div>
+          {taskRuns.length > 0 ? (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] table-fixed text-[13px]">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
+                      <th className="text-left py-3 px-6 font-semibold w-28">Run</th>
+                      <th className="text-left py-3 px-4 font-semibold">Status</th>
+                      <th className="text-left py-3 px-4 font-semibold">Outcome</th>
+                      <th className="text-left py-3 px-4 font-semibold">Duration</th>
+                      <th className="text-right py-3 px-6 font-semibold">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border)]">
+                    {taskRuns.map((r: any) => {
+                      const pill =
+                        r.status === 'passed'
+                          ? 'bg-emerald-500/15 text-emerald-500'
+                          : r.status === 'running' || r.status === 'queued'
+                            ? 'bg-sky-500/15 text-sky-500'
+                            : 'bg-rose-500/15 text-rose-500'
+                      return (
+                        <tr key={r.id} className="hover:bg-[var(--hover-row)] transition-colors">
+                          <td className="py-3.5 px-6 font-mono font-semibold text-[var(--text)]">
+                            Run #{r.runNumber}
+                          </td>
+                          <td className="py-3.5 px-4">
+                            <span className={`px-2 py-0.5 rounded text-[11px] font-semibold capitalize ${pill}`}>
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 font-mono text-[12px] text-[var(--text-muted)]">
+                            {r.terminationReason || '—'}
+                          </td>
+                          <td className="py-3.5 px-4 font-mono text-[12px] text-[var(--text-muted)]">
+                            {r.durationMs ? `${(r.durationMs / 1000).toFixed(1)}s` : 'In progress'}
+                          </td>
+                          <td className="py-3.5 px-6 text-right">
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <Button variant="secondary" size="sm" asChild className="min-w-[88px] whitespace-nowrap">
+                                <Link href={`/runs/${r.id}`}>Open Run</Link>
+                              </Button>
+                              {r.finishedAt && (
+                                <Button variant="secondary" size="sm" asChild className="min-w-[88px] whitespace-nowrap">
+                                  <Link href={`/reports/${r.id}`}>Report</Link>
+                                </Button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination
+                page={runsMeta.page}
+                limit={runsMeta.limit}
+                total={runsMeta.total}
+                totalPages={runsMeta.totalPages}
+                loading={runsLoading}
+                pageSizeOptions={[5, 10, 20]}
+                onPageChange={setRunsPage}
+              />
+            </>
+          ) : (
+            <div className="m-5 text-center py-8 border border-dashed border-[var(--border)] rounded-lg">
+              <p className="text-[13px] text-[var(--text-muted)] font-medium">
+                No autonomous runs executed yet.
+              </p>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={runningAutonomous}
+                onClick={handleRunAutonomous}
+                className="mt-3.5 gap-1.5"
+              >
+                <Play className="h-3.5 w-3.5" /> Run Autonomous Test
+              </Button>
+            </div>
+          )}
+        </div>
+      ) : (
+      /* Planned Mode: Equal 50/50 Width for Plans & Plan Steps */
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Left Column: Plans */}
+        <div className="space-y-5">
           {/* Card 2: Plans (Planned mode only) */}
-          {task.mode !== 'autonomous' && (
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
             <div className="flex items-center justify-between mb-3.5">
               <div className="flex items-center gap-2">
@@ -483,82 +610,10 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
               </div>
             )}
           </div>
-          )}
         </div>
 
-        {/* Right Column (1 col): Autonomous Runs OR Selected Plan Steps */}
+        {/* Right Column: Selected Plan Steps */}
         <div className="lg:col-span-1 space-y-5">
-          {task.mode === 'autonomous' ? (
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[14px] font-semibold text-[var(--text)]">
-                  Autonomous Runs ({((task as any).runs || []).length})
-                </h2>
-              </div>
-              {((task as any).runs || []).length > 0 ? (
-                <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
-                  {((task as any).runs || []).map((r: any) => {
-                    const pill =
-                      r.status === 'passed'
-                        ? 'bg-emerald-500/15 text-emerald-500'
-                        : r.status === 'running' || r.status === 'queued'
-                          ? 'bg-sky-500/15 text-sky-500'
-                          : 'bg-rose-500/15 text-rose-500'
-                    return (
-                      <div
-                        key={r.id}
-                        className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] p-3 text-[12.5px] hover:bg-[var(--hover-row)] transition-colors"
-                      >
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-semibold text-[var(--text)]">
-                              Run #{r.runNumber}
-                            </span>
-                            <span className={`px-2 py-0.5 rounded text-[11px] font-semibold capitalize ${pill}`}>
-                              {r.status}
-                            </span>
-                            {r.terminationReason && (
-                              <span className="text-[11px] font-mono text-[var(--text-muted)]">
-                                {r.terminationReason}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-[var(--text-muted)] font-mono">
-                            {r.durationMs ? `${(r.durationMs / 1000).toFixed(1)}s` : 'In progress'}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <Button variant="secondary" size="sm" asChild>
-                            <Link href={`/runs/${r.id}`}>Open Run</Link>
-                          </Button>
-                          {r.finishedAt && (
-                            <Button variant="secondary" size="sm" asChild>
-                              <Link href={`/reports/${r.id}`}>Report</Link>
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              ) : (
-                <div className="text-center py-8 border border-dashed border-[var(--border)] rounded-lg">
-                  <p className="text-[13px] text-[var(--text-muted)] font-medium">
-                    No autonomous runs executed yet.
-                  </p>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={runningAutonomous}
-                    onClick={handleRunAutonomous}
-                    className="mt-3.5 gap-1.5"
-                  >
-                    <Play className="h-3.5 w-3.5" /> Run Autonomous Test
-                  </Button>
-                </div>
-              )}
-            </div>
-          ) : (
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-[14px] font-semibold text-[var(--text)]">
@@ -687,9 +742,9 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
               </div>
             )}
           </div>
-          )}
         </div>
       </div>
+      )}
     </div>
   )
 }

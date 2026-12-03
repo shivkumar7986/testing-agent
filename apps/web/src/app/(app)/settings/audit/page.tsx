@@ -7,15 +7,17 @@ import { usePermissions } from '@/lib/permissions'
 import { ChevronDown, Download, ShieldCheck, UserCheck, Filter } from 'lucide-react'
 import { SettingsNav } from '@/components/layout/SettingsNav'
 import { Button } from '@/components/ui/button'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { apiClient } from "@/lib/apiClient"
+import type { PaginationMeta } from '@/lib/pagination'
 import type { AuditItem } from '@/mocks/data/audit.mock'
 
 export default function AuditSettingsPage() {
   const router = useRouter()
   const { user } = useAuthStore()
-  const { isAdmin, isLead, isEmployee, meta } = usePermissions()
+  const { isAdmin, isLead } = usePermissions()
 
   useEffect(() => {
     if (user?.role === 'qa_engineer') {
@@ -25,36 +27,66 @@ export default function AuditSettingsPage() {
   }, [user, router])
 
   const [logs, setLogs] = useState<AuditItem[]>([])
+  const [page, setPage] = useState(1)
+  const [limit, setLimit] = useState(10)
+  const [pageMeta, setPageMeta] = useState<PaginationMeta>({ total: 0, page: 1, limit: 10, totalPages: 1 })
   const [loading, setLoading] = useState(true)
+  const [reloadTick, setReloadTick] = useState(0)
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all')
   const [actionFilter, setActionFilter] = useState('all')
+  const [availableActions, setAvailableActions] = useState<string[]>([])
   const [expandedId, setExpandedId] = useState<string | null>(null)
 
-  // Load audit logs based on role and listen for real-time updates
   useEffect(() => {
-    async function loadLogs() {
-      const data = await apiClient.getAuditLogs(user?.role)
-      setLogs(data)
-      setLoading(false)
-    }
-    if (user?.role && user?.role !== 'qa_engineer') {
-      loadLogs()
-    }
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim())
+      setPage(1)
+    }, 250)
+    return () => clearTimeout(t)
+  }, [search])
 
-    const handleAuditChange = () => {
-      if (user?.role && user?.role !== 'qa_engineer') {
-        apiClient.getAuditLogs(user?.role).then(setLogs)
-      }
-    }
-
+  useEffect(() => {
+    const handleAuditChange = () => setReloadTick((t) => t + 1)
     window.addEventListener('testing_agent_audit_changed', handleAuditChange)
     return () => window.removeEventListener('testing_agent_audit_changed', handleAuditChange)
-  }, [user?.role])
+  }, [])
+
+  // Load paginated audit logs based on role and filters
+  useEffect(() => {
+    if (!user?.role || user.role === 'qa_engineer') return
+    let cancelled = false
+    setLoading(true)
+    apiClient
+      .getAuditLogsPaginated({
+        page,
+        limit,
+        search: debouncedSearch || undefined,
+        role: roleFilter !== 'all' ? roleFilter : undefined,
+        action: actionFilter !== 'all' ? actionFilter : undefined,
+        userRole: user.role,
+      })
+      .then((res) => {
+        if (cancelled) return
+        setLogs(res.items)
+        setPageMeta(res.meta)
+        if (Array.isArray(res.meta.actions)) {
+          setAvailableActions(res.meta.actions)
+        }
+        if (res.meta.page !== page) setPage(res.meta.page)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [page, limit, debouncedSearch, roleFilter, actionFilter, user?.role, reloadTick])
 
   function handleExportCsv() {
     const headers = ['Timestamp', 'Actor', 'Role', 'Action', 'Entity']
-    const rows = filtered.map((l) => [l.timestamp, l.actor, l.actorRole, l.action, l.entity])
+    const rows = logs.map((l) => [l.timestamp, l.actor, l.actorRole, l.action, l.entity])
     const csvContent =
       'data:text/csv;charset=utf-8,' +
       [headers.join(','), ...rows.map((e) => e.join(','))].join('\n')
@@ -70,22 +102,6 @@ export default function AuditSettingsPage() {
     document.body.removeChild(link)
     toast.success('Audit log CSV exported')
   }
-
-  // Filter logs by search, role, and action
-  const filtered = logs.filter((log) => {
-    const matchesSearch =
-      log.actor.toLowerCase().includes(search.toLowerCase()) ||
-      log.entity.toLowerCase().includes(search.toLowerCase()) ||
-      log.action.toLowerCase().includes(search.toLowerCase())
-
-    const matchesRole = roleFilter === 'all' || log.actorRole === roleFilter
-    const matchesAction = actionFilter === 'all' || log.action === actionFilter
-
-    return matchesSearch && matchesRole && matchesAction
-  })
-
-  // Get distinct actions from available logs for filter dropdown
-  const availableActions = Array.from(new Set(logs.map((l) => l.action)))
 
   function getRoleBadge(role: UserRole) {
     if (role === 'admin') {
@@ -136,7 +152,7 @@ export default function AuditSettingsPage() {
             </span>
           </div>
           <span className="text-[11px] font-mono text-purple-700 dark:text-purple-300 font-semibold px-2 py-0.5 bg-purple-100/70 dark:bg-purple-900/40 rounded">
-            {filtered.length} entries recorded
+            {pageMeta.total} entries recorded
           </span>
         </div>
       )}
@@ -150,7 +166,7 @@ export default function AuditSettingsPage() {
             </span>
           </div>
           <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 font-semibold px-2 py-0.5 bg-indigo-100/70 dark:bg-indigo-900/40 rounded">
-            {filtered.length} entries recorded
+            {pageMeta.total} entries recorded
           </span>
         </div>
       )}
@@ -171,7 +187,10 @@ export default function AuditSettingsPage() {
         <div className="relative">
           <select
             value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value as 'all' | UserRole)}
+            onChange={(e) => {
+              setRoleFilter(e.target.value as 'all' | UserRole)
+              setPage(1)
+            }}
             className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
           >
             <option value="all">
@@ -188,7 +207,10 @@ export default function AuditSettingsPage() {
         <div className="relative">
           <select
             value={actionFilter}
-            onChange={(e) => setActionFilter(e.target.value)}
+            onChange={(e) => {
+              setActionFilter(e.target.value)
+              setPage(1)
+            }}
             className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
           >
             <option value="all">All actions ({availableActions.length})</option>
@@ -199,6 +221,17 @@ export default function AuditSettingsPage() {
             ))}
           </select>
           <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
+        </div>
+
+        <div className="ml-auto">
+          <TableRowsSelect
+            limit={limit}
+            loading={loading}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit)
+              setPage(1)
+            }}
+          />
         </div>
       </div>
 
@@ -217,14 +250,20 @@ export default function AuditSettingsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)]">
-              {filtered.length === 0 ? (
+              {loading && logs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-[var(--text-muted)] text-[13px]">
+                    Loading audit records...
+                  </td>
+                </tr>
+              ) : logs.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-[var(--text-muted)] text-[13px]">
                     No audit records match your filters.
                   </td>
                 </tr>
               ) : (
-                filtered.map((log) => {
+                logs.map((log) => {
                   const isExpanded = expandedId === log.id
                   return (
                     <React.Fragment key={log.id}>
@@ -289,6 +328,14 @@ export default function AuditSettingsPage() {
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={pageMeta.page}
+          limit={pageMeta.limit}
+          total={pageMeta.total}
+          totalPages={pageMeta.totalPages}
+          loading={loading}
+          onPageChange={setPage}
+        />
       </div>
     </div>
   )

@@ -6,6 +6,7 @@ import { INITIAL_RUNS, type Run, type StepLog } from './data/runs.mock'
 import { INITIAL_MEMBERS, type Member } from './data/users.mock'
 import { INITIAL_AUDIT_LOGS, type AuditItem } from './data/audit.mock'
 import type { UserRole } from '@/stores/auth.store'
+import { paginateArray, type PaginatedResult } from '@/lib/pagination'
 
 const STORAGE_KEYS = {
   websites: 'testing_agent_mock_websites',
@@ -58,6 +59,30 @@ export const mockClient = {
   // Websites
   getWebsites: async (): Promise<Website[]> => {
     return loadState(STORAGE_KEYS.websites, INITIAL_WEBSITES)
+  },
+
+  getWebsitesPaginated: async (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    status?: string
+    excludeArchived?: boolean
+  }): Promise<PaginatedResult<Website>> => {
+    const all = await mockClient.getWebsites()
+    const q = (params?.search || '').toLowerCase()
+    const filtered = all
+      .filter((w) => {
+        if (params?.status && params.status !== 'all' && w.status !== params.status) return false
+        if (params?.excludeArchived && w.status === 'archived') return false
+        if (q && !w.name.toLowerCase().includes(q) && !w.baseUrl.toLowerCase().includes(q)) return false
+        return true
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt || b.updatedAt || 0).getTime() -
+          new Date(a.createdAt || a.updatedAt || 0).getTime()
+      )
+    return paginateArray(filtered, params?.page, params?.limit)
   },
 
   getWebsiteById: async (id: string): Promise<Website | null> => {
@@ -197,6 +222,52 @@ export const mockClient = {
     return all
   },
 
+  getTasksPaginated: async (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    status?: string
+    websiteId?: string
+    websiteName?: string
+  }): Promise<PaginatedResult<Task>> => {
+    const all = await mockClient.getTasks()
+    const q = (params?.search || '').toLowerCase()
+    const filtered = all
+      .filter((t) => {
+        if (params?.websiteId && params.websiteId !== 'all' && t.websiteId !== params.websiteId) return false
+        if (
+          params?.websiteName &&
+          params.websiteName !== 'all' &&
+          t.websiteName !== params.websiteName &&
+          t.websiteId !== params.websiteName
+        ) {
+          return false
+        }
+        if (params?.status && params.status !== 'all') {
+          if (params.status === 'in_review') {
+            if (t.status !== 'in_review' && t.status !== 'plan_generated') return false
+          } else if (t.status !== params.status) {
+            return false
+          }
+        }
+        if (
+          q &&
+          !t.title.toLowerCase().includes(q) &&
+          !(t.displayId || t.id).toLowerCase().includes(q) &&
+          !t.websiteName.toLowerCase().includes(q)
+        ) {
+          return false
+        }
+        return true
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt || b.updatedAt || 0).getTime() -
+          new Date(a.createdAt || a.updatedAt || 0).getTime()
+      )
+    return paginateArray(filtered, params?.page, params?.limit)
+  },
+
   getTaskById: async (id: string): Promise<Task | null> => {
     const all = await mockClient.getTasks()
     const taskAliasMap: Record<string, string> = {
@@ -231,6 +302,21 @@ export const mockClient = {
     })
 
     return newTask
+  },
+
+  suggestTaskGoal: async (data: {
+    websiteId?: string
+    title: string
+    startPath?: string
+    currentGoal?: string
+  }): Promise<{ suggestion: string; source: 'ai' | 'fallback' }> => {
+    const title = data.title.trim()
+    const path = data.startPath?.trim()
+    const draft = data.currentGoal?.trim()
+    const suggestion = draft
+      ? `${draft.replace(/[.]+$/, '')}. Verify happy-path submission, empty/invalid/boundary form validations, error feedback, and expected post-action state${path ? ` starting at ${path}` : ''}.`
+      : `Open ${path || 'the home page'} and thoroughly test "${title}". Exercise all inputs, required/format validations, error messages, and confirm the expected outcome and console/network health.`
+    return { suggestion, source: 'fallback' }
   },
 
   // Plans
@@ -518,6 +604,52 @@ export const mockClient = {
     )
   },
 
+  getRunsPaginated: async (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    status?: string
+    websiteId?: string
+    websiteName?: string
+    taskId?: string
+    groupBy?: string
+  }): Promise<PaginatedResult<Run>> => {
+    const all = await mockClient.getRuns()
+    const q = (params?.search || '').toLowerCase()
+    const filtered = all
+      .filter((r) => {
+        if (params?.taskId && r.taskId !== params.taskId) return false
+        if (params?.websiteId && params.websiteId !== 'all' && (r as any).websiteId !== params.websiteId) {
+          return false
+        }
+        if (params?.websiteName && params.websiteName !== 'all' && r.websiteName !== params.websiteName) {
+          return false
+        }
+        if (params?.status && params.status !== 'all') {
+          if (params.status === 'error') {
+            if (r.status !== 'error' && r.status !== 'failed') return false
+          } else if (r.status !== params.status) {
+            return false
+          }
+        }
+        if (
+          q &&
+          !r.id.toLowerCase().includes(q) &&
+          !r.taskTitle.toLowerCase().includes(q) &&
+          !r.websiteName.toLowerCase().includes(q)
+        ) {
+          return false
+        }
+        return true
+      })
+      .sort((a, b) =>
+        params?.groupBy === 'task'
+          ? a.taskTitle.localeCompare(b.taskTitle)
+          : new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+      )
+    return paginateArray(filtered, params?.page, params?.limit)
+  },
+
   getRunById: async (id: string): Promise<Run | null> => {
     const runsMap = loadState(STORAGE_KEYS.runs, INITIAL_RUNS)
     return runsMap[id] || null
@@ -709,6 +841,24 @@ export const mockClient = {
     return loadState(STORAGE_KEYS.members, INITIAL_MEMBERS)
   },
 
+  getMembersPaginated: async (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    role?: string
+    actorRole?: UserRole
+  }): Promise<PaginatedResult<Member>> => {
+    const all = await mockClient.getMembers()
+    const q = (params?.search || '').toLowerCase()
+    const filtered = all.filter((m) => {
+      if (params?.actorRole === 'qa_lead' && m.role !== 'qa_lead' && m.role !== 'qa_engineer') return false
+      if (params?.role && params.role !== 'all' && m.role !== params.role) return false
+      if (q && !m.name.toLowerCase().includes(q) && !m.email.toLowerCase().includes(q)) return false
+      return true
+    })
+    return paginateArray(filtered, params?.page, params?.limit)
+  },
+
   createMember: async (data: Omit<Member, 'id' | 'lastLogin'>): Promise<Member> => {
     const all = await mockClient.getMembers()
     const newMember: Member = {
@@ -786,6 +936,34 @@ export const mockClient = {
     }
     // Admin sees all activities (admin, qa_lead, qa_engineer)
     return all
+  },
+
+  getAuditLogsPaginated: async (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    role?: string
+    action?: string
+    userRole?: UserRole
+  }): Promise<PaginatedResult<AuditItem>> => {
+    const scoped = await mockClient.getAuditLogs(params?.userRole)
+    const actions = Array.from(new Set(scoped.map((l) => l.action))).sort()
+    const q = (params?.search || '').toLowerCase()
+    const filtered = scoped.filter((log) => {
+      if (params?.role && params.role !== 'all' && log.actorRole !== params.role) return false
+      if (params?.action && params.action !== 'all' && log.action !== params.action) return false
+      if (
+        q &&
+        !log.actor.toLowerCase().includes(q) &&
+        !log.entity.toLowerCase().includes(q) &&
+        !log.action.toLowerCase().includes(q)
+      ) {
+        return false
+      }
+      return true
+    })
+    const res = paginateArray(filtered, params?.page, params?.limit)
+    return { ...res, meta: { ...res.meta, actions } }
   },
 
   createAuditLog: async (log: Omit<AuditItem, 'id' | 'timestamp'>): Promise<AuditItem> => {

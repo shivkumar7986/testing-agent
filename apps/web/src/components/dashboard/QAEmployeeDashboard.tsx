@@ -6,6 +6,8 @@ import { Plus, ChevronDown, RefreshCw, Play, Sparkles, ArrowUpRight } from "luci
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { EnvBadge, type EnvValue } from "@/components/domain/EnvBadge";
+import { Pagination, TableRowsSelect } from "@/components/data/Pagination";
+import { paginateArray } from "@/lib/pagination";
 import { cn } from "@/lib/utils";
 import { useUIStore } from "@/stores/ui.store";
 import { apiClient } from "@/lib/apiClient";
@@ -43,6 +45,8 @@ export function QAEmployeeDashboard({
   const { openFormDrawer } = useUIStore();
   const [selectedEnv, setSelectedEnv] = useState("All environments");
   const [envOpen, setEnvOpen] = useState(false);
+  const [runsPage, setRunsPage] = useState(1);
+  const [runsLimit, setRunsLimit] = useState(5);
 
   // Dynamic Employee Tasks derived from `tasks` and `plans` props
   const baseTasks = tasks.length > 0 ? tasks : [];
@@ -559,13 +563,23 @@ export function QAEmployeeDashboard({
         {/* Left: My Recent Runs */}
         <div className="lg:col-span-8">
           <Card className="p-0 overflow-hidden">
-            <div className="p-4 border-b border-[var(--border)] flex items-center justify-between">
-              <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
-                My Recent Runs
-              </h2>
-              <span className="text-[12px] text-gray-400 dark:text-neutral-500">
-                Click Triage on failed runs to attach QA notes
-              </span>
+            <div className="p-4 border-b border-[var(--border)] bg-[#d1ddee] dark:bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
+                  My Recent Runs
+                </h2>
+                <span className="hidden sm:inline text-[12px] text-gray-400 dark:text-neutral-500">
+                  Click Triage on failed runs to attach QA notes
+                </span>
+              </div>
+              <TableRowsSelect
+                limit={runsLimit}
+                pageSizeOptions={[5, 10, 20]}
+                onLimitChange={(nextLimit) => {
+                  setRunsLimit(nextLimit);
+                  setRunsPage(1);
+                }}
+              />
             </div>
 
             <div className="overflow-x-auto">
@@ -588,7 +602,7 @@ export function QAEmployeeDashboard({
                       </td>
                     </tr>
                   ) : (
-                    filteredRuns.map((run) => (
+                    paginateArray(filteredRuns, runsPage, runsLimit).items.map((run) => (
                       <tr
                         key={run.id}
                         className="hover:bg-[var(--hover-row)] transition-colors"
@@ -656,6 +670,19 @@ export function QAEmployeeDashboard({
                 </tbody>
               </table>
             </div>
+            {(() => {
+              const paged = paginateArray(filteredRuns, runsPage, runsLimit);
+              return (
+                <Pagination
+                  page={paged.meta.page}
+                  limit={paged.meta.limit}
+                  total={paged.meta.total}
+                  totalPages={paged.meta.totalPages}
+                  pageSizeOptions={[5, 10, 20]}
+                  onPageChange={setRunsPage}
+                />
+              );
+            })()}
           </Card>
         </div>
 

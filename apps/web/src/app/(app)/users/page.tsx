@@ -4,10 +4,12 @@ import React, { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { Plus, Check, Clock, ShieldCheck, UserCheck, Trash2, AlertTriangle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
 import { usePermissions, canManageUser, canAddRole } from '@/lib/permissions'
 import { useAuthStore, type UserRole } from '@/stores/auth.store'
 import { useUIStore } from '@/stores/ui.store'
-import { INITIAL_MEMBERS, type Member } from '@/mocks/data/users.mock'
+import { type Member } from '@/mocks/data/users.mock'
+import type { PaginationMeta } from '@/lib/pagination'
 import { apiClient } from "@/lib/apiClient"
 import { EditUserDrawer } from '@/components/forms/EditUserDrawer'
 import { toast } from 'sonner'
@@ -28,26 +30,39 @@ export default function UsersPage() {
 
   const { openFormDrawer, openDeleteUserModal } = useUIStore()
 
-  const [members, setMembers] = useState<Member[]>(INITIAL_MEMBERS)
+  const [members, setMembers] = useState<Member[]>([])
+  const [page, setPage] = useState(1)
+  const [limit, setLimit] = useState(10)
+  const [pageMeta, setPageMeta] = useState<PaginationMeta>({ total: 0, page: 1, limit: 10, totalPages: 1 })
+  const [loading, setLoading] = useState(true)
+  const [reloadTick, setReloadTick] = useState(0)
 
   useEffect(() => {
-    async function loadMembers() {
-      const list = await apiClient.getMembers()
-      setMembers(list)
-    }
-    loadMembers()
-
-    const handleUpdate = () => {
-      loadMembers()
-    }
+    const handleUpdate = () => setReloadTick((t) => t + 1)
     window.addEventListener('testing_agent_members_changed', handleUpdate)
     return () => window.removeEventListener('testing_agent_members_changed', handleUpdate)
   }, [])
 
-  // Filter members based on role:
-  // Admin: sees ALL users (Admin, QA Lead, QA Employee)
-  // QA Lead: sees ONLY QA Lead and QA Employee accounts (Admin hidden)
-  // QA Employee: redirected out
+  useEffect(() => {
+    if (!user?.role || user.role === 'qa_engineer') return
+    let cancelled = false
+    setLoading(true)
+    apiClient
+      .getMembersPaginated({ page, limit, actorRole: user.role })
+      .then((res) => {
+        if (cancelled) return
+        setMembers(res.items)
+        setPageMeta(res.meta)
+        if (res.meta.page !== page) setPage(res.meta.page)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [page, limit, user?.role, reloadTick])
+
   const visibleMembers = members.filter((m) => {
     if (isAdmin) return true
     if (isLead) return m.role === 'qa_lead' || m.role === 'qa_engineer'
@@ -82,6 +97,7 @@ export default function UsersPage() {
     try {
       await apiClient.updateMember(memberId, { role: newRole })
       toast.success('Updated role successfully')
+      setReloadTick((t) => t + 1)
     } catch (err: any) {
       toast.error('Failed to update role', { description: err.message })
     }
@@ -104,8 +120,9 @@ export default function UsersPage() {
 
     const newStatus = member.status === 'disabled' ? 'active' : 'disabled'
     try {
-      await apiClient.updateMember(member.id, { status: newStatus })
+      await apiClient.updateMember(member.id, { status: newStatus, isActive: newStatus === 'active' } as any)
       toast.success(newStatus === 'active' ? `Enabled account for ${member.name}` : `Disabled access for ${member.name}`)
+      setReloadTick((t) => t + 1)
     } catch (err: any) {
       toast.error('Failed to update user status', { description: err.message })
     }
@@ -169,7 +186,18 @@ export default function UsersPage() {
       )}
 
       {/* Users Table Card */}
-      <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-end">
+          <TableRowsSelect
+            limit={limit}
+            loading={loading}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit)
+              setPage(1)
+            }}
+          />
+        </div>
+        <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
         <div className="overflow-x-auto">
           <table className="w-full text-[13px]">
             <thead>
@@ -310,6 +338,15 @@ export default function UsersPage() {
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={pageMeta.page}
+          limit={pageMeta.limit}
+          total={pageMeta.total}
+          totalPages={pageMeta.totalPages}
+          loading={loading}
+          onPageChange={setPage}
+        />
+      </div>
       </div>
     </div>
   )

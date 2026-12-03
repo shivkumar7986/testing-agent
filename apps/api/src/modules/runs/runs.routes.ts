@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { requireAuth } from '../../middleware/auth'
+import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { runsService } from './runs.service'
 
 export const runsRouter = Router()
@@ -7,13 +8,21 @@ runsRouter.use(requireAuth)
 
 runsRouter.get('/runs', async (req, res, next) => {
   try {
-    res.json({
-      data: await runsService.list({
-        taskId: req.query.taskId as string | undefined,
-        websiteId: req.query.websiteId as string | undefined,
-        status: req.query.status as string | undefined,
-      }),
+    const paginated = isPaginatedRequest(req)
+    const pg = paginated ? parsePagination(req) : null
+    const result = await runsService.list({
+      taskId: req.query.taskId as string | undefined,
+      websiteId: req.query.websiteId as string | undefined,
+      websiteName: req.query.websiteName as string | undefined,
+      status: req.query.status as string | undefined,
+      search: (req.query.search as string | undefined)?.trim() || undefined,
+      groupBy: req.query.groupBy as string | undefined,
+      ...(pg ? { page: pg.page, limit: pg.limit } : {}),
     })
+    if (!Array.isArray(result)) {
+      return res.json({ data: result.items, meta: result.meta })
+    }
+    res.json({ data: result })
   } catch (err) {
     next(err)
   }

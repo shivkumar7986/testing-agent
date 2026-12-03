@@ -4,6 +4,7 @@ import { PlatformRoleSchema } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
 import { requireRole } from '../../middleware/requireRole'
 import { validateBody } from '../../middleware/validate'
+import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { usersService } from './users.service'
 
 const CreateUserBody = z.object({
@@ -22,9 +23,20 @@ const UpdateUserBody = z.object({
 export const usersRouter = Router()
 usersRouter.use(requireAuth, requireRole('admin', 'qa_lead'))
 
-usersRouter.get('/', async (_req, res, next) => {
+usersRouter.get('/', async (req, res, next) => {
   try {
-    res.json({ data: await usersService.list() })
+    const paginated = isPaginatedRequest(req)
+    const pg = paginated ? parsePagination(req) : null
+    const result = await usersService.list({
+      actorRole: req.user?.role,
+      role: req.query.role as string | undefined,
+      search: (req.query.search as string | undefined)?.trim() || undefined,
+      ...(pg ? { page: pg.page, limit: pg.limit } : {}),
+    })
+    if (!Array.isArray(result)) {
+      return res.json({ data: result.items, meta: result.meta })
+    }
+    res.json({ data: result })
   } catch (err) {
     next(err)
   }

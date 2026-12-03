@@ -11,37 +11,103 @@ import {
 } from '../../queues/producers'
 import { emitRunEvent } from '../../realtime/eventBridge'
 import { AppError } from '../../utils/errors'
+import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
 import { enrichStepLogsWithPlan } from '../../utils/formatStepVerification'
 
 export const runsService = {
-  async list(filters: { taskId?: string; websiteId?: string; status?: string }) {
+  async list(filters: {
+    taskId?: string
+    websiteId?: string
+    websiteName?: string
+    status?: string
+    search?: string
+    groupBy?: string
+    page?: number
+    limit?: number
+  }): Promise<any[] | { items: any[]; meta: PaginationMeta }> {
+    const statusFilter =
+      filters.status && filters.status !== 'all'
+        ? filters.status === 'error'
+          ? { in: ['error', 'failed'] as any[] }
+          : (filters.status as any)
+        : undefined
+
+    const where: any = {
+      ...(filters.taskId ? { taskId: filters.taskId } : {}),
+      ...(statusFilter ? { status: statusFilter } : {}),
+      ...((filters.websiteId && filters.websiteId !== 'all') ||
+      (filters.websiteName && filters.websiteName !== 'all')
+        ? {
+            task: {
+              ...(filters.websiteId && filters.websiteId !== 'all'
+                ? { websiteId: filters.websiteId }
+                : {}),
+              ...(filters.websiteName && filters.websiteName !== 'all'
+                ? { website: { name: filters.websiteName } }
+                : {}),
+            },
+          }
+        : {}),
+      ...(filters.search
+        ? {
+            OR: [
+              { id: { contains: filters.search } },
+              { task: { title: { contains: filters.search } } },
+              { task: { website: { name: { contains: filters.search } } } },
+            ],
+          }
+        : {}),
+    }
+
+    const isPaginated = filters.page !== undefined || filters.limit !== undefined
+    let windowInfo: ReturnType<typeof resolvePageWindow> | null = null
+    if (isPaginated) {
+      const total = await prisma.run.count({ where })
+      windowInfo = resolvePageWindow(total, filters.page ?? 1, filters.limit ?? 10)
+    }
+
     const runs = await prisma.run.findMany({
-      where: {
-        ...(filters.taskId ? { taskId: filters.taskId } : {}),
-        ...(filters.status ? { status: filters.status as any } : {}),
-        ...(filters.websiteId ? { task: { websiteId: filters.websiteId } } : {}),
-      },
+      where,
       include: {
         task: { include: { website: true } },
         triggeredBy: { select: { name: true } },
-        report: { select: { passRate: true } },
+        report: { select: { passRate: true, summary: true } },
         caseResults: true,
       },
-      orderBy: { startedAt: 'desc' },
-      take: 50,
+      orderBy:
+        filters.groupBy === 'task'
+          ? [{ task: { title: 'asc' } }, { startedAt: 'desc' }]
+          : { startedAt: 'desc' },
+      ...(windowInfo ? { skip: windowInfo.skip } : {}),
+      take: windowInfo ? windowInfo.take : 50,
     })
 
-    return runs.map((r) => ({
-      ...r,
-      taskTitle: r.task.title,
-      websiteName: r.task.website.name,
-      environment: r.task.website.environment,
-      triggeredByName: r.triggeredBy.name,
-      passRate: r.report?.passRate ?? 0,
-      totalCases: r.caseResults.length,
-      passedCases: r.caseResults.filter((c) => c.status === 'passed').length,
-      failedCases: r.caseResults.filter((c) => c.status === 'failed' || c.status === 'error').length,
-    }))
+    const items = runs.map((r) => {
+      const repSum = (r.report?.summary as any) || null
+      const isAuto = r.mode === 'autonomous'
+      const totalCases = isAuto && typeof repSum?.totalItems === 'number'
+        ? repSum.totalItems
+        : r.caseResults.length
+      const passedCases = isAuto && typeof repSum?.passedItems === 'number'
+        ? repSum.passedItems
+        : r.caseResults.filter((c) => c.status === 'passed').length
+      const failedCases = isAuto && typeof repSum?.failedItems === 'number'
+        ? repSum.failedItems
+        : r.caseResults.filter((c) => c.status === 'failed' || c.status === 'error').length
+      return {
+        ...r,
+        taskTitle: r.task.title,
+        websiteName: r.task.website.name,
+        environment: r.task.website.environment,
+        triggeredByName: r.triggeredBy.name,
+        passRate: r.report?.passRate ?? 0,
+        totalCases,
+        passedCases,
+        failedCases,
+      }
+    })
+
+    return windowInfo ? { items, meta: windowInfo.meta } : items
   },
 
   async getById(id: string) {

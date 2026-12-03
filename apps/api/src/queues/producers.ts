@@ -679,7 +679,7 @@ async function executeAutonomousRun(params: {
         ? { allowDestructive: Boolean(runOverrides.allowDestructive) }
         : {}),
     },
-    vision: (runOverrides as any)?.vision || taskCfg.vision || 'off',
+    vision: (runOverrides as any)?.vision || taskCfg.vision || 'on_demand',
     recordVideo:
       (runOverrides as any)?.recordVideo !== undefined
         ? Boolean((runOverrides as any).recordVideo)

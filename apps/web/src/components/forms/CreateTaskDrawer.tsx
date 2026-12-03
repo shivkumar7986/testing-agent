@@ -1,8 +1,8 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
-import { X, Sparkles, Lock, Video } from 'lucide-react'
+import { X, Sparkles, Lock, Video, Check, RotateCw } from 'lucide-react'
 import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
@@ -35,9 +35,15 @@ export function CreateTaskDrawer({
   const [role, setRole] = useState('Admin')
   const [mode, setMode] = useState<'planned' | 'autonomous'>('autonomous')
   const [startPath, setStartPath] = useState('')
-  const [visionMode, setVisionMode] = useState<'off' | 'on_demand'>('off')
   const [recordVideo, setRecordVideo] = useState(true)
   const [loading, setLoading] = useState(false)
+  const [goalFocused, setGoalFocused] = useState(false)
+  const [goalSuggestion, setGoalSuggestion] = useState<string | null>(null)
+  const [suggestLoading, setSuggestLoading] = useState(false)
+  const [suggestTick, setSuggestTick] = useState(0)
+  const [dismissedKey, setDismissedKey] = useState('')
+  const goalTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const suggestSeqRef = useRef(0)
 
   const editingTask = formDrawerData?.task as any | undefined
   const isWebsiteLocked = Boolean(formDrawerData?.websiteId || editingTask)
@@ -65,7 +71,6 @@ export function CreateTaskDrawer({
         setRole(editingTask.roleName || editingTask.role || 'Admin')
         setMode(editingTask.mode === 'planned' ? 'planned' : 'autonomous')
         setStartPath(editingTask.autonomousConfig?.startPath || '')
-        setVisionMode(editingTask.autonomousConfig?.vision === 'on_demand' ? 'on_demand' : 'off')
         setRecordVideo(editingTask.autonomousConfig?.recordVideo !== false)
         if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
       } else {
@@ -75,13 +80,17 @@ export function CreateTaskDrawer({
         setRole('Admin')
         setMode('autonomous')
         setStartPath('')
-        setVisionMode('off')
         setRecordVideo(true)
         if (formDrawerData?.websiteId) {
           setSelectedWebsiteId(formDrawerData.websiteId)
         }
       }
       loadSites()
+      setGoalFocused(false)
+      setGoalSuggestion(null)
+      setSuggestLoading(false)
+      setSuggestTick(0)
+      setDismissedKey('')
 
       window.addEventListener('testing_agent_websites_changed', loadSites)
       return () => {
@@ -89,6 +98,59 @@ export function CreateTaskDrawer({
       }
     }
   }, [isOpen, formDrawerData])
+
+  const currentSuggestKey = `${selectedWebsiteId}::${title.trim()}::${startPath.trim()}::${instruction.trim()}`
+
+  useEffect(() => {
+    if (!isOpen || mode !== 'autonomous') return
+    const trimmedTitle = title.trim()
+    const trimmedGoal = instruction.trim()
+    if (trimmedTitle.length < 3 || (!goalFocused && !trimmedGoal && suggestTick === 0)) {
+      return
+    }
+    if (dismissedKey === currentSuggestKey && suggestTick === 0) {
+      return
+    }
+
+    const seq = ++suggestSeqRef.current
+    const delay = suggestTick > 0 ? 0 : 600
+    const timer = setTimeout(async () => {
+      setSuggestLoading(true)
+      try {
+        const res = await apiClient.suggestTaskGoal({
+          websiteId: selectedWebsiteId || undefined,
+          title: trimmedTitle,
+          startPath: startPath.trim() || undefined,
+          currentGoal: trimmedGoal || undefined,
+        })
+        if (suggestSeqRef.current !== seq) return
+        const next = res?.suggestion?.trim()
+        if (next && next !== trimmedGoal) {
+          setGoalSuggestion(next)
+        } else {
+          setGoalSuggestion(null)
+        }
+      } catch {
+        if (suggestSeqRef.current === seq) {
+          setGoalSuggestion(null)
+        }
+      } finally {
+        if (suggestSeqRef.current === seq) {
+          setSuggestLoading(false)
+        }
+      }
+    }, delay)
+
+    return () => clearTimeout(timer)
+  }, [isOpen, mode, selectedWebsiteId, title, startPath, instruction, goalFocused, suggestTick, dismissedKey, currentSuggestKey])
+
+  function handleKeepSuggestion() {
+    if (!goalSuggestion) return
+    setInstruction(goalSuggestion)
+    setGoalSuggestion(null)
+    setDismissedKey('')
+    requestAnimationFrame(() => goalTextareaRef.current?.focus())
+  }
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -115,7 +177,7 @@ export function CreateTaskDrawer({
     const autonomousConfig = {
       goal: effectiveInstruction || title.trim(),
       ...(startPath.trim() ? { startPath: startPath.trim() } : {}),
-      vision: visionMode,
+      vision: 'on_demand' as const,
       recordVideo,
       budget: { maxSteps: 45 },
     }
@@ -302,58 +364,125 @@ export function CreateTaskDrawer({
             </div>
 
             {mode === 'autonomous' && (
-              <div className="space-y-3">
-                <div className="space-y-1">
-                  <label className="block text-[12px] font-medium text-[var(--text-muted)]">
-                    Start Path (optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. /admin/staff (leave empty to start from home)"
-                    value={startPath}
-                    onChange={(e) => setStartPath(e.target.value)}
-                    className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2">
-                  <div>
-                    <div className="text-[12px] font-medium text-[var(--text)]">On-Demand Vision</div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      Attach masked viewport screenshots only on visual/ambiguous screens
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setVisionMode((v) => (v === 'on_demand' ? 'off' : 'on_demand'))}
-                    className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-semibold border transition ${
-                      visionMode === 'on_demand'
-                        ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
-                        : 'bg-[var(--surface)] text-[var(--text-muted)] border-[var(--border)]'
-                    }`}
-                  >
-                    {visionMode === 'on_demand' ? 'On Demand' : 'Off'}
-                  </button>
-                </div>
+              <div className="space-y-1">
+                <label className="block text-[12px] font-medium text-[var(--text-muted)]">
+                  Start Path (optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. /admin/staff (leave empty to start from home)"
+                  value={startPath}
+                  onChange={(e) => setStartPath(e.target.value)}
+                  className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                />
               </div>
             )}
 
             {/* Instructions */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-[var(--text)]">
-                {mode === 'autonomous' ? 'Goal / What to Test (optional)' : 'Instructions'}
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
+                  {mode === 'autonomous' ? 'Goal / What to Test (optional)' : 'Instructions'}
+                </label>
+                {mode === 'autonomous' && title.trim().length >= 3 && !suggestLoading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedKey('')
+                      setSuggestTick((t) => t + 1)
+                    }}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3" /> Suggest goal
+                  </button>
+                )}
+              </div>
               <textarea
+                ref={goalTextareaRef}
                 rows={5}
                 required={mode !== 'autonomous'}
                 placeholder={
                   mode === 'autonomous'
-                    ? 'Optional: add extra details, or leave empty to test based on Title & Start Path'
+                    ? 'Optional: start typing or focus here for an AI goal suggestion...'
                     : 'Describe step-by-step what should be tested...'
                 }
                 value={instruction}
-                onChange={(e) => setInstruction(e.target.value)}
-                className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all resize-none"
+                onFocus={() => setGoalFocused(true)}
+                onChange={(e) => {
+                  setInstruction(e.target.value)
+                  if (goalSuggestion && e.target.value.trim() === goalSuggestion) {
+                    setGoalSuggestion(null)
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (mode !== 'autonomous' || !goalSuggestion) return
+                  if (e.key === 'Tab' && !e.shiftKey) {
+                    e.preventDefault()
+                    handleKeepSuggestion()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setDismissedKey(currentSuggestKey)
+                    setGoalSuggestion(null)
+                  }
+                }}
+                className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all resize-none"
               />
+
+              {mode === 'autonomous' && suggestLoading && (
+                <div className="flex items-center gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-[12px] text-[var(--text-muted)]">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--primary)] animate-pulse shrink-0" />
+                  <span>Drafting AI goal suggestion...</span>
+                </div>
+              )}
+
+              {mode === 'autonomous' && !suggestLoading && goalSuggestion && (
+                <div className="rounded-lg border border-dashed border-[var(--primary)]/45 bg-[var(--primary-tint)]/40 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--primary)]">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>AI Suggestion</span>
+                      <span className="text-[10.5px] font-normal text-[var(--text-muted)] hidden sm:inline">
+                        (Tab to keep)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleKeepSuggestion}
+                        className="inline-flex items-center gap-1 h-6 px-2.5 rounded-[5px] bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[11.5px] font-medium transition-colors cursor-pointer"
+                      >
+                        <Check className="h-3 w-3" /> Keep
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDismissedKey('')
+                          setSuggestTick((t) => t + 1)
+                        }}
+                        title="Regenerate suggestion"
+                        className="inline-flex items-center justify-center h-6 w-6 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
+                      >
+                        <RotateCw className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDismissedKey(currentSuggestKey)
+                          setGoalSuggestion(null)
+                        }}
+                        title="Dismiss suggestion (Esc)"
+                        className="inline-flex items-center justify-center h-6 w-6 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[12.5px] text-[var(--text-muted)] leading-relaxed">
+                    {goalSuggestion}
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 

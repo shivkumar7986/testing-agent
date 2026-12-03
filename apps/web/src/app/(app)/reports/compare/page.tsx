@@ -9,7 +9,9 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { StatusBadge, type StatusValue } from '@/components/domain/StatusBadge'
 import { StateView } from '@/components/data/StateView'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
 import { apiClient } from "@/lib/apiClient"
+import { paginateArray } from '@/lib/pagination'
 import type { Run } from '@/mocks/data/runs.mock'
 import { formatDuration } from '@/lib/format'
 
@@ -21,6 +23,8 @@ function CompareReportsContent() {
   const [runA, setRunA] = useState<Run | null>(null)
   const [runB, setRunB] = useState<Run | null>(null)
   const [loading, setLoading] = useState(true)
+  const [page, setPage] = useState(1)
+  const [limit, setLimit] = useState(10)
 
   useEffect(() => {
     if (!runAId || !runBId) {
@@ -107,10 +111,17 @@ function CompareReportsContent() {
 
       {/* Step Comparison Table */}
       <Card className="p-0 overflow-hidden">
-        <div className="p-4 border-b border-[var(--border)]">
+        <div className="p-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-[13px] font-semibold text-[var(--text)] uppercase tracking-wider">
             Step-by-Step Execution Diff
           </h3>
+          <TableRowsSelect
+            limit={limit}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit)
+              setPage(1)
+            }}
+          />
         </div>
 
         <div className="overflow-x-auto">
@@ -125,7 +136,11 @@ function CompareReportsContent() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)]">
-              {Array.from({ length: maxSteps }).map((_, idx) => {
+              {paginateArray(
+                Array.from({ length: maxSteps }, (_, i) => i),
+                page,
+                limit
+              ).items.map((idx) => {
                 const stepA = runA.stepLogs[idx]
                 const stepB = runB.stepLogs[idx]
                 const action = stepA?.action || stepB?.action || '—'
@@ -181,6 +196,19 @@ function CompareReportsContent() {
             </tbody>
           </table>
         </div>
+        {(() => {
+          const indices = Array.from({ length: maxSteps }, (_, i) => i)
+          const paged = paginateArray(indices, page, limit)
+          return (
+            <Pagination
+              page={paged.meta.page}
+              limit={paged.meta.limit}
+              total={paged.meta.total}
+              totalPages={paged.meta.totalPages}
+              onPageChange={setPage}
+            />
+          )
+        })()}
       </Card>
     </div>
   )

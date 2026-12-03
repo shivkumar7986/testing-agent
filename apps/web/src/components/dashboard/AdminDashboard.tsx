@@ -1,12 +1,15 @@
 "use client";
 
-import React from "react";
+import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { StatusBadge, type StatusValue } from "@/components/domain/StatusBadge";
 import { EnvBadge, type EnvValue } from "@/components/domain/EnvBadge";
+import { Pagination, TableRowsSelect } from "@/components/data/Pagination";
+import { apiClient } from "@/lib/apiClient";
+import type { PaginationMeta } from "@/lib/pagination";
 import type { Website } from "@/mocks/data/websites.mock";
 import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
@@ -27,17 +30,42 @@ export function AdminDashboard({
   runs,
   loading,
 }: AdminDashboardProps) {
+  const [runsPage, setRunsPage] = useState(1);
+  const [runsLimit, setRunsLimit] = useState(5);
+  const [paginatedRuns, setPaginatedRuns] = useState<Run[]>([]);
+  const [runsMeta, setRunsMeta] = useState<PaginationMeta>({
+    total: 0,
+    page: 1,
+    limit: 5,
+    totalPages: 1,
+  });
+  const [runsLoading, setRunsLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRunsLoading(true);
+    apiClient
+      .getRunsPaginated({ page: runsPage, limit: runsLimit })
+      .then((res) => {
+        if (cancelled) return;
+        setPaginatedRuns(res.items);
+        setRunsMeta(res.meta);
+        if (res.meta.page !== runsPage) setRunsPage(res.meta.page);
+      })
+      .finally(() => {
+        if (!cancelled) setRunsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runsPage, runsLimit, runs.length]);
+
   const activeWebsites = websites.filter((w) => w.status !== "archived");
   const activeTasks = tasks.filter((t) => t.status !== "archived");
-  const sortedRuns = [...runs].sort((a, b) => {
-    const ta = new Date(a.startedAt || (a as any).createdAt || 0).getTime();
-    const tb = new Date(b.startedAt || (b as any).createdAt || 0).getTime();
-    return tb - ta;
-  });
-  const totalRuns = sortedRuns.length;
-  const passedRuns = sortedRuns.filter((r) => r.status === "passed").length;
+  const totalRuns = Math.max(runsMeta.total, runs.length);
+  const passedRuns = runs.filter((r) => r.status === "passed").length;
   const passRate =
-    totalRuns > 0 ? ((passedRuns / totalRuns) * 100).toFixed(1) : "0.0";
+    runs.length > 0 ? ((passedRuns / runs.length) * 100).toFixed(1) : "0.0";
 
   return (
     <div className="space-y-6 animate-enter pb-10">
@@ -113,13 +141,24 @@ export function AdminDashboard({
 
       {/* Recent Runs */}
       <Card className="p-0 overflow-hidden">
-        <div className="p-4 pb-3 border-b border-[var(--border)] flex items-center justify-between">
+        <div className="p-4 pb-3 border-b border-[var(--border)] bg-[#d1ddee] dark:bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-[14px] font-semibold text-[var(--text)]">
             Recent Runs
           </h3>
-          <Button variant="ghost" size="sm" asChild>
-            <Link href="/reports">View All Reports →</Link>
-          </Button>
+          <div className="flex items-center gap-3">
+            <TableRowsSelect
+              limit={runsLimit}
+              pageSizeOptions={[5, 10, 20]}
+              loading={runsLoading}
+              onLimitChange={(nextLimit) => {
+                setRunsLimit(nextLimit);
+                setRunsPage(1);
+              }}
+            />
+            <Button variant="ghost" size="sm" asChild>
+              <Link href="/reports">View All Reports →</Link>
+            </Button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -134,17 +173,17 @@ export function AdminDashboard({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)]">
-              {sortedRuns.length === 0 ? (
+              {paginatedRuns.length === 0 ? (
                 <tr>
                   <td
                     colSpan={5}
                     className="py-8 text-center text-[var(--text-muted)] text-[13px]"
                   >
-                    No test runs recorded yet.
+                    {runsLoading ? "Loading runs..." : "No test runs recorded yet."}
                   </td>
                 </tr>
               ) : (
-                sortedRuns.slice(0, 5).map((run, idx) => {
+                paginatedRuns.map((run, idx) => {
                   const isActive = run.status === "running" || run.status === "queued";
                   return (
                     <tr
@@ -156,7 +195,7 @@ export function AdminDashboard({
                           href={`/runs/${run.id}`}
                           className="hover:text-[var(--primary)]"
                         >
-                          #{sortedRuns.length - idx}
+                          #{Math.max(1, runsMeta.total - ((runsMeta.page - 1) * runsMeta.limit + idx))}
                         </Link>
                       </td>
                       <td className="py-3 px-4 font-medium text-[var(--text)]">
@@ -190,6 +229,15 @@ export function AdminDashboard({
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={runsMeta.page}
+          limit={runsMeta.limit}
+          total={runsMeta.total}
+          totalPages={runsMeta.totalPages}
+          pageSizeOptions={[5, 10, 20]}
+          loading={runsLoading}
+          onPageChange={setRunsPage}
+        />
       </Card>
     </div>
   );

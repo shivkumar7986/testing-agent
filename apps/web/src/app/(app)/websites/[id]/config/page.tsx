@@ -16,6 +16,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { StateView } from "@/components/data/StateView";
 import { Switch } from "@/components/ui/switch";
+import { Pagination, TableRowsSelect } from "@/components/data/Pagination";
+import { paginateArray } from "@/lib/pagination";
 import { apiClient } from "@/lib/apiClient";
 import type { Website } from "@/mocks/data/websites.mock";
 import type {
@@ -173,6 +175,12 @@ export default function WebsiteConfigPage({
 
   // Version note state
   const [versionNote, setVersionNote] = useState("");
+  const [rolesPage, setRolesPage] = useState(1);
+  const [rolesLimit, setRolesLimit] = useState(10);
+  const [modulesPage, setModulesPage] = useState(1);
+  const [modulesLimit, setModulesLimit] = useState(10);
+  const [credsPage, setCredsPage] = useState(1);
+  const [credsLimit, setCredsLimit] = useState(10);
 
   // Instructions text state
   const [instructionsText, setInstructionsText] = useState("");
@@ -745,7 +753,7 @@ export default function WebsiteConfigPage({
       {activeTab === "roles" && (
         <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
           {/* Card Header */}
-          <div className="p-6 pb-5 flex items-start justify-between border-b border-[var(--border)]">
+          <div className="p-6 pb-5 flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)]">
             <div>
               <h2 className="text-[15px] font-bold text-gray-900 dark:text-white tracking-tight">
                 Website User Roles
@@ -755,15 +763,24 @@ export default function WebsiteConfigPage({
                 roles).
               </p>
             </div>
-            {canEditConfig && (
-              <button
-                type="button"
-                onClick={handleOpenAddRole}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
-              >
-                + Add role
-              </button>
-            )}
+            <div className="flex items-center gap-3">
+              <TableRowsSelect
+                limit={rolesLimit}
+                onLimitChange={(nextLimit) => {
+                  setRolesLimit(nextLimit);
+                  setRolesPage(1);
+                }}
+              />
+              {canEditConfig && (
+                <button
+                  type="button"
+                  onClick={handleOpenAddRole}
+                  className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                >
+                  + Add role
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Table */}
@@ -787,7 +804,7 @@ export default function WebsiteConfigPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {config.roles.map((role) => (
+                {paginateArray(config.roles, rolesPage, rolesLimit).items.map((role) => (
                   <tr
                     key={role.id}
                     className="hover:bg-[var(--hover-row)] transition-colors"
@@ -835,6 +852,18 @@ export default function WebsiteConfigPage({
               </tbody>
             </table>
           </div>
+          {(() => {
+            const paged = paginateArray(config.roles, rolesPage, rolesLimit);
+            return (
+              <Pagination
+                page={paged.meta.page}
+                limit={paged.meta.limit}
+                total={paged.meta.total}
+                totalPages={paged.meta.totalPages}
+                onPageChange={setRolesPage}
+              />
+            );
+          })()}
 
           {/* Bottom Version Note Bar */}
           {canEditConfig && (
@@ -862,7 +891,7 @@ export default function WebsiteConfigPage({
       {activeTab === "modules" && (
         <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
           {/* Card Header */}
-          <div className="p-6 pb-5 flex items-start justify-between border-b border-[var(--border)]">
+          <div className="p-6 pb-5 flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)]">
             <div>
               <h2 className="text-[15px] font-bold text-gray-900 dark:text-white tracking-tight">
                 Application Modules & Routes
@@ -871,15 +900,24 @@ export default function WebsiteConfigPage({
                 Routes, expected headings, key selectors, and navigation paths.
               </p>
             </div>
-            {canEditConfig && (
-              <button
-                type="button"
-                onClick={handleOpenAddModule}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
-              >
-                + Add module
-              </button>
-            )}
+            <div className="flex items-center gap-3">
+              <TableRowsSelect
+                limit={modulesLimit}
+                onLimitChange={(nextLimit) => {
+                  setModulesLimit(nextLimit);
+                  setModulesPage(1);
+                }}
+              />
+              {canEditConfig && (
+                <button
+                  type="button"
+                  onClick={handleOpenAddModule}
+                  className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                >
+                  + Add module
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Table */}
@@ -903,7 +941,7 @@ export default function WebsiteConfigPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {config.modules.map((mod) => (
+                {paginateArray(config.modules, modulesPage, modulesLimit).items.map((mod) => (
                   <tr
                     key={mod.id}
                     className="hover:bg-[var(--hover-row)] transition-colors"
@@ -950,6 +988,18 @@ export default function WebsiteConfigPage({
               </tbody>
             </table>
           </div>
+          {(() => {
+            const paged = paginateArray(config.modules, modulesPage, modulesLimit);
+            return (
+              <Pagination
+                page={paged.meta.page}
+                limit={paged.meta.limit}
+                total={paged.meta.total}
+                totalPages={paged.meta.totalPages}
+                onPageChange={setModulesPage}
+              />
+            );
+          })()}
 
           {/* Bottom Version Note Bar */}
           {canEditConfig && (
@@ -1368,7 +1418,7 @@ export default function WebsiteConfigPage({
       {activeTab === "credentials" && (
         <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
           {/* Card Header */}
-          <div className="p-6 pb-5 flex items-start justify-between border-b border-[var(--border)]">
+          <div className="p-6 pb-5 flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)]">
             <div>
               <h2 className="text-[15px] font-bold text-gray-900 dark:text-white tracking-tight">
                 Role Credentials
@@ -1378,15 +1428,24 @@ export default function WebsiteConfigPage({
                 workers.
               </p>
             </div>
-            {canEditConfig && (
-              <button
-                type="button"
-                onClick={handleOpenAddCredential}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
-              >
-                + Add credential
-              </button>
-            )}
+            <div className="flex items-center gap-3">
+              <TableRowsSelect
+                limit={credsLimit}
+                onLimitChange={(nextLimit) => {
+                  setCredsLimit(nextLimit);
+                  setCredsPage(1);
+                }}
+              />
+              {canEditConfig && (
+                <button
+                  type="button"
+                  onClick={handleOpenAddCredential}
+                  className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                >
+                  + Add credential
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Table */}
@@ -1410,7 +1469,7 @@ export default function WebsiteConfigPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {config.credentials.map((cred) => (
+                {paginateArray(config.credentials, credsPage, credsLimit).items.map((cred) => (
                   <tr
                     key={cred.roleId}
                     className="hover:bg-[var(--hover-row)] transition-colors"
@@ -1458,6 +1517,18 @@ export default function WebsiteConfigPage({
               </tbody>
             </table>
           </div>
+          {(() => {
+            const paged = paginateArray(config.credentials, credsPage, credsLimit);
+            return (
+              <Pagination
+                page={paged.meta.page}
+                limit={paged.meta.limit}
+                total={paged.meta.total}
+                totalPages={paged.meta.totalPages}
+                onPageChange={setCredsPage}
+              />
+            );
+          })()}
         </div>
       )}
 

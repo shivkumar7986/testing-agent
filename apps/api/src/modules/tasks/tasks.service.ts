@@ -1,28 +1,69 @@
 import { prisma } from '@testing-agent/db'
+import { OllamaProvider, GeminiProvider } from '@testing-agent/ai'
+import { env } from '../../config/env'
+import { decryptSecret } from '../../utils/crypto'
 import { AppError } from '../../utils/errors'
+import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
 
 export const tasksService = {
-  async list(filters: { websiteId?: string; status?: string }) {
+  async list(filters: {
+    websiteId?: string
+    websiteName?: string
+    status?: string
+    search?: string
+    page?: number
+    limit?: number
+  }): Promise<any[] | { items: any[]; meta: PaginationMeta }> {
+    const statusFilter =
+      filters.status && filters.status !== 'all'
+        ? filters.status === 'in_review'
+          ? { in: ['in_review', 'plan_generated'] as any[] }
+          : (filters.status as any)
+        : undefined
+    const where: any = {
+      ...(filters.websiteId && filters.websiteId !== 'all' ? { websiteId: filters.websiteId } : {}),
+      ...(filters.websiteName && filters.websiteName !== 'all'
+        ? { website: { name: filters.websiteName } }
+        : {}),
+      ...(statusFilter ? { status: statusFilter } : {}),
+      ...(filters.search
+        ? {
+            OR: [
+              { title: { contains: filters.search } },
+              { id: { contains: filters.search } },
+              { website: { name: { contains: filters.search } } },
+            ],
+          }
+        : {}),
+    }
+
+    const isPaginated = filters.page !== undefined || filters.limit !== undefined
+    let windowInfo: ReturnType<typeof resolvePageWindow> | null = null
+    if (isPaginated) {
+      const total = await prisma.task.count({ where })
+      windowInfo = resolvePageWindow(total, filters.page ?? 1, filters.limit ?? 10)
+    }
+
     const tasks = await prisma.task.findMany({
-      where: {
-        ...(filters.websiteId ? { websiteId: filters.websiteId } : {}),
-        ...(filters.status ? { status: filters.status as any } : {}),
-      },
+      where,
       include: {
         website: { select: { name: true, environment: true } },
         plans: { take: 1, orderBy: { version: 'desc' }, select: { id: true, status: true } },
         runs: { take: 1, orderBy: { startedAt: 'desc' }, select: { id: true, status: true, report: { select: { passRate: true } } } },
       },
-      orderBy: { updatedAt: 'desc' },
+      orderBy: { createdAt: 'desc' },
+      ...(windowInfo ? { skip: windowInfo.skip, take: windowInfo.take } : {}),
     })
 
-    return tasks.map((t) => ({
+    const items = tasks.map((t) => ({
       ...t,
       websiteName: t.website.name,
       currentPlanId: t.plans[0]?.id ?? null,
       lastRunId: t.runs[0]?.id ?? null,
       lastRunPassRate: t.runs[0]?.report?.passRate ?? null,
     }))
+
+    return windowInfo ? { items, meta: windowInfo.meta } : items
   },
 
   async getById(id: string) {
@@ -154,6 +195,91 @@ export const tasksService = {
 
   async archive(id: string) {
     return prisma.task.update({ where: { id }, data: { status: 'archived' } })
+  },
+
+  async suggestGoal(input: {
+    websiteId?: string
+    title: string
+    startPath?: string
+    currentGoal?: string
+  }): Promise<{ suggestion: string; source: 'ai' | 'fallback' }> {
+    const title = input.title.trim()
+    const startPath = input.startPath?.trim() || ''
+    const currentGoal = input.currentGoal?.trim() || ''
+
+    const website = input.websiteId
+      ? await prisma.website.findUnique({
+          where: { id: input.websiteId },
+          select: { name: true, baseUrl: true },
+        })
+      : null
+
+    const siteLabel = website ? `${website.name} (${website.baseUrl})` : 'the target website'
+    const fallbackSuggestion = currentGoal
+      ? `${currentGoal.replace(/[.]+$/, '')}. Verify happy-path submission, required field and format validations (empty, invalid, boundary inputs), error messages, and resulting UI/API state${startPath ? ` starting from ${startPath}` : ''}.`
+      : `Open ${siteLabel}${startPath ? ` at ${startPath}` : ''} and thoroughly test "${title}". Verify the primary user flow end-to-end, test empty/invalid/boundary form inputs and error feedback, and confirm the expected page state and console/network health.`
+
+    try {
+      const aiRow =
+        (await prisma.aiProvider.findFirst({ where: { isDefault: true, isEnabled: true } })) ||
+        (await prisma.aiProvider.findFirst({ where: { isEnabled: true } }))
+      if (!aiRow) {
+        return { suggestion: fallbackSuggestion, source: 'fallback' }
+      }
+
+      const provider =
+        aiRow.kind === 'gemini'
+          ? (() => {
+              const apiKey = aiRow.apiKeyEncrypted
+                ? decryptSecret(aiRow.apiKeyEncrypted)
+                : env.GEMINI_API_KEY || ''
+              if (!apiKey) return null
+              return new GeminiProvider(apiKey, aiRow.defaultModel || env.GEMINI_DEFAULT_MODEL)
+            })()
+          : new OllamaProvider(
+              aiRow.baseUrl || env.OLLAMA_BASE_URL,
+              aiRow.defaultModel || env.OLLAMA_DEFAULT_MODEL
+            )
+
+      if (!provider) {
+        return { suggestion: fallbackSuggestion, source: 'fallback' }
+      }
+
+      const userPrompt = [
+        `Task Title: ${title}`,
+        website ? `Website: ${website.name} (${website.baseUrl})` : null,
+        startPath ? `Start Path: ${startPath}` : null,
+        currentGoal
+          ? `User's partial/current goal draft:\n"""${currentGoal}"""\nImprove and complete this draft into a clear, thorough QA test goal while preserving the user's intent.`
+          : `Write a clear, actionable QA test goal for this task.`,
+      ]
+        .filter(Boolean)
+        .join('\n')
+
+      const res = await provider.chat(
+        [
+          {
+            role: 'system',
+            content:
+              'You are an expert QA engineer helping a user write a precise autonomous web-testing goal. Return ONLY 1 concise, plain-text paragraph (2 to 4 sentences, max 420 chars). No markdown bullets, no quotes, no headings, no preamble. Mention specific user actions, input/validation edge cases if relevant, and expected outcome verification.',
+          },
+          { role: 'user', content: userPrompt },
+        ],
+        { temperature: 0.35 }
+      )
+
+      const cleaned = (res.text || '')
+        .trim()
+        .replace(/^["'`]+|["'`]+$/g, '')
+        .replace(/\s+/g, ' ')
+      if (cleaned.length >= 15) {
+        return { suggestion: cleaned, source: 'ai' }
+      }
+    } catch {
+      // Fall back gracefully if provider is unreachable or unconfigured
+    }
+
+    return { suggestion: fallbackSuggestion, source: 'fallback' }
   },
 }
 

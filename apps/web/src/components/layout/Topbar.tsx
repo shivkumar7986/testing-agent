@@ -259,14 +259,14 @@ export function Topbar() {
 
   return (
     <header
-      className="sticky top-0 z-20 h-14 flex items-center justify-between px-6 border-b border-[var(--border)] shrink-0 gap-4"
-      style={{ background: 'var(--topbar-bg)', backdropFilter: 'blur(10px)' }}
+      className="sticky top-0 z-20 h-14 flex items-center justify-between px-6 border-b border-white/15 dark:border-[var(--border)] shrink-0 gap-4"
+      style={{ background: 'var(--topbar-bg)' }}
     >
       {/* Left: Breadcrumbs with Links */}
       <div className="flex items-center gap-3 min-w-0">
         <button
           onClick={toggleSidebar}
-          className="h-8 w-8 rounded-[6px] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-elevated)] transition-colors shrink-0"
+          className="h-8 w-8 rounded-[6px] border border-white/25 flex items-center justify-center text-white hover:bg-white/10 transition-colors shrink-0"
           title="Toggle sidebar"
           aria-label="Toggle sidebar"
         >
@@ -283,18 +283,18 @@ export function Topbar() {
             return (
               <React.Fragment key={idx}>
                 {idx > 0 && (
-                  <span className="text-[var(--border-hover)] select-none shrink-0">/</span>
+                  <span className="text-white/60 select-none shrink-0">/</span>
                 )}
 
                 {crumb.href && !isLast ? (
                   <Link
                     href={crumb.href}
-                    className="text-[var(--text-muted)] hover:text-[var(--primary)] hover:underline transition-colors shrink-0 flex items-center"
+                    className="text-[#e6effa] hover:text-white hover:underline transition-colors shrink-0 flex items-center"
                   >
                     <span>{crumb.label}</span>
                   </Link>
                 ) : (
-                  <span className="text-[var(--text)] font-semibold shrink-0 flex items-center">
+                  <span className="text-white font-semibold shrink-0 flex items-center">
                     <span>{crumb.label}</span>
                   </span>
                 )}

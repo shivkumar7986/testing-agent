@@ -1,20 +1,43 @@
 import { prisma } from '@testing-agent/db'
 import { AppError } from '../../utils/errors'
+import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
 
 function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '').toLowerCase()
 }
 
 export const websitesService = {
-  async list(query: { environment?: string; status?: string; search?: string }) {
-    const sites = await prisma.website.findMany({
-      where: {
-        ...(query.environment ? { environment: query.environment as any } : {}),
-        ...(query.status ? { status: query.status as any } : {}),
-        ...(query.search
-          ? { OR: [{ name: { contains: query.search } }, { baseUrl: { contains: query.search } }] }
+  async list(
+    query: {
+      environment?: string
+      status?: string
+      excludeArchived?: boolean
+      search?: string
+      page?: number
+      limit?: number
+    }
+  ): Promise<any[] | { items: any[]; meta: PaginationMeta }> {
+    const where: any = {
+      ...(query.environment ? { environment: query.environment as any } : {}),
+      ...(query.status
+        ? { status: query.status as any }
+        : query.excludeArchived
+          ? { status: { not: 'archived' as any } }
           : {}),
-      },
+      ...(query.search
+        ? { OR: [{ name: { contains: query.search } }, { baseUrl: { contains: query.search } }] }
+        : {}),
+    }
+
+    const isPaginated = query.page !== undefined || query.limit !== undefined
+    let windowInfo: ReturnType<typeof resolvePageWindow> | null = null
+    if (isPaginated) {
+      const total = await prisma.website.count({ where })
+      windowInfo = resolvePageWindow(total, query.page ?? 1, query.limit ?? 10)
+    }
+
+    const sites = await prisma.website.findMany({
+      where,
       include: {
         _count: { select: { tasks: true, configs: true } },
         tasks: {
@@ -23,25 +46,32 @@ export const websitesService = {
           include: { runs: { take: 1, orderBy: { startedAt: 'desc' } } },
         },
       },
-      orderBy: { updatedAt: 'desc' },
+      orderBy: { createdAt: 'desc' },
+      ...(windowInfo ? { skip: windowInfo.skip, take: windowInfo.take } : {}),
     })
 
-    const reports = await prisma.report.findMany({
-      select: { run: { select: { task: { select: { websiteId: true } } } } },
-    })
+    const siteIds = sites.map((s) => s.id)
+    const reports = siteIds.length
+      ? await prisma.report.findMany({
+          where: { run: { task: { websiteId: { in: siteIds } } } },
+          select: { run: { select: { task: { select: { websiteId: true } } } } },
+        })
+      : []
     const reportCounts = new Map<string, number>()
     for (const r of reports) {
       const wid = r.run?.task?.websiteId
       if (wid) reportCounts.set(wid, (reportCounts.get(wid) ?? 0) + 1)
     }
 
-    return sites.map((s) => ({
+    const items = sites.map((s) => ({
       ...s,
       taskCount: s._count.tasks,
       reportCount: reportCounts.get(s.id) ?? 0,
       hasConfig: s._count.configs > 0,
       lastRunStatus: s.tasks[0]?.runs[0]?.status ?? null,
     }))
+
+    return windowInfo ? { items, meta: windowInfo.meta } : items
   },
 
   async getById(id: string) {

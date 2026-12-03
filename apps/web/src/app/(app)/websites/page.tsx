@@ -7,7 +7,9 @@ import { useSearchParams } from 'next/navigation'
 import { Plus, ArrowUpRight, Trash2, AlertTriangle, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
 import { apiClient } from '@/lib/apiClient'
+import type { PaginationMeta } from '@/lib/pagination'
 import type { Website } from '@/mocks/data/websites.mock'
 import { useUIStore } from '@/stores/ui.store'
 import { usePermissions } from '@/lib/permissions'
@@ -19,26 +21,44 @@ function WebsitesPageContent() {
   const { can } = usePermissions()
   const canManage = can('website.manage')
   const [websites, setWebsites] = useState<Website[]>([])
+  const [page, setPage] = useState(1)
+  const [limit, setLimit] = useState(10)
+  const [meta, setMeta] = useState<PaginationMeta>({ total: 0, page: 1, limit: 10, totalPages: 1 })
+  const [reloadTick, setReloadTick] = useState(0)
   const [loading, setLoading] = useState(true)
   const [deleteTarget, setDeleteTarget] = useState<Website | null>(null)
   const [deleting, setDeleting] = useState(false)
 
   useEffect(() => {
-    loadWebsites()
     if (searchParams.get('new') === 'true') {
       openFormDrawer('add-website')
     }
-  }, [searchParams, formDrawer])
+  }, [searchParams, openFormDrawer])
 
-  async function loadWebsites() {
+  useEffect(() => {
+    const onChanged = () => setReloadTick((t) => t + 1)
+    window.addEventListener('testing_agent_websites_changed', onChanged)
+    return () => window.removeEventListener('testing_agent_websites_changed', onChanged)
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
     setLoading(true)
-    const data = await apiClient.getWebsites()
-    const active = data
-      .filter((w) => w.status !== 'archived')
-      .sort((a, b) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime())
-    setWebsites(active)
-    setLoading(false)
-  }
+    apiClient
+      .getWebsitesPaginated({ page, limit, excludeArchived: true })
+      .then((res) => {
+        if (cancelled) return
+        setWebsites(res.items)
+        setMeta(res.meta)
+        if (res.meta.page !== page) setPage(res.meta.page)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [page, limit, formDrawer, reloadTick])
 
   async function handleConfirmDelete() {
     if (!deleteTarget) return
@@ -47,7 +67,7 @@ function WebsitesPageContent() {
       await (apiClient as any).deleteWebsite(deleteTarget.id)
       toast.success(`Deleted ${deleteTarget.name}`)
       setDeleteTarget(null)
-      await loadWebsites()
+      setReloadTick((t) => t + 1)
     } catch (err: any) {
       toast.error(err?.message || 'Failed to delete website')
     } finally {
@@ -98,7 +118,18 @@ function WebsitesPageContent() {
           ) : undefined
         }
       >
-        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-[10px] overflow-hidden">
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-end">
+            <TableRowsSelect
+              limit={limit}
+              loading={loading}
+              onLimitChange={(nextLimit) => {
+                setLimit(nextLimit)
+                setPage(1)
+              }}
+            />
+          </div>
+          <div className="bg-[var(--surface)] border border-[var(--border)] rounded-[10px] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
@@ -118,7 +149,7 @@ function WebsitesPageContent() {
                         href={`/websites/${site.id}/config`}
                         className="hover:text-[var(--primary)] transition-colors"
                       >
-                        #{websites.length - idx}
+                        #{Math.max(1, meta.total - ((meta.page - 1) * meta.limit + idx))}
                       </Link>
                     </td>
 
@@ -192,6 +223,15 @@ function WebsitesPageContent() {
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={meta.page}
+            limit={meta.limit}
+            total={meta.total}
+            totalPages={meta.totalPages}
+            loading={loading}
+            onPageChange={setPage}
+          />
+        </div>
         </div>
       </StateView>
 

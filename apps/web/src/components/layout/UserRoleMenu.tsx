@@ -40,25 +40,25 @@ export function UserRoleMenu() {
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          className="flex items-center gap-2 h-8 px-2 rounded-[6px] hover:bg-[var(--surface-elevated)] border border-transparent hover:border-[var(--border)] transition-colors select-none text-left cursor-pointer"
+          className="flex items-center gap-2 h-8 px-2 rounded-[6px] hover:bg-white/10 border border-transparent hover:border-white/20 transition-colors select-none text-left cursor-pointer"
           title="Account"
         >
-          <div className="h-6 w-6 rounded-full bg-[var(--primary-tint)] border border-[var(--primary)]/20 flex items-center justify-center text-[10px] font-bold text-[var(--primary)] shrink-0">
+          <div className="h-6 w-6 rounded-full bg-[#ebf1ff] border border-white/30 flex items-center justify-center text-[10px] font-bold text-[#14213d] shrink-0">
             {initials}
           </div>
 
           <div className="hidden sm:flex items-center gap-1.5">
-            <span className="text-[12px] font-medium text-[var(--text)] max-w-[120px] truncate">
+            <span className="text-[12px] font-medium text-white max-w-[120px] truncate">
               {currentUser.name}
             </span>
             <span
-              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-[4px] border ${meta.badgeBg} ${meta.badgeText} ${meta.border}`}
+              className="text-[10px] font-semibold px-1.5 py-0.5 rounded-[4px] border border-white/20 bg-[#92afd7] text-[#14213d]"
             >
               {meta.label}
             </span>
           </div>
 
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+          <ChevronDown className="h-3.5 w-3.5 text-[#e6effa]" />
         </button>
       </DropdownMenuTrigger>
 

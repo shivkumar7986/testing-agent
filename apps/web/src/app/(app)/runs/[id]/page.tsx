@@ -11,7 +11,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
-  FileText,
 } from 'lucide-react'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/ui/button'
@@ -560,13 +559,6 @@ export default function RunPage({ params }: { params: { id: string } }) {
                 <ArrowLeft className="h-4 w-4" /> Task
               </Link>
             </Button>
-            {reportId && !isLive && (
-              <Button variant="secondary" size="sm" asChild>
-                <Link href={`/reports/${reportId}`}>
-                  <FileText className="h-3.5 w-3.5" /> Report
-                </Link>
-              </Button>
-            )}
             {isLive ? (
               <Button variant="danger" size="sm" onClick={handleCancel} className="gap-1.5">
                 <XCircle className="h-3.5 w-3.5" /> Stop Run

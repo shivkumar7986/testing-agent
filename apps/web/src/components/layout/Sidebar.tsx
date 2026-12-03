@@ -41,19 +41,19 @@ export function Sidebar() {
   return (
     <aside
       className={cn(
-        'flex flex-col border-r border-[var(--border)] bg-[var(--surface)]',
+        'flex flex-col border-r border-white/15 bg-[#415a77] dark:bg-[var(--sidebar-bg)] dark:border-[var(--border)]',
         'h-screen sticky top-0 z-30 transition-[width] duration-200 ease-out shrink-0 select-none',
         sidebarCollapsed ? 'w-14' : 'w-56'
       )}
     >
       {/* Top Header: Brand */}
-      <div className="h-14 flex items-center px-3.5 border-b border-[var(--border)] shrink-0">
+      <div className="h-14 flex items-center px-3.5 border-b border-white/15 dark:border-[var(--border)] shrink-0">
         <Link href="/dashboard" className="flex items-center gap-2.5 min-w-0" title="Testing Agent">
-          <div className="h-7 w-7 rounded-[6px] bg-[var(--primary)] flex items-center justify-center text-white shrink-0">
-            <LayoutGrid className="h-4 w-4 text-white" />
+          <div className="h-7 w-7 rounded-[6px] bg-[#92afd7] flex items-center justify-center text-[#14213d] shrink-0">
+            <LayoutGrid className="h-4 w-4 text-[#14213d]" />
           </div>
           {!sidebarCollapsed && (
-            <span className="text-[14px] font-semibold text-[var(--text)] tracking-tight truncate">
+            <span className="text-[14px] font-semibold text-white tracking-tight truncate">
               Testing Agent
             </span>
           )}
@@ -72,8 +72,8 @@ export function Sidebar() {
               className={cn(
                 'flex items-center gap-3 h-9 px-2.5 rounded-[6px] text-[13px] transition-all duration-150',
                 active
-                  ? 'bg-[var(--primary-tint)] text-[var(--primary)] font-semibold'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--hover-subtle)] hover:text-[var(--text)]'
+                  ? 'bg-[#92afd7]/45 text-white font-semibold'
+                  : 'text-[#e6effa] hover:bg-white/10 hover:text-white'
               )}
             >
               <Icon className="h-4 w-4 shrink-0" />
@@ -84,7 +84,7 @@ export function Sidebar() {
 
         {user?.role !== 'qa_engineer' && (
           <>
-            <div className="my-2 h-px bg-[var(--border)] mx-1" />
+            <div className="my-2 h-px bg-white/15 dark:bg-[var(--border)] mx-1" />
 
             <Link
               href="/settings/providers"
@@ -92,8 +92,8 @@ export function Sidebar() {
               className={cn(
                 'flex items-center gap-3 h-9 px-2.5 rounded-[6px] text-[13px] transition-all duration-150',
                 pathname.startsWith('/settings')
-                  ? 'bg-[var(--primary-tint)] text-[var(--primary)] font-semibold'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--hover-subtle)] hover:text-[var(--text)]'
+                  ? 'bg-[#92afd7]/45 text-white font-semibold'
+                  : 'text-[#e6effa] hover:bg-white/10 hover:text-white'
               )}
             >
               <Settings className="h-4 w-4 shrink-0" />
@@ -104,18 +104,18 @@ export function Sidebar() {
       </nav>
 
       {/* Footer: User profile info + theme switch */}
-      <div className="border-t border-[var(--border)] p-2.5 shrink-0 flex items-center justify-between">
+      <div className="border-t border-white/15 dark:border-[var(--border)] p-2.5 shrink-0 flex items-center justify-between">
         <div className="flex items-center gap-2.5 min-w-0">
           <div
-            className="h-8 w-8 rounded-full bg-[var(--surface-elevated)] border border-[var(--border)] flex items-center justify-center text-[11px] font-semibold text-[var(--text)] shrink-0"
+            className="h-8 w-8 rounded-full bg-[#ebf1ff] border border-white/25 flex items-center justify-center text-[11px] font-semibold text-[#14213d] shrink-0"
             title={displayName}
           >
             {initials}
           </div>
           {!sidebarCollapsed && (
             <div className="min-w-0 flex-1 leading-tight">
-              <p className="text-[12px] font-semibold text-[var(--text)] truncate">{displayName}</p>
-              <p className="text-[10px] text-[var(--text-muted)] capitalize">{displayRole}</p>
+              <p className="text-[12px] font-semibold text-white truncate">{displayName}</p>
+              <p className="text-[10px] text-[#dbe7f6] capitalize">{displayRole}</p>
             </div>
           )}
         </div>
@@ -123,7 +123,7 @@ export function Sidebar() {
         {!sidebarCollapsed && (
           <button
             onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-            className="h-7 w-7 rounded-[4px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--hover-subtle)] flex items-center justify-center transition-colors"
+            className="h-7 w-7 rounded-[4px] text-[#e6effa] hover:text-white hover:bg-white/10 flex items-center justify-center transition-colors"
             title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
             aria-label="Toggle theme"
           >

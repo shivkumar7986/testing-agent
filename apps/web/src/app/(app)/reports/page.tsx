@@ -13,7 +13,9 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
 import { apiClient } from "@/lib/apiClient"
+import type { PaginationMeta } from '@/lib/pagination'
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
@@ -37,19 +39,31 @@ export default function ReportsPage() {
   const router = useRouter()
   const [runs, setRuns] = useState<Run[]>([])
   const [websites, setWebsites] = useState<Website[]>([])
+  const [page, setPage] = useState(1)
+  const [limit, setLimit] = useState(10)
+  const [meta, setMeta] = useState<PaginationMeta>({ total: 0, page: 1, limit: 10, totalPages: 1 })
+  const [reloadTick, setReloadTick] = useState(0)
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [selectedWebsite, setSelectedWebsite] = useState('all')
   const [selectedResult, setSelectedResult] = useState('all')
   const [viewGrouping, setViewGrouping] = useState<'date' | 'task'>('date')
   const [selectedRunIds, setSelectedRunIds] = useState<string[]>([])
 
   useEffect(() => {
-    loadRuns()
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim())
+      setPage(1)
+    }, 250)
+    return () => clearTimeout(t)
+  }, [search])
+
+  useEffect(() => {
     loadWebsites()
 
     const handleWebsitesChanged = () => loadWebsites()
-    const handleRunsChanged = () => loadRuns()
+    const handleRunsChanged = () => setReloadTick((t) => t + 1)
 
     window.addEventListener('testing_agent_websites_changed', handleWebsitesChanged)
     window.addEventListener('testing_agent_runs_changed', handleRunsChanged)
@@ -60,12 +74,31 @@ export default function ReportsPage() {
     }
   }, [])
 
-  async function loadRuns() {
+  useEffect(() => {
+    let cancelled = false
     setLoading(true)
-    const data = await apiClient.getRuns()
-    setRuns(data)
-    setLoading(false)
-  }
+    apiClient
+      .getRunsPaginated({
+        page,
+        limit,
+        search: debouncedSearch || undefined,
+        websiteName: selectedWebsite !== 'all' ? selectedWebsite : undefined,
+        status: selectedResult !== 'all' ? selectedResult : undefined,
+        groupBy: viewGrouping,
+      })
+      .then((res) => {
+        if (cancelled) return
+        setRuns(res.items)
+        setMeta(res.meta)
+        if (res.meta.page !== page) setPage(res.meta.page)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [page, limit, debouncedSearch, selectedWebsite, selectedResult, viewGrouping, reloadTick])
 
   async function loadWebsites() {
     const data = await apiClient.getWebsites()
@@ -120,35 +153,8 @@ export default function ReportsPage() {
   }
 
   const websiteOptions = Array.from(
-    new Set([
-      ...websites.filter((w) => w.status !== 'archived').map((w) => w.name),
-      ...runs.map((r) => r.websiteName),
-    ])
+    new Set(websites.filter((w) => w.status !== 'archived').map((w) => w.name))
   ).filter(Boolean).sort()
-
-  const filtered = runs.filter((r) => {
-    const matchesSearch =
-      r.id.toLowerCase().includes(search.toLowerCase()) ||
-      r.taskTitle.toLowerCase().includes(search.toLowerCase()) ||
-      r.websiteName.toLowerCase().includes(search.toLowerCase())
-    const matchesWebsite =
-      selectedWebsite === 'all' || r.websiteName === selectedWebsite
-    const matchesResult =
-      selectedResult === 'all' ||
-      (selectedResult === 'passed' && r.status === 'passed') ||
-      (selectedResult === 'failed' && r.status === 'failed') ||
-      (selectedResult === 'error' && (r.status === 'error' || r.status === 'failed'))
-
-    return matchesSearch && matchesWebsite && matchesResult
-  })
-
-  // Group by task if task-wise selected
-  const displayedRuns = [...filtered].sort((a, b) => {
-    if (viewGrouping === 'task') {
-      return a.taskTitle.localeCompare(b.taskTitle)
-    }
-    return new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
-  })
 
   return (
     <div className="space-y-5 animate-enter">
@@ -181,7 +187,10 @@ export default function ReportsPage() {
         <div className="relative">
           <select
             value={selectedWebsite}
-            onChange={(e) => setSelectedWebsite(e.target.value)}
+            onChange={(e) => {
+              setSelectedWebsite(e.target.value)
+              setPage(1)
+            }}
             className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
           >
             <option value="all">All websites</option>
@@ -198,7 +207,10 @@ export default function ReportsPage() {
         <div className="relative">
           <select
             value={selectedResult}
-            onChange={(e) => setSelectedResult(e.target.value)}
+            onChange={(e) => {
+              setSelectedResult(e.target.value)
+              setPage(1)
+            }}
             className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
           >
             <option value="all">All results</option>
@@ -208,12 +220,23 @@ export default function ReportsPage() {
           </select>
           <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
         </div>
+
+        <div className="ml-auto">
+          <TableRowsSelect
+            limit={limit}
+            loading={loading}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit)
+              setPage(1)
+            }}
+          />
+        </div>
       </div>
 
       {/* Main Table Card */}
       <StateView
         isLoading={loading}
-        isEmpty={displayedRuns.length === 0}
+        isEmpty={runs.length === 0}
         emptyMessage="No execution reports match your filter criteria."
       >
         <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden shadow-none">
@@ -230,7 +253,7 @@ export default function ReportsPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {displayedRuns.map((run, idx) => {
+                {runs.map((run, idx) => {
                   const r = run as any
                   const total =
                     typeof r.totalCases === 'number' && r.totalCases > 0
@@ -254,7 +277,7 @@ export default function ReportsPage() {
                     >
                       <td className="py-3.5 px-6 mono-data text-[12px] text-[var(--text-muted)]">
                         <Link href={href} className="hover:text-[var(--primary)] transition-colors">
-                          #{displayedRuns.length - idx}
+                          #{Math.max(1, meta.total - ((meta.page - 1) * meta.limit + idx))}
                         </Link>
                       </td>
 
@@ -306,6 +329,14 @@ export default function ReportsPage() {
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={meta.page}
+            limit={meta.limit}
+            total={meta.total}
+            totalPages={meta.totalPages}
+            loading={loading}
+            onPageChange={setPage}
+          />
         </div>
       </StateView>
     </div>

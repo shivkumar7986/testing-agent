@@ -1,5 +1,11 @@
 import { mockClient } from '@/mocks/mockClient'
-import { useAuthStore } from '@/stores/auth.store'
+import { useAuthStore, type UserRole } from '@/stores/auth.store'
+import type { PaginatedResult, PaginationMeta } from '@/lib/pagination'
+import type { Website } from '@/mocks/data/websites.mock'
+import type { Task } from '@/mocks/data/tasks.mock'
+import type { Run } from '@/mocks/data/runs.mock'
+import type { Member } from '@/mocks/data/users.mock'
+import type { AuditItem } from '@/mocks/data/audit.mock'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
 const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
@@ -34,7 +40,11 @@ export function refreshSession(): Promise<boolean> {
   return refreshInFlight
 }
 
-async function request<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
+async function requestEnvelope<T>(
+  path: string,
+  init?: RequestInit,
+  retried = false
+): Promise<{ data: T; meta?: PaginationMeta }> {
   const { accessToken, clearAuth } = useAuthStore.getState()
   const headers = new Headers(init?.headers)
   if (init?.body && !headers.has('Content-Type')) {
@@ -52,7 +62,7 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
 
   if (res.status === 401 && path !== '/auth/login' && path !== '/auth/refresh') {
     if (!retried && (await refreshSession())) {
-      return request<T>(path, init, true)
+      return requestEnvelope<T>(path, init, true)
     }
     clearAuth()
     if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
@@ -71,10 +81,43 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
     )
   }
 
-  if (res.status === 204) return undefined as T
+  if (res.status === 204) return { data: undefined as T }
   const text = await res.text()
-  if (!text) return undefined as T
-  return (JSON.parse(text) as { data: T }).data
+  if (!text) return { data: undefined as T }
+  return JSON.parse(text) as { data: T; meta?: PaginationMeta }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await requestEnvelope<T>(path, init)
+  return res.data
+}
+
+function buildQuery(params: Record<string, unknown>): string {
+  const qs = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue
+    qs.set(k, String(v))
+  }
+  const str = qs.toString()
+  return str ? `?${str}` : ''
+}
+
+async function requestPaginated<T>(
+  path: string,
+  params: Record<string, unknown> = {}
+): Promise<PaginatedResult<T>> {
+  const page = Number(params.page) || 1
+  const limit = Number(params.limit) || 10
+  const res = await requestEnvelope<T[]>(`${path}${buildQuery({ ...params, page, limit })}`)
+  const items = Array.isArray(res.data) ? res.data : []
+  const meta: PaginationMeta = res.meta || {
+    total: items.length,
+    page,
+    limit,
+    pageSize: limit,
+    totalPages: 1,
+  }
+  return { items, meta }
 }
 
 type JobState = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled'
@@ -166,6 +209,13 @@ const realClient = {
 
   // Websites
   getWebsites: () => request<any[]>('/websites'),
+  getWebsitesPaginated: (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    status?: string
+    excludeArchived?: boolean
+  }) => requestPaginated<Website>('/websites', params || {}),
   getWebsiteById: (id: string) => request<any>(`/websites/${id}`),
   createWebsite: (data: any) => request<any>('/websites', { method: 'POST', body: JSON.stringify(data) }),
   updateWebsite: (id: string, updates: any) =>
@@ -198,10 +248,28 @@ const realClient = {
   // Tasks
   getTasks: (filters?: { websiteId?: string }) =>
     request<any[]>(filters?.websiteId ? `/tasks?websiteId=${encodeURIComponent(filters.websiteId)}` : '/tasks'),
+  getTasksPaginated: (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    status?: string
+    websiteId?: string
+    websiteName?: string
+  }) => requestPaginated<Task>('/tasks', params || {}),
   getTaskById: (id: string) => request<any>(`/tasks/${id}`),
   createTask: (data: any) => request<any>('/tasks', { method: 'POST', body: JSON.stringify(data) }),
   updateTask: (id: string, updates: any) =>
     request<any>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
+  suggestTaskGoal: (data: {
+    websiteId?: string
+    title: string
+    startPath?: string
+    currentGoal?: string
+  }) =>
+    request<{ suggestion: string; source: 'ai' | 'fallback' }>('/tasks/suggest-goal', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
 
   // Plans
   getPlans: () => request<any[]>('/plans'),
@@ -270,6 +338,16 @@ const realClient = {
 
   // Runs
   getRuns: () => request<any[]>('/runs'),
+  getRunsPaginated: (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    status?: string
+    websiteId?: string
+    websiteName?: string
+    taskId?: string
+    groupBy?: string
+  }) => requestPaginated<Run>('/runs', params || {}),
   getRunById: (id: string) => request<any>(`/runs/${id}`),
   triggerRun: (planId: string) => request<any>(`/plans/${planId}/runs`, { method: 'POST' }),
   triggerAutonomousRun: (
@@ -308,13 +386,28 @@ const realClient = {
 
   // Members
   getMembers: () => request<any[]>('/users'),
+  getMembersPaginated: (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    role?: string
+    actorRole?: UserRole
+  }) => requestPaginated<Member>('/users', params || {}),
   createMember: (data: any) => request<any>('/users', { method: 'POST', body: JSON.stringify(data) }),
   updateMember: (id: string, updates: any) =>
     request<any>(`/users/${id}`, { method: 'PATCH', body: JSON.stringify(updates) }),
   deleteMember: (id: string) => request<any>(`/users/${id}`, { method: 'PATCH', body: JSON.stringify({ isActive: false }) }),
 
   // Audit Logs
-  getAuditLogs: () => request<any[]>('/audit'),
+  getAuditLogs: (_userRole?: UserRole) => request<any[]>('/audit'),
+  getAuditLogsPaginated: (params?: {
+    page?: number
+    limit?: number
+    search?: string
+    role?: string
+    action?: string
+    userRole?: UserRole
+  }) => requestPaginated<AuditItem>('/audit', params || {}),
   createAuditLog: async () => null,
 
   // Providers

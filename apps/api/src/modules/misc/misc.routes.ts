@@ -5,23 +5,75 @@ import { requireAuth } from '../../middleware/auth'
 import { requireRole } from '../../middleware/requireRole'
 import { cancelJob, planQueue, runQueue } from '../../queues/producers'
 import { hashToken } from '../../utils/crypto'
+import { isPaginatedRequest, parsePagination, resolvePageWindow } from '../../utils/pagination'
 
 export const miscRouter = Router()
 miscRouter.use(requireAuth)
 
 miscRouter.get('/audit', requireRole('admin', 'qa_lead'), async (req, res, next) => {
   try {
-    const where = req.user!.role === 'qa_lead' ? { actorRole: { in: ['qa_lead', 'qa_engineer'] } } : undefined
-    const logs = await prisma.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 })
-    res.json({
-      data: logs.map((l) => ({
-        ...l,
-        actor: l.actorName,
-        entity: `${l.entityType} (${l.entityId})`,
-        timestamp: l.createdAt.toISOString().replace('T', ' ').slice(0, 19),
-        diffPreview: l.diffPreview || (l.after ? JSON.stringify(l.after, null, 2) : ''),
-      })),
+    const scopeWhere: any =
+      req.user!.role === 'qa_lead' ? { actorRole: { in: ['qa_lead', 'qa_engineer'] } } : {}
+    const search = (req.query.search as string | undefined)?.trim()
+    const roleFilter = req.query.role as string | undefined
+    const actionFilter = req.query.action as string | undefined
+
+    const where: any = {
+      ...scopeWhere,
+      ...(roleFilter && roleFilter !== 'all' ? { actorRole: roleFilter } : {}),
+      ...(actionFilter && actionFilter !== 'all' ? { action: actionFilter } : {}),
+      ...(search
+        ? {
+            OR: [
+              { actorName: { contains: search } },
+              { action: { contains: search } },
+              { entityType: { contains: search } },
+              { entityId: { contains: search } },
+            ],
+          }
+        : {}),
+    }
+
+    const formatRow = (l: any) => ({
+      ...l,
+      actor: l.actorName,
+      entity: `${l.entityType} (${l.entityId})`,
+      timestamp: l.createdAt.toISOString().replace('T', ' ').slice(0, 19),
+      diffPreview: l.diffPreview || (l.after ? JSON.stringify(l.after, null, 2) : ''),
     })
+
+    if (isPaginatedRequest(req)) {
+      const pg = parsePagination(req)
+      const [total, actionRows] = await Promise.all([
+        prisma.auditLog.count({ where }),
+        prisma.auditLog.findMany({
+          where: scopeWhere,
+          distinct: ['action'],
+          select: { action: true },
+        }),
+      ])
+      const win = resolvePageWindow(total, pg.page, pg.limit)
+      const logs = await prisma.auditLog.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: win.skip,
+        take: win.take,
+      })
+      return res.json({
+        data: logs.map(formatRow),
+        meta: {
+          ...win.meta,
+          actions: actionRows.map((r) => r.action).filter(Boolean).sort(),
+        },
+      })
+    }
+
+    const logs = await prisma.auditLog.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+    })
+    res.json({ data: logs.map(formatRow) })
   } catch (err) {
     next(err)
   }

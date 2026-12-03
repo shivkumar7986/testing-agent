@@ -19,6 +19,10 @@
     font-size: 14px;
     line-height: 1.5;
   }
+  table thead tr {
+    background-color: var(--table-header-bg);
+    color: var(--text);
+  }
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -56,12 +60,25 @@
   }
 }
 
+table thead tr,
+table thead th {
+  height: 57px;
+  vertical-align: middle;
+}
+
+table thead th {
+  color: var(--text);
+  font-weight: 600;
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+}
+
 /* Login page split layout & 6s flow graphic */
 .login-split {
   display: grid;
   grid-template-columns: 1fr;
   min-height: 100vh;
-  background-color: #ffffff;
+  background-color: #ebf1ff;
 }
 
 .login-left-panel {
@@ -127,20 +144,20 @@
 @keyframes loginNode1 {
   0%,
   5% {
-    background-color: #cfe5db;
-    border-color: #047857;
+    background-color: #d1ddee;
+    border-color: #415a77;
     transform: scale(1);
   }
   12%,
   75% {
-    background-color: #047857;
-    border-color: #047857;
+    background-color: #415a77;
+    border-color: #415a77;
     transform: scale(1.06);
   }
   88%,
   100% {
-    background-color: #cfe5db;
-    border-color: #cfe5db;
+    background-color: #d1ddee;
+    border-color: #92afd7;
     transform: scale(1);
   }
 }
@@ -148,20 +165,20 @@
 @keyframes loginNode2 {
   0%,
   20% {
-    background-color: #cfe5db;
-    border-color: #cfe5db;
+    background-color: #d1ddee;
+    border-color: #92afd7;
     transform: scale(1);
   }
   28%,
   75% {
-    background-color: #047857;
-    border-color: #047857;
+    background-color: #415a77;
+    border-color: #415a77;
     transform: scale(1.06);
   }
   88%,
   100% {
-    background-color: #cfe5db;
-    border-color: #cfe5db;
+    background-color: #d1ddee;
+    border-color: #92afd7;
     transform: scale(1);
   }
 }
@@ -169,20 +186,20 @@
 @keyframes loginNode3 {
   0%,
   42% {
-    background-color: #cfe5db;
-    border-color: #cfe5db;
+    background-color: #d1ddee;
+    border-color: #92afd7;
     transform: scale(1);
   }
   50%,
   75% {
-    background-color: #047857;
-    border-color: #047857;
+    background-color: #415a77;
+    border-color: #415a77;
     transform: scale(1.06);
   }
   88%,
   100% {
-    background-color: #cfe5db;
-    border-color: #cfe5db;
+    background-color: #d1ddee;
+    border-color: #92afd7;
     transform: scale(1);
   }
 }
@@ -190,20 +207,20 @@
 @keyframes loginNode4 {
   0%,
   64% {
-    background-color: #cfe5db;
-    border-color: #cfe5db;
+    background-color: #d1ddee;
+    border-color: #92afd7;
     transform: scale(1);
   }
   72%,
   82% {
-    background-color: #047857;
-    border-color: #047857;
+    background-color: #415a77;
+    border-color: #415a77;
     transform: scale(1.06);
   }
   90%,
   100% {
-    background-color: #cfe5db;
-    border-color: #cfe5db;
+    background-color: #d1ddee;
+    border-color: #92afd7;
     transform: scale(1);
   }
 }

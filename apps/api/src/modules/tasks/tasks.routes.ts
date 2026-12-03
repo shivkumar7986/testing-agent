@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { CreateTaskSchema } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
 import { validateBody } from '../../middleware/validate'
+import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { tasksService } from './tasks.service'
 
 const UpdateTaskBodySchema = z.object({
@@ -13,17 +14,39 @@ const UpdateTaskBodySchema = z.object({
   autonomousConfig: z.record(z.unknown()).optional(),
 })
 
+const SuggestGoalBodySchema = z.object({
+  websiteId: z.string().min(1).optional(),
+  title: z.string().trim().min(2).max(200),
+  startPath: z.string().trim().max(500).optional(),
+  currentGoal: z.string().max(4000).optional(),
+})
+
 export const tasksRouter = Router()
 tasksRouter.use(requireAuth)
 
 tasksRouter.get('/', async (req, res, next) => {
   try {
-    res.json({
-      data: await tasksService.list({
-        websiteId: req.query.websiteId as string | undefined,
-        status: req.query.status as string | undefined,
-      }),
+    const paginated = isPaginatedRequest(req)
+    const pg = paginated ? parsePagination(req) : null
+    const result = await tasksService.list({
+      websiteId: req.query.websiteId as string | undefined,
+      websiteName: req.query.websiteName as string | undefined,
+      status: req.query.status as string | undefined,
+      search: (req.query.search as string | undefined)?.trim() || undefined,
+      ...(pg ? { page: pg.page, limit: pg.limit } : {}),
     })
+    if (!Array.isArray(result)) {
+      return res.json({ data: result.items, meta: result.meta })
+    }
+    res.json({ data: result })
+  } catch (err) {
+    next(err)
+  }
+})
+
+tasksRouter.post('/suggest-goal', validateBody(SuggestGoalBodySchema), async (req, res, next) => {
+  try {
+    res.json({ data: await tasksService.suggestGoal(req.body) })
   } catch (err) {
     next(err)
   }

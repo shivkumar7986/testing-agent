@@ -3,6 +3,7 @@ import { CreateWebsiteSchema, UpdateWebsiteSchema } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
 import { requireRole } from '../../middleware/requireRole'
 import { validateBody } from '../../middleware/validate'
+import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { websitesService } from './websites.service'
 
 export const websitesRouter = Router()
@@ -10,12 +11,19 @@ websitesRouter.use(requireAuth)
 
 websitesRouter.get('/', async (req, res, next) => {
   try {
-    const data = await websitesService.list({
+    const paginated = isPaginatedRequest(req)
+    const pg = paginated ? parsePagination(req) : null
+    const result = await websitesService.list({
       environment: req.query.environment as string | undefined,
       status: req.query.status as string | undefined,
-      search: req.query.search as string | undefined,
+      excludeArchived: req.query.excludeArchived === 'true',
+      search: (req.query.search as string | undefined)?.trim() || undefined,
+      ...(pg ? { page: pg.page, limit: pg.limit } : {}),
     })
-    res.json({ data })
+    if (!Array.isArray(result)) {
+      return res.json({ data: result.items, meta: result.meta })
+    }
+    res.json({ data: result })
   } catch (err) {
     next(err)
   }

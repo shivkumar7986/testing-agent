@@ -14,7 +14,9 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StateView } from '@/components/data/StateView'
+import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
 import { apiClient } from "@/lib/apiClient"
+import type { PaginationMeta } from '@/lib/pagination'
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { Website } from '@/mocks/data/websites.mock'
 import { useUIStore } from '@/stores/ui.store'
@@ -25,17 +27,29 @@ import { usePermissions } from '@/lib/permissions'
 function TasksPageContent() {
   const searchParams = useSearchParams()
   const { formDrawer, openFormDrawer } = useUIStore()
-  const { can, meta } = usePermissions()
+  const { can, meta: permMeta } = usePermissions()
   const canCreate = can('task.create')
   const [tasks, setTasks] = useState<Task[]>([])
   const [websites, setWebsites] = useState<Website[]>([])
+  const [page, setPage] = useState(1)
+  const [limit, setLimit] = useState(10)
+  const [pageMeta, setPageMeta] = useState<PaginationMeta>({ total: 0, page: 1, limit: 10, totalPages: 1 })
+  const [reloadTick, setReloadTick] = useState(0)
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [selectedWebsite, setSelectedWebsite] = useState('all')
   const [selectedStatus, setSelectedStatus] = useState('all')
 
   useEffect(() => {
-    loadTasks()
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim())
+      setPage(1)
+    }, 250)
+    return () => clearTimeout(t)
+  }, [search])
+
+  useEffect(() => {
     loadWebsites()
     if (searchParams.get('new') === 'true') {
       const webId = searchParams.get('websiteId')
@@ -43,7 +57,7 @@ function TasksPageContent() {
     }
 
     const handleWebsitesChanged = () => loadWebsites()
-    const handleTasksChanged = () => loadTasks()
+    const handleTasksChanged = () => setReloadTick((t) => t + 1)
 
     window.addEventListener('testing_agent_websites_changed', handleWebsitesChanged)
     window.addEventListener('testing_agent_tasks_changed', handleTasksChanged)
@@ -52,17 +66,32 @@ function TasksPageContent() {
       window.removeEventListener('testing_agent_websites_changed', handleWebsitesChanged)
       window.removeEventListener('testing_agent_tasks_changed', handleTasksChanged)
     }
-  }, [searchParams, formDrawer])
+  }, [searchParams, openFormDrawer])
 
-  async function loadTasks() {
+  useEffect(() => {
+    let cancelled = false
     setLoading(true)
-    const data = await apiClient.getTasks()
-    const sorted = [...data].sort(
-      (a, b) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime()
-    )
-    setTasks(sorted)
-    setLoading(false)
-  }
+    apiClient
+      .getTasksPaginated({
+        page,
+        limit,
+        search: debouncedSearch || undefined,
+        websiteName: selectedWebsite !== 'all' ? selectedWebsite : undefined,
+        status: selectedStatus !== 'all' ? selectedStatus : undefined,
+      })
+      .then((res) => {
+        if (cancelled) return
+        setTasks(res.items)
+        setPageMeta(res.meta)
+        if (res.meta.page !== page) setPage(res.meta.page)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [page, limit, debouncedSearch, selectedWebsite, selectedStatus, formDrawer, reloadTick])
 
   async function loadWebsites() {
     const data = await apiClient.getWebsites()
@@ -82,35 +111,13 @@ function TasksPageContent() {
       })
       .then((created) => {
         toast.success(`Cloned as ${created.title}`)
-        loadTasks()
+        setReloadTick((t) => t + 1)
       })
   }
 
-  // Unique websites list for the dropdown filter (includes all registered websites + tasks)
   const websiteOptions = Array.from(
-    new Set([
-      ...websites.filter((w) => w.status !== 'archived').map((w) => w.name),
-      ...tasks.map((t) => t.websiteName),
-    ])
+    new Set(websites.filter((w) => w.status !== 'archived').map((w) => w.name))
   ).filter(Boolean).sort()
-
-  const filtered = tasks.filter((t) => {
-    const matchesSearch =
-      t.title.toLowerCase().includes(search.toLowerCase()) ||
-      (t.displayId || t.id).toLowerCase().includes(search.toLowerCase())
-    const matchesWebsite =
-      selectedWebsite === 'all' ||
-      t.websiteName === selectedWebsite ||
-      t.websiteId === selectedWebsite
-    const matchesStatus =
-      selectedStatus === 'all' ||
-      (selectedStatus === 'approved' && t.status === 'approved') ||
-      (selectedStatus === 'completed' && t.status === 'completed') ||
-      (selectedStatus === 'in_review' && (t.status === 'in_review' || t.status === 'plan_generated')) ||
-      (selectedStatus === 'draft' && t.status === 'draft')
-
-    return matchesSearch && matchesWebsite && matchesStatus
-  })
 
   return (
     <div className="space-y-5 animate-enter">
@@ -132,16 +139,16 @@ function TasksPageContent() {
           onClick={() => {
             if (!canCreate) {
               toast.error('Permission Denied', {
-                description: `Role ${meta.label} is read-only. Switch to QA Engineer, QA Lead, or Admin in the topbar to create tasks.`,
+                description: `Role ${permMeta.label} is read-only. Switch to QA Engineer, QA Lead, or Admin in the topbar to create tasks.`,
               })
               return
             }
             openFormDrawer('create-task')
           }}
-          className={`gap-1.5 font-medium shrink-0 self-start sm:self-auto rounded-[8px] px-4 py-2 text-[13px] shadow-none ${
+          className={`gap-1.5 font-medium shrink-0 self-start sm:self-auto ${
             canCreate
-              ? 'bg-[#7846b9] hover:bg-[#603894] text-white cursor-pointer'
-              : 'bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)] cursor-not-allowed opacity-60'
+              ? ''
+              : 'bg-[var(--surface-elevated)] hover:bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)] cursor-not-allowed opacity-60'
           }`}
           title={!canCreate ? 'Viewer role is read-only' : undefined}
         >
@@ -166,7 +173,10 @@ function TasksPageContent() {
         <div className="relative">
           <select
             value={selectedWebsite}
-            onChange={(e) => setSelectedWebsite(e.target.value)}
+            onChange={(e) => {
+              setSelectedWebsite(e.target.value)
+              setPage(1)
+            }}
             className="h-10 px-3.5 pr-8 text-[13px] bg-[var(--surface)] border border-[var(--border)] rounded-[8px] text-[var(--text)] focus:outline-none focus:border-[var(--border-hover)] appearance-none cursor-pointer transition-colors"
           >
             <option value="all">All websites</option>
@@ -178,12 +188,23 @@ function TasksPageContent() {
           </select>
           <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)] pointer-events-none" />
         </div>
+
+        <div className="ml-auto">
+          <TableRowsSelect
+            limit={limit}
+            loading={loading}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit)
+              setPage(1)
+            }}
+          />
+        </div>
       </div>
 
       {/* Main Table Card */}
       <StateView
         isLoading={loading}
-        isEmpty={filtered.length === 0}
+        isEmpty={tasks.length === 0}
         emptyMessage="No testing tasks match your filters."
         emptyAction={
           <Button variant="primary" size="sm" onClick={() => openFormDrawer('create-task')}>
@@ -205,7 +226,7 @@ function TasksPageContent() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {filtered.map((task, idx) => {
+                {tasks.map((task, idx) => {
                   const isPlanReady = Boolean(task.currentPlanId) || task.status !== 'draft'
 
                   return (
@@ -219,7 +240,7 @@ function TasksPageContent() {
                           href={`/tasks/${task.id}`}
                           className="hover:text-[var(--primary)] transition-colors"
                         >
-                          #{filtered.length - idx}
+                          #{Math.max(1, pageMeta.total - ((pageMeta.page - 1) * pageMeta.limit + idx))}
                         </Link>
                       </td>
 
@@ -292,6 +313,14 @@ function TasksPageContent() {
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={pageMeta.page}
+            limit={pageMeta.limit}
+            total={pageMeta.total}
+            totalPages={pageMeta.totalPages}
+            loading={loading}
+            onPageChange={setPage}
+          />
         </div>
       </StateView>
     </div>
