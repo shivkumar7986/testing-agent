@@ -15,6 +15,7 @@ export const AgentAction = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('select'), agentId: AgentId, option: z.string().max(200) }),
   z.object({ type: z.literal('check'), agentId: AgentId, checked: z.boolean() }),
+  z.object({ type: z.literal('upload'), agentId: AgentId, fileKind: z.enum(['image', 'pdf']).optional() }),
   z.object({ type: z.literal('hover'), agentId: AgentId }),
   z.object({ type: z.literal('press'), key: z.string().max(30), agentId: AgentId.optional() }),
   z.object({ type: z.literal('scroll'), direction: z.enum(['up', 'down']), agentId: AgentId.optional() }),
@@ -57,6 +58,7 @@ export const ChecklistItem = z.object({
   scenarios: z.array(z.string().max(160)).max(8),
   risk: z.enum(['safe', 'mutating', 'destructive']),
   status: z.enum(['pending', 'in_progress', 'passed', 'failed', 'blocked', 'skipped']).default('pending'),
+  note: z.string().max(200).optional(),
   evidenceStepIds: z.array(z.string()).default([]),
 })
 export type ChecklistItem = z.infer<typeof ChecklistItem>
@@ -74,7 +76,7 @@ export type TestScope = z.infer<typeof TestScope>
 export const AgentDecision = z.object({
   thought: z.string().max(300),
   checklistItemId: z.string().optional(),
-  actions: z.array(AgentAction).min(1).max(8),
+  actions: z.array(AgentAction).min(1).max(20),
   expect: AgentExpect,
   itemUpdates: z
     .array(
@@ -87,6 +89,38 @@ export const AgentDecision = z.object({
     .default([]),
 })
 export type AgentDecision = z.infer<typeof AgentDecision>
+
+export const AgentActionWire = z.object({
+  type: z.enum([
+    'click',
+    'fill',
+    'select',
+    'check',
+    'upload',
+    'hover',
+    'press',
+    'scroll',
+    'navigate',
+    'goBack',
+    'standardChecks',
+    'finish',
+  ]),
+  agentId: z.string().optional(),
+  value: z.string().optional(),
+  valueRef: z.string().optional(),
+  option: z.string().optional(),
+  checked: z.boolean().optional(),
+  fileKind: z.enum(['image', 'pdf']).optional(),
+  key: z.string().optional(),
+  direction: z.enum(['up', 'down']).optional(),
+  path: z.string().optional(),
+  formAgentId: z.string().optional(),
+  summary: z.string().optional(),
+})
+
+export const AgentDecisionWire = AgentDecision.extend({
+  actions: z.array(AgentActionWire).min(1).max(20),
+})
 
 export const FindingCategory = z.enum(['functional', 'form_validation', 'console_network', 'ui_accessibility'])
 export type FindingCategory = z.infer<typeof FindingCategory>
@@ -126,19 +160,72 @@ export type AutonomousBudget = z.infer<typeof AutonomousBudget>
 export const SafetyConfig = z.object({
   // Both production and staging allow full functional testing unless explicitly restricted.
   allowDestructive: z.boolean().default(false),
+  destructiveMode: z.enum(['block', 'ask_approval', 'allow']).default('ask_approval'),
   allowedDestructive: z.array(z.string()).default([]),
   mutationAllowlist: z.array(z.string()).default([]),
 })
 export type SafetyConfig = z.infer<typeof SafetyConfig>
+
+export const ModelRoutingConfig = z.object({
+  scope: z.string().optional(),
+  step: z.string().optional(),
+  summary: z.string().optional(),
+  vision: z.string().optional(),
+})
+export type ModelRoutingConfig = z.infer<typeof ModelRoutingConfig>
 
 export const AutonomousConfig = z.object({
   goal: z.string().min(3).max(500),
   startPath: z.string().optional(),
   budget: AutonomousBudget.default({}),
   safety: SafetyConfig.default({}),
+  routing: ModelRoutingConfig.optional(),
   vision: z.enum(['off', 'on_demand']).default('off'),
+  recordVideo: z.boolean().default(true),
 })
 export type AutonomousConfig = z.infer<typeof AutonomousConfig>
+
+export const RecordedLocator = z.discriminatedUnion('strategy', [
+  z.object({
+    strategy: z.literal('role'),
+    role: z.string(),
+    name: z.string(),
+    exact: z.boolean().default(false),
+  }),
+  z.object({ strategy: z.literal('label'), text: z.string() }),
+  z.object({ strategy: z.literal('testid'), id: z.string() }),
+  z.object({ strategy: z.literal('css'), selector: z.string() }),
+])
+export type RecordedLocator = z.infer<typeof RecordedLocator>
+
+export const RecordedStep = z.object({
+  stepId: z.string(),
+  url: z.string(),
+  framePath: z.array(z.string()).default([]),
+  action: AgentAction,
+  locator: RecordedLocator.optional(),
+  expect: AgentExpect,
+  verdict: z.enum(['met', 'not_met', 'unclear']),
+  mutating: z.boolean(),
+  videoOffsetMs: z.number().int().nonnegative(),
+})
+export type RecordedStep = z.infer<typeof RecordedStep>
+
+export const ApprovalPrompt = z.object({
+  approvalId: z.string(),
+  runId: z.string(),
+  action: AgentAction,
+  elementLabel: z.string(),
+  reason: z.string(),
+  expiresAt: z.string(),
+})
+export type ApprovalPrompt = z.infer<typeof ApprovalPrompt>
+
+export const ExportPlanOptions = z.object({
+  includeMutating: z.boolean().default(true),
+  taskName: z.string().min(3).max(120).optional(),
+})
+export type ExportPlanOptions = z.infer<typeof ExportPlanOptions>
 
 export const TerminationReason = z.enum([
   'goal_complete',

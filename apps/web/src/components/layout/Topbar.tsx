@@ -47,10 +47,10 @@ function getRunTaskId(runId: string): string | null {
 
 const PATH_LABELS: Record<string, string> = {
   dashboard: 'Dashboard',
-  websites: 'Websites',
+  websites: 'Website',
   tasks: 'Tasks',
-  plans: 'Plans',
-  runs: 'Runs',
+  plans: 'Plan',
+  runs: 'Run',
   reports: 'Reports',
   settings: 'Settings',
   new: 'New',
@@ -65,7 +65,6 @@ const PATH_LABELS: Record<string, string> = {
 interface BreadcrumbItem {
   label: string
   href?: string
-  isId?: boolean
 }
 
 function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): BreadcrumbItem[] {
@@ -78,29 +77,20 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
 
   const module = segments[0]
 
-  // Module 1: Websites
-  // - /websites -> Workspace / Websites
-  // - /websites/new -> Workspace / Websites / New Website
-  // - /websites/[id] -> Workspace / Websites / [id]
-  // - /websites/[id]/config -> Workspace / Websites / [id] / Configuration
+  // Module 1: Website
+  // - /websites -> Workspace / Website
+  // - /websites/new -> Workspace / Website / New Website
+  // - /websites/[id]/config -> Workspace / Website / Configuration
   if (module === 'websites') {
     const items: BreadcrumbItem[] = [rootItem]
-    items.push({ label: 'Websites', href: segments.length > 1 ? '/websites' : undefined })
+    items.push({ label: 'Website', href: segments.length > 1 ? '/websites' : undefined })
 
     if (segments[1]) {
       if (segments[1] === 'new') {
         items.push({ label: 'New Website' })
-      } else {
-        const websiteId = segments[1]
-        items.push({
-          label: websiteId,
-          isId: true,
-        })
-
-        if (segments[2]) {
-          const subLabel = PATH_LABELS[segments[2]] || segments[2]
-          items.push({ label: subLabel })
-        }
+      } else if (segments[2]) {
+        const subLabel = PATH_LABELS[segments[2]] || segments[2]
+        items.push({ label: subLabel })
       }
     }
     return items
@@ -109,7 +99,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
   // Module 2: Tasks
   // - /tasks -> Workspace / Tasks
   // - /tasks/new -> Workspace / Tasks / New Task
-  // - /tasks/[id] -> Workspace / Tasks / [id]
+  // - /tasks/[id] -> Workspace / Tasks / Task
   if (module === 'tasks') {
     const items: BreadcrumbItem[] = [rootItem]
     items.push({ label: 'Tasks', href: segments.length > 1 ? '/tasks' : undefined })
@@ -121,54 +111,47 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
         const taskId = segments[1]
         const hasSub = segments.length > 2
         items.push({
-          label: taskId,
+          label: 'Task',
           href: hasSub ? `/tasks/${taskId}` : undefined,
-          isId: true,
         })
 
         if (segments[2]) {
           const subLabel = PATH_LABELS[segments[2]] || segments[2]
-          items.push({
-            label: subLabel,
-            isId: segments[2].startsWith('pln') || segments[2].startsWith('plan'),
-          })
+          items.push({ label: subLabel })
         }
       }
     }
     return items
   }
 
-  // Module 3: Plans (/plans/[id]) -> Workspace / Tasks / Task-id / plan-id
+  // Module 3: Plans (/plans/[id]) -> Workspace / Tasks / Task / Plan
   if (module === 'plans' && segments[1]) {
     const planId = segments[1]
     const effectiveTaskId = dynamicParentId || getPlanTaskId(planId)
-    const items: BreadcrumbItem[] = [
+    return [
       rootItem,
       { label: 'Tasks', href: '/tasks' },
+      { label: 'Task', href: effectiveTaskId ? `/tasks/${effectiveTaskId}` : '/tasks' },
+      { label: 'Plan' },
     ]
-    if (effectiveTaskId) {
-      items.push({ label: effectiveTaskId, href: `/tasks/${effectiveTaskId}`, isId: true })
-    }
-    items.push({ label: planId, isId: true })
-    return items
   }
 
-  // Module 4: Runs (/runs/[id]) -> Workspace / Tasks / Task-id / run-id
+  // Module 4: Runs (/runs/[id]) -> Workspace / Tasks / Task / Run
   if (module === 'runs' && segments[1]) {
     const runId = segments[1]
     const effectiveTaskId = dynamicParentId || getRunTaskId(runId)
-    const items: BreadcrumbItem[] = [
+    return [
       rootItem,
       { label: 'Tasks', href: '/tasks' },
+      { label: 'Task', href: effectiveTaskId ? `/tasks/${effectiveTaskId}` : '/tasks' },
+      { label: 'Run' },
     ]
-    if (effectiveTaskId) {
-      items.push({ label: effectiveTaskId, href: `/tasks/${effectiveTaskId}`, isId: true })
-    }
-    items.push({ label: runId, isId: true })
-    return items
   }
 
-  // Module 5: Reports (/reports, /reports/compare, /reports/[id])
+  // Module 5: Reports
+  // - /reports -> Workspace / Reports
+  // - /reports/compare -> Workspace / Reports / Compare
+  // - /reports/[id] -> Workspace / Reports / Report
   if (module === 'reports') {
     const items: BreadcrumbItem[] = [rootItem]
     items.push({ label: 'Reports', href: segments.length > 1 ? '/reports' : undefined })
@@ -177,7 +160,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
       if (segments[1] === 'compare') {
         items.push({ label: 'Compare' })
       } else {
-        items.push({ label: segments[1], isId: true })
+        items.push({ label: 'Report' })
       }
     }
     return items
@@ -207,11 +190,9 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
     currentPath += `/${seg}`
     const isLast = i === segments.length - 1
     const label = PATH_LABELS[seg] || seg
-    const isId = /^[a-z]+-[0-9]+$/i.test(seg)
     items.push({
       label,
       href: isLast ? undefined : currentPath,
-      isId,
     })
   })
   return items
@@ -310,23 +291,11 @@ export function Topbar() {
                     href={crumb.href}
                     className="text-[var(--text-muted)] hover:text-[var(--primary)] hover:underline transition-colors shrink-0 flex items-center"
                   >
-                    {crumb.isId ? (
-                      <span className="font-mono text-[11px] bg-[var(--surface-elevated)] border border-[var(--border)] px-1.5 py-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text)] hover:border-[var(--primary)]/40 transition-colors">
-                        {crumb.label}
-                      </span>
-                    ) : (
-                      <span>{crumb.label}</span>
-                    )}
+                    <span>{crumb.label}</span>
                   </Link>
                 ) : (
                   <span className="text-[var(--text)] font-semibold shrink-0 flex items-center">
-                    {crumb.isId ? (
-                      <span className="font-mono text-[11px] bg-[var(--primary-tint)] border border-[var(--primary)]/30 px-1.5 py-0.5 rounded text-[var(--primary)] font-bold">
-                        {crumb.label}
-                      </span>
-                    ) : (
-                      <span>{crumb.label}</span>
-                    )}
+                    <span>{crumb.label}</span>
                   </span>
                 )}
               </React.Fragment>

@@ -345,6 +345,7 @@ model Run {
   goal              String?         @db.Text
   testScope         Json?
   budgetState       Json?
+  recordedSteps     Json?
   terminationReason String?         @db.VarChar(60)
   status            RunStatus       @default(queued)
   executor          String          @default("http") @db.VarChar(30)

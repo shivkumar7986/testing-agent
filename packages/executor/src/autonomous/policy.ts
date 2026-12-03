@@ -4,6 +4,7 @@ import type { Observation } from './observe'
 export type PolicyVerdict =
   | { kind: 'allow' }
   | { kind: 'block'; reason: string }
+  | { kind: 'needs_approval'; reason: string }
 
 const DESTRUCTIVE = /\b(delete|remove|destroy|deactivate|deactive|archive|revoke|reset|purge|terminate|log ?out|sign ?out)\b/i
 
@@ -49,19 +50,26 @@ export class ActionPolicy {
         }
       }
       if (el && a.type === 'click') {
-        const isDestructiveLabel = DESTRUCTIVE.test(el.name)
+        const isDestructiveLabel =
+          DESTRUCTIVE.test(el.name) || DESTRUCTIVE.test(el.actionHint || '')
         const inDestructiveDialog =
           obs.dialogs.some((d) => DESTRUCTIVE.test(d.title)) &&
           /\b(yes|confirm|ok|proceed|continue)\b/i.test(el.name)
 
-        if ((isDestructiveLabel || inDestructiveDialog) && !this.cfg.allowDestructive) {
-          const explicitlyAllowed =
-            item?.risk === 'destructive' ||
-            (item && this.cfg.allowedDestructive.includes(item.id))
+        const mode = this.cfg.allowDestructive ? 'allow' : (this.cfg.destructiveMode ?? 'ask_approval')
+        if ((isDestructiveLabel || inDestructiveDialog) && mode !== 'allow') {
+          const explicitlyAllowed = Boolean(item && this.cfg.allowedDestructive.includes(item.id))
           if (!explicitlyAllowed) {
+            const label = el.name || el.actionHint || targetId
+            if (mode === 'ask_approval') {
+              return {
+                kind: 'needs_approval',
+                reason: `Destructive action "${label}" requires approval`,
+              }
+            }
             return {
               kind: 'block',
-              reason: `Destructive action "${el.name}" blocked (not explicitly approved in checklist)`,
+              reason: `Destructive action "${label}" blocked (destructiveMode=block)`,
             }
           }
         }

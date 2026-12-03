@@ -274,7 +274,7 @@ const realClient = {
   triggerRun: (planId: string) => request<any>(`/plans/${planId}/runs`, { method: 'POST' }),
   triggerAutonomousRun: (
     taskId: string,
-    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean }
+    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean; recordVideo?: boolean }
   ) =>
     request<any>(`/tasks/${encodeURIComponent(taskId)}/autonomous-runs`, {
       method: 'POST',
@@ -282,6 +282,27 @@ const realClient = {
     }),
   rerunRun: (id: string) => request<any>(`/runs/${encodeURIComponent(id)}/rerun`, { method: 'POST' }),
   cancelRun: (id: string) => request<any>(`/runs/${id}/cancel`, { method: 'POST' }),
+  respondToApproval: (runId: string, approvalId: string, approved: boolean) =>
+    request<{ runId: string; approvalId: string; approved: boolean }>(
+      `/runs/${runId}/approvals/${approvalId}`,
+      { method: 'POST', body: JSON.stringify({ approved }) }
+    ),
+  exportRunPlan: (
+    runId: string,
+    options: { includeMutating?: boolean; taskName?: string }
+  ) =>
+    request<{
+      targetTaskId: string
+      planId: string
+      plan: any
+      keptSteps: number
+      droppedSteps: number
+      healedSteps: number
+      needsReview: boolean
+    }>(`/runs/${runId}/export-plan`, {
+      method: 'POST',
+      body: JSON.stringify(options),
+    }),
   addQaNoteToStepLog: (_runId: string, logId: string, note: string) =>
     request<any>(`/step-logs/${logId}/notes`, { method: 'POST', body: JSON.stringify({ note }) }),
 

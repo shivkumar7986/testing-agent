@@ -1,4 +1,4 @@
-import { AgentDecision, type TestScope } from '@testing-agent/shared'
+import { AgentDecision, AgentDecisionWire, type ModelRoutingConfig, type TestScope } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
 import type { AgentHint, StepSummary } from './memory'
 import { DECIDE_SYSTEM_PROMPT } from './prompts'
@@ -6,6 +6,7 @@ import { DECIDE_SYSTEM_PROMPT } from './prompts'
 export interface DecideContext {
   goal: string
   scope: TestScope
+  loginPath?: string
   observationText: string
   recentSteps: StepSummary[]
   findingTitles: string[]
@@ -16,12 +17,16 @@ export interface DecideContext {
   notes: string[]
   screenshotBase64?: string
   model?: string
+  routing?: ModelRoutingConfig
   signal?: AbortSignal
 }
 
 export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
   const checklistText = ctx.scope.items
-    .map((i) => `- [${i.status}] ${i.id} (${i.risk}): ${i.title}`)
+    .map((i) => {
+      const sc = i.scenarios.length ? ` | scenarios: ${i.scenarios.join('; ')}` : ''
+      return `- [${i.status}] ${i.id} (${i.risk}): ${i.title}${sc}`
+    })
     .join('\n')
 
   const recentText = ctx.recentSteps.length
@@ -32,6 +37,7 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
 
   const userContent = [
     `<goal>${ctx.goal}</goal>`,
+    ctx.loginPath ? `<login_path>${ctx.loginPath}</login_path>` : '',
     `<budget stepsLeft="${ctx.stepsLeft}" msLeft="${ctx.msLeft}" triedActions="${ctx.triedActionsCount}"/>`,
     `<checklist>\n${checklistText}\n</checklist>`,
     `<recent_steps>\n${recentText}\n</recent_steps>`,
@@ -48,11 +54,13 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     system: DECIDE_SYSTEM_PROMPT,
     messages: [{ role: 'user', content: userContent }],
     schema: AgentDecision,
+    wireSchema: AgentDecisionWire,
     images:
       ctx.screenshotBase64 && provider.capabilities.vision
         ? [{ mimeType: 'image/jpeg', base64: ctx.screenshotBase64 }]
         : undefined,
     model: ctx.model,
+    routing: ctx.routing,
     signal: ctx.signal,
     temperature: 0.1,
   })

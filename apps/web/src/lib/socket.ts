@@ -14,6 +14,14 @@ export function useRunSocket(runId: string) {
   const [run, setRun] = useState<Run | null>(null)
   const [isLive, setIsLive] = useState(false)
   const [liveFrame, setLiveFrame] = useState<string | null>(null)
+  const [pendingApproval, setPendingApproval] = useState<{
+    approvalId: string
+    runId: string
+    action: any
+    elementLabel: string
+    reason: string
+    expiresAt: string
+  } | null>(null)
 
   useEffect(() => {
     let mounted = true
@@ -80,6 +88,16 @@ export function useRunSocket(runId: string) {
         setRun((prev) => (prev ? { ...prev, testScope: payload } : prev))
       }
     })
+    socket.on('run.approval_required', (payload: any) => {
+      if (payload?.runId === runId || payload?.approvalId) {
+        setPendingApproval(payload)
+      }
+    })
+    socket.on('run.approval_resolved', (payload: any) => {
+      setPendingApproval((prev) =>
+        prev && (!payload?.approvalId || prev.approvalId === payload.approvalId) ? null : prev
+      )
+    })
     socket.on('run.checklist', (payload: any) => {
       if (mounted) {
         setRun((prev) => (prev ? { ...prev, testScope: payload } : prev))
@@ -135,5 +153,5 @@ export function useRunSocket(runId: string) {
     }
   }, [runId])
 
-  return { run, isLive, setRun, liveFrame }
+  return { run, isLive, setRun, liveFrame, pendingApproval, setPendingApproval }
 }

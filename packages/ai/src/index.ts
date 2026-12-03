@@ -1,6 +1,7 @@
 import {
   PlanDraftSchema,
   PlaywrightPlanSchema,
+  type ModelRoutingConfig,
   type PlanStrategy,
   type PlaywrightPlan,
   type ProviderKind,
@@ -59,6 +60,7 @@ export interface ChatOptions {
   model?: string
   signal?: AbortSignal
   jsonSchema?: Record<string, unknown>
+  images?: { mimeType: 'image/jpeg'; base64: string }[]
   temperature?: number
 }
 
@@ -81,11 +83,24 @@ export interface StructuredRequest<T> {
   system: string
   messages: { role: 'user' | 'assistant'; content: string }[]
   schema: z.ZodType<T>
+  wireSchema?: z.ZodTypeAny
   images?: { mimeType: 'image/jpeg'; base64: string }[]
   temperature?: number
   maxOutputTokens?: number
   model?: string
+  routing?: ModelRoutingConfig
   signal?: AbortSignal
+}
+
+export function resolveModel(
+  routing: ModelRoutingConfig | undefined,
+  purpose: 'scope' | 'step' | 'summary',
+  hasImages: boolean,
+  fallbackModel?: string
+): string | undefined {
+  if (hasImages && routing?.vision) return routing.vision
+  if (routing?.[purpose]) return routing[purpose]
+  return fallbackModel
 }
 
 export interface StructuredResult<T> {
@@ -163,7 +178,15 @@ export function extractJson(text: string): unknown {
   throw new SyntaxError('No JSON object found in model output')
 }
 
-async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal, maxRetries = 2): Promise<T> {
+function parseRateLimitDelayMs(msg: string): number {
+  const m = msg.match(/retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s/i) || msg.match(/"retryDelay"\s*:\s*"(\d+)s"/i)
+  if (m) {
+    return Math.min(35_000, Math.max(5_000, Math.ceil(Number(m[1]) * 1000) + 1000))
+  }
+  return 16_000
+}
+
+async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal, maxRetries = 3): Promise<T> {
   let attempt = 0
   while (true) {
     signal?.throwIfAborted()
@@ -173,7 +196,10 @@ async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal, maxRetri
       if (err?.name === 'AbortError' || signal?.aborted) throw err
       const retryable = err?.retryable === true
       if (!retryable || attempt >= maxRetries) throw err
-      const delayMs = Math.min(8000, 1000 * 2 ** attempt + Math.floor(Math.random() * 400))
+      const delayMs =
+        err?.code === 'PROVIDER_RATE_LIMIT'
+          ? parseRateLimitDelayMs(String(err?.message || ''))
+          : Math.min(8000, 1000 * 2 ** attempt + Math.floor(Math.random() * 400))
       attempt++
       await new Promise<void>((resolve, reject) => {
         if (signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'))
@@ -533,7 +559,7 @@ function normalizeChatOpts(opts?: ChatOptions | string): ChatOptions {
 export class OllamaProvider implements LLMProvider {
   readonly kind: ProviderKind = 'ollama'
   readonly capabilities: LLMCapabilities = {
-    vision: false,
+    vision: Boolean(process.env.OLLAMA_VISION_MODEL),
     structuredOutput: 'json_mode',
     maxContextTokens: Number(process.env.OLLAMA_NUM_CTX) || 8192,
   }
@@ -560,13 +586,21 @@ export class OllamaProvider implements LLMProvider {
         ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
         : AbortSignal.timeout(timeoutMs)
 
+      const ollamaMessages = messages.map((m, idx) => {
+        const isLastUser = m.role === 'user' && idx === messages.length - 1
+        if (isLastUser && this.capabilities.vision && opts.images?.length) {
+          return { role: m.role, content: m.content, images: opts.images.map((i) => i.base64) }
+        }
+        return { role: m.role, content: m.content }
+      })
+
       const res = await fetch(`${this.baseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model,
           stream: false,
-          messages,
+          messages: ollamaMessages,
           format: opts.jsonSchema ?? 'json',
           keep_alive: '10m',
           options: {
@@ -646,9 +680,19 @@ export class GeminiProvider implements LLMProvider {
     const timeoutMs = Number(process.env.LLM_TIMEOUT_MS) || 90_000
 
     const systemMsg = messages.find((m) => m.role === 'system')?.content
-    const contents = messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
+    const nonSystem = messages.filter((m) => m.role !== 'system')
+    const contents = nonSystem.map((m, idx) => {
+      const isLastUser = m.role === 'user' && idx === nonSystem.length - 1
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
+        { text: m.content },
+      ]
+      if (isLastUser && this.capabilities.vision && opts.images?.length) {
+        for (const img of opts.images) {
+          parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } })
+        }
+      }
+      return { role: m.role === 'assistant' ? 'model' : 'user', parts }
+    })
 
     return withRetry(async () => {
       const sig = opts.signal
@@ -665,8 +709,9 @@ export class GeminiProvider implements LLMProvider {
             contents,
             generationConfig: {
               temperature: opts.temperature ?? 0.2,
-              maxOutputTokens: 8192,
+              maxOutputTokens: 16384,
               responseMimeType: 'application/json',
+              ...(opts.jsonSchema ? { responseJsonSchema: opts.jsonSchema } : {}),
             },
           }),
           signal: sig,
@@ -771,14 +816,40 @@ export class GeminiProvider implements LLMProvider {
   }
 }
 
+function simplifyForGeminiSchema(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(simplifyForGeminiSchema)
+  if (!node || typeof node !== 'object') return node
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (
+      k === '$schema' ||
+      k === 'additionalProperties' ||
+      k === 'maxItems' ||
+      k === 'minItems' ||
+      k === 'maxLength' ||
+      k === 'minLength' ||
+      k === 'pattern' ||
+      k === 'default'
+    ) {
+      continue
+    }
+    out[k] = simplifyForGeminiSchema(v)
+  }
+  return out
+}
+
 async function runStructuredGeneration<T>(
   provider: LLMProvider,
   req: StructuredRequest<T>
 ): Promise<StructuredResult<T>> {
+  const rawSchema = zodToJsonSchema((req.wireSchema ?? req.schema) as any, {
+    $refStrategy: 'none',
+  }) as Record<string, unknown>
+  delete (rawSchema as any).$schema
   const jsonSchema =
-    provider.kind === 'ollama'
-      ? (zodToJsonSchema(req.schema as any, { $refStrategy: 'none' }) as Record<string, unknown>)
-      : undefined
+    provider.kind === 'gemini'
+      ? (simplifyForGeminiSchema(rawSchema) as Record<string, unknown>)
+      : rawSchema
 
   let messages: ChatMsg[] = [
     { role: 'system', content: req.system },
@@ -788,11 +859,14 @@ async function runStructuredGeneration<T>(
   let totalOut = 0
   let lastError = 'Invalid structured response'
 
+  const effectiveModel = resolveModel(req.routing, req.purpose, Boolean(req.images?.length), req.model)
+
   for (let attempt = 0; attempt < 2; attempt++) {
     const res = await provider.chat(messages, {
-      model: req.model,
+      model: effectiveModel,
       signal: req.signal,
       jsonSchema,
+      images: attempt === 0 ? req.images : undefined,
       temperature: req.temperature ?? (attempt === 0 ? 0.1 : 0.2),
     })
     totalIn += res.tokensIn || 0

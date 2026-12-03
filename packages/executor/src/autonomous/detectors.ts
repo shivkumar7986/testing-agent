@@ -26,10 +26,17 @@ export function runDetectors(obs: Observation, stepId?: string): Finding[] {
   }
 
   for (const req of obs.telemetry.failedRequests) {
+    const isStaticAsset = /\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(req.url)
+    const severity =
+      req.status >= 500
+        ? 'critical'
+        : isStaticAsset || req.status === 400 || req.status === 409 || req.status === 422 || req.status === 0
+          ? 'minor'
+          : 'major'
     findings.push({
       id: crypto.randomUUID(),
       category: 'console_network',
-      severity: req.status >= 500 || req.status === 0 ? 'critical' : 'major',
+      severity,
       title: `HTTP ${req.status || 'FAILED'} on ${req.method} ${req.url.slice(0, 90)}`,
       detail: `${req.method} ${req.url} returned status ${req.status || 'network failure'}`,
       source: 'detector',
@@ -55,17 +62,51 @@ export function runDetectors(obs: Observation, stepId?: string): Finding[] {
     })
   }
 
-  for (const el of obs.elements.filter((e) => e.nonSemantic).slice(0, 5)) {
+  const clickableNonSemantic = obs.elements
+    .filter((e) => {
+      if (!e.nonSemantic) return false
+      // Native form <label> with cursor:pointer is standard accessible HTML, not a bug
+      if (e.tag === 'label') return false
+      const nm = (e.name || '').trim()
+      // Skip raw agent IDs ("e24") and long paragraph cards
+      if (!nm || /^e\d+$/i.test(nm) || nm.length > 48) return false
+      return true
+    })
+    .slice(0, 5)
+
+  for (const el of clickableNonSemantic) {
+    const cleanName = el.name.trim().slice(0, 42)
     findings.push({
       id: crypto.randomUUID(),
       category: 'ui_accessibility',
       severity: 'info',
-      title: `Non-semantic clickable <${el.tag}> "${el.name || el.id}"`,
-      detail: `Interactive element uses <${el.tag}> with cursor:pointer but no button/link/role or tabindex.`,
+      title: `Non-semantic clickable <${el.tag}> "${cleanName}"`,
+      detail: `Uses <${el.tag}> with cursor:pointer instead of a native <button>/<a> or role="button" + tabindex="0" (breaks keyboard Tab/Enter navigation).`,
       source: 'detector',
       stepId,
       url: obs.url,
-      fingerprint: makeFp('nonsemantic', obs.url, `${el.tag}|${el.name}`),
+      fingerprint: makeFp('nonsemantic', obs.url, `${el.tag}|${cleanName}`),
+      evidence: {},
+    })
+  }
+
+  const unlabeledInputs = obs.elements.filter(
+    (e) =>
+      (e.tag === 'input' || e.tag === 'textarea' || e.tag === 'select') &&
+      e.state.enabled &&
+      (!(e.name || '').trim() || /^e\d+$/i.test((e.name || '').trim()))
+  )
+  if (unlabeledInputs.length > 0) {
+    findings.push({
+      id: crypto.randomUUID(),
+      category: 'ui_accessibility',
+      severity: 'info',
+      title: `Form controls missing accessible labels (${unlabeledInputs.length})`,
+      detail: `${unlabeledInputs.length} visible form field(s) have no explicit <label> or aria-label, making screen-reader identification difficult.`,
+      source: 'detector',
+      stepId,
+      url: obs.url,
+      fingerprint: makeFp('unlabeled-inputs', obs.url, String(unlabeledInputs.length)),
       evidence: {},
     })
   }

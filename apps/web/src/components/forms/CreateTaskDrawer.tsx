@@ -2,13 +2,14 @@
 
 import React, { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
-import { X, Sparkles, Lock } from 'lucide-react'
+import { X, Sparkles, Lock, Video } from 'lucide-react'
 import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useUIStore } from '@/stores/ui.store'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
 
 interface CreateTaskDrawerProps {
   open?: boolean
@@ -32,9 +33,10 @@ export function CreateTaskDrawer({
   const [instruction, setInstruction] = useState('')
   const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P1')
   const [role, setRole] = useState('Admin')
-  const [mode, setMode] = useState<'planned' | 'autonomous'>('planned')
+  const [mode, setMode] = useState<'planned' | 'autonomous'>('autonomous')
   const [startPath, setStartPath] = useState('')
-  const [maxSteps, setMaxSteps] = useState(25)
+  const [visionMode, setVisionMode] = useState<'off' | 'on_demand'>('off')
+  const [recordVideo, setRecordVideo] = useState(true)
   const [loading, setLoading] = useState(false)
 
   const editingTask = formDrawerData?.task as any | undefined
@@ -61,18 +63,20 @@ export function CreateTaskDrawer({
         setInstruction(editingTask.prompt || editingTask.instruction || '')
         setPriority(editingTask.priority || 'P1')
         setRole(editingTask.roleName || editingTask.role || 'Admin')
-        setMode(editingTask.mode === 'autonomous' ? 'autonomous' : 'planned')
+        setMode(editingTask.mode === 'planned' ? 'planned' : 'autonomous')
         setStartPath(editingTask.autonomousConfig?.startPath || '')
-        setMaxSteps(editingTask.autonomousConfig?.budget?.maxSteps || 25)
+        setVisionMode(editingTask.autonomousConfig?.vision === 'on_demand' ? 'on_demand' : 'off')
+        setRecordVideo(editingTask.autonomousConfig?.recordVideo !== false)
         if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
       } else {
         setTitle('')
         setInstruction('')
         setPriority('P1')
         setRole('Admin')
-        setMode('planned')
+        setMode('autonomous')
         setStartPath('')
-        setMaxSteps(25)
+        setVisionMode('off')
+        setRecordVideo(true)
         if (formDrawerData?.websiteId) {
           setSelectedWebsiteId(formDrawerData.websiteId)
         }
@@ -108,14 +112,13 @@ export function CreateTaskDrawer({
       return
     }
 
-    const autonomousConfig =
-      mode === 'autonomous'
-        ? {
-            goal: effectiveInstruction,
-            ...(startPath.trim() ? { startPath: startPath.trim() } : {}),
-            budget: { maxSteps: Math.max(5, Math.min(80, Number(maxSteps) || 25)) },
-          }
-        : undefined
+    const autonomousConfig = {
+      goal: effectiveInstruction || title.trim(),
+      ...(startPath.trim() ? { startPath: startPath.trim() } : {}),
+      vision: visionMode,
+      recordVideo,
+      budget: { maxSteps: 45 },
+    }
 
     setLoading(true)
     try {
@@ -241,7 +244,8 @@ export function CreateTaskDrawer({
               />
             </div>
 
-            {/* Execution Mode */}
+            {/*
+            Preserved Execution Mode selector (old Planned Playwright / Autonomous Agent toggle)
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
                 Execution Mode
@@ -277,33 +281,58 @@ export function CreateTaskDrawer({
                 </button>
               </div>
             </div>
+            */}
+
+            {/* Record Video Toggle */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-2.5">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Video className="h-4 w-4 text-[var(--primary)] shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-[13px] font-medium text-[var(--text)]">Record Video</div>
+                  <div className="text-[11.5px] text-[var(--text-muted)]">
+                    View or download run video after completion (passed or failed)
+                  </div>
+                </div>
+              </div>
+              <Switch
+                checked={recordVideo}
+                onCheckedChange={setRecordVideo}
+                aria-label="Record Video"
+              />
+            </div>
 
             {mode === 'autonomous' && (
-              <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-3">
                 <div className="space-y-1">
                   <label className="block text-[12px] font-medium text-[var(--text-muted)]">
                     Start Path (optional)
                   </label>
                   <input
                     type="text"
-                    placeholder="/admin/staff"
+                    placeholder="e.g. /admin/staff (leave empty to start from home)"
                     value={startPath}
                     onChange={(e) => setStartPath(e.target.value)}
                     className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
                   />
                 </div>
-                <div className="space-y-1">
-                  <label className="block text-[12px] font-medium text-[var(--text-muted)]">
-                    Max Steps
-                  </label>
-                  <input
-                    type="number"
-                    min={5}
-                    max={80}
-                    value={maxSteps}
-                    onChange={(e) => setMaxSteps(Number(e.target.value) || 25)}
-                    className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
-                  />
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2">
+                  <div>
+                    <div className="text-[12px] font-medium text-[var(--text)]">On-Demand Vision</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Attach masked viewport screenshots only on visual/ambiguous screens
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setVisionMode((v) => (v === 'on_demand' ? 'off' : 'on_demand'))}
+                    className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-semibold border transition ${
+                      visionMode === 'on_demand'
+                        ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+                        : 'bg-[var(--surface)] text-[var(--text-muted)] border-[var(--border)]'
+                    }`}
+                  >
+                    {visionMode === 'on_demand' ? 'On Demand' : 'Off'}
+                  </button>
                 </div>
               </div>
             )}

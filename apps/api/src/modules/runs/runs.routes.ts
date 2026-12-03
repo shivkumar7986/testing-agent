@@ -77,6 +77,23 @@ runsRouter.post('/runs/:id/cancel', async (req, res, next) => {
   }
 })
 
+runsRouter.post('/runs/:id/approvals/:approvalId', async (req, res, next) => {
+  try {
+    const approved = Boolean(req.body?.approved)
+    res.json({ data: await runsService.respondToApproval(req.params.id, req.params.approvalId, approved) })
+  } catch (err) {
+    next(err)
+  }
+})
+
+runsRouter.post('/runs/:id/export-plan', async (req, res, next) => {
+  try {
+    res.status(201).json({ data: await runsService.exportPlan(req.params.id, req.body, req.user!) })
+  } catch (err) {
+    next(err)
+  }
+})
+
 runsRouter.post('/step-logs/:id/notes', async (req, res, next) => {
   try {
     res.status(201).json({ data: await runsService.addQaNote(req.params.id, req.body.note, req.user!.sub) })

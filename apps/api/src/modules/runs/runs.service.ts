@@ -1,5 +1,14 @@
+import { z } from 'zod'
 import { prisma } from '@testing-agent/db'
-import { markRunCancelled, runQueue } from '../../queues/producers'
+import { exportRunToPlaywrightPlan } from '@testing-agent/executor'
+import { ExportPlanOptions, RecordedStep, type ModelRoutingConfig } from '@testing-agent/shared'
+import {
+  buildWebsiteExecutionContext,
+  insertTestPlanTx,
+  markRunCancelled,
+  resolveRunApproval,
+  runQueue,
+} from '../../queues/producers'
 import { emitRunEvent } from '../../realtime/eventBridge'
 import { AppError } from '../../utils/errors'
 import { enrichStepLogsWithPlan } from '../../utils/formatStepVerification'
@@ -136,6 +145,9 @@ export const runsService = {
           maxSteps?: number
           maxWallMs?: number
           allowDestructive?: boolean
+          vision?: 'off' | 'on_demand'
+          recordVideo?: boolean
+          routing?: ModelRoutingConfig
         }
       | undefined,
     idempotencyKey: string | undefined,
@@ -203,6 +215,105 @@ export const runsService = {
 
   async addQaNote(stepLogId: string, note: string, userId: string) {
     return prisma.qaNote.create({ data: { stepLogId, note, userId } })
+  },
+
+  async respondToApproval(runId: string, approvalId: string, approved: boolean) {
+    const ok = resolveRunApproval(runId, approvalId, approved)
+    if (!ok) {
+      throw new AppError(404, 'APPROVAL_NOT_FOUND', 'Approval request expired or was already handled')
+    }
+    return { runId, approvalId, approved }
+  },
+
+  async exportPlan(
+    runId: string,
+    rawOptions: unknown,
+    actor: { sub: string; name: string; role: string }
+  ) {
+    const parsedOpts = ExportPlanOptions.safeParse(rawOptions || {})
+    if (!parsedOpts.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', parsedOpts.error.issues[0]?.message || 'Invalid export options')
+    }
+    const options = parsedOpts.data
+
+    const run = await prisma.run.findUnique({
+      where: { id: runId },
+      include: { task: { include: { website: true } } },
+    })
+    if (!run) throw new AppError(404, 'NOT_FOUND', 'Run not found')
+
+    const parsedSteps = z.array(RecordedStep).safeParse(run.recordedSteps)
+    if (!parsedSteps.success || parsedSteps.data.length === 0) {
+      throw new AppError(400, 'NO_RECORDED_STEPS', 'This run has no recorded autonomous steps to export')
+    }
+
+    const ctx = await buildWebsiteExecutionContext(run.task.website, run.task.roleId)
+    const taskCfg = (run.task.autonomousConfig as Record<string, any> | null) || {}
+    let startPath = taskCfg.startPath || '/'
+    if (taskCfg.startUrl) {
+      try {
+        startPath = new URL(taskCfg.startUrl, run.task.website.baseUrl).pathname || '/'
+      } catch {
+        startPath = '/'
+      }
+    }
+
+    const title = options.taskName?.trim() || `${run.task.title} (Exported Plan)`
+    let exported
+    try {
+      exported = await exportRunToPlaywrightPlan({
+        summaryTitle: title,
+        startPath,
+        recordedSteps: parsedSteps.data,
+        options,
+        policy: ctx.policy,
+        vault: ctx.vault,
+        storageState: ctx.savedStorageState,
+      })
+    } catch (err: any) {
+      throw new AppError(400, 'PLAN_EXPORT_FAILED', err?.message || 'Failed to export Playwright plan')
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const targetTask = await tx.task.create({
+        data: {
+          websiteId: run.task.websiteId,
+          configVersion: run.task.configVersion,
+          title,
+          prompt: run.goal || run.task.prompt || title,
+          roleId: run.task.roleId,
+          providerKind: run.task.providerKind,
+          model: run.task.model,
+          priority: run.task.priority,
+          tags: ['exported', 'autonomous-run'],
+          status: 'plan_generated',
+          mode: 'planned',
+          createdById: actor.sub,
+        },
+      })
+
+      const plan = await insertTestPlanTx(tx, {
+        taskId: targetTask.id,
+        finalPlan: exported.plan,
+        engine: run.task.providerKind,
+        model: run.task.model,
+        summary: exported.plan.summary,
+        generatedBy: 'ai',
+        status: 'in_review',
+      })
+
+      return { targetTaskId: targetTask.id, planId: plan.id }
+    })
+
+    return {
+      targetTaskId: created.targetTaskId,
+      planId: created.planId,
+      plan: exported.plan,
+      keptSteps: exported.keptSteps,
+      droppedSteps: exported.droppedSteps,
+      healedSteps: exported.healedSteps,
+      needsReview: exported.needsReview,
+    }
   },
 }
 

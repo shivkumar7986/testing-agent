@@ -8,10 +8,43 @@ import { cn } from '@/lib/utils'
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Task } from '@/mocks/data/tasks.mock'
 import { Button } from '@/components/ui/button'
+import { ValidationCoverageCard } from '@/components/domain/ValidationCoverageCard'
+import { MinorSuggestionsCard } from '@/components/domain/MinorSuggestionsCard'
 
 export default function ReportDetailPage({ params }: { params: { id: string } }) {
   const [run, setRun] = useState<Run | null>(null)
   const [task, setTask] = useState<Task | null>(null)
+  const [showExportModal, setShowExportModal] = useState(false)
+  const [includeMutating, setIncludeMutating] = useState(true)
+  const [exportTaskName, setExportTaskName] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<string | null>(null)
+  const [exportResult, setExportResult] = useState<{
+    targetTaskId: string
+    planId: string
+    keptSteps: number
+    droppedSteps: number
+    healedSteps: number
+    needsReview: boolean
+  } | null>(null)
+
+  async function handleExportPlan(e: React.FormEvent) {
+    e.preventDefault()
+    if (!run || exporting) return
+    setExporting(true)
+    setExportError(null)
+    try {
+      const res = await apiClient.exportRunPlan(run.id, {
+        includeMutating,
+        ...(exportTaskName.trim() ? { taskName: exportTaskName.trim() } : {}),
+      })
+      setExportResult(res)
+    } catch (err: any) {
+      setExportError(err?.message || 'Failed to export test plan')
+    } finally {
+      setExporting(false)
+    }
+  }
   const [loading, setLoading] = useState(true)
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null)
 
@@ -64,6 +97,8 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
     const order: Record<string, number> = { critical: 0, major: 1, minor: 2, info: 3 }
     return (order[a.severity] ?? 9) - (order[b.severity] ?? 9)
   })
+  const actionableFindings = findingsList.filter((f) => f.severity !== 'info')
+  const infoFindings = findingsList.filter((f) => f.severity === 'info')
 
   const passRateDisplay = run ? `${run.passRate ?? 0}%` : '0%'
   const totalCases = isAutonomous
@@ -143,6 +178,22 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
               <Link href={`/tasks/${targetTaskId}`}>View Task</Link>
             </Button>
           )}
+          {run?.mode === 'autonomous' &&
+            Array.isArray((run as any)?.recordedSteps) &&
+            (run as any).recordedSteps.length > 0 && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setExportResult(null)
+                  setExportError(null)
+                  setExportTaskName(`${targetTaskTitle} (Exported Plan)`)
+                  setShowExportModal(true)
+                }}
+              >
+                Export as Test Plan
+              </Button>
+            )}
         </div>
       </div>
 
@@ -304,26 +355,24 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
               )}
             </div>
 
-            {/* Findings Breakdown */}
+            {/* Findings Breakdown (Actionable Bugs Only — Info Suggestions Below) */}
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
               <h2 className="text-[14px] font-semibold text-[var(--text)]">
-                Issues &amp; Observations ({findingsList.length})
+                Bugs to fix ({actionableFindings.length})
               </h2>
-              {findingsList.length === 0 ? (
+              {actionableFindings.length === 0 ? (
                 <p className="text-[13px] text-[var(--text-muted)]">
-                  No console, network, or UI issues were detected.
+                  No critical, major, or minor functional bugs were detected.
                 </p>
               ) : (
                 <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1">
-                  {findingsList.map((f) => {
+                  {actionableFindings.map((f) => {
                     const sevCls =
                       f.severity === 'critical'
                         ? 'bg-rose-500/15 text-rose-500'
                         : f.severity === 'major'
                           ? 'bg-amber-500/15 text-amber-500'
-                          : f.severity === 'minor'
-                            ? 'bg-sky-500/15 text-sky-500'
-                            : 'bg-[var(--surface-elevated)] text-[var(--text-muted)]'
+                          : 'bg-sky-500/15 text-sky-500'
                     return (
                       <div
                         key={f.id}
@@ -346,8 +395,23 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
               )}
             </div>
           </div>
+
         </div>
       )}
+
+      {/* Collapsible Minor Accessibility & UI Suggestions (collapsed by default) */}
+      <MinorSuggestionsCard
+        findings={infoFindings}
+        logs={run?.stepLogs || []}
+        fallbackPath={run?.testScope?.startPath || '/'}
+      />
+
+      {/* Collapsible Form Validation Coverage Matrix (collapsed by default) */}
+      <ValidationCoverageCard
+        logs={run?.stepLogs || []}
+        fallbackPath={run?.testScope?.startPath || '/'}
+        websiteName={targetWebsiteName}
+      />
 
       {/* Separate Setup / Configuration Notice (not a target website bug) */}
       {(() => {
@@ -437,8 +501,15 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
         }> = []
         const map = new Map<string, (typeof groups)[number]>()
         for (const log of logs) {
+          const isStd = log.caseId === '00000000-0000-4000-8000-000000000001'
           const key = log.caseId || log.caseTitle || 'default'
-          const title = log.caseTitle || 'Test Case'
+          const title = isStd
+            ? 'Form Validation Checks'
+            : log.caseTitle && log.caseTitle !== 'Test Case'
+              ? log.caseTitle
+              : isAutonomous
+                ? 'Autonomous Execution Steps'
+                : 'Test Case'
           const expectedOutcome = (log as any).caseExpectedOutcome || null
           let g = map.get(key)
           if (!g) {
@@ -714,6 +785,99 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
           </div>
         )
       })()}
+      {showExportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[15px] font-semibold text-[var(--text)]">
+                Export Verified Run to Playwright Plan
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowExportModal(false)}
+                className="text-xs text-[var(--text-muted)] hover:text-[var(--text)]"
+              >
+                Close
+              </button>
+            </div>
+
+            {exportResult ? (
+              <div className="space-y-3">
+                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-[var(--text)] space-y-1">
+                  <div className="font-semibold text-emerald-500">Test Plan Created</div>
+                  <div>
+                    Kept Steps: <strong>{exportResult.keptSteps}</strong> · Dropped:{' '}
+                    <strong>{exportResult.droppedSteps}</strong> · Healed:{' '}
+                    <strong>{exportResult.healedSteps}</strong>
+                  </div>
+                  {exportResult.needsReview && (
+                    <div className="text-amber-500 font-medium">
+                      Multiple locators were healed automatically — please review steps before approving.
+                    </div>
+                  )}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button variant="secondary" size="sm" onClick={() => setShowExportModal(false)}>
+                    Close
+                  </Button>
+                  <Button size="sm" asChild>
+                    <Link href={`/tasks/${exportResult.targetTaskId}`}>Open Exported Task</Link>
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleExportPlan} className="space-y-4">
+                <div className="space-y-1">
+                  <label className="block text-[12px] font-medium text-[var(--text-muted)]">
+                    New Planned Task Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={120}
+                    value={exportTaskName}
+                    onChange={(e) => setExportTaskName(e.target.value)}
+                    className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                  />
+                </div>
+
+                <label className="flex items-start gap-2.5 cursor-pointer text-[12px] text-[var(--text)]">
+                  <input
+                    type="checkbox"
+                    checked={includeMutating}
+                    onChange={(e) => setIncludeMutating(e.target.checked)}
+                    className="mt-0.5 rounded border-[var(--border)]"
+                  />
+                  <span>
+                    Include mutating actions (form submits, saves, creates) in the exported regression plan
+                  </span>
+                </label>
+
+                {exportError && (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-500">
+                    {exportError}
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setShowExportModal(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" size="sm" disabled={exporting}>
+                    {exporting ? 'Exporting & Verifying...' : 'Export Plan'}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

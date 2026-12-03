@@ -79,7 +79,7 @@ export const tasksService = {
         model: input.model ?? null,
         priority: mappedPriority,
         tags: input.tags ?? [],
-        mode: input.mode === 'autonomous' ? 'autonomous' : 'planned',
+        mode: input.mode === 'planned' ? 'planned' : 'autonomous',
         ...(input.autonomousConfig ? { autonomousConfig: input.autonomousConfig } : {}),
         createdById: actor.sub,
       },

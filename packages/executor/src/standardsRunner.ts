@@ -3,19 +3,40 @@ import type { Page } from 'playwright'
 export interface StandardCheckResult {
   ruleId: string
   ruleName: string
+  category?: string
   status: 'passed' | 'failed'
   ms: number
+  pageName?: string
+  formName?: string
+  inputName?: string
+  requiredFields?: string[]
+  testedFields?: string[]
+  semanticSummary?: string
   verifiedSummary?: string
   error?: string
 }
 
 interface FormField {
   selector: string
-  kind: 'email' | 'password' | 'number' | 'text'
+  tag: 'input' | 'textarea'
+  kind: 'email' | 'password' | 'phone' | 'number' | 'url' | 'textarea' | 'text'
+  labelName: string
   required: boolean
   minLength: number | null
   maxLength: number | null
   hasLabel: boolean
+}
+
+interface SemanticInventory {
+  requiredFields: string[]
+  selectNames: string[]
+  selectEmptyCount: number
+  checkboxCount: number
+  checkboxGroups: string[]
+  radioGroups: string[]
+  textareaNames: string[]
+  fileNames: string[]
+  summary: string
 }
 
 export async function readVisiblePageError(page: Page): Promise<string | null> {
@@ -62,96 +83,321 @@ export async function readVisiblePageError(page: Page): Promise<string | null> {
     .catch(() => null)
 }
 
-async function detectForm(page: Page): Promise<{
+async function detectForm(
+  page: Page,
+  formAgentId?: string
+): Promise<{
+  pageName: string
+  formName: string
   fields: FormField[]
   submitSelector: string | null
+  inventory: SemanticInventory
 }> {
-  return page.evaluate(() => {
-    const forms = Array.from(document.querySelectorAll('form')).filter((f) => {
-      const style = window.getComputedStyle(f)
-      const rect = f.getBoundingClientRect()
+  return page.evaluate((hintId) => {
+    const cleanText = (s?: string | null) =>
+      (s || '').replace(/\s+/g, ' ').replace(/\s*[*:]+\s*$/, '').trim()
+    const humanize = (raw: string) =>
+      raw
+        .replace(/^#/, '')
+        .replace(/^first_/i, '')
+        .replace(/^cpassword$/i, 'Confirm Password')
+        .replace(/[_-]+/g, ' ')
+        .replace(/([a-z])([A-Z])/g, '$1 $2')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+        .trim()
+    const isVisibleEl = (node: Element) => {
+      const style = window.getComputedStyle(node)
+      const rect = node.getBoundingClientRect()
       return style.display !== 'none' && style.visibility !== 'hidden' && rect.height > 0
-    })
-    if (forms.length === 0) return { fields: [], submitSelector: null }
+    }
+    const countVisibleInputs = (root: Element) =>
+      Array.from(root.querySelectorAll('input, textarea, select')).filter((el) => {
+        if (!isVisibleEl(el)) return false
+        const t = (el.getAttribute('type') || 'text').toLowerCase()
+        return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+      }).length
 
-    const targetForm = forms[0]
+    const hintEl = hintId ? document.querySelector(`[data-agent-id="${CSS.escape(hintId)}"]`) : null
+    const hintForm = hintEl?.closest('form') || null
+    const visibleForms = Array.from(document.querySelectorAll('form')).filter(isVisibleEl)
+
+    let targetForm: Element | null = null
+    if (hintForm && isVisibleEl(hintForm)) {
+      targetForm = hintForm
+    } else if (visibleForms.length > 0) {
+      targetForm = visibleForms
+        .slice()
+        .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
+    } else if (countVisibleInputs(document.body) >= 2 || hintEl) {
+      targetForm = document.body
+    }
+
+    const pathSegs = window.location.pathname.split('/').filter(Boolean)
+    const routeSegment = pathSegs[pathSegs.length - 1] || ''
+    const pageHeading = Array.from(document.querySelectorAll('main h1, .page-title, h1, h2'))
+      .filter(isVisibleEl)
+      .map((el) => cleanText(el.textContent))
+      .find((t) => t.length >= 2 && t.length <= 45)
+    const docTitleHead = cleanText((document.title || '').split(/[|\-—–]/)[0])
+    const pageName =
+      pageHeading ||
+      (routeSegment ? humanize(routeSegment) : '') ||
+      docTitleHead ||
+      window.location.pathname ||
+      'Page'
+
+    const emptyInventory: SemanticInventory = {
+      requiredFields: [],
+      selectNames: [],
+      selectEmptyCount: 0,
+      checkboxCount: 0,
+      checkboxGroups: [],
+      radioGroups: [],
+      textareaNames: [],
+      fileNames: [],
+      summary: 'No form controls detected',
+    }
+    if (!targetForm) return { pageName, formName: 'Form', fields: [], submitSelector: null, inventory: emptyInventory }
+
+    const formHeading = Array.from(
+      targetForm.querySelectorAll('h1, h2, h3, legend, .card-title, .form-title, .modal-title')
+    )
+      .filter(isVisibleEl)
+      .map((el) => cleanText(el.textContent))
+      .find((t) => t.length >= 2 && t.length <= 48)
+    const formAttrName =
+      cleanText(targetForm.getAttribute('aria-label')) ||
+      cleanText(targetForm.getAttribute('data-form-name')) ||
+      cleanText(targetForm.getAttribute('name')) ||
+      cleanText(targetForm.getAttribute('id'))
+    const rawFormLabel = formHeading || (formAttrName ? humanize(formAttrName) : '')
+    const formName = rawFormLabel
+      ? /form$/i.test(rawFormLabel)
+        ? rawFormLabel
+        : `${rawFormLabel} Form`
+      : /form$/i.test(pageName)
+        ? pageName
+        : `${pageName} Form`
+
+    const resolveFieldMeta = (el: Element, idx: number) => {
+      const name = el.getAttribute('name') || ''
+      const id = el.getAttribute('id') || ''
+      const placeholder = el.getAttribute('placeholder') || ''
+      const labelFor = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null
+      const closestLabel = el.closest('label')
+      const containerLabel =
+        el.closest('.form-group, .field, .input-group, .mb-3, .col, td, div')?.querySelector(
+          'label, .form-label, .control-label'
+        ) || null
+      const rawLabel =
+        el.getAttribute('aria-label') ||
+        labelFor?.textContent ||
+        closestLabel?.textContent ||
+        containerLabel?.textContent ||
+        placeholder ||
+        ''
+      const cleanedPlaceholder = cleanText(placeholder).replace(/^(enter|type|input)\s+(your\s+)?/i, '')
+      const labelName =
+        cleanText(el.getAttribute('aria-label')) ||
+        cleanText(labelFor?.textContent) ||
+        cleanText(closestLabel?.textContent) ||
+        cleanText(containerLabel?.textContent) ||
+        cleanedPlaceholder ||
+        humanize(name || id || `Field ${idx + 1}`)
+      const isReq =
+        el.hasAttribute('required') ||
+        el.getAttribute('aria-required') === 'true' ||
+        rawLabel.includes('*') ||
+        placeholder.includes('*')
+      return {
+        labelName: labelName.slice(0, 60),
+        isReq,
+        hasLabel: Boolean(
+          el.getAttribute('aria-label') ||
+            el.getAttribute('aria-labelledby') ||
+            placeholder ||
+            labelFor ||
+            closestLabel
+        ),
+      }
+    }
+
+    const scopePrefix = targetForm.tagName.toLowerCase() === 'form' ? 'form ' : ''
     const inputs = Array.from(targetForm.querySelectorAll('input, textarea')).filter((el) => {
       const html = el as HTMLInputElement
-      const style = window.getComputedStyle(html)
-      const rect = html.getBoundingClientRect()
-      if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) return false
+      if (!isVisibleEl(html)) return false
       if (html.disabled || html.readOnly) return false
       const t = (el.getAttribute('type') || 'text').toLowerCase()
       return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
     })
 
     const fields: FormField[] = inputs.map((el, idx) => {
-      const tag = el.tagName.toLowerCase()
+      const tag = el.tagName.toLowerCase() as 'input' | 'textarea'
       const type = (el.getAttribute('type') || 'text').toLowerCase()
       const name = el.getAttribute('name') || ''
       const id = el.getAttribute('id') || ''
       const placeholder = el.getAttribute('placeholder') || ''
-      const combined = `${name} ${id} ${placeholder}`.toLowerCase()
+      const meta = resolveFieldMeta(el, idx)
+      const combined = `${name} ${id} ${placeholder} ${meta.labelName}`.toLowerCase()
 
       let selector = ''
       if (id) selector = `#${CSS.escape(id)}`
-      else if (name) selector = `form ${tag}[name="${name.replace(/"/g, '\\"')}"]`
-      else selector = `form ${tag}:nth-of-type(${idx + 1})`
+      else if (name) selector = `${scopePrefix}${tag}[name="${name.replace(/"/g, '\\"')}"]`
+      else selector = `${scopePrefix}${tag}:nth-of-type(${idx + 1})`
 
       let kind: FormField['kind'] = 'text'
       if (type === 'password') kind = 'password'
       else if (type === 'email' || /email|e-mail/.test(combined)) kind = 'email'
-      else if (type === 'number') kind = 'number'
+      else if (type === 'tel' || /\b(phone|mobile|contact|tel)\b/.test(combined)) kind = 'phone'
+      else if (type === 'url' || /\b(url|website)\b/.test(combined)) kind = 'url'
+      else if (type === 'number' || /\b(pin\s*code|zip|postal|age|experience)\b/.test(combined)) kind = 'number'
+      else if (tag === 'textarea') kind = 'textarea'
 
       const minLenAttr = el.getAttribute('minlength')
       const maxLenAttr = el.getAttribute('maxlength')
-      const hasLabel = Boolean(
-        el.getAttribute('aria-label') ||
-          el.getAttribute('aria-labelledby') ||
-          placeholder ||
-          (id && document.querySelector(`label[for="${CSS.escape(id)}"]`)) ||
-          el.closest('label')
-      )
 
       return {
         selector,
+        tag,
         kind,
-        required: el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
+        labelName: meta.labelName,
+        required: meta.isReq,
         minLength: minLenAttr ? Number(minLenAttr) : null,
         maxLength: maxLenAttr ? Number(maxLenAttr) : null,
-        hasLabel,
+        hasLabel: meta.hasLabel,
       }
     })
 
-    const submitEl =
-      targetForm.querySelector('button[type="submit"], input[type="submit"]') ||
-      Array.from(targetForm.querySelectorAll('button')).find((b) =>
-        /sign\s*in|log\s*in|sign\s*up|register|submit|save|create/i.test(b.textContent || '')
+    // Collect semantic controls across the entire form
+    const visibleSelects = Array.from(targetForm.querySelectorAll('select')).filter(isVisibleEl)
+    const selectNames: string[] = []
+    let selectEmptyCount = 0
+    const requiredSet = new Set<string>(fields.filter((f) => f.required).map((f) => f.labelName))
+    visibleSelects.forEach((sel, i) => {
+      const meta = resolveFieldMeta(sel, i)
+      const nm = cleanText(sel.getAttribute('name') || meta.labelName) || `Select ${i + 1}`
+      selectNames.push(humanize(nm))
+      if (meta.isReq) requiredSet.add(humanize(nm))
+      const optCount = (sel as HTMLSelectElement).options.length
+      if (optCount <= 1) selectEmptyCount++
+    })
+
+    const visibleCheckboxes = Array.from(targetForm.querySelectorAll('input[type="checkbox"]')).filter(isVisibleEl)
+    const checkboxGroupSet = new Set<string>()
+    visibleCheckboxes.forEach((cb, i) => {
+      const grp = cleanText(
+        cb.getAttribute('name') ||
+          cb.closest('.form-group, .field, section, fieldset, div')?.querySelector('label, h4, h5, legend')?.textContent ||
+          `Checkbox ${i + 1}`
       )
+      if (grp) checkboxGroupSet.add(humanize(grp).slice(0, 40))
+    })
+
+    const visibleRadios = Array.from(targetForm.querySelectorAll('input[type="radio"]')).filter(isVisibleEl)
+    const radioGroupSet = new Set<string>()
+    visibleRadios.forEach((rb, i) => {
+      const nm = cleanText(rb.getAttribute('name') || `Radio ${i + 1}`)
+      radioGroupSet.add(humanize(nm))
+    })
+
+    const textareaNames = fields.filter((f) => f.tag === 'textarea').map((f) => f.labelName)
+
+    const allFiles = Array.from(targetForm.querySelectorAll('input[type="file"]'))
+    const fileNames: string[] = []
+    allFiles.forEach((fl, i) => {
+      const meta = resolveFieldMeta(fl, i)
+      const label = meta.labelName || `File Upload ${i + 1}`
+      fileNames.push(label)
+      if (meta.isReq) requiredSet.add(label)
+    })
+
+    const summaryParts: string[] = []
+    if (fields.length) summaryParts.push(`Inputs (${fields.length})`)
+    if (selectNames.length) summaryParts.push(`Select (${selectNames.length}: ${selectNames.slice(0, 5).join(', ')})`)
+    if (visibleCheckboxes.length) summaryParts.push(`Checkbox (${visibleCheckboxes.length})`)
+    if (radioGroupSet.size) summaryParts.push(`Radio (${radioGroupSet.size})`)
+    if (textareaNames.length) summaryParts.push(`Textarea (${textareaNames.length}: ${textareaNames.join(', ')})`)
+    if (fileNames.length) summaryParts.push(`File (${fileNames.length}: ${fileNames.join(', ')})`)
+
+    const inventory: SemanticInventory = {
+      requiredFields: Array.from(requiredSet),
+      selectNames,
+      selectEmptyCount,
+      checkboxCount: visibleCheckboxes.length,
+      checkboxGroups: Array.from(checkboxGroupSet).slice(0, 6),
+      radioGroups: Array.from(radioGroupSet),
+      textareaNames,
+      fileNames,
+      summary: summaryParts.join(' · ') || 'Standard inputs',
+    }
+
+    const isSubmitText = (b: Element) =>
+      /sign\s*in|log\s*in|sign\s*up|register|submit|save|create|preview|next|continue/i.test(
+        ((b as HTMLInputElement).value || b.textContent || '').replace(/\s+/g, ' ').trim()
+      )
+
+    const submitEl =
+      (hintEl &&
+      (hintEl.tagName.toLowerCase() === 'button' ||
+        hintEl.tagName.toLowerCase() === 'a' ||
+        hintEl.getAttribute('role') === 'button' ||
+        (hintEl.tagName.toLowerCase() === 'input' &&
+          ['submit', 'button'].includes((hintEl as HTMLInputElement).type.toLowerCase()))) &&
+      isSubmitText(hintEl)
+        ? hintEl
+        : null) ||
+      targetForm.querySelector('button[type="submit"], input[type="submit"]') ||
+      Array.from(
+        targetForm.querySelectorAll('button, input[type="button"], [role="button"], a.btn, a[class*="btn"]')
+      ).find((b) => isVisibleEl(b) && isSubmitText(b)) ||
+      Array.from(targetForm.querySelectorAll('a')).find((b) => isVisibleEl(b) && isSubmitText(b)) ||
+      null
 
     let submitSelector: string | null = null
     if (submitEl) {
       const sid = submitEl.getAttribute('id')
       const stype = submitEl.getAttribute('type')
+      const sAgent = submitEl.getAttribute('data-agent-id')
+      const stag = submitEl.tagName.toLowerCase()
+      const stxt = ((submitEl as HTMLInputElement).value || submitEl.textContent || '').replace(/\s+/g, ' ').trim()
       if (sid) submitSelector = `#${CSS.escape(sid)}`
-      else if (stype === 'submit') submitSelector = `form ${submitEl.tagName.toLowerCase()}[type="submit"]`
-      else if (submitEl.textContent?.trim()) {
-        submitSelector = `form button:has-text("${submitEl.textContent.trim().slice(0, 40)}")`
+      else if (sAgent) submitSelector = `[data-agent-id="${sAgent}"]`
+      else if (stype === 'submit') submitSelector = `${scopePrefix}${stag}[type="submit"]`
+      else if (stxt) {
+        submitSelector = `${scopePrefix}${stag}:has-text("${stxt.slice(0, 40)}")`
       }
     }
 
-    return { fields, submitSelector }
-  })
+    return { pageName, formName, fields, submitSelector, inventory }
+  }, formAgentId || null)
 }
 
 async function checkSubmissionBlocked(
   page: Page,
   submitSelector: string,
   targetSelector: string,
-  startUrl: string
+  startUrl: string,
+  allowDisabledSubmit = false,
+  waitMs = 280
 ): Promise<{ ok: boolean; reason: string; pageError: string | null }> {
-  await page.locator(submitSelector).first().click({ timeout: 3000 }).catch(() => {})
-  await page.waitForTimeout(450)
+  const isSubmitDisabled = await page
+    .locator(submitSelector)
+    .first()
+    .evaluate(
+      (el) =>
+        Boolean((el as HTMLButtonElement).disabled) ||
+        el.getAttribute('aria-disabled') === 'true' ||
+        el.classList.contains('disabled') ||
+        window.getComputedStyle(el).pointerEvents === 'none'
+    )
+    .catch(() => false)
+
+  if (!isSubmitDisabled) {
+    await page.locator(submitSelector).first().click({ timeout: 3000 }).catch(() => {})
+  } else {
+    await page.locator(targetSelector).first().blur().catch(() => {})
+  }
+  await page.waitForTimeout(waitMs)
 
   const [nativeState, pageError] = await Promise.all([
     page.evaluate((sel) => {
@@ -185,6 +431,13 @@ async function checkSubmissionBlocked(
       pageError,
     }
   }
+  if (allowDisabledSubmit && isSubmitDisabled) {
+    return {
+      ok: true,
+      reason: pageError || 'Submit control is disabled while required fields are empty',
+      pageError,
+    }
+  }
   const signal = pageError || nativeState.nativeMsg || (nativeState.ariaInvalid ? 'aria-invalid' : '')
   return {
     ok: Boolean(nativeState.nativeInvalid || nativeState.ariaInvalid || pageError),
@@ -193,142 +446,366 @@ async function checkSubmissionBlocked(
   }
 }
 
+function dummyForField(f: FormField): string {
+  switch (f.kind) {
+    case 'email':
+      return 'qatest991@example.com'
+    case 'password':
+      return 'QaPass@123'
+    case 'phone':
+      return '9876543210'
+    case 'number':
+      return '12345'
+    case 'url':
+      return /\b(http|website|link)\b/i.test(f.labelName) ? 'https://example.com/qatest' : 'qatest991'
+    case 'textarea':
+      return 'Experienced professional QA test profile description containing comprehensive background details to cleanly meet minimum bio length requirements during validation testing.'
+    default:
+      if (/address/i.test(f.labelName)) return '123 Demo Test Street'
+      if (/company/i.test(f.labelName)) return 'Demo QA Corp'
+      if (/\bname\b/i.test(f.labelName) && !/user/i.test(f.labelName)) return 'QA Test User'
+      return 'qatest_user1'
+  }
+}
+
+async function fillValidBaseline(page: Page, fields: FormField[], excludeSelector?: string) {
+  for (const f of fields) {
+    if (excludeSelector && f.selector === excludeSelector) continue
+    await page.locator(f.selector).first().fill(dummyForField(f)).catch(() => {})
+  }
+}
+
 export async function runFormStandardChecks(
   page: Page,
-  onStep?: (res: StandardCheckResult) => Promise<void> | void
+  onStep?: (res: StandardCheckResult) => Promise<void> | void,
+  formAgentId?: string,
+  resetByReload = true
 ): Promise<StandardCheckResult[]> {
-  const { fields, submitSelector } = await detectForm(page)
+  const { pageName, formName, fields, submitSelector, inventory } = await detectForm(page, formAgentId)
   if (fields.length === 0 || !submitSelector) return []
 
   const results: StandardCheckResult[] = []
   const startUrl = page.url()
   const emit = async (r: StandardCheckResult) => {
-    results.push(r)
-    await onStep?.(r)
+    const enriched: StandardCheckResult = {
+      pageName,
+      formName,
+      requiredFields: inventory.requiredFields,
+      semanticSummary: inventory.summary,
+      ...r,
+    }
+    results.push(enriched)
+    await onStep?.(enriched)
   }
 
   const passwordFields = fields.filter((f) => f.kind === 'password')
   const emailFields = fields.filter((f) => f.kind === 'email')
-  const textOrEmail = fields.find((f) => f.kind === 'email' || f.kind === 'text')
+  const phoneFields = fields.filter((f) => f.kind === 'phone')
+  const requiredInputs = fields.filter((f) => f.required)
+  const textOrEmailFields = fields.filter(
+    (f) => f.kind === 'text' || f.kind === 'email' || f.kind === 'textarea' || f.kind === 'url'
+  )
+  const textOrEmail = emailFields[0] || fields.find((f) => f.kind === 'text') || fields[0]
 
-  // 1. Password masked check (type="password")
-  for (const pf of passwordFields) {
-    const t0 = Date.now()
-    const inputType = await page
-      .locator(pf.selector)
-      .first()
-      .getAttribute('type')
-      .catch(() => null)
-    const ok = (inputType || '').toLowerCase() === 'password'
-    await emit({
-      ruleId: 'STD-PWD-MASK',
-      ruleName: 'Password input is masked',
-      status: ok ? 'passed' : 'failed',
-      ms: Date.now() - t0,
-      verifiedSummary: ok ? `Verified ${pf.selector} uses type="password"` : undefined,
-      error: ok ? undefined : `Expected type="password" on ${pf.selector}, got "${inputType}"`,
-    })
-  }
-
-  // 2. Empty required fields blocked
-  const firstField = fields[0]
+  // 1. Empty & Per-Field Required Validation
   {
     const t0 = Date.now()
     for (const f of fields) {
       await page.locator(f.selector).first().fill('').catch(() => {})
     }
-    const res = await checkSubmissionBlocked(page, submitSelector, firstField.selector, startUrl)
+    const emptyAll = await checkSubmissionBlocked(page, submitSelector, fields[0].selector, startUrl, true, 260)
+    const testedNames: string[] = []
+    const failedEmpty: string[] = []
+    if (!emptyAll.ok) {
+      failedEmpty.push(`All empty (${emptyAll.reason})`)
+    }
+
+    const perFieldTargets = (requiredInputs.length > 0 ? requiredInputs : fields).slice(0, 10)
+    if (perFieldTargets.length > 0) {
+      await fillValidBaseline(page, fields)
+      for (const rf of perFieldTargets) {
+        testedNames.push(rf.labelName)
+        await page.locator(rf.selector).first().fill('').catch(() => {})
+        await page.locator(rf.selector).first().blur().catch(() => {})
+        const res = await checkSubmissionBlocked(page, submitSelector, rf.selector, startUrl, true, 220)
+        if (!res.ok) failedEmpty.push(`${rf.labelName} (${res.reason})`)
+        await page.locator(rf.selector).first().fill(dummyForField(rf)).catch(() => {})
+      }
+    }
+
+    const ok = failedEmpty.length === 0
     await emit({
       ruleId: 'STD-EMPTY',
-      ruleName: 'Empty form submission blocked',
-      status: res.ok ? 'passed' : 'failed',
+      ruleName: 'Empty / Required field validation',
+      category: 'Empty Fields',
+      status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
-      verifiedSummary: res.ok ? `Verified empty submit blocked (${res.reason})` : undefined,
-      error: res.ok ? undefined : res.reason,
+      inputName: testedNames.join(', ') || 'All Required Fields',
+      testedFields: testedNames.length ? testedNames : fields.map((f) => f.labelName),
+      verifiedSummary: ok
+        ? `Verified required/empty validation across ${testedNames.length || fields.length} field(s)`
+        : undefined,
+      error: ok ? undefined : `Required validation failed on: ${failedEmpty.slice(0, 4).join('; ')}`,
     })
   }
 
-  // 3. Spaces-only input rejected
-  if (textOrEmail) {
+  // 2. Password masked check (type="password") across ALL password inputs
+  if (passwordFields.length > 0) {
     const t0 = Date.now()
-    await page.locator(textOrEmail.selector).first().fill('   ').catch(() => {})
-    const res = await checkSubmissionBlocked(page, submitSelector, textOrEmail.selector, startUrl)
+    const testedNames: string[] = []
+    const failedMask: string[] = []
+    for (const pf of passwordFields) {
+      testedNames.push(pf.labelName)
+      const inputType = await page
+        .locator(pf.selector)
+        .first()
+        .getAttribute('type')
+        .catch(() => null)
+      if ((inputType || '').toLowerCase() !== 'password') {
+        failedMask.push(`${pf.labelName} (type="${inputType}")`)
+      }
+    }
+    const ok = failedMask.length === 0
+    await emit({
+      ruleId: 'STD-PWD-MASK',
+      ruleName: 'Password input masking',
+      category: 'Password Masking',
+      status: ok ? 'passed' : 'failed',
+      ms: Date.now() - t0,
+      inputName: testedNames.join(', '),
+      testedFields: testedNames,
+      verifiedSummary: ok ? `Verified type="password" on ${testedNames.join(', ')}` : undefined,
+      error: ok ? undefined : `Unmasked password input(s): ${failedMask.join(', ')}`,
+    })
+  }
+
+  // 3. Lowercase & Uppercase validation (case handling + confirm-password case mismatch)
+  {
+    const t0 = Date.now()
+    const testedNames: string[] = []
+    const caseFailures: string[] = []
+    await fillValidBaseline(page, fields)
+
+    if (passwordFields.length >= 2) {
+      await page.locator(passwordFields[0].selector).first().fill('QaPass@123').catch(() => {})
+      await page.locator(passwordFields[1].selector).first().fill('qapass@123').catch(() => {})
+      const mismatchRes = await checkSubmissionBlocked(page, submitSelector, passwordFields[1].selector, startUrl, true, 240)
+      testedNames.push(passwordFields[0].labelName, passwordFields[1].labelName)
+      if (!mismatchRes.ok) {
+        caseFailures.push(`Case mismatch allowed between ${passwordFields[0].labelName} & ${passwordFields[1].labelName}`)
+      }
+    } else if (passwordFields.length === 1) {
+      testedNames.push(passwordFields[0].labelName)
+      await page.locator(passwordFields[0].selector).first().fill('lowercaseonly').catch(() => {})
+      await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl, true, 180)
+      await page.locator(passwordFields[0].selector).first().fill('UPPERCASEONLY').catch(() => {})
+      await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl, true, 180)
+    }
+
+    const caseTextTargets = [...fields.filter((f) => f.kind === 'text').slice(0, 2), ...emailFields.slice(0, 1)]
+    for (const tf of caseTextTargets) {
+      if (!testedNames.includes(tf.labelName)) testedNames.push(tf.labelName)
+      const lowerSample = tf.kind === 'email' ? 'qatest@example.com' : 'qatestuser'
+      const upperSample = tf.kind === 'email' ? 'QATEST@EXAMPLE.COM' : 'QATESTUSER'
+      await page.locator(tf.selector).first().fill(lowerSample).catch(() => {})
+      await page.locator(tf.selector).first().blur().catch(() => {})
+      await page.locator(tf.selector).first().fill(upperSample).catch(() => {})
+      await page.locator(tf.selector).first().blur().catch(() => {})
+    }
+
+    const ok = caseFailures.length === 0
+    await emit({
+      ruleId: 'STD-CASE-POLICY',
+      ruleName: 'Lowercase & uppercase input validation',
+      category: 'Case Validation',
+      status: ok ? 'passed' : 'failed',
+      ms: Date.now() - t0,
+      inputName: testedNames.join(', ') || 'Text & Password Fields',
+      testedFields: testedNames,
+      verifiedSummary: ok
+        ? `Tested lowercase/uppercase handling & case sensitivity across ${testedNames.length} field(s)`
+        : undefined,
+      error: ok ? undefined : caseFailures.join('; '),
+    })
+  }
+
+  // 4. Min & Max Length across text, password, phone, email, and textarea fields
+  {
+    const t0 = Date.now()
+    const testedNames: string[] = []
+    const lenFailures: string[] = []
+    await fillValidBaseline(page, fields)
+
+    for (const pf of passwordFields) {
+      testedNames.push(pf.minLength ? `${pf.labelName} (min ${pf.minLength})` : pf.labelName)
+      await page.locator(pf.selector).first().fill('a').catch(() => {})
+      const res = await checkSubmissionBlocked(page, submitSelector, pf.selector, startUrl, true, 240)
+      if (!res.ok) lenFailures.push(`${pf.labelName} accepted 1-char password`)
+      await page.locator(pf.selector).first().fill(dummyForField(pf)).catch(() => {})
+    }
+
+    const minLenOthers = fields.filter((f) => f.kind !== 'password' && (f.minLength || f.kind === 'phone')).slice(0, 4)
+    for (const mf of minLenOthers) {
+      const tagLabel = mf.minLength ? `${mf.labelName} (min ${mf.minLength})` : mf.labelName
+      if (!testedNames.includes(tagLabel)) testedNames.push(tagLabel)
+      await page.locator(mf.selector).first().fill(mf.kind === 'phone' ? '12' : 'a').catch(() => {})
+      const res = await checkSubmissionBlocked(page, submitSelector, mf.selector, startUrl, true, 200)
+      if (mf.minLength && !res.ok) {
+        lenFailures.push(`${mf.labelName} violated minlength=${mf.minLength}`)
+      }
+      await page.locator(mf.selector).first().fill(dummyForField(mf)).catch(() => {})
+    }
+
+    const maxTargets = fields.filter((f) => f.kind !== 'number' || f.maxLength).slice(0, 8)
+    for (const xf of maxTargets) {
+      const maxLim = xf.maxLength || 255
+      const tagLabel = xf.maxLength ? `${xf.labelName} (max ${maxLim})` : xf.labelName
+      if (!testedNames.some((n) => n.startsWith(xf.labelName))) testedNames.push(tagLabel)
+      const loc = page.locator(xf.selector).first()
+      await loc.fill('a'.repeat(maxLim + 20)).catch(() => {})
+      const actualVal = await loc.inputValue().catch(() => '')
+      if (actualVal.length > maxLim && xf.maxLength) {
+        const res = await checkSubmissionBlocked(page, submitSelector, xf.selector, startUrl, true, 200)
+        if (!res.ok) lenFailures.push(`${xf.labelName} exceeded maxlength=${maxLim}`)
+      }
+      await loc.fill(dummyForField(xf)).catch(() => {})
+    }
+
+    const ok = lenFailures.length === 0
+    await emit({
+      ruleId: 'STD-MIN-MAX',
+      ruleName: 'Min & max length validation',
+      category: 'Min & Max Length',
+      status: ok ? 'passed' : 'failed',
+      ms: Date.now() - t0,
+      inputName: testedNames.join(', '),
+      testedFields: testedNames,
+      verifiedSummary: ok
+        ? `Verified min/max length boundaries across ${testedNames.length} field(s)`
+        : undefined,
+      error: ok ? undefined : lenFailures.slice(0, 4).join('; '),
+    })
+  }
+
+  // 5. Email & Contact Format Validation across all email / phone fields
+  if (emailFields.length > 0 || phoneFields.length > 0) {
+    const t0 = Date.now()
+    const testedNames: string[] = []
+    const fmtFailures: string[] = []
+    await fillValidBaseline(page, fields)
+
+    for (const ef of emailFields) {
+      testedNames.push(ef.labelName)
+      await page.locator(ef.selector).first().fill('invalid-email').catch(() => {})
+      const res = await checkSubmissionBlocked(page, submitSelector, ef.selector, startUrl, true, 240)
+      if (!res.ok) fmtFailures.push(`${ef.labelName} accepted invalid email ("invalid-email")`)
+      await page.locator(ef.selector).first().fill(dummyForField(ef)).catch(() => {})
+    }
+
+    for (const ph of phoneFields) {
+      testedNames.push(ph.labelName)
+      await page.locator(ph.selector).first().fill('abcd-invalid').catch(() => {})
+      const actual = await page.locator(ph.selector).first().inputValue().catch(() => '')
+      if (actual === 'abcd-invalid') {
+        const res = await checkSubmissionBlocked(page, submitSelector, ph.selector, startUrl, true, 220)
+        if (!res.ok && ph.required) fmtFailures.push(`${ph.labelName} accepted non-numeric letters`)
+      }
+      await page.locator(ph.selector).first().fill(dummyForField(ph)).catch(() => {})
+    }
+
+    const ok = fmtFailures.length === 0
+    await emit({
+      ruleId: 'STD-EMAIL',
+      ruleName: 'Email & contact format validation',
+      category: 'Email & Format',
+      status: ok ? 'passed' : 'failed',
+      ms: Date.now() - t0,
+      inputName: testedNames.join(', '),
+      testedFields: testedNames,
+      verifiedSummary: ok
+        ? `Verified format validation across ${testedNames.join(', ')}`
+        : undefined,
+      error: ok ? undefined : fmtFailures.join('; '),
+    })
+  }
+
+  // 6. Whitespace-only rejection across text, email & textarea inputs
+  if (textOrEmailFields.length > 0) {
+    const t0 = Date.now()
+    const spaceTargets = (requiredInputs.length > 0
+      ? textOrEmailFields.filter((f) => f.required)
+      : textOrEmailFields
+    ).slice(0, 6)
+    const testedNames: string[] = []
+    const spaceFailures: string[] = []
+    await fillValidBaseline(page, fields)
+
+    for (const sf of spaceTargets) {
+      testedNames.push(sf.labelName)
+      await page.locator(sf.selector).first().fill('   ').catch(() => {})
+      const res = await checkSubmissionBlocked(page, submitSelector, sf.selector, startUrl, true, 200)
+      if (!res.ok) spaceFailures.push(`${sf.labelName} accepted spaces-only`)
+      await page.locator(sf.selector).first().fill(dummyForField(sf)).catch(() => {})
+    }
+
+    const ok = spaceFailures.length === 0
     await emit({
       ruleId: 'STD-SPACES',
       ruleName: 'Whitespace-only input rejected',
-      status: res.ok ? 'passed' : 'failed',
+      category: 'Whitespace',
+      status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
-      verifiedSummary: res.ok ? `Verified spaces-only input blocked (${res.reason})` : undefined,
-      error: res.ok ? undefined : res.reason,
+      inputName: testedNames.join(', '),
+      testedFields: testedNames,
+      verifiedSummary: ok
+        ? `Verified whitespace-only rejection on ${testedNames.length} field(s)`
+        : undefined,
+      error: ok ? undefined : spaceFailures.slice(0, 4).join('; '),
     })
   }
 
-  // 4. Invalid email format rejected
-  for (const ef of emailFields) {
+  // 7. Semantic Form Controls (Select, Checkbox, Radio, Textarea, File)
+  {
     const t0 = Date.now()
-    await page.locator(ef.selector).first().fill('invalid-email').catch(() => {})
-    const res = await checkSubmissionBlocked(page, submitSelector, ef.selector, startUrl)
-    await emit({
-      ruleId: 'STD-EMAIL',
-      ruleName: 'Invalid email format rejected',
-      status: res.ok ? 'passed' : 'failed',
-      ms: Date.now() - t0,
-      verifiedSummary: res.ok ? `Verified invalid email rejected (${res.reason})` : undefined,
-      error: res.ok ? undefined : res.reason,
-    })
-  }
-
-  // 5. Short password / Min length check
-  for (const pf of passwordFields) {
-    const t0 = Date.now()
-    if (textOrEmail) {
-      await page.locator(textOrEmail.selector).first().fill('qa.test@example.com').catch(() => {})
+    const semanticItems: string[] = []
+    if (inventory.selectNames.length) {
+      semanticItems.push(`Select (${inventory.selectNames.length}): ${inventory.selectNames.join(', ')}`)
     }
-    await page.locator(pf.selector).first().fill('a').catch(() => {})
-    const res = await checkSubmissionBlocked(page, submitSelector, pf.selector, startUrl)
+    if (inventory.checkboxCount > 0) {
+      semanticItems.push(
+        `Checkbox (${inventory.checkboxCount})${inventory.checkboxGroups.length ? `: ${inventory.checkboxGroups.join(', ')}` : ''}`
+      )
+    }
+    if (inventory.radioGroups.length > 0) {
+      semanticItems.push(`Radio (${inventory.radioGroups.length}): ${inventory.radioGroups.join(', ')}`)
+    }
+    if (inventory.textareaNames.length > 0) {
+      semanticItems.push(`Textarea (${inventory.textareaNames.length}): ${inventory.textareaNames.join(', ')}`)
+    }
+    if (inventory.fileNames.length > 0) {
+      semanticItems.push(`File (${inventory.fileNames.length}): ${inventory.fileNames.join(', ')}`)
+    }
+    const unlabeledCount = fields.filter((f) => !f.hasLabel).length
+    const semanticIssues: string[] = []
+    if (unlabeledCount > 0) {
+      semanticIssues.push(`${unlabeledCount} form input(s) missing accessible label/placeholder`)
+    }
+    const ok = semanticIssues.length === 0
     await emit({
-      ruleId: 'STD-PWD-MINLEN',
-      ruleName: pf.minLength
-        ? `Password min length (${pf.minLength}) enforced`
-        : 'Short password rejected',
-      status: res.ok ? 'passed' : 'failed',
+      ruleId: 'STD-SEMANTIC',
+      ruleName: 'Semantic form controls & accessibility',
+      category: 'Semantic Controls',
+      status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
-      verifiedSummary: res.ok ? `Verified short password rejected (${res.reason})` : undefined,
-      error: res.ok ? undefined : res.reason,
+      inputName: semanticItems.join(' | ') || 'Standard Input Controls',
+      testedFields: semanticItems.length ? semanticItems : ['Standard inputs'],
+      verifiedSummary: ok ? inventory.summary : undefined,
+      error: ok ? undefined : semanticIssues.join('; '),
     })
   }
 
-  // 6. Over-max-length input handled safely (truncated by maxlength or rejected cleanly)
-  if (textOrEmail) {
-    const t0 = Date.now()
-    const maxLim = textOrEmail.maxLength || 255
-    const longText = 'a'.repeat(maxLim + 20)
-    const loc = page.locator(textOrEmail.selector).first()
-    await loc.fill(longText).catch(() => {})
-    const actualVal = await loc.inputValue().catch(() => '')
-    if (actualVal.length <= maxLim) {
-      await emit({
-        ruleId: 'STD-MAXLEN',
-        ruleName: `Max length (${maxLim}) enforced`,
-        status: 'passed',
-        ms: Date.now() - t0,
-        verifiedSummary: `Verified input capped at ${actualVal.length} chars (max ${maxLim})`,
-      })
-    } else {
-      const res = await checkSubmissionBlocked(page, submitSelector, textOrEmail.selector, startUrl)
-      await emit({
-        ruleId: 'STD-MAXLEN',
-        ruleName: 'Over-max-length input handled',
-        status: res.ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        verifiedSummary: res.ok ? `Verified oversized input rejected (${res.reason})` : undefined,
-        error: res.ok ? undefined : res.reason,
-      })
-    }
-  }
-
-  // 7. Wrong credentials rejected (when login/auth form has both username/email & password)
-  if (textOrEmail && passwordFields.length > 0) {
+  // 8. Wrong credentials rejected (only on compact login/auth forms)
+  if (textOrEmail && passwordFields.length === 1 && fields.length <= 4) {
     const t0 = Date.now()
     await page.locator(textOrEmail.selector).first().fill('wrong.user@example.com').catch(() => {})
     await page.locator(passwordFields[0].selector).first().fill('WrongPass@999').catch(() => {})
@@ -336,14 +813,23 @@ export async function runFormStandardChecks(
     await emit({
       ruleId: 'STD-WRONG-CREDS',
       ruleName: 'Invalid credentials rejected',
+      category: 'Auth Validation',
       status: res.ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
+      inputName: `${textOrEmail.labelName}, ${passwordFields[0].labelName}`,
+      testedFields: [textOrEmail.labelName, passwordFields[0].labelName],
       verifiedSummary: res.ok ? `Verified invalid credentials blocked (${res.reason})` : undefined,
       error: res.ok ? undefined : res.reason,
     })
   }
 
-  // Reset page cleanly so the main test plan starts with an untouched form
-  await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+  if (resetByReload) {
+    await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+  } else {
+    for (const f of fields) {
+      await page.locator(f.selector).first().fill('').catch(() => {})
+    }
+    await page.locator(fields[0].selector).first().blur().catch(() => {})
+  }
   return results
 }

@@ -47,6 +47,7 @@ export interface Run {
       id: string
       area: string
       title: string
+      note?: string
       scenarios?: string[]
       risk: string
       status: string
@@ -61,6 +62,8 @@ export interface Run {
     tokensUsed?: number
   } | null
   terminationReason?: string | null
+  videoUrl?: string | null
+  report?: { id: string } | null
   findings?: Array<{
     id: string
     stepId?: string | null

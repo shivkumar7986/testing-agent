@@ -27,10 +27,29 @@ import {
   deserializeStep,
   secretKey,
   serializeStep,
+  type ApprovalPrompt,
   type Expect,
   type PlanStrategy,
   type PlaywrightPlan,
 } from '@testing-agent/shared'
+import type { Prisma } from '@testing-agent/db'
+
+function buildStdCheckResponseSummary(stdRes: Record<string, any>) {
+  const payload: Record<string, any> = {}
+  if (stdRes.verifiedSummary) payload.verifiedSummary = stdRes.verifiedSummary
+  if (stdRes.pageName) payload.pageName = stdRes.pageName
+  if (stdRes.formName) payload.formName = stdRes.formName
+  if (stdRes.inputName) payload.inputName = stdRes.inputName
+  if (stdRes.category) payload.category = stdRes.category
+  if (Array.isArray(stdRes.requiredFields) && stdRes.requiredFields.length > 0) {
+    payload.requiredFields = stdRes.requiredFields
+  }
+  if (Array.isArray(stdRes.testedFields) && stdRes.testedFields.length > 0) {
+    payload.testedFields = stdRes.testedFields
+  }
+  if (stdRes.semanticSummary) payload.semanticSummary = stdRes.semanticSummary
+  return Object.keys(payload).length > 0 ? (payload as any) : undefined
+}
 import { env } from '../config/env'
 import { decryptSecret } from '../utils/crypto'
 import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
@@ -135,6 +154,65 @@ function mapExpectType(type: Expect['type']): ValidationType {
     return type
   }
   return 'custom'
+}
+
+export async function insertTestPlanTx(
+  tx: Prisma.TransactionClient,
+  params: {
+    taskId: string
+    finalPlan: PlaywrightPlan
+    engine?: 'ollama' | 'gemini' | null
+    model?: string | null
+    tokensUsed?: number | null
+    summary?: string | null
+    generatedBy?: string
+    status?: 'draft' | 'in_review'
+  }
+) {
+  const latest = await tx.testPlan.findFirst({ where: { taskId: params.taskId }, orderBy: { version: 'desc' } })
+  const nextVersion = (latest?.version ?? 0) + 1
+
+  await tx.testPlan.updateMany({
+    where: { taskId: params.taskId, status: { in: ['draft', 'in_review'] } },
+    data: { status: 'superseded' },
+  })
+
+  const created = await tx.testPlan.create({
+    data: {
+      taskId: params.taskId,
+      version: nextVersion,
+      status: params.status || 'in_review',
+      generatedBy: params.generatedBy || 'ai',
+      engine: params.engine || null,
+      model: params.model || null,
+      tokensUsed: params.tokensUsed ?? null,
+      summary: params.summary || params.finalPlan.summary || `Playwright plan v${nextVersion}`,
+    },
+  })
+
+  for (const [cIdx, c] of params.finalPlan.cases.entries()) {
+    await tx.testCase.create({
+      data: {
+        planId: created.id,
+        position: cIdx + 1,
+        title: c.title,
+        objective: c.objective,
+        expectedOutcome: c.expected_outcome || c.title,
+        isOptional: Boolean(c.is_optional),
+        steps: {
+          create: c.steps.map((s, sIdx) => ({
+            position: sIdx + 1,
+            action: s.title,
+            validationType: mapExpectType(s.expect.type),
+            target: serializeStep(s) as any,
+            expected: s.expect as any,
+          })),
+        },
+      },
+    })
+  }
+
+  return created
 }
 
 function inferStrategyFromPrompt(_prompt: string): PlanStrategy {
@@ -490,48 +568,13 @@ async function processGeneratePlan({
       try {
         plan = await prisma.$transaction(
           async (tx) => {
-            const latest = await tx.testPlan.findFirst({ where: { taskId }, orderBy: { version: 'desc' } })
-            const nextVersion = (latest?.version ?? 0) + 1
-
-            await tx.testPlan.updateMany({
-              where: { taskId, status: { in: ['draft', 'in_review'] } },
-              data: { status: 'superseded' },
+            const created = await insertTestPlanTx(tx, {
+              taskId,
+              finalPlan,
+              engine: activeProviderKind,
+              model: result.model,
+              tokensUsed: result.tokensIn + result.tokensOut,
             })
-
-            const created = await tx.testPlan.create({
-              data: {
-                taskId,
-                version: nextVersion,
-                status: 'in_review',
-                generatedBy: 'ai',
-                engine: activeProviderKind,
-                model: result.model,
-                tokensUsed: result.tokensIn + result.tokensOut,
-                summary: finalPlan.summary || `Playwright plan v${nextVersion}`,
-              },
-            })
-
-            for (const [cIdx, c] of finalPlan.cases.entries()) {
-              await tx.testCase.create({
-                data: {
-                  planId: created.id,
-                  position: cIdx + 1,
-                  title: c.title,
-                  objective: c.objective,
-                  expectedOutcome: c.expected_outcome || c.title,
-                  isOptional: Boolean(c.is_optional),
-                  steps: {
-                    create: c.steps.map((s, sIdx) => ({
-                      position: sIdx + 1,
-                      action: s.title,
-                      validationType: mapExpectType(s.expect.type),
-                      target: serializeStep(s) as any,
-                      expected: s.expect as any,
-                    })),
-                  },
-                },
-              })
-            }
 
             await tx.task.update({ where: { id: taskId }, data: { status: 'plan_generated' } })
             await tx.aiGeneration.update({
@@ -636,10 +679,30 @@ async function executeAutonomousRun(params: {
         ? { allowDestructive: Boolean(runOverrides.allowDestructive) }
         : {}),
     },
-    vision: taskCfg.vision || 'off',
+    vision: (runOverrides as any)?.vision || taskCfg.vision || 'off',
+    recordVideo:
+      (runOverrides as any)?.recordVideo !== undefined
+        ? Boolean((runOverrides as any).recordVideo)
+        : taskCfg.recordVideo !== undefined
+          ? Boolean(taskCfg.recordVideo)
+          : true,
+    routing: taskCfg.routing,
   })
 
-  const startUrl = resolveTargetUrl(config.startPath || '/', policy.baseUrl)
+  let loginPath: string | undefined
+  if (run.task.website.loginUrl) {
+    try {
+      const parsedLogin = new URL(run.task.website.loginUrl, policy.baseUrl)
+      if (parsedLogin.pathname && parsedLogin.pathname !== '/') {
+        loginPath = parsedLogin.pathname
+      }
+    } catch {
+      loginPath = undefined
+    }
+  }
+  const authGoal = isAuthTaskGoal(run.task.title, run.task.prompt)
+  const initialTarget = config.startPath || (authGoal && loginPath ? loginPath : '/')
+  const startUrl = resolveTargetUrl(initialTarget, policy.baseUrl)
   const startPath = new URL(startUrl).pathname
 
   const initialObs = await observeForScope(policy, startUrl, {
@@ -652,8 +715,10 @@ async function executeAutonomousRun(params: {
   const scopeRes = await draftTestScope(provider, {
     goal: config.goal,
     startPath,
+    loginPath,
     observationText: initialObs.observationText,
     model: run.task.model || undefined,
+    routing: config.routing,
     signal,
   })
 
@@ -685,15 +750,43 @@ async function executeAutonomousRun(params: {
       provider,
       model: run.task.model || undefined,
       startUrl,
+      loginPath,
       storageState: savedStorageState,
       autoAuth: primaryCred,
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir: process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots',
+      signal,
       onSaveStorageState: (st) => saveSessionState(run.task.websiteId, runRoleSlug, st),
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
     },
     {
       shouldCancel: () => signal.aborted,
+      onApprovalNeeded: async (prompt: ApprovalPrompt) => {
+        if (signal.aborted) return false
+        emitRunEvent(runId, 'run.approval_required', prompt)
+        const timeoutMs = Math.max(5_000, new Date(prompt.expiresAt).getTime() - Date.now())
+        const approved = await new Promise<boolean>((resolve) => {
+          let settled = false
+          const done = (val: boolean) => {
+            if (settled) return
+            settled = true
+            pendingApprovals.delete(prompt.approvalId)
+            clearTimeout(timer)
+            signal.removeEventListener('abort', onAbort)
+            resolve(val)
+          }
+          const onAbort = () => done(false)
+          const timer = setTimeout(() => done(false), timeoutMs)
+          signal.addEventListener('abort', onAbort, { once: true })
+          pendingApprovals.set(prompt.approvalId, { runId, resolve: done })
+        })
+        emitRunEvent(runId, 'run.approval_resolved', {
+          approvalId: prompt.approvalId,
+          runId,
+          approved,
+        })
+        return approved
+      },
       onChecklist: async (updatedScope) => {
         await prisma.run.update({ where: { id: runId }, data: { testScope: updatedScope as any } }).catch(() => {})
         emitRunEvent(runId, 'run.checklist', updatedScope)
@@ -729,9 +822,7 @@ async function executeAutonomousRun(params: {
             endedAt: now,
             durationMs: stdRes.ms || 0,
             checkPerformed: stdRes.ruleName,
-            responseSummary: stdRes.verifiedSummary
-              ? ({ verifiedSummary: stdRes.verifiedSummary } as any)
-              : undefined,
+            responseSummary: buildStdCheckResponseSummary(stdRes),
             errorCategory: stdRes.status === 'failed' ? 'assertion_failed' : undefined,
             errorMessage: stdRes.error,
           },
@@ -780,6 +871,8 @@ async function executeAutonomousRun(params: {
   const totalItems = result.scope.items.length
   const passedItems = result.scope.items.filter((i) => i.status === 'passed').length
   const failedItems = result.scope.items.filter((i) => i.status === 'failed').length
+  const blockedItems = result.scope.items.filter((i) => i.status === 'blocked').length
+  const unresolved = result.scope.items.filter((i) => i.status === 'pending' || i.status === 'in_progress').length
   const passRate = totalItems
     ? Math.round((passedItems / totalItems) * 10000) / 100
     : result.reason === 'goal_complete'
@@ -789,9 +882,15 @@ async function executeAutonomousRun(params: {
   const finalStatus =
     signal.aborted || result.reason === 'cancelled'
       ? 'cancelled'
-      : result.reason === 'goal_complete' && failedItems === 0 && criticalFindings === 0
-        ? 'passed'
-        : 'failed'
+      : result.reason === 'fatal_error'
+        ? 'error'
+        : result.reason === 'goal_complete' &&
+            failedItems === 0 &&
+            blockedItems === 0 &&
+            unresolved === 0 &&
+            criticalFindings === 0
+          ? 'passed'
+          : 'failed'
 
   const finishedRun = await prisma.run.update({
     where: { id: runId },
@@ -800,6 +899,7 @@ async function executeAutonomousRun(params: {
       terminationReason: result.reason,
       budgetState: result.budget as any,
       testScope: result.scope as any,
+      recordedSteps: result.recordedSteps as any,
       finishedAt,
       durationMs: finishedAt.getTime() - startedAt.getTime(),
     },
@@ -816,15 +916,18 @@ async function executeAutonomousRun(params: {
     ? `/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}`
     : undefined
 
-  await prisma.report.create({
+  const createdReport = await prisma.report.create({
     data: {
       runId,
       summary: {
         mode: 'autonomous',
         terminationReason: result.reason,
+        ...(result.error ? { terminationDetail: result.error } : {}),
         totalItems,
         passedItems,
         failedItems,
+        blockedItems,
+        unresolved,
         totalSteps,
         passedSteps,
         findingsCount: finishedRun.findings.length,
@@ -841,10 +944,74 @@ async function executeAutonomousRun(params: {
     websiteName: run.task.website.name,
     environment: run.task.website.environment,
     passRate,
+    report: { id: createdReport.id },
     ...(videoUrl ? { videoUrl } : {}),
   })
 
   return { ok: true, mode: 'autonomous', reason: result.reason }
+}
+
+export async function buildWebsiteExecutionContext(
+  website: { id: string; baseUrl: string; loginUrl?: string | null; isInternal?: boolean | null },
+  roleId?: string | null,
+  options: { skipSavedSession?: boolean } = {}
+) {
+  const allowPrivate = process.env.ALLOW_PRIVATE_TARGETS === 'true' || Boolean(website.isInternal)
+  const baseParsed = await assertSafeTarget(website.baseUrl, { allowPrivate })
+
+  const vault = new SecretVault()
+  const taskRole = roleId
+    ? await prisma.websiteRole.findUnique({ where: { id: roleId } })
+    : null
+  const allCreds = await prisma.credential.findMany({
+    where: { websiteId: website.id },
+    include: { role: true },
+  })
+  const creds = taskRole
+    ? allCreds.filter(
+      (c) =>
+        c.roleId === roleId ||
+        secretKey(c.role?.name || '') === secretKey(taskRole.name)
+    )
+    : allCreds
+  let hasUserKey = false
+  for (const c of creds) {
+    const u = decryptSecret(c.usernameEncrypted)
+    const p = decryptSecret(c.passwordEncrypted)
+    const name = c.role?.name || 'user'
+    const slug = secretKey(name)
+    if (name === 'user' || slug === 'user') hasUserKey = true
+    vault.set(`${name}.username`, u)
+    vault.set(`${name}.password`, p)
+    vault.set(`${slug}.username`, u)
+    vault.set(`${slug}.password`, p)
+  }
+  if (creds.length > 0 && !hasUserKey) {
+    vault.set('user.username', decryptSecret(creds[0].usernameEncrypted))
+    vault.set('user.password', decryptSecret(creds[0].passwordEncrypted))
+  }
+
+  const loginPath = new URL(website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')
+  const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
+  const savedStorageState = !options.skipSavedSession
+    ? loadSavedSession(website.id, runRoleSlug)
+    : undefined
+  const primaryCred = creds[0]
+    ? {
+        loginUrl: website.loginUrl || '/',
+        username: decryptSecret(creds[0].usernameEncrypted),
+        password: decryptSecret(creds[0].passwordEncrypted),
+      }
+    : undefined
+
+  const policy: Policy = {
+    baseUrl: website.baseUrl,
+    allowedHosts: [baseParsed.host],
+    readOnly: false,
+    allowedMutations: [{ method: 'POST', path: loginPath }],
+  }
+
+  return { policy, vault, savedStorageState, primaryCred, runRoleSlug }
 }
 
 async function processExecuteRun({ data, signal }: { jobId: string; data: RunJobData; signal: AbortSignal }) {
@@ -868,62 +1035,13 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   emitRunEvent(runId, 'run.started', { runId })
 
   try {
-    const allowPrivate = process.env.ALLOW_PRIVATE_TARGETS === 'true' || Boolean(run.task.website.isInternal)
-    const baseParsed = await assertSafeTarget(run.task.website.baseUrl, { allowPrivate })
-
-    const vault = new SecretVault()
-    const taskRole = run.task.roleId
-      ? await prisma.websiteRole.findUnique({ where: { id: run.task.roleId } })
-      : null
-    const allCreds = await prisma.credential.findMany({
-      where: { websiteId: run.task.websiteId },
-      include: { role: true },
-    })
-    const creds = taskRole
-      ? allCreds.filter(
-        (c) =>
-          c.roleId === run.task.roleId ||
-          secretKey(c.role?.name || '') === secretKey(taskRole.name)
-      )
-      : allCreds
-    let hasUserKey = false
-    for (const c of creds) {
-      const u = decryptSecret(c.usernameEncrypted)
-      const p = decryptSecret(c.passwordEncrypted)
-      const name = c.role?.name || 'user'
-      const slug = secretKey(name)
-      if (name === 'user' || slug === 'user') hasUserKey = true
-      vault.set(`${name}.username`, u)
-      vault.set(`${name}.password`, p)
-      vault.set(`${slug}.username`, u)
-      vault.set(`${slug}.password`, p)
-    }
-    if (creds.length > 0 && !hasUserKey) {
-      vault.set('user.username', decryptSecret(creds[0].usernameEncrypted))
-      vault.set('user.password', decryptSecret(creds[0].passwordEncrypted))
-    }
-
-    const loginPath = new URL(run.task.website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')
-    const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
     const authGoal = isAuthTaskGoal(run.task.title, run.task.prompt)
-    const savedStorageState = !authGoal
-      ? loadSavedSession(run.task.websiteId, runRoleSlug)
-      : undefined
-    const primaryCred = creds[0]
-      ? {
-          loginUrl: run.task.website.loginUrl || '/',
-          username: decryptSecret(creds[0].usernameEncrypted),
-          password: decryptSecret(creds[0].passwordEncrypted),
-        }
-      : undefined
+    const { policy, vault, savedStorageState, primaryCred, runRoleSlug } =
+      await buildWebsiteExecutionContext(run.task.website, run.task.roleId, {
+        skipSavedSession: authGoal,
+      })
 
     if (run.mode === 'autonomous') {
-      const policy: Policy = {
-        baseUrl: run.task.website.baseUrl,
-        allowedHosts: [baseParsed.host],
-        readOnly: false,
-        allowedMutations: [{ method: 'POST', path: loginPath }],
-      }
       return await executeAutonomousRun({
         run,
         startedAt,
@@ -938,13 +1056,6 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
 
     if (!run.plan) {
       throw new Error('Planned run is missing its test plan')
-    }
-
-    const policy: Policy = {
-      baseUrl: run.task.website.baseUrl,
-      allowedHosts: [baseParsed.host],
-      readOnly: run.task.website.environment === 'production',
-      allowedMutations: [{ method: 'POST', path: loginPath }],
     }
 
     const pwPlan: PlaywrightPlan = {
@@ -964,6 +1075,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       runId,
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir: process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots',
+      recordVideo: (run.task.autonomousConfig as any)?.recordVideo !== false,
       shouldCancel: () => signal.aborted,
       storageState: savedStorageState,
       autoAuth: !authGoal ? primaryCred : undefined,
@@ -980,9 +1092,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
             endedAt: now,
             durationMs: stdRes.ms || 0,
             checkPerformed: stdRes.ruleName,
-            responseSummary: stdRes.verifiedSummary
-              ? ({ verifiedSummary: stdRes.verifiedSummary } as any)
-              : undefined,
+            responseSummary: buildStdCheckResponseSummary(stdRes),
             errorCategory: stdRes.status === 'failed' ? 'assertion_failed' : undefined,
             errorMessage: stdRes.error,
           },
@@ -1076,7 +1186,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
     const videoFilename = runOut.videoPath ? runOut.videoPath.split('/').pop() : undefined
     const videoUrl = videoFilename ? `/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}` : undefined
 
-    await prisma.report.create({
+    const createdReport = await prisma.report.create({
       data: {
         runId,
         summary: {
@@ -1104,6 +1214,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       taskTitle: run.task.title,
       websiteName: run.task.website.name,
       environment: run.task.website.environment,
+      report: { id: createdReport.id },
       ...(videoUrl ? { videoUrl } : {}),
     })
     return { runId, status: finalStatus }
@@ -1116,7 +1227,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         .create({
           data: {
             runId,
-            category: 'console_error',
+            category: 'console_network',
             severity: 'critical',
             title: 'Autonomous Run Error',
             detail: `${errMsg}${err?.message && err.message !== errMsg ? ` (${String(err.message).slice(0, 300)})` : ''}`,
@@ -1182,4 +1293,14 @@ export function markJobCancelled(jobId: string) {
 
 export function markRunCancelled(runId: string) {
   runQueue.cancel(`run-${runId}`)
+}
+
+const pendingApprovals = new Map<string, { runId: string; resolve: (approved: boolean) => void }>()
+
+export function resolveRunApproval(runId: string, approvalId: string, approved: boolean): boolean {
+  const entry = pendingApprovals.get(approvalId)
+  if (!entry || entry.runId !== runId) return false
+  pendingApprovals.delete(approvalId)
+  entry.resolve(approved)
+  return true
 }

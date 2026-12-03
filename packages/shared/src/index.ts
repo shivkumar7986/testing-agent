@@ -135,7 +135,7 @@ export const CreateTaskSchema = z.object({
   model: z.string().max(120).optional().nullable(),
   priority: z.enum(['high', 'medium', 'low', 'P0', 'P1', 'P2', 'P3']).optional().default('medium'),
   tags: z.array(z.string()).optional().default([]),
-  mode: RunMode.optional().default('planned'),
+  mode: RunMode.optional().default('autonomous'),
   autonomousConfig: AutonomousConfig.partial().optional(),
 })
 

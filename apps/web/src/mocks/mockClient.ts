@@ -612,7 +612,7 @@ export const mockClient = {
 
   triggerAutonomousRun: async (
     taskId: string,
-    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean }
+    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean; recordVideo?: boolean }
   ): Promise<Run> => {
     const task = await mockClient.getTaskById(taskId)
     const runId = `run-${Date.now()}`
@@ -669,6 +669,39 @@ export const mockClient = {
     runsMap[runId] = run
     saveState(STORAGE_KEYS.runs, runsMap)
     return run
+  },
+
+  respondToApproval: async (
+    runId: string,
+    approvalId: string,
+    approved: boolean
+  ): Promise<{ runId: string; approvalId: string; approved: boolean }> => {
+    return { runId, approvalId, approved }
+  },
+
+  exportRunPlan: async (
+    runId: string,
+    options: { includeMutating?: boolean; taskName?: string }
+  ): Promise<{
+    targetTaskId: string
+    planId: string
+    plan: any
+    keptSteps: number
+    droppedSteps: number
+    healedSteps: number
+    needsReview: boolean
+  }> => {
+    const runsMap = loadState<Record<string, any>>(STORAGE_KEYS.runs, INITIAL_RUNS)
+    const run = runsMap[runId]
+    return {
+      targetTaskId: run?.taskId || 'task-1',
+      planId: `plan-${Date.now()}`,
+      plan: { summary: options.taskName || 'Exported Plan', cases: [] },
+      keptSteps: 0,
+      droppedSteps: 0,
+      healedSteps: 0,
+      needsReview: false,
+    }
   },
 
   // Members

@@ -18,8 +18,11 @@ export class RunMemory {
   readonly recentSteps: StepSummary[] = []
   private readonly failedStepIds = new Set<string>()
   private consecutiveStalls = 0
+  private consecutiveScrolls = 0
   private forcedChanges = 0
   private activeItemId: string | undefined
+  hasUploadedImage = false
+  hasRanValidationChecks = false
 
   constructor(scope: TestScope) {
     this.scope = structuredClone(scope)
@@ -31,12 +34,23 @@ export class RunMemory {
   }
 
   actionKey(fingerprint: string, a: AgentAction): string {
-    const target = 'agentId' in a ? a.agentId : 'path' in a ? a.path : 'formAgentId' in a ? a.formAgentId : ''
-    return `${fingerprint}|${a.type}|${target}`
+    if (a.type === 'standardChecks') return `${fingerprint}|standardChecks`
+    const target = 'agentId' in a ? a.agentId : 'path' in a ? a.path : ''
+    const val =
+      'value' in a && a.value !== undefined
+        ? `=${a.value}`
+        : 'option' in a
+          ? `=${a.option}`
+          : 'checked' in a
+            ? `=${a.checked}`
+            : ''
+    const extra = 'key' in a ? `:${a.key}` : 'valueRef' in a && a.valueRef ? `=${a.valueRef}` : ''
+    return `${fingerprint}|${a.type}|${target}${val}${extra}`
   }
 
   alreadyTried(fingerprint: string, a: AgentAction): boolean {
-    if (a.type === 'finish' || a.type === 'goBack' || a.type === 'scroll') return false
+    if (a.type === 'scroll') return this.consecutiveScrolls >= 2
+    if (a.type === 'finish' || a.type === 'goBack') return false
     return this.triedActionKeys.has(this.actionKey(fingerprint, a))
   }
 
@@ -59,22 +73,22 @@ export class RunMemory {
     verdict: 'met' | 'not_met' | 'unclear',
     decision: AgentDecision,
     stepId: string,
-    url: string
+    url: string,
+    maxStepsPerItem = 8,
+    opts?: { skipItemUpdates?: boolean; rejectionNotes?: string[] }
   ) {
-    for (const a of actions) {
+    const actionsToTrack = verdict !== 'met' && actions.length > 1 ? [actions[0]] : actions
+    for (const a of actionsToTrack) {
       this.triedActionKeys.add(this.actionKey(preFingerprint, a))
+    }
+    if (actions.length > 0 && actions.every((a) => a.type === 'scroll')) {
+      this.consecutiveScrolls++
+    } else if (actions.length > 0) {
+      this.consecutiveScrolls = 0
     }
     const isNewState = !this.visitedFingerprints.has(postFingerprint)
     this.visitedFingerprints.add(preFingerprint)
     this.visitedFingerprints.add(postFingerprint)
-
-    const madeProgress = isNewState || decision.itemUpdates.length > 0
-    if (madeProgress) {
-      this.consecutiveStalls = 0
-      this.forcedChanges = 0
-    } else {
-      this.consecutiveStalls++
-    }
 
     if (verdict === 'not_met') {
       this.failedStepIds.add(stepId)
@@ -83,9 +97,31 @@ export class RunMemory {
       this.activeItemId = decision.checklistItemId
       const item = this.item(decision.checklistItemId)
       if (item && item.status === 'pending') item.status = 'in_progress'
+      if (verdict === 'not_met' && item && item.status === 'passed') {
+        item.status = 'in_progress'
+      }
       if (item && !item.evidenceStepIds.includes(stepId)) {
         item.evidenceStepIds.push(stepId)
       }
+      const limit = item?.area === 'forms' ? Math.max(maxStepsPerItem, 20) : maxStepsPerItem
+      if (item && item.status === 'in_progress' && item.evidenceStepIds.length >= limit) {
+        item.status = 'blocked'
+        item.note = `Exceeded max ${limit} steps for this item`
+      }
+    }
+
+    const accepted = opts?.skipItemUpdates
+      ? 0
+      : this.applyItemUpdates(decision.itemUpdates, opts?.rejectionNotes)
+    const metAction =
+      verdict === 'met' &&
+      actions.some((a) => a.type !== 'scroll' && a.type !== 'hover')
+    const madeProgress = isNewState || accepted > 0 || metAction
+    if (madeProgress) {
+      this.consecutiveStalls = 0
+      this.forcedChanges = 0
+    } else {
+      this.consecutiveStalls++
     }
 
     this.recentSteps.push({
@@ -100,7 +136,8 @@ export class RunMemory {
     }
   }
 
-  applyItemUpdates(updates: AgentDecision['itemUpdates']) {
+  applyItemUpdates(updates: AgentDecision['itemUpdates'], rejectionNotes?: string[]): number {
+    let accepted = 0
     for (const u of updates) {
       const item = this.item(u.itemId)
       if (!item) continue
@@ -110,24 +147,46 @@ export class RunMemory {
         if (item.status === 'pending') item.status = 'in_progress'
         continue
       }
-      item.status = u.status
+      if (
+        u.status === 'passed' &&
+        !this.hasRanValidationChecks &&
+        /\bvalidat|\berror|\binvalid\s*format|\bempty\s*submit/i.test(
+          `${item.title} ${item.scenarios.join(' ')}`
+        )
+      ) {
+        if (item.status === 'pending') item.status = 'in_progress'
+        rejectionNotes?.push(
+          `Cannot mark ${item.id} ("${item.title}") passed yet — run standardChecks (once form inputs are visible) or trigger a validation_error check first.`
+        )
+        continue
+      }
+      if (item.status !== u.status) {
+        item.status = u.status
+        item.note = u.note
+        accepted++
+      }
     }
+    return accepted
   }
 
   checkStall(): 'stuck' | 'force_change' | null {
-    if (this.consecutiveStalls < 3) return null
+    if (this.consecutiveStalls < 4) return null
     this.consecutiveStalls = 0
     this.forcedChanges++
     if (this.activeItemId) {
       const active = this.item(this.activeItemId)
       if (active && active.status === 'in_progress') active.status = 'blocked'
     }
-    if (this.forcedChanges >= 2) return 'stuck'
+    const hasOpen = this.scope.items.some((i) => i.status === 'pending' || i.status === 'in_progress')
+    if (!hasOpen || this.forcedChanges >= 4) return 'stuck'
     return 'force_change'
   }
 
   recordFindings(findings: Finding[]) {
-    for (const f of findings) this.addFindingTitle(`[${f.category}] ${f.title}`)
+    for (const f of findings) {
+      if (f.title.startsWith('Page error after action:')) continue
+      this.addFindingTitle(`[${f.category}] ${f.title}`)
+    }
   }
 }
 

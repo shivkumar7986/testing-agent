@@ -129,6 +129,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
         goal: task.prompt || task.instruction || task.title,
         ...(cfg.startPath ? { startUrl: cfg.startPath } : {}),
         ...(cfg.budget?.maxSteps ? { maxSteps: cfg.budget.maxSteps } : {}),
+        ...(cfg.recordVideo !== undefined ? { recordVideo: Boolean(cfg.recordVideo) } : {}),
       })
       toast.success('Autonomous agent run started!')
       router.push(`/runs/${newRun.id}`)
@@ -252,7 +253,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
             <div className="flex items-center justify-between">
               <h2 className="text-[14px] font-semibold text-[var(--text)]">
-                Instructions
+                {task.mode === 'autonomous' ? 'Goal / What to Test' : 'Instructions'}
               </h2>
               {!editingPrompt && (
                 <Button
@@ -331,7 +332,8 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
             )}
           </div>
 
-          {/* Card 2: Plans (v2, v1, ...) */}
+          {/* Card 2: Plans (Planned mode only) */}
+          {task.mode !== 'autonomous' && (
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
             <div className="flex items-center justify-between mb-3.5">
               <div className="flex items-center gap-2">
@@ -481,10 +483,82 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
               </div>
             )}
           </div>
+          )}
         </div>
 
-        {/* Right Column (1 col): Selected Plan Steps */}
+        {/* Right Column (1 col): Autonomous Runs OR Selected Plan Steps */}
         <div className="lg:col-span-1 space-y-5">
+          {task.mode === 'autonomous' ? (
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[14px] font-semibold text-[var(--text)]">
+                  Autonomous Runs ({((task as any).runs || []).length})
+                </h2>
+              </div>
+              {((task as any).runs || []).length > 0 ? (
+                <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
+                  {((task as any).runs || []).map((r: any) => {
+                    const pill =
+                      r.status === 'passed'
+                        ? 'bg-emerald-500/15 text-emerald-500'
+                        : r.status === 'running' || r.status === 'queued'
+                          ? 'bg-sky-500/15 text-sky-500'
+                          : 'bg-rose-500/15 text-rose-500'
+                    return (
+                      <div
+                        key={r.id}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] p-3 text-[12.5px] hover:bg-[var(--hover-row)] transition-colors"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-semibold text-[var(--text)]">
+                              Run #{r.runNumber}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded text-[11px] font-semibold capitalize ${pill}`}>
+                              {r.status}
+                            </span>
+                            {r.terminationReason && (
+                              <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                                {r.terminationReason}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] font-mono">
+                            {r.durationMs ? `${(r.durationMs / 1000).toFixed(1)}s` : 'In progress'}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <Button variant="secondary" size="sm" asChild>
+                            <Link href={`/runs/${r.id}`}>Open Run</Link>
+                          </Button>
+                          {r.finishedAt && (
+                            <Button variant="secondary" size="sm" asChild>
+                              <Link href={`/reports/${r.id}`}>Report</Link>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="text-center py-8 border border-dashed border-[var(--border)] rounded-lg">
+                  <p className="text-[13px] text-[var(--text-muted)] font-medium">
+                    No autonomous runs executed yet.
+                  </p>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={runningAutonomous}
+                    onClick={handleRunAutonomous}
+                    className="mt-3.5 gap-1.5"
+                  >
+                    <Play className="h-3.5 w-3.5" /> Run Autonomous Test
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-none">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-[14px] font-semibold text-[var(--text)]">
@@ -613,6 +687,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
               </div>
             )}
           </div>
+          )}
         </div>
       </div>
     </div>

@@ -48,6 +48,7 @@ export type RunOptions = {
   runId?: string
   stepTimeoutMs?: number
   shotDir?: string
+  recordVideo?: boolean
   shouldCancel?: () => boolean
   onStepFinished?: (result: StepResult) => Promise<void> | void
   onFrame?: (dataUrl: string) => void
@@ -1091,7 +1092,7 @@ export interface ExecutorSession {
 
 export async function launchSession(
   policy: Policy,
-  opts: Pick<RunOptions, 'runId' | 'stepTimeoutMs' | 'shotDir' | 'onFrame' | 'storageState'> = {}
+  opts: Pick<RunOptions, 'runId' | 'stepTimeoutMs' | 'shotDir' | 'onFrame' | 'storageState' | 'recordVideo'> = {}
 ): Promise<ExecutorSession> {
   const stepTimeout = opts.stepTimeoutMs ?? 8000
   const shotDir = path.join(opts.shotDir ?? '/tmp/sentinel-shots', safeName(opts.runId ?? 'local'))
@@ -1111,7 +1112,7 @@ export async function launchSession(
       serviceWorkers: 'block',
       acceptDownloads: false,
       viewport: { width: 1280, height: 800 },
-      recordVideo: { dir: shotDir, size: { width: 1280, height: 800 } },
+      ...(opts.recordVideo !== false ? { recordVideo: { dir: shotDir, size: { width: 1280, height: 800 } } } : {}),
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
     })
     // Guard against esbuild/tsx keepNames helper (__name) inside browser evaluate() calls
@@ -1324,5 +1325,6 @@ export async function runPlan(plan: PlaywrightPlan, policy: Policy, vault: Secre
 }
 export * from './standardsRunner'
 export * from './autonomousRunner'
-export { observe, serializeObservation } from './autonomous/observe'
+export * from './autonomous/planExport'
+export { observe, serializeObservation, serializeObservationOrDiff } from './autonomous/observe'
 
