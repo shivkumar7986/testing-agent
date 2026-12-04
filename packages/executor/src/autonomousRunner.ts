@@ -234,6 +234,11 @@ export async function runAutonomous(
     await hooks.onChecklist?.(memory.scope)
     await hooks.onBudget?.(budget.snapshot())
 
+    if (opts.onFrame) {
+      const buf = await session.page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+      if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
+    }
+
     let obs = await observe(session.page, telemetry, opts.vault)
     const seenFindingKeys = new Set<string>()
     const emitUniqueFindings = async (list: Finding[]) => {

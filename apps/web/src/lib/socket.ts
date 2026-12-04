@@ -11,6 +11,7 @@ import { useAuthStore } from '@/stores/auth.store'
 const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS !== 'false'
 
 export function useRunSocket(runId: string) {
+  const accessToken = useAuthStore((s) => s.accessToken)
   const [run, setRun] = useState<Run | null>(null)
   const [isLive, setIsLive] = useState(false)
   const [liveFrame, setLiveFrame] = useState<string | null>(null)
@@ -29,6 +30,9 @@ export function useRunSocket(runId: string) {
     apiClient.getRunById(runId).then((r) => {
       if (mounted && r) {
         setRun({ ...r })
+        if (typeof (r as any).latestFrame === 'string' && (r as any).latestFrame) {
+          setLiveFrame((r as any).latestFrame)
+        }
         if (r.status === 'running' || r.status === 'queued') {
           setIsLive(true)
         }
@@ -58,8 +62,10 @@ export function useRunSocket(runId: string) {
       }
     }
 
-    const token = useAuthStore.getState().accessToken
-    const socket = io(getWsUrl(), { auth: { token }, transports: ['polling', 'websocket'] })
+    const socket = io(getWsUrl(), {
+      auth: { token: accessToken },
+      transports: ['polling'],
+    })
 
     socket.on('connect', () => socket.emit('join:run', runId))
     socket.on('run.started', () => {
@@ -133,13 +139,17 @@ export function useRunSocket(runId: string) {
       }
     })
 
-    // Fallback polling while queued/running so steps never get missed
+    // Fallback polling while queued/running so steps and live frames never get missed
     const poll = setInterval(() => {
       apiClient.getRunById(runId).then((r) => {
         if (!mounted || !r) return
         setRun({ ...r })
+        if (typeof (r as any).latestFrame === 'string' && (r as any).latestFrame) {
+          setLiveFrame((r as any).latestFrame)
+        }
         if (r.status !== 'running' && r.status !== 'queued') {
           setIsLive(false)
+          setLiveFrame(null)
           clearInterval(poll)
         }
       }).catch(() => {})
@@ -151,7 +161,7 @@ export function useRunSocket(runId: string) {
       socket.emit('leave:run', runId)
       socket.disconnect()
     }
-  }, [runId])
+  }, [runId, accessToken])
 
   return { run, isLive, setRun, liveFrame, pendingApproval, setPendingApproval }
 }

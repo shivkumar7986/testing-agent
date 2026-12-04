@@ -9,7 +9,7 @@ import {
   resolveRunApproval,
   runQueue,
 } from '../../queues/producers'
-import { emitRunEvent } from '../../realtime/eventBridge'
+import { emitRunEvent, getLatestRunFrame } from '../../realtime/eventBridge'
 import { AppError } from '../../utils/errors'
 import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
 import { enrichStepLogsWithPlan } from '../../utils/formatStepVerification'
@@ -154,6 +154,10 @@ export const runsService = {
       passedCases,
       failedCases,
       videoUrl: reportSummary?.videoUrl ?? null,
+      latestFrame:
+        run.status === 'running' || run.status === 'queued'
+          ? getLatestRunFrame(run.id) ?? null
+          : null,
       stepLogs: enrichStepLogsWithPlan(run.stepLogs, run.plan),
     }
   },

@@ -3,6 +3,7 @@ import { Server } from 'socket.io'
 import jwt from 'jsonwebtoken'
 import { env } from '../config/env'
 import { isAllowedWebOrigin } from '../config/cors'
+import { getLatestRunFrame } from './eventBridge'
 import type { AuthPayload } from '../middleware/auth'
 
 export function initSocket(server: http.Server) {
@@ -28,6 +29,10 @@ export function initSocket(server: http.Server) {
   io.on('connection', (socket) => {
     socket.on('join:run', (runId: string) => {
       socket.join(`run:${runId}`)
+      const frame = getLatestRunFrame(runId)
+      if (frame) {
+        socket.emit('run.frame', { image: frame })
+      }
     })
     socket.on('leave:run', (runId: string) => {
       socket.leave(`run:${runId}`)

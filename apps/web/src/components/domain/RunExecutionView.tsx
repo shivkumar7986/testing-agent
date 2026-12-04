@@ -262,7 +262,6 @@ interface RunExecutionViewProps {
   onCancel?: () => void
   onRerun?: () => void
   onOpenExportModal?: () => void
-  onAddQaNote?: (logId: string, note: string) => Promise<void>
 }
 
 export function RunExecutionView({
@@ -275,20 +274,14 @@ export function RunExecutionView({
   onCancel,
   onRerun,
   onOpenExportModal,
-  onAddQaNote,
 }: RunExecutionViewProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'cases' | 'bugs' | 'video'>('overview')
+  const [activeTab, setActiveTab] = useState<'cases' | 'bugs' | 'video'>('cases')
   const [caseFilter, setCaseFilter] = useState<'all' | 'failed' | 'passed'>('all')
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null)
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null)
-  const [caseSubTab, setCaseSubTab] = useState<'trace' | 'network' | 'screenshot'>('trace')
-  const [checklistOpen, setChecklistOpen] = useState(true)
-  const [casesOpen, setCasesOpen] = useState(true)
+  const [caseSubTab, setCaseSubTab] = useState<'trace' | 'network'>('trace')
   const [expandedBugKeys, setExpandedBugKeys] = useState<Record<string, boolean>>({})
-  const [expandedCaseIds, setExpandedCaseIds] = useState<Record<string, boolean>>({})
   const [showLiveStream, setShowLiveStream] = useState(true)
-  const [qaNoteText, setQaNoteText] = useState('')
-  const [savingNote, setSavingNote] = useState(false)
 
   const isLive = run.status === 'running' || run.status === 'queued'
   const isAutonomous = run.mode === 'autonomous'
@@ -536,10 +529,10 @@ export function RunExecutionView({
     testCasesList[0] ||
     null
 
-  const selectedCaseNoteTargetLog =
-    selectedCase?.steps.find((s) => s.status === 'failed') ||
-    selectedCase?.steps[selectedCase.steps.length - 1] ||
-    null
+  const effectiveCaseSubTab: 'trace' | 'network' =
+    caseSubTab === 'network' && (!selectedCase || selectedCase.findings.length === 0)
+      ? 'trace'
+      : caseSubTab
 
   function jumpToStep(logId?: string | null) {
     if (logId) {
@@ -854,11 +847,10 @@ export function RunExecutionView({
         <div className="flex items-center gap-6">
           {(
             [
-              { id: 'overview', label: 'Overview' },
               { id: 'cases', label: `Test Cases (${testCasesList.length})` },
               { id: 'bugs', label: `Bugs (${bugCards.length})` },
               ...(fullVideoUrl ? [{ id: 'video' as const, label: 'Video' }] : []),
-            ] satisfies Array<{ id: 'overview' | 'cases' | 'bugs' | 'video'; label: string }>
+            ] satisfies Array<{ id: 'cases' | 'bugs' | 'video'; label: string }>
           ).map((t) => (
             <button
               key={t.id}
@@ -923,206 +915,7 @@ export function RunExecutionView({
         </div>
       )}
 
-      {/* ==================== TAB 1: OVERVIEW (1-row stack) ==================== */}
-      {activeTab === 'overview' && (
-        <div className="space-y-3">
-          {/* Goal Checklist (1-row stack) */}
-          {isAutonomous && checklistItems.length > 0 && (
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setChecklistOpen((v) => !v)}
-                className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
-              >
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  <span
-                    className={cn(
-                      'h-2 w-2 rounded-full shrink-0',
-                      chkFailed > 0 ? 'bg-amber-500' : chkPassed > 0 ? 'bg-emerald-500' : 'bg-sky-500'
-                    )}
-                  />
-                  <span className="text-[13.5px] font-semibold text-[var(--text)]">Goal Checklist</span>
-                  <span className="px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface-elevated)] text-[11.5px] text-[var(--text-muted)]">
-                    {chkPassed} passed · {chkFailed} failed · {chkSkipped} skipped
-                  </span>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] inline-flex items-center gap-1">
-                  {checklistOpen ? 'Hide' : 'Show'}
-                  {checklistOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                </span>
-              </button>
-
-              {checklistOpen && (
-                <div className="border-t border-[var(--border)] divide-y divide-[var(--border)]">
-                  {checklistItems.map((item) => {
-                    const matchedLog = findStepLogForChecklistItem(item)
-                    const stepNum = matchedLog ? stepNumberByLogId.get(matchedLog.id) : null
-                    const isItemFail = item.status === 'failed' || item.status === 'blocked'
-                    const dotCls =
-                      item.status === 'passed'
-                        ? 'bg-emerald-500'
-                        : isItemFail
-                          ? 'bg-rose-500'
-                          : item.status === 'in_progress'
-                            ? 'bg-sky-500 animate-pulse'
-                            : 'bg-neutral-400'
-                    return (
-                      <div
-                        key={item.id}
-                        className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-[var(--hover-row)] transition-colors"
-                      >
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          <span className={cn('h-1.5 w-1.5 rounded-full mt-2 shrink-0', dotCls)} />
-                          <div className="min-w-0">
-                            <div
-                              className={cn(
-                                'text-[13px] truncate',
-                                isItemFail ? 'font-semibold text-[var(--text)]' : 'text-[var(--text)]'
-                              )}
-                            >
-                              {item.title}
-                            </div>
-                            {item.note && (
-                              <div className="text-[11.5px] text-[var(--text-muted)] truncate mt-0.5">
-                                {item.note}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                        {matchedLog && (
-                          <button
-                            type="button"
-                            onClick={() => jumpToStep(matchedLog.id)}
-                            className={cn(
-                              'text-[12px] font-medium shrink-0 hover:underline cursor-pointer',
-                              isItemFail ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--text-muted)]'
-                            )}
-                          >
-                            View Step {stepNum || ''} →
-                          </button>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Planned Test Cases (1-row stack — NOT 2-row grid) */}
-          {!isAutonomous && plannedCases.length > 0 && (
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setCasesOpen((v) => !v)}
-                className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
-              >
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  <span
-                    className={cn(
-                      'h-2 w-2 rounded-full shrink-0',
-                      failedCount > 0 ? 'bg-rose-500' : 'bg-emerald-500'
-                    )}
-                  />
-                  <span className="text-[13.5px] font-semibold text-[var(--text)]">Test Cases</span>
-                  <span className="px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface-elevated)] text-[11.5px] text-[var(--text-muted)]">
-                    {plannedCases.length} cases
-                  </span>
-                </div>
-                <span className="text-[12px] text-[var(--text-muted)] inline-flex items-center gap-1">
-                  {casesOpen ? 'Hide' : 'Show'}
-                  {casesOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                </span>
-              </button>
-
-              {casesOpen && (
-                <div className="border-t border-[var(--border)] divide-y divide-[var(--border)]">
-                  {plannedCases.map((c: any) => {
-                    const cStatus = caseStatusMap.get(c.id) || 'pending'
-                    const isCaseFail = cStatus === 'failed' || cStatus === 'error'
-                    const firstCaseStep = blockSteps.find((s: any) => s.caseId === c.id)
-                    const isExpanded = Boolean(expandedCaseIds[c.id])
-                    return (
-                      <div key={c.id} className="px-5 py-3 space-y-2">
-                        <div className="flex items-center justify-between gap-4">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedCaseIds((prev) => ({ ...prev, [c.id]: !prev[c.id] }))
-                            }
-                            className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
-                          >
-                            <span
-                              className={cn(
-                                'h-1.5 w-1.5 rounded-full shrink-0',
-                                cStatus === 'passed'
-                                  ? 'bg-emerald-500'
-                                  : isCaseFail
-                                    ? 'bg-rose-500'
-                                    : 'bg-neutral-400'
-                              )}
-                            />
-                            <span className="text-[13px] font-medium text-[var(--text)] truncate">
-                              {c.title}
-                            </span>
-                            <span className="px-2 py-0.5 rounded text-[11px] bg-[var(--surface-elevated)] text-[var(--text-muted)] capitalize shrink-0">
-                              {cStatus}
-                            </span>
-                          </button>
-                          <div className="flex items-center gap-3 shrink-0">
-                            {firstCaseStep && (
-                              <button
-                                type="button"
-                                onClick={() => jumpToStep(firstCaseStep.id)}
-                                className={cn(
-                                  'text-[12px] font-medium hover:underline cursor-pointer',
-                                  isCaseFail ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--text-muted)]'
-                                )}
-                              >
-                                View Step {stepNumberByLogId.get(firstCaseStep.id) || ''} →
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedCaseIds((prev) => ({ ...prev, [c.id]: !prev[c.id] }))
-                              }
-                              className="text-[12px] text-[var(--text-muted)] inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              {isExpanded ? 'Hide' : 'Show'}
-                              {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                            </button>
-                          </div>
-                        </div>
-                        {isExpanded && (c.objective || c.expectedOutcome) && (
-                          <div className="pl-4 text-[12px] text-[var(--text-muted)] space-y-1">
-                            {c.objective && <div>Objective: {c.objective}</div>}
-                            {c.expectedOutcome && <div>Expected: {c.expectedOutcome}</div>}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Collapsible Form Validation & Semantic HTML / Minor Suggestions */}
-          <ValidationCoverageCard
-            logs={run.stepLogs || []}
-            fallbackPath={fallbackPath}
-            websiteName={run.websiteName}
-          />
-          <MinorSuggestionsCard
-            findings={infoFindings}
-            logs={run.stepLogs || []}
-            fallbackPath={fallbackPath}
-          />
-        </div>
-      )}
-
-      {/* ==================== TAB 2: TEST CASES (Master-Detail) ==================== */}
+      {/* ==================== TAB 1: TEST CASES (Master-Detail) ==================== */}
       {activeTab === 'cases' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Left Test Case List */}
@@ -1253,18 +1046,18 @@ export function RunExecutionView({
                   {(
                     [
                       {
-                        id: 'trace',
+                        id: 'trace' as const,
                         label: selectedCase.status === 'failed' ? 'Failure & Trace' : 'Steps & Trace',
                       },
-                      {
-                        id: 'network',
-                        label: `Network & Console (${selectedCase.findings.length})`,
-                      },
-                      {
-                        id: 'screenshot',
-                        label: `Screenshot (${selectedCase.screenshots.length})`,
-                      },
-                    ] satisfies Array<{ id: 'trace' | 'network' | 'screenshot'; label: string }>
+                      ...(selectedCase.findings.length > 0
+                        ? [
+                            {
+                              id: 'network' as const,
+                              label: `Network & Console (${selectedCase.findings.length})`,
+                            },
+                          ]
+                        : []),
+                    ] satisfies Array<{ id: 'trace' | 'network'; label: string }>
                   ).map((st) => (
                     <button
                       key={st.id}
@@ -1272,7 +1065,7 @@ export function RunExecutionView({
                       onClick={() => setCaseSubTab(st.id)}
                       className={cn(
                         'pb-2 text-[12.5px] font-medium border-b-2 transition-colors -mb-px cursor-pointer',
-                        caseSubTab === st.id
+                        effectiveCaseSubTab === st.id
                           ? 'border-[var(--text)] text-[var(--text)] font-semibold'
                           : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text)]'
                       )}
@@ -1283,7 +1076,7 @@ export function RunExecutionView({
                 </div>
 
                 {/* Sub-tab 1: Failure & Trace / Playwright Step Waterfall */}
-                {caseSubTab === 'trace' && (
+                {effectiveCaseSubTab === 'trace' && (
                   <div className="space-y-4">
                     {/* Error Banner when Failed */}
                     {selectedCase.failureInfo && (
@@ -1370,31 +1163,56 @@ export function RunExecutionView({
                                     {stepShot && (
                                       <button
                                         type="button"
-                                        onClick={() => setCaseSubTab('screenshot')}
+                                        onClick={() =>
+                                          setHighlightedStepId((prev) => (prev === log.id ? null : log.id))
+                                        }
                                         className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                                       >
-                                        Screenshot
+                                        {isHl ? 'Hide Screenshot' : 'Screenshot'}
                                       </button>
                                     )}
                                     <span className="text-[11.5px] mono-data text-[var(--text-muted)]">
                                       {formatSec(log.durationMs)}
                                     </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setHighlightedStepId((prev) => (prev === log.id ? null : log.id))
+                                      }
+                                      className="text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                                      aria-label={isHl ? 'Collapse step' : 'Expand step'}
+                                    >
+                                      {isHl ? (
+                                        <ChevronUp className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ChevronDown className="h-3.5 w-3.5" />
+                                      )}
+                                    </button>
                                   </div>
                                 </div>
 
-                                {(isFail || isHl) && (
-                                  <div className="mt-1.5 pl-9 space-y-1 text-[11.5px]">
+                                {isHl && (
+                                  <div className="mt-2 pl-9 space-y-2 text-[11.5px]">
                                     {isFail && errMsg && (
                                       <div className="mono-data text-rose-600 dark:text-rose-400">
                                         {errMsg}
                                       </div>
                                     )}
-                                    {isHl && !isFail && (
+                                    {!isFail && (
                                       <div className="text-[var(--text-muted)]">
                                         {(log as any)?.responseSummary?.detail ||
                                           (log as any).verifiedSummary ||
                                           'Verified cleanly.'}{' '}
                                         ({(log as any)?.requestSummary?.postUrl || (log as any)?.requestSummary?.preUrl || fallbackPath})
+                                      </div>
+                                    )}
+                                    {stepShot && (
+                                      <div className="rounded-lg border border-[var(--border)] bg-black/5 p-2">
+                                        <img
+                                          src={stepShot}
+                                          alt={`Step ${sIdx + 1} screenshot`}
+                                          className="w-full max-h-[380px] object-contain rounded border border-[var(--border)]"
+                                        />
                                       </div>
                                     )}
                                   </div>
@@ -1405,107 +1223,26 @@ export function RunExecutionView({
                         </div>
                       )}
                     </div>
-
-                    {/* QA Notes for Selected Test Case */}
-                    {onAddQaNote && selectedCaseNoteTargetLog && (
-                      <div className="pt-2 border-t border-[var(--border)] space-y-2">
-                        {selectedCase.steps.some((s: any) => Array.isArray(s.notes) && s.notes.length > 0) && (
-                          <div className="space-y-1">
-                            {selectedCase.steps.flatMap((s: any) => s.notes || []).map((n: any) => (
-                              <div
-                                key={n.id}
-                                className="text-[12px] text-[var(--text-muted)] bg-[var(--surface-elevated)]/50 px-3 py-1.5 rounded-md"
-                              >
-                                {n.note}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        <form
-                          onSubmit={async (e) => {
-                            e.preventDefault()
-                            if (!qaNoteText.trim() || savingNote) return
-                            setSavingNote(true)
-                            try {
-                              await onAddQaNote(selectedCaseNoteTargetLog.id, qaNoteText.trim())
-                              setQaNoteText('')
-                            } finally {
-                              setSavingNote(false)
-                            }
-                          }}
-                          className="flex items-center gap-2"
-                        >
-                          <input
-                            type="text"
-                            placeholder="Add QA triage note for this test case..."
-                            value={qaNoteText}
-                            onChange={(e) => setQaNoteText(e.target.value)}
-                            className="flex-1 h-8 px-3 text-[12px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
-                          />
-                          <Button type="submit" variant="secondary" size="sm" disabled={savingNote || !qaNoteText.trim()}>
-                            {savingNote ? 'Saving...' : 'Add Note'}
-                          </Button>
-                        </form>
-                      </div>
-                    )}
                   </div>
                 )}
 
                 {/* Sub-tab 2: Network & Console */}
-                {caseSubTab === 'network' && (
+                {effectiveCaseSubTab === 'network' && (
                   <div className="space-y-2.5">
-                    {selectedCase.findings.length === 0 ? (
-                      <div className="rounded-xl border border-[var(--border)] p-6 text-center text-[12.5px] text-[var(--text-muted)]">
-                        No console errors, network failures, or warnings recorded for this test case.
-                      </div>
-                    ) : (
-                      selectedCase.findings.map((f) => (
-                        <div
-                          key={f.id}
-                          className="rounded-xl border border-[var(--border)] p-3.5 space-y-1 text-[12px]"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-[var(--text)]">{f.title}</span>
-                            <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-elevated)] text-[10.5px] uppercase font-medium text-[var(--text-muted)]">
-                              {f.severity}
-                            </span>
-                          </div>
-                          <div className="text-[var(--text-muted)]">{f.detail}</div>
+                    {selectedCase.findings.map((f) => (
+                      <div
+                        key={f.id}
+                        className="rounded-xl border border-[var(--border)] p-3.5 space-y-1 text-[12px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--text)]">{f.title}</span>
+                          <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-elevated)] text-[10.5px] uppercase font-medium text-[var(--text-muted)]">
+                            {f.severity}
+                          </span>
                         </div>
-                      ))
-                    )}
-                  </div>
-                )}
-
-                {/* Sub-tab 3: Screenshot */}
-                {caseSubTab === 'screenshot' && (
-                  <div className="space-y-4">
-                    {selectedCase.screenshots.length === 0 ? (
-                      <div className="rounded-xl border border-[var(--border)] p-8 text-center text-[12.5px] text-[var(--text-muted)]">
-                        No failure screenshots captured for this test case.
+                        <div className="text-[var(--text-muted)]">{f.detail}</div>
                       </div>
-                    ) : (
-                      selectedCase.screenshots.map((sc) => (
-                        <div
-                          key={sc.stepId}
-                          className="rounded-xl border border-[var(--border)] overflow-hidden"
-                        >
-                          <div className="px-4 py-2 bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] flex items-center justify-between gap-3 text-[11.5px] text-[var(--text-muted)]">
-                            <span className="font-medium text-[var(--text)] truncate">
-                              Step {sc.stepNum}: {sc.title}
-                            </span>
-                            <span className="mono-data truncate">{sc.url}</span>
-                          </div>
-                          <div className="p-3 bg-black/5">
-                            <img
-                              src={sc.shotUrl}
-                              alt={`Step ${sc.stepNum} screenshot`}
-                              className="w-full max-h-[460px] object-contain rounded-lg border border-[var(--border)] mx-auto"
-                            />
-                          </div>
-                        </div>
-                      ))
-                    )}
+                    ))}
                   </div>
                 )}
               </>
@@ -1514,9 +1251,9 @@ export function RunExecutionView({
         </div>
       )}
 
-      {/* ==================== TAB 3: BUGS (1-row Accordion Stack) ==================== */}
+      {/* ==================== TAB 2: BUGS (1-row Accordion Stack + Minor Suggestions) ==================== */}
       {activeTab === 'bugs' && (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {bugCards.length === 0 ? (
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center text-[13px] text-[var(--text-muted)]">
               No critical, major, or minor bugs were detected in this run.
@@ -1595,6 +1332,17 @@ export function RunExecutionView({
               )
             })
           )}
+
+          <MinorSuggestionsCard
+            findings={infoFindings}
+            logs={run.stepLogs || []}
+            fallbackPath={fallbackPath}
+          />
+          <ValidationCoverageCard
+            logs={run.stepLogs || []}
+            fallbackPath={fallbackPath}
+            websiteName={run.websiteName}
+          />
         </div>
       )}
 

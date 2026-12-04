@@ -1121,18 +1121,19 @@ export async function launchSession(
     const page = await context.newPage()
     page.setDefaultTimeout(stepTimeout)
 
-    // Optional live CDP screencast for real-time streaming to /runs/[id]
+    // Optional live CDP screencast + periodic screenshot fallback for real-time streaming to /runs/[id]
     let cdp: Awaited<ReturnType<typeof context.newCDPSession>> | undefined
+    let frameTimer: ReturnType<typeof setInterval> | undefined
+    let lastFrameSentAt = 0
     if (opts.onFrame) {
       try {
         cdp = await context.newCDPSession(page)
-        let lastSent = 0
         let lastFrameData = ''
         cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
           await cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => { })
           const now = Date.now()
-          if (now - lastSent < 200 || data === lastFrameData) return
-          lastSent = now
+          if (now - lastFrameSentAt < 200 || data === lastFrameData) return
+          lastFrameSentAt = now
           lastFrameData = data
           opts.onFrame?.(`data:image/jpeg;base64,${data}`)
         })
@@ -1146,6 +1147,21 @@ export async function launchSession(
       } catch {
         cdp = undefined
       }
+      let capturingFallback = false
+      frameTimer = setInterval(async () => {
+        if (closed || capturingFallback || page.isClosed()) return
+        if (Date.now() - lastFrameSentAt < 1200) return
+        capturingFallback = true
+        try {
+          const buf = await page.screenshot({ type: 'jpeg', quality: 55 })
+          lastFrameSentAt = Date.now()
+          opts.onFrame?.(`data:image/jpeg;base64,${buf.toString('base64')}`)
+        } catch {
+          // ignore transient navigation/closing errors
+        } finally {
+          capturingFallback = false
+        }
+      }, 1400)
     }
 
     // Only the main frame's document counts; iframes must not overwrite the status.
@@ -1159,6 +1175,7 @@ export async function launchSession(
     const close = async (closeOpts?: { saveStorageState?: boolean; onSaveStorageState?: RunOptions['onSaveStorageState'] }) => {
       if (closed) return undefined
       closed = true
+      if (frameTimer) clearInterval(frameTimer)
       let videoPath: string | undefined
       try {
         if (cdp) {

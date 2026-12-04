@@ -77,14 +77,6 @@ export default function RunPage({ params }: { params: { id: string } }) {
     toast.info('Run execution stopped')
   }
 
-  async function handleAddQaNote(logId: string, note: string) {
-    if (!run) return
-    await (apiClient as any).addQaNoteToStepLog(run.id, logId, note, 'QA User')
-    const refreshed = await apiClient.getRunById(run.id)
-    if (refreshed) setRun(refreshed)
-    toast.success('Note added')
-  }
-
   return (
     <RunExecutionView
       variant="run"
@@ -95,7 +87,6 @@ export default function RunPage({ params }: { params: { id: string } }) {
       onApprovalDecision={handleApprovalDecision}
       onCancel={handleCancel}
       onRerun={handleRerun}
-      onAddQaNote={handleAddQaNote}
     />
   )
 }
