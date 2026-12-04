@@ -1,7 +1,6 @@
 import { INITIAL_WEBSITES, type Website } from './data/websites.mock'
 import { INITIAL_CONFIGS, type FullWebsiteConfig } from './data/configs.mock'
 import { INITIAL_TASKS, type Task } from './data/tasks.mock'
-import { INITIAL_PLANS, type TestPlan, type TestCase, type TestStep } from './data/plans.mock'
 import { INITIAL_RUNS, type Run, type StepLog } from './data/runs.mock'
 import { INITIAL_MEMBERS, type Member } from './data/users.mock'
 import { INITIAL_AUDIT_LOGS, type AuditItem } from './data/audit.mock'
@@ -12,7 +11,6 @@ const STORAGE_KEYS = {
   websites: 'testing_agent_mock_websites',
   configs: 'testing_agent_mock_configs',
   tasks: 'testing_agent_mock_tasks',
-  plans: 'testing_agent_mock_plans',
   runs: 'testing_agent_mock_runs',
   members: 'testing_agent_mock_members_v3',
   auditLogs: 'testing_agent_mock_audit_logs',
@@ -244,11 +242,7 @@ export const mockClient = {
           return false
         }
         if (params?.status && params.status !== 'all') {
-          if (params.status === 'in_review') {
-            if (t.status !== 'in_review' && t.status !== 'plan_generated') return false
-          } else if (t.status !== params.status) {
-            return false
-          }
+          if (t.status !== params.status) return false
         }
         if (
           q &&
@@ -340,130 +334,6 @@ export const mockClient = {
     return { suggestion, source: 'fallback' }
   },
 
-  // Plans
-  getPlans: async (): Promise<TestPlan[]> => {
-    const all = loadState<Record<string, TestPlan>>(STORAGE_KEYS.plans, INITIAL_PLANS)
-    const unique = new Map<string, TestPlan>()
-    for (const [key, plan] of Object.entries(all)) {
-      const canonicalKey = key.replace('p-', 'plan-')
-      if (!unique.has(canonicalKey) || key.startsWith('plan-')) {
-        unique.set(canonicalKey, plan)
-      }
-    }
-    return Array.from(unique.values())
-  },
-
-  getPlanById: async (planId: string): Promise<TestPlan | null> => {
-    const all = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    if (all[planId]) return all[planId]
-    const alias = planId.startsWith('p-') ? planId.replace('p-', 'plan-') : planId.replace('plan-', 'p-')
-    return all[alias] || null
-  },
-
-  generatePlan: async (taskId: string, feedback?: string): Promise<TestPlan> => {
-    const task = await mockClient.getTaskById(taskId)
-    if (!task) throw new Error('Task not found')
-
-    const allPlans = loadState<Record<string, TestPlan>>(STORAGE_KEYS.plans, INITIAL_PLANS)
-    const existingForTask = Object.values(allPlans).filter((p) => p.taskId === taskId)
-    const nextVersion = existingForTask.length + 1
-
-    const planId = `plan-${Date.now()}`
-    const newPlan: TestPlan = {
-      id: planId,
-      taskId,
-      version: nextVersion,
-      status: 'in_review',
-      generatedBy: 'ai',
-      engine: (task.providerKind === 'gemini' ? 'gemini' : 'ollama') as 'gemini' | 'ollama',
-      model: task.model || 'ollama/qwen2.5:14b',
-      tokensUsed: 1250,
-      createdAt: new Date().toISOString(),
-      summary: feedback
-        ? `Refined Plan v${nextVersion}: ${feedback.slice(0, 100)}... Includes automated route checks and assertion rules.`
-        : `AI compiled Plan v${nextVersion} with 3 atomic test cases for: "${task.title}".`,
-      cases: [
-        {
-          id: `case-${Date.now()}-1`,
-          position: 1,
-          title: `Verify ${task.websiteName || 'Application'} Entry Point`,
-          objective: 'Ensure target route is accessible and loads HTTP 200 without loop',
-          expectedOutcome: 'Target page loads with 200 OK.',
-          isOptional: false,
-          steps: [
-            {
-              id: `step-${Date.now()}-1`,
-              position: 1,
-              action: 'Open target application page',
-              validationType: 'route_check',
-              target: { url: '/' },
-              expected: { status: 200 },
-            },
-          ],
-        },
-        {
-          id: `case-${Date.now()}-2`,
-          position: 2,
-          title: `Validate Input Controls and Persona State (${task.roleName || task.role || 'User'})`,
-          objective: 'Ensure all required fields exist, are interactable, and accept inputs',
-          expectedOutcome: 'Form controls are interactable and input state persists.',
-          isOptional: false,
-          steps: [
-            {
-              id: `step-${Date.now()}-2`,
-              position: 1,
-              action: 'Check for essential input elements and form structure',
-              validationType: 'form_structure',
-              expected: { formPresent: true },
-            },
-          ],
-        },
-        {
-          id: `case-${Date.now()}-3`,
-          position: 3,
-          title: `Execute Goal Action: ${task.title}`,
-          objective: task.prompt || task.instruction || 'Execute workflow according to configured requirements',
-          expectedOutcome: 'Action completes cleanly and issues valid response.',
-          isOptional: false,
-          steps: [
-            {
-              id: `step-${Date.now()}-3`,
-              position: 1,
-              action: 'Execute payload and verify assertion invariants',
-              validationType: 'custom',
-              expected: { success: true },
-            },
-          ],
-        },
-      ],
-    }
-
-    allPlans[planId] = newPlan
-    saveState(STORAGE_KEYS.plans, allPlans)
-
-    // Update task status and current plan
-    await mockClient.updateTask(taskId, {
-      status: 'plan_generated',
-      currentPlanId: planId,
-    })
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('testing_agent_plans_changed'))
-      window.dispatchEvent(new CustomEvent('testing_agent_tasks_changed'))
-    }
-
-    const actor = getCurrentActor()
-    mockClient.createAuditLog({
-      actor: actor.name,
-      actorRole: actor.role,
-      action: feedback ? 'plan.regenerated' : 'plan.generated',
-      entity: `${task.title} (v${nextVersion})`,
-      diffPreview: `version: ${nextVersion}\ncasesCompiled: ${newPlan.cases.length}\nengine: "${newPlan.engine}/${newPlan.model}"\ndirective: "${feedback || 'Initial compilation from task prompt'}"`,
-    })
-
-    return newPlan
-  },
-
   updateTask: async (id: string, updates: Partial<Task>): Promise<Task> => {
     const all = await mockClient.getTasks()
     const idx = all.findIndex((t) => t.id === id)
@@ -471,149 +341,6 @@ export const mockClient = {
     all[idx] = { ...all[idx], ...updates, updatedAt: new Date().toISOString() }
     saveState(STORAGE_KEYS.tasks, all)
     return all[idx]
-  },
-
-  approvePlan: async (planId: string): Promise<TestPlan> => {
-    const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    const normalizedId = allPlans[planId]
-      ? planId
-      : allPlans[planId.replace('p-', 'plan-')]
-      ? planId.replace('p-', 'plan-')
-      : planId
-    let plan = allPlans[normalizedId] || allPlans[planId]
-    if (!plan) {
-      const rawTasks = loadState<Task[]>(STORAGE_KEYS.tasks, INITIAL_TASKS)
-      const foundTask = rawTasks.find(
-        (t) => t.currentPlanId === planId || t.currentPlanId === normalizedId
-      )
-      plan = {
-        id: planId,
-        taskId: foundTask?.id || 'tsk-201',
-        version: 1,
-        status: 'approved',
-        generatedBy: 'ai',
-        summary: foundTask?.title || 'Generated Plan',
-        createdAt: new Date().toISOString(),
-        engine: 'ollama',
-        model: 'ollama/qwen2.5:14b',
-        cases: [],
-      }
-    }
-    plan.status = 'approved'
-    plan.approvedAt = new Date().toISOString()
-    plan.approvedById = 'user-current'
-    allPlans[planId] = plan
-    allPlans[normalizedId] = plan
-    saveState(STORAGE_KEYS.plans, allPlans)
-
-    // Update task status safely
-    if (plan.taskId) {
-      try {
-        await mockClient.updateTask(plan.taskId, { status: 'approved' })
-      } catch {
-        // Safe fallback if taskId is untracked
-      }
-    }
-
-    const actor = getCurrentActor()
-    mockClient.createAuditLog({
-      actor: actor.name,
-      actorRole: actor.role,
-      action: 'plan.approved',
-      entity: `${plan.taskId} (v${plan.version})`,
-      diffPreview: `status: "in_review" → "approved"\napprovedBy: "${actor.name}"\nplanId: "${plan.id}"`,
-    })
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('testing_agent_plans_changed'))
-      window.dispatchEvent(new CustomEvent('testing_agent_tasks_changed'))
-    }
-
-    return plan
-  },
-
-  deletePlan: async (planId: string): Promise<void> => {
-    const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    delete allPlans[planId]
-    saveState(STORAGE_KEYS.plans, allPlans)
-  },
-
-  rejectPlan: async (planId: string): Promise<TestPlan> => {
-    const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    const normalizedId = allPlans[planId]
-      ? planId
-      : allPlans[planId.replace('p-', 'plan-')]
-      ? planId.replace('p-', 'plan-')
-      : planId
-    let plan = allPlans[normalizedId] || allPlans[planId]
-    if (!plan) {
-      const rawTasks = loadState<Task[]>(STORAGE_KEYS.tasks, INITIAL_TASKS)
-      const foundTask = rawTasks.find(
-        (t) => t.currentPlanId === planId || t.currentPlanId === normalizedId
-      )
-      plan = {
-        id: planId,
-        taskId: foundTask?.id || 'tsk-201',
-        version: 1,
-        status: 'rejected',
-        generatedBy: 'ai',
-        summary: foundTask?.title || 'Generated Plan',
-        createdAt: new Date().toISOString(),
-        engine: 'ollama',
-        model: 'ollama/qwen2.5:14b',
-        cases: [],
-      }
-    }
-    plan.status = 'rejected'
-    plan.rejectedAt = new Date().toISOString()
-    plan.rejectedById = 'user-current'
-    allPlans[planId] = plan
-    allPlans[normalizedId] = plan
-    saveState(STORAGE_KEYS.plans, allPlans)
-
-    const actor = getCurrentActor()
-    mockClient.createAuditLog({
-      actor: actor.name,
-      actorRole: actor.role,
-      action: 'plan.rejected',
-      entity: `${plan.taskId} (v${plan.version})`,
-      diffPreview: `status: "in_review" → "rejected"\nrejectedBy: "${actor.name}"\nplanId: "${plan.id}"`,
-    })
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('testing_agent_plans_changed'))
-      window.dispatchEvent(new CustomEvent('testing_agent_tasks_changed'))
-    }
-
-    return plan
-  },
-
-  updatePlanCases: async (planId: string, cases: TestCase[]): Promise<TestPlan> => {
-    const allPlans = loadState(STORAGE_KEYS.plans, INITIAL_PLANS)
-    const plan = allPlans[planId]
-    if (!plan) throw new Error('Plan not found')
-    if (plan.status === 'approved') {
-      // Lock rule: approved plan cannot be edited directly; creates vN+1
-      const newPlanId = `plan-${Date.now()}`
-      const newVersion: TestPlan = {
-        ...plan,
-        id: newPlanId,
-        version: plan.version + 1,
-        status: 'in_review',
-        approvedAt: undefined,
-        approvedById: undefined,
-        createdAt: new Date().toISOString(),
-        cases,
-      }
-      allPlans[newPlanId] = newVersion
-      saveState(STORAGE_KEYS.plans, allPlans)
-      await mockClient.updateTask(plan.taskId, { currentPlanId: newPlanId, status: 'plan_generated' })
-      return newVersion
-    }
-    plan.cases = cases
-    allPlans[planId] = plan
-    saveState(STORAGE_KEYS.plans, allPlans)
-    return plan
   },
 
   // Runs
@@ -676,93 +403,6 @@ export const mockClient = {
     return runsMap[id] || null
   },
 
-  triggerRun: async (planId: string): Promise<Run> => {
-    const plan = await mockClient.getPlanById(planId)
-    if (!plan) throw new Error('Plan not found')
-    const foundTask = await mockClient.getTaskById(plan.taskId)
-    const task: Task = foundTask || {
-      id: plan.taskId || 'tsk-201',
-      websiteId: 'web-1',
-      websiteName: 'Logistics Portal',
-      title: plan.summary || 'Autonomous Test Execution',
-      status: 'approved',
-      providerKind: 'ollama',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    }
-
-    const runId = `run-${Date.now()}`
-    const casesCount = plan.cases?.length || 3
-    const simulatedStepLogs: StepLog[] = (plan.cases || []).map((c, idx) => ({
-      id: `log-${Date.now()}-${idx + 1}`,
-      runId,
-      caseId: c.id,
-      stepId: c.steps?.[0]?.id || `step-${idx + 1}`,
-      caseTitle: c.title,
-      action: c.steps?.[0]?.action || c.title,
-      validationType: c.steps?.[0]?.validationType || 'route_check',
-      status: 'passed' as const,
-      startedAt: new Date().toISOString(),
-      endedAt: new Date().toISOString(),
-      durationMs: 250 + idx * 120,
-      checkPerformed: c.expectedOutcome || 'Assertion verified successfully.',
-      requestSummary: {
-        method: 'GET',
-        url: c.steps?.[0]?.target?.url || '/',
-      },
-      responseSummary: {
-        statusCode: 200,
-      },
-    }))
-    const totalDuration = simulatedStepLogs.reduce((acc, s) => acc + s.durationMs, 0) || 1420
-
-    const newRun: Run = {
-      id: runId,
-      planId,
-      taskId: task.id,
-      taskTitle: task.title,
-      websiteName: task.websiteName,
-      environment: 'staging',
-      runNumber: Math.floor(Math.random() * 900) + 100,
-      trigger: 'manual',
-      status: 'passed',
-      executor: 'http',
-      startedAt: new Date().toISOString(),
-      durationMs: totalDuration,
-      passRate: 100,
-      triggeredByName: 'Current User',
-      totalCases: casesCount,
-      passedCases: casesCount,
-      failedCases: 0,
-      stepLogs: simulatedStepLogs,
-    }
-
-    const runsMap = loadState(STORAGE_KEYS.runs, INITIAL_RUNS)
-    runsMap[runId] = newRun
-    saveState(STORAGE_KEYS.runs, runsMap)
-
-    await mockClient.updateTask(task.id, {
-      status: 'completed',
-      lastRunId: runId,
-      lastRunPassRate: 100,
-    })
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('testing_agent_runs_changed'))
-      window.dispatchEvent(new CustomEvent('testing_agent_tasks_changed'))
-    }
-
-    const actor = getCurrentActor()
-    mockClient.createAuditLog({
-      actor: actor.name,
-      actorRole: actor.role,
-      action: 'run.executed',
-      entity: `${newRun.id} (#${newRun.runNumber})`,
-      diffPreview: `task: "${task.title}"\nplan: "${planId}"\nstatus: "passed"\npassRate: 100%\nduration: ${(totalDuration / 1000).toFixed(2)}s`,
-    })
-
-    return newRun
-  },
-
   triggerAutonomousRun: async (
     taskId: string,
     body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean; recordVideo?: boolean }
@@ -771,14 +411,12 @@ export const mockClient = {
     const runId = `run-${Date.now()}`
     const newRun: Run = {
       id: runId,
-      planId: null,
       taskId,
       taskTitle: task?.title || 'Autonomous Task',
       websiteName: task?.websiteName || 'Target',
       environment: 'staging',
       runNumber: Math.floor(Math.random() * 900) + 100,
       trigger: 'manual',
-      mode: 'autonomous',
       goal: body?.goal || task?.prompt || task?.title || 'Autonomous check',
       status: 'passed',
       executor: 'playwright',
@@ -800,10 +438,7 @@ export const mockClient = {
   rerunRun: async (id: string): Promise<Run> => {
     const prev = await mockClient.getRunById(id)
     if (!prev) throw new Error('Run not found')
-    if (prev.mode === 'autonomous' || !prev.planId) {
-      return mockClient.triggerAutonomousRun(prev.taskId, { goal: prev.goal ?? undefined })
-    }
-    return mockClient.triggerRun(prev.planId)
+    return mockClient.triggerAutonomousRun(prev.taskId, { goal: prev.goal ?? undefined })
   },
 
   deleteRun: async (id: string): Promise<{ deleted: boolean; id: string }> => {
@@ -837,31 +472,6 @@ export const mockClient = {
     approved: boolean
   ): Promise<{ runId: string; approvalId: string; approved: boolean }> => {
     return { runId, approvalId, approved }
-  },
-
-  exportRunPlan: async (
-    runId: string,
-    options: { includeMutating?: boolean; taskName?: string }
-  ): Promise<{
-    targetTaskId: string
-    planId: string
-    plan: any
-    keptSteps: number
-    droppedSteps: number
-    healedSteps: number
-    needsReview: boolean
-  }> => {
-    const runsMap = loadState<Record<string, any>>(STORAGE_KEYS.runs, INITIAL_RUNS)
-    const run = runsMap[runId]
-    return {
-      targetTaskId: run?.taskId || 'task-1',
-      planId: `plan-${Date.now()}`,
-      plan: { summary: options.taskName || 'Exported Plan', cases: [] },
-      keptSteps: 0,
-      droppedSteps: 0,
-      healedSteps: 0,
-      needsReview: false,
-    }
   },
 
   // Members
@@ -1011,4 +621,3 @@ export const mockClient = {
     return newLog
   },
 }
-

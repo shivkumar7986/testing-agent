@@ -2,7 +2,8 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { Plus, ChevronDown, RefreshCw, Play, Sparkles, ArrowUpRight } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { Plus, ChevronDown, RefreshCw, Play, ArrowUpRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { EnvBadge, type EnvValue } from "@/components/domain/EnvBadge";
@@ -15,7 +16,6 @@ import { apiClient } from "@/lib/apiClient";
 import type { Website } from "@/mocks/data/websites.mock";
 import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
-import type { TestPlan } from "@/mocks/data/plans.mock";
 import { toast } from "sonner";
 
 const ENV_OPTIONS = [
@@ -30,7 +30,6 @@ interface QAEmployeeDashboardProps {
   websites: Website[];
   tasks: Task[];
   runs: Run[];
-  plans: TestPlan[];
   loading: boolean;
   onReload: () => void;
 }
@@ -39,85 +38,39 @@ export function QAEmployeeDashboard({
   websites,
   tasks,
   runs,
-  plans,
   loading,
   onReload,
 }: QAEmployeeDashboardProps) {
+  const router = useRouter();
   const { openFormDrawer } = useUIStore();
   const [selectedEnv, setSelectedEnv] = useState("All environments");
   const [envOpen, setEnvOpen] = useState(false);
   const [runsPage, setRunsPage] = useState(1);
   const [runsLimit, setRunsLimit] = useState(5);
 
-  // Dynamic Employee Tasks derived from `tasks` and `plans` props
-  const baseTasks = tasks.length > 0 ? tasks : [];
-  const dynamicEmployeeTasks = baseTasks.map((t) => {
-    // Find associated plan for this task
-    const associatedPlan =
-      (t.currentPlanId
-        ? plans.find(
-            (p) =>
-              p.id === t.currentPlanId ||
-              p.id === t.currentPlanId?.replace("plan-", "p-") ||
-              p.id === t.currentPlanId?.replace("p-", "plan-"),
-          )
-        : null) || plans.find((p) => p.taskId === t.id);
-
-    // Find associated website for environment
+  const dynamicEmployeeTasks = tasks.map((t) => {
     const associatedWebsite = websites.find((w) => w.id === t.websiteId);
     const env = (associatedWebsite?.environment ||
       (t as any).environment ||
       "staging") as EnvValue;
-
-    let statusBadge = "✎ Draft";
-    let badgeClass =
-      "bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text-muted)]";
-    let actionType: "run" | "fix" | "open" = "open";
-    let actionLabel = "Open task";
-    let leadNote: string | null = null;
-
-    if (associatedPlan?.status === "rejected" || t.status === "failed") {
-      statusBadge = "✕ Needs revision";
-      badgeClass =
-        "bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400";
-      actionType = "fix";
-      actionLabel = "✦ Fix & Regenerate";
-      leadNote =
-        associatedPlan?.feedbackNote ||
-        "Lead note: Add invalid signature 401 assertion step.";
-    } else if (associatedPlan?.status === "approved" || t.status === "approved") {
-      statusBadge = "✓ Approved";
-      badgeClass =
-        "bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400";
-      actionType = "run";
-      actionLabel = "▶ Run plan";
-    } else if (associatedPlan?.status === "in_review" || t.status === "in_review") {
-      statusBadge = "🕒 In review";
-      badgeClass =
-        "bg-[#FEF3C7] text-[#D97706] dark:bg-amber-950/40 dark:text-amber-400";
-      actionType = "open";
-      actionLabel = "Review plan";
-      leadNote = "Submitted to QA Lead for sign-off";
-    } else if (associatedPlan) {
-      statusBadge = "✦ Plan Ready";
-      badgeClass =
-        "bg-[#f1edf8] text-[#7846b9] dark:bg-emerald-950/40 dark:text-emerald-400";
-      actionType = "open";
-      actionLabel = "View plan";
-    }
-
     return {
       id: t.id,
       title: t.title,
-      statusBadge,
-      badgeClass,
+      statusBadge:
+        t.status === "failed"
+          ? "Needs attention"
+          : t.status === "running"
+            ? "Running"
+            : "Ready",
+      badgeClass:
+        t.status === "failed"
+          ? "bg-[#FEE2E2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-400"
+          : t.status === "running"
+            ? "bg-sky-500/15 text-sky-500"
+            : "bg-[#DCFCE7] text-[#16A34A] dark:bg-emerald-950/40 dark:text-emerald-400",
       website: t.websiteName || associatedWebsite?.name || "Logistics Portal",
       environment: env,
-      planVersion: associatedPlan ? `Plan v${associatedPlan.version}` : "Plan —",
-      leadNote,
-      actionType,
-      actionLabel,
-      planId: associatedPlan?.id || null,
+      taskId: t.id,
     };
   });
 
@@ -129,7 +82,6 @@ export function QAEmployeeDashboard({
       taskTitle: "Dispatcher role redirect",
       websiteName: "Logistics Portal",
       environment: "staging" as EnvValue,
-      planVersion: "v2",
       duration: "19.3s",
       started: "1h ago",
     },
@@ -139,7 +91,6 @@ export function QAEmployeeDashboard({
       taskTitle: "Invoice export CSV rules",
       websiteName: "Billing Admin",
       environment: "qa" as EnvValue,
-      planVersion: "v1",
       duration: "8.1s",
       started: "3h ago",
     },
@@ -175,8 +126,8 @@ export function QAEmployeeDashboard({
   const filteredAssignedWebsites = ASSIGNED_WEBSITES.filter((w) => matchesEnv(w.environment));
 
   const totalMyTasks = filteredTasks.length;
-  const draftCount = filteredTasks.filter((t) => t.statusBadge.includes("Draft")).length;
-  const needsRevisionCount = filteredTasks.filter((t) => t.actionType === "fix").length;
+  const draftCount = filteredTasks.filter((t) => t.statusBadge === "Ready").length;
+  const needsRevisionCount = filteredTasks.filter((t) => t.statusBadge === "Needs attention").length;
 
   const totalMyRuns = isAllEnvs ? 19 : filteredRuns.length;
   const passedMyRuns = isAllEnvs ? 16 : filteredRuns.filter((r) => r.status === "passed").length;
@@ -189,14 +140,14 @@ export function QAEmployeeDashboard({
       ? "84.2%"
       : "100%";
 
-  async function handleRunApprovedPlan(taskTitle: string, planId?: string | null) {
-    if (!planId) return;
-    toast.success(`Started autonomous execution: ${taskTitle}`);
+  async function handleRunTask(taskTitle: string, taskId: string) {
     try {
-      await apiClient.triggerRun(planId);
+      const run = await apiClient.triggerAutonomousRun(taskId);
+      toast.success(`Autonomous run started: ${taskTitle}`);
       onReload();
+      router.push(`/runs/${run.id}`);
     } catch {
-      // fallback
+      toast.error(`Failed to start autonomous run: ${taskTitle}`);
     }
   }
 
@@ -215,8 +166,7 @@ export function QAEmployeeDashboard({
             My QA Workspace
           </h1>
           <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
-            Author testing tasks, address QA Lead plan feedback, execute
-            approved runs, and triage failures.
+            Create autonomous testing tasks, run them against configured websites, and triage failures.
           </p>
         </div>
 
@@ -363,18 +313,18 @@ export function QAEmployeeDashboard({
         </Card>
       </div>
 
-      {/* Row 2: My Tasks & Plan Status (8 cols) & My Run Breakdown (4 cols) */}
+      {/* Row 2: My Autonomous Tasks & My Run Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left: My Tasks & Plan Status */}
+        {/* Left: My Autonomous Tasks */}
         <div className="lg:col-span-8">
           <Card className="p-5 flex flex-col justify-between min-h-[300px]">
             <div>
               <div className="flex items-center justify-between mb-4">
                 <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
-                  My Tasks & Plan Status
+                  My Autonomous Tasks
                 </h2>
                 <span className="text-[12px] text-gray-400 dark:text-neutral-500">
-                  Plans require QA Lead approval before running
+                  Tasks can be run directly by the autonomous agent
                 </span>
               </div>
 
@@ -414,61 +364,19 @@ export function QAEmployeeDashboard({
                           </span>
                           <EnvBadge env={task.environment} />
                           <span>·</span>
-                          <span>{task.planVersion}</span>
-                          {task.leadNote && (
-                            <>
-                              <span>·</span>
-                              <span
-                                className={cn(
-                                  "font-medium",
-                                  task.actionType === "fix"
-                                    ? "text-rose-600 dark:text-rose-400"
-                                    : "text-gray-500",
-                                )}
-                              >
-                                {task.leadNote}
-                              </span>
-                            </>
-                          )}
+                          <span>Autonomous agent</span>
                         </div>
                       </div>
 
                       {/* Action button */}
-                      {task.actionType === "run" ? (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          onClick={() =>
-                            handleRunApprovedPlan(task.title, task.planId)
-                          }
-                          className="shrink-0 h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white gap-1"
-                        >
-                          <Play className="h-3 w-3 fill-current" /> Run plan
-                        </Button>
-                      ) : task.actionType === "fix" ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          asChild
-                          className="shrink-0 h-8 px-3 text-[12px] gap-1 font-medium border-gray-200"
-                        >
-                          <Link href={`/plans/${task.planId}`}>
-                            <Sparkles className="h-3.5 w-3.5 text-[#7846b9]" />{" "}
-                            Fix & Regenerate
-                          </Link>
-                        </Button>
-                      ) : (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          asChild
-                          className="shrink-0 h-8 px-3 text-[12px] gap-1 font-medium border-gray-200"
-                        >
-                          <Link href={task.planId ? `/plans/${task.planId}` : `/tasks/${task.id}`}>
-                            Open <ArrowUpRight className="h-3.5 w-3.5 text-gray-400" />
-                          </Link>
-                        </Button>
-                      )}
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => handleRunTask(task.title, task.taskId)}
+                        className="shrink-0 h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white gap-1"
+                      >
+                        <Play className="h-3 w-3 fill-current" /> Run
+                      </Button>
                     </div>
                   ))
                 )}
@@ -546,9 +454,11 @@ export function QAEmployeeDashboard({
             <div className="pt-4 mt-4 border-t border-[var(--border)]">
               <Button
                 variant="secondary"
-                onClick={() =>
-                  toast.info("Re-running my last task: Verify login & Tracking")
-                }
+                onClick={() => {
+              const task = filteredTasks[0]
+              if (task) void handleRunTask(task.title, task.taskId)
+              else toast.info("Create a task before starting an autonomous run")
+                }}
                 className="w-full h-9 text-[12px] gap-1.5"
               >
                 <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" /> Re-run my
@@ -592,7 +502,7 @@ export function QAEmployeeDashboard({
                   <tr className="border-b border-[var(--border)] text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
                     <th className="text-left py-2.5 px-4 w-28">STATUS</th>
                     <th className="text-left py-2.5 px-4">TASK / WEBSITE</th>
-                    <th className="text-left py-2.5 px-4">PLAN</th>
+                    <th className="text-left py-2.5 px-4">EXECUTOR</th>
                     <th className="text-left py-2.5 px-4">DURATION</th>
                     <th className="text-left py-2.5 px-4">STARTED</th>
                     <th className="text-right py-2.5 px-4">ACTION</th>
@@ -637,7 +547,7 @@ export function QAEmployeeDashboard({
                           </div>
                         </td>
                         <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
-                          {run.planVersion}
+                          Autonomous
                         </td>
                         <td className="py-3 px-4 mono-data text-[12px] text-[var(--text)]">
                           {run.duration}

@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { Plus, ChevronDown, RefreshCw, ArrowUpRight, Check, CheckCircle2 } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -15,7 +16,6 @@ import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { Run } from '@/mocks/data/runs.mock'
-import type { TestPlan } from '@/mocks/data/plans.mock'
 import { toast } from 'sonner'
 
 const ENV_OPTIONS = [
@@ -30,7 +30,6 @@ interface QALeadDashboardProps {
   websites: Website[]
   tasks: Task[]
   runs: Run[]
-  plans: TestPlan[]
   loading: boolean
   onReload: () => void
 }
@@ -39,10 +38,10 @@ export function QALeadDashboard({
   websites,
   tasks,
   runs,
-  plans,
   loading,
   onReload,
 }: QALeadDashboardProps) {
+  const router = useRouter()
   const { openFormDrawer } = useUIStore()
   const [selectedEnv, setSelectedEnv] = useState('All environments')
   const [envOpen, setEnvOpen] = useState(false)
@@ -60,11 +59,6 @@ export function QALeadDashboard({
   const filteredRuns = runs.filter((run) => matchesEnv(run.environment))
   const filteredWebsites = websites.filter(
     (w) => w.status !== 'archived' && matchesEnv(w.environment)
-  )
-
-  // Dynamic Plans awaiting sign-off
-  const pendingPlans = plans.filter(
-    (p) => (p.status === 'in_review' || p.status === 'draft')
   )
 
   // 14 Stability bars
@@ -85,62 +79,10 @@ export function QALeadDashboard({
     { height: 86 },
   ]
 
-  // Dynamic review plans directly derived from `plans` prop
-  const inReviewPlans = plans.filter((p) => p.status === 'in_review')
-  const basePlans =
-    inReviewPlans.length > 0
-      ? inReviewPlans
-      : plans.filter((p) => p.status === 'in_review' || p.status === 'draft')
-
-  const dynamicLeadPlans = basePlans.map((p) => {
-    const associatedTask = tasks.find(
-      (t) => t.id === p.taskId || t.currentPlanId === p.id
-    )
-    const associatedWebsite = associatedTask
-      ? websites.find((w) => w.id === associatedTask.websiteId)
-      : websites.find((w) =>
-          p.summary?.toLowerCase().includes(w.name.toLowerCase())
-        )
-
-    const env = (associatedWebsite?.environment ||
-      (associatedTask as any)?.environment ||
-      'staging') as EnvValue
-    const createdDate = new Date(p.createdAt || Date.now())
-    const diffMins = Math.max(
-      1,
-      Math.floor((Date.now() - createdDate.getTime()) / 60000)
-    )
-    const timeAgo =
-      diffMins < 60 ? `${diffMins}m ago` : `${Math.floor(diffMins / 60)}h ago`
-
-    return {
-      id: p.id,
-      title: associatedTask?.title
-        ? `${associatedTask.title} (v${p.version})`
-        : p.summary || `Test Plan v${p.version}`,
-      website:
-        associatedTask?.websiteName ||
-        associatedWebsite?.name ||
-        'Logistics Portal',
-      environment: env,
-      author:
-        p.generatedBy === 'ai'
-          ? p.model?.includes('gemini')
-            ? 'Gemini 2.5'
-            : 'Ollama AI'
-          : 'Karan Verma',
-      casesCount: p.cases?.length || 4,
-      stepsCount:
-        p.cases?.reduce((acc, c) => acc + (c.steps?.length || 0), 0) || 6,
-      timeAgo,
-      taskId: p.taskId,
-    }
+  const filteredLeadTasks = tasks.filter((task) => {
+    const website = websites.find((item) => item.id === task.websiteId)
+    return matchesEnv(website?.environment)
   })
-
-  // Filtered views by environment
-  const filteredLeadPlans = dynamicLeadPlans.filter((p) =>
-    matchesEnv(p.environment)
-  )
   // Mock team runs matching Image 1
   const TEAM_RUNS = [
     {
@@ -213,15 +155,18 @@ export function QALeadDashboard({
       ? '85.7%'
       : '100%'
 
-  async function handleRerunLastApprovedPlan() {
-    toast.info('Triggered test execution for last approved plan: Verify login & Tracking')
+  async function handleRunLastTask() {
     try {
-      if (plans.length > 0) {
-        await apiClient.triggerRun(plans[0].id)
+      const task = filteredLeadTasks[0]
+      if (task) {
+        await apiClient.triggerAutonomousRun(task.id)
+        toast.success(`Autonomous run started: ${task.title}`)
         onReload()
+      } else {
+        toast.info('Create a task before starting an autonomous run')
       }
     } catch {
-      // fallback
+      toast.error('Failed to start autonomous run')
     }
   }
 
@@ -234,7 +179,7 @@ export function QALeadDashboard({
             QA Lead Overview
           </h1>
           <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
-            Review and lock AI test plans, verify website configurations, and monitor team execution quality.
+            Manage autonomous testing tasks, verify website configurations, and monitor team execution quality.
           </p>
         </div>
 
@@ -326,17 +271,17 @@ export function QALeadDashboard({
 
       {/* Row 1: 4 Top Metric Cards matching Image 1 */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Card 1: Awaiting my approval */}
+        {/* Card 1: Autonomous tasks */}
         <Card className="p-4 flex flex-col justify-between h-[105px]">
           <span className="text-[12px] font-medium text-gray-500 dark:text-neutral-400">
-            Awaiting my approval
+            Autonomous tasks
           </span>
           <div className="flex items-baseline justify-between mt-2">
             <span className="mono-data text-[28px] font-bold text-gray-900 dark:text-white leading-none">
-              {pendingPlans.length > 0 ? pendingPlans.length : filteredLeadPlans.length}
+              {filteredLeadTasks.length}
             </span>
             <span className="text-[12px] font-medium text-amber-600 dark:text-amber-400">
-              {filteredLeadPlans.filter((p) => p.casesCount >= 4).length} P1 urgent
+              ready to run
             </span>
           </div>
         </Card>
@@ -387,60 +332,70 @@ export function QALeadDashboard({
         </Card>
       </div>
 
-      {/* Row 2: Plans Awaiting Sign-Off (8 cols) & Website Config Readiness (4 cols) */}
+      {/* Row 2: Autonomous Tasks & Website Config Readiness */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left: Plans Awaiting Sign-Off */}
+        {/* Left: Autonomous Tasks */}
         <div className="lg:col-span-8">
           <Card className="p-5 flex flex-col justify-between min-h-[300px]">
             <div>
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-2">
                   <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
-                    Plans Awaiting Sign-Off
+                    Autonomous Tasks
                   </h2>
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FEF3C7] text-[#D97706] dark:bg-amber-950/40 dark:text-amber-400">
-                    {filteredLeadPlans.length} pending
+                    {filteredLeadTasks.length} available
                   </span>
                 </div>
               </div>
 
-              {/* Plans list */}
+              {/* Task list */}
               <div className="space-y-3">
-                {filteredLeadPlans.length === 0 ? (
+                {filteredLeadTasks.length === 0 ? (
                   <div className="p-8 text-center text-[var(--text-muted)] text-[13px] border border-dashed border-[var(--border)] rounded-lg">
-                    No pending plans awaiting sign-off for {selectedEnv} environment.
+                    No tasks found for {selectedEnv} environment.
                   </div>
                 ) : (
-                  filteredLeadPlans.map((plan) => (
+                  filteredLeadTasks.map((task) => (
                     <div
-                      key={plan.id}
+                      key={task.id}
                       className="p-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-hover)] transition-colors flex items-center justify-between gap-4"
                     >
                       <div className="min-w-0 space-y-1">
                         <h3 className="font-semibold text-[13px] text-[var(--text)] truncate">
-                          {plan.title}
+                          {task.title}
                         </h3>
                         <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] flex-wrap">
                           <span className="font-medium text-[var(--text)]">
-                            {plan.website}
+                            {task.websiteName}
                           </span>
-                          <EnvBadge env={plan.environment} />
-                          <span>·</span>
-                          <span>By {plan.author}</span>
-                          <span>·</span>
-                          <span>{plan.casesCount} cases</span>
-                          <span>·</span>
-                          <span>{plan.stepsCount} steps</span>
-                          <span>·</span>
-                          <span>{plan.timeAgo}</span>
+                          <EnvBadge env={(websites.find((website) => website.id === task.websiteId)?.environment || 'staging') as EnvValue} />
                         </div>
                       </div>
 
-                      <Button variant="secondary" size="sm" asChild className="shrink-0 h-8 px-3 text-[12px] gap-1">
-                        <Link href={`/plans/${plan.id}`}>
-                          Inspect &amp; Approve <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                        </Link>
-                      </Button>
+                      <div className="flex shrink-0 gap-2">
+                        <Button variant="secondary" size="sm" asChild className="h-8 px-3 text-[12px] gap-1">
+                          <Link href={`/tasks/${task.id}`}>
+                            Open <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          </Link>
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          className="h-8 px-3 text-[12px]"
+                          onClick={async () => {
+                            try {
+                              const run = await apiClient.triggerAutonomousRun(task.id)
+                              onReload()
+                              router.push(`/runs/${run.id}`)
+                            } catch {
+                              toast.error('Failed to start autonomous run')
+                            }
+                          }}
+                        >
+                          Run
+                        </Button>
+                      </div>
                     </div>
                   ))
                 )}
@@ -496,10 +451,10 @@ export function QALeadDashboard({
             <div className="pt-4 mt-4 border-t border-[var(--border)]">
               <Button
                 variant="secondary"
-                onClick={handleRerunLastApprovedPlan}
+                onClick={handleRunLastTask}
                 className="w-full h-9 text-[12px] gap-1.5"
               >
-                <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" /> Re-run last approved plan
+                <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" /> Run latest task
               </Button>
             </div>
           </Card>
@@ -653,4 +608,3 @@ export function QALeadDashboard({
     </div>
   )
 }
-

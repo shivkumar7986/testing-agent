@@ -218,11 +218,11 @@ export function AddUserDrawer({
                   className={selectClasses}
                 >
                   <option value="qa_engineer">
-                    QA Employee (Create tasks, edit plans, run tests)
+                    QA Employee (Create autonomous tasks and run tests)
                   </option>
                   {canAddRole(user?.role, 'qa_lead') && (
                     <option value="qa_lead">
-                      QA Lead (Approve plans, manage team, configure websites)
+                      QA Lead (Manage team, tasks, and website configuration)
                     </option>
                   )}
                   {canAddRole(user?.role, 'admin') && (

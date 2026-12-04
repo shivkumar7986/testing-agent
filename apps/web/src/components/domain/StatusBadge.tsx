@@ -3,8 +3,7 @@ import { cn } from '@/lib/utils'
 
 export type StatusValue =
   | 'queued' | 'running' | 'passed' | 'failed' | 'error' | 'cancelled' | 'skipped'
-  | 'pending' | 'in_review' | 'approved' | 'rejected' | 'draft'
-  | 'plan_generated' | 'completed' | 'superseded'
+  | 'pending' | 'draft' | 'completed'
 
 type StatusCfg = {
   label: string
@@ -14,19 +13,14 @@ type StatusCfg = {
 const STATUS_MAP: Record<StatusValue, StatusCfg> = {
   passed:         { label: 'Passed',      dot: 'bg-emerald-500' },
   completed:      { label: 'Completed',   dot: 'bg-emerald-500' },
-  approved:       { label: 'Approved',    dot: 'bg-emerald-500' },
   failed:         { label: 'Failed',      dot: 'bg-rose-500' },
-  rejected:       { label: 'Rejected',    dot: 'bg-rose-500' },
   cancelled:      { label: 'Cancelled',   dot: 'bg-rose-500' },
   error:          { label: 'Error',       dot: 'bg-rose-500' },
-  in_review:      { label: 'In Review',   dot: 'bg-amber-500' },
-  plan_generated: { label: 'Plan Ready',  dot: 'bg-emerald-500' },
   running:        { label: 'Running',     dot: 'bg-sky-500 animate-pulse' },
   queued:         { label: 'Queued',      dot: 'bg-neutral-400' },
   pending:        { label: 'Pending',     dot: 'bg-amber-500' },
   draft:          { label: 'Draft',       dot: 'bg-neutral-400' },
   skipped:        { label: 'Skipped',     dot: 'bg-neutral-400' },
-  superseded:     { label: 'Superseded',  dot: 'bg-neutral-400' },
 }
 
 interface StatusBadgeProps {

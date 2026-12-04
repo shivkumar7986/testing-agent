@@ -19,11 +19,7 @@ export const tasksService = {
     limit?: number
   }): Promise<any[] | { items: any[]; meta: PaginationMeta }> {
     const statusFilter =
-      filters.status && filters.status !== 'all'
-        ? filters.status === 'in_review'
-          ? { in: ['in_review', 'plan_generated'] as any[] }
-          : (filters.status as any)
-        : undefined
+      filters.status && filters.status !== 'all' ? (filters.status as any) : undefined
     const where: any = {
       ...(filters.websiteId && filters.websiteId !== 'all' ? { websiteId: filters.websiteId } : {}),
       ...(filters.websiteName && filters.websiteName !== 'all'
@@ -52,7 +48,6 @@ export const tasksService = {
       where,
       include: {
         website: { select: { name: true, environment: true } },
-        plans: { take: 1, orderBy: { version: 'desc' }, select: { id: true, status: true } },
         runs: { take: 1, orderBy: { startedAt: 'desc' }, select: { id: true, status: true, report: { select: { passRate: true } } } },
       },
       orderBy: { createdAt: 'desc' },
@@ -62,7 +57,6 @@ export const tasksService = {
     const items = tasks.map((t) => ({
       ...t,
       websiteName: t.website.name,
-      currentPlanId: t.plans[0]?.id ?? null,
       lastRunId: t.runs[0]?.id ?? null,
       lastRunPassRate: t.runs[0]?.report?.passRate ?? null,
     }))
@@ -75,7 +69,6 @@ export const tasksService = {
       where: { id },
       include: {
         website: true,
-        plans: { orderBy: { version: 'desc' } },
         runs: { orderBy: { startedAt: 'desc' }, take: 20 },
       },
     })
@@ -124,7 +117,7 @@ export const tasksService = {
         model: input.model ?? null,
         priority: mappedPriority,
         tags: input.tags ?? [],
-        mode: input.mode === 'planned' ? 'planned' : 'autonomous',
+        mode: 'autonomous',
         ...(input.autonomousConfig ? { autonomousConfig: input.autonomousConfig } : {}),
         createdById: actor.sub,
       },
@@ -147,7 +140,7 @@ export const tasksService = {
 
   async update(
     id: string,
-    input: { title?: string; prompt?: string; instruction?: string; mode?: 'planned' | 'autonomous'; autonomousConfig?: Record<string, unknown> },
+    input: { title?: string; prompt?: string; instruction?: string; autonomousConfig?: Record<string, unknown> },
     actor: { sub: string; name: string; role: string }
   ) {
     const existing = await prisma.task.findUnique({ where: { id } })
@@ -159,7 +152,6 @@ export const tasksService = {
       data: {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
-        ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(input.autonomousConfig !== undefined ? { autonomousConfig: input.autonomousConfig as any } : {}),
       },
       include: { website: true },
@@ -394,4 +386,3 @@ export const tasksService = {
     return { suggestion: fallbackSuggestion, source: 'fallback' }
   },
 }
-

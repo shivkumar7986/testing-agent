@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { RunExecutionView } from '@/components/domain/RunExecutionView'
 import { useRunSocket } from '@/lib/socket'
@@ -12,22 +12,6 @@ export default function RunPage({ params }: { params: { id: string } }) {
   const router = useRouter()
   const { run, setRun, liveFrame, pendingApproval, setPendingApproval } = useRunSocket(params.id)
   const [approvalBusy, setApprovalBusy] = useState(false)
-
-  useEffect(() => {
-    if (
-      process.env.NEXT_PUBLIC_USE_MOCKS !== 'false' &&
-      run &&
-      run.status === 'running' &&
-      run.stepLogs.length === 0 &&
-      run.planId
-    ) {
-      apiClient.getPlanById(run.planId).then((plan) => {
-        if (plan) {
-          mockSocket.startLiveRunSimulation(run.id, plan)
-        }
-      })
-    }
-  }, [run])
 
   if (!run) {
     return (

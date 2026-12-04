@@ -32,7 +32,6 @@ export function saveSessionState(websiteId: string, roleSlug: string, state: any
     const encrypted = encryptSecret(JSON.stringify(state))
     fs.writeFileSync(file, encrypted, 'utf8')
   } catch {
-    // Non-fatal: session caching failure must never break plan generation or runs
+    // Non-fatal: session caching failure must never break autonomous runs
   }
 }
-

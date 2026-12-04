@@ -14,7 +14,6 @@ import {
   Monitor,
   Terminal,
   Sparkles,
-  FileDown,
   Lock,
   CheckCircle2,
   Loader2,
@@ -261,7 +260,6 @@ interface RunExecutionViewProps {
   onApprovalDecision?: (approved: boolean) => void
   onCancel?: () => void
   onRerun?: () => void
-  onOpenExportModal?: () => void
 }
 
 export function RunExecutionView({
@@ -273,7 +271,6 @@ export function RunExecutionView({
   onApprovalDecision,
   onCancel,
   onRerun,
-  onOpenExportModal,
 }: RunExecutionViewProps) {
   const [activeTab, setActiveTab] = useState<'cases' | 'bugs' | 'video'>('cases')
   const [caseFilter, setCaseFilter] = useState<'all' | 'failed' | 'passed'>('all')
@@ -284,7 +281,6 @@ export function RunExecutionView({
   const [showLiveStream, setShowLiveStream] = useState(true)
 
   const isLive = run.status === 'running' || run.status === 'queued'
-  const isAutonomous = run.mode === 'autonomous'
   const fallbackPath = run.testScope?.startPath || '/'
 
   const sortedFindings: FindingItem[] = [...((run as any).findings || [])].sort(
@@ -298,7 +294,7 @@ export function RunExecutionView({
   for (const log of run.stepLogs || []) {
     const autoId = extractAutoStepId(log)
     if (autoId) stepByAutoId.set(autoId, log)
-    if (!(isAutonomous && isValidationCheckLog(log))) {
+    if (!isValidationCheckLog(log)) {
       primarySteps.push(log)
     }
   }
@@ -359,12 +355,6 @@ export function RunExecutionView({
         : `${getApiBaseUrl()}${rawVideoUrl}`
       : null
 
-  const plannedCasesList = (run as any)?.plan?.cases || []
-  const caseResultsList = (run as any)?.caseResults || []
-  const caseStatusLookup = new Map<string, string>(
-    caseResultsList.map((cr: any) => [cr.caseId, cr.status])
-  )
-
   type TestCaseGroup = {
     id: string
     code: string
@@ -395,7 +385,7 @@ export function RunExecutionView({
     includeInit?: boolean
   }> = []
 
-  if (isAutonomous && checklistItems.length > 0) {
+  if (checklistItems.length > 0) {
     checklistItems.forEach((item, idx) => {
       const evIds = new Set(item.evidenceStepIds || [])
       const matchedSteps = blockSteps.filter((l) => {
@@ -438,30 +428,12 @@ export function RunExecutionView({
         steps: unassigned,
       })
     }
-  } else if (!isAutonomous && plannedCasesList.length > 0) {
-    plannedCasesList.forEach((c: any, idx: number) => {
-      const cSteps = blockSteps.filter((s: any) => s.caseId === c.id)
-      const st = caseStatusLookup.get(c.id) || (cSteps.some((s) => s.status === 'failed') ? 'failed' : cSteps.length ? 'passed' : 'pending')
-      const mappedStatus: TestCaseGroup['status'] =
-        st === 'passed' ? 'passed' : st === 'failed' || st === 'error' ? 'failed' : st === 'skipped' ? 'skipped' : 'pending'
-      rawTestCases.push({
-        id: c.id,
-        title: c.title,
-        area: c.isOptional ? 'optional' : 'planned',
-        risk: c.isOptional ? 'optional' : 'required',
-        status: mappedStatus,
-        rawStatus: st,
-        note: c.expectedOutcome || c.objective,
-        steps: cSteps,
-        includeInit: idx === 0,
-      })
-    })
   } else {
     const hasFail = blockSteps.some((l) => l.status === 'failed')
     rawTestCases.push({
       id: 'tc-default',
       title: run.goal || run.taskTitle || 'Test Execution',
-      area: isAutonomous ? 'autonomous' : 'planned',
+      area: 'autonomous',
       risk: 'safe',
       status: isLive ? 'in_progress' : hasFail ? 'failed' : blockSteps.length > 0 ? 'passed' : 'pending',
       rawStatus: run.status,
@@ -576,20 +548,12 @@ export function RunExecutionView({
           ? 'Cancelled'
           : 'Failed'
 
-  const plannedCases = (run as any)?.plan?.cases || []
-  const caseResults = (run as any)?.caseResults || []
-  const caseStatusMap = new Map<string, string>(
-    caseResults.map((cr: any) => [cr.caseId, cr.status])
-  )
-
   const latestLiveStep = blockSteps.length > 0 ? blockSteps[blockSteps.length - 1] : null
   const latestLiveUrl =
     (latestLiveStep as any)?.requestSummary?.postUrl ||
     (latestLiveStep as any)?.requestSummary?.preUrl ||
     fallbackPath
-  const liveItems =
-    isAutonomous && checklistItems.length > 0
-      ? checklistItems.map((item) => {
+  const liveItems = checklistItems.map((item) => {
           const matched = findStepLogForChecklistItem(item)
           const stepNum = matched ? stepNumberByLogId.get(matched.id) : null
           return {
@@ -598,17 +562,6 @@ export function RunExecutionView({
             status: item.status,
             stepCount: item.evidenceStepIds?.length || 0,
             currentStepNum: stepNum,
-          }
-        })
-      : plannedCases.map((c: any) => {
-          const st = caseStatusMap.get(c.id) || 'pending'
-          const cSteps = blockSteps.filter((s: any) => s.caseId === c.id)
-          return {
-            id: c.id,
-            title: c.title,
-            status: st,
-            stepCount: cSteps.length,
-            currentStepNum: cSteps.length > 0 ? stepNumberByLogId.get(cSteps[cSteps.length - 1].id) : null,
           }
         })
   const liveDoneCount = liveItems.filter(
@@ -681,15 +634,6 @@ export function RunExecutionView({
           </div>
 
           <div className="flex items-center gap-2">
-            {variant === 'report' &&
-              isAutonomous &&
-              Array.isArray((run as any)?.recordedSteps) &&
-              (run as any).recordedSteps.length > 0 &&
-              onOpenExportModal && (
-                <Button variant="secondary" size="sm" onClick={onOpenExportModal} className="gap-1.5">
-                  <FileDown className="h-3.5 w-3.5" /> Export Plan
-                </Button>
-              )}
             {variant === 'run' && !isLive && (run as any)?.report?.id && (
               <Button variant="secondary" size="sm" asChild>
                 <Link href={`/reports/${run.id}`}>View Report</Link>

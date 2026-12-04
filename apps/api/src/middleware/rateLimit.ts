@@ -14,10 +14,3 @@ export const loginLimiter = rateLimit({
   legacyHeaders: false,
 })
 
-export const planGenLimiter = rateLimit({
-  windowMs: 60_000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-})
-

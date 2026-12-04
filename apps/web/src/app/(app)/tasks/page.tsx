@@ -152,7 +152,7 @@ function TasksPageContent() {
             Tasks
           </h1>
           <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
-            Natural-language testing goals compiled into versioned, human-approved test plans.
+            Define testing goals and let the autonomous agent explore, execute, and report.
           </p>
         </div>
 
@@ -244,16 +244,13 @@ function TasksPageContent() {
                   <th className="text-left py-3.5 px-6 font-semibold w-20">ID</th>
                   <th className="text-left py-3.5 px-4 font-semibold">NAME</th>
                   <th className="text-left py-3.5 px-4 font-semibold">WEBSITE</th>
-                  <th className="text-left py-3.5 px-4 font-semibold w-32">MODE</th>
+                  <th className="text-left py-3.5 px-4 font-semibold w-32">AGENT</th>
                   <th className="text-left py-3.5 px-4 font-semibold w-36">STATUS</th>
                   <th className="text-right py-3.5 px-6 font-semibold w-48">ACTION</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
-                {tasks.map((task, idx) => {
-                  const isPlanReady = Boolean(task.currentPlanId) || task.status !== 'draft'
-
-                  return (
+                {tasks.map((task, idx) => (
                     <tr
                       key={task.id}
                       className="hover:bg-[var(--hover-row)] transition-colors"
@@ -283,34 +280,18 @@ function TasksPageContent() {
                         {task.websiteName}
                       </td>
 
-                      {/* Column 4: MODE */}
+                      {/* Column 4: Agent */}
                       <td className="py-3.5 px-4">
-                        {task.mode === 'autonomous' ? (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 text-[11.5px] font-semibold text-emerald-600 dark:text-emerald-300">
-                            Autonomous
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] text-[11.5px] font-medium text-[var(--text-muted)]">
-                            Planned
-                          </span>
-                        )}
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 text-[11.5px] font-semibold text-emerald-600 dark:text-emerald-300">
+                          Autonomous
+                        </span>
                       </td>
 
                       {/* Column 5: STATUS */}
                       <td className="py-3.5 px-4">
-                        {task.mode === 'autonomous' ? (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Agent Ready
-                          </span>
-                        ) : isPlanReady ? (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Plan Ready
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
-                            <span className="h-1.5 w-1.5 rounded-full bg-rose-500 shrink-0" /> Not Generated
-                          </span>
-                        )}
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Agent Ready
+                        </span>
                       </td>
 
                       {/* Column 5: ACTION */}
@@ -345,8 +326,7 @@ function TasksPageContent() {
                         </div>
                       </td>
                     </tr>
-                  )
-                })}
+                ))}
               </tbody>
             </table>
           </div>
@@ -405,7 +385,7 @@ function TasksPageContent() {
                   <span className="font-semibold">{deleteTarget.title}</span>?
                 </p>
                 <p className="text-[12.5px] text-[var(--text-muted)] leading-relaxed">
-                  All associated test plans, execution runs, step logs, and reports for this task will also be permanently deleted.
+                  All associated runs, step logs, and reports for this task will also be permanently deleted.
                 </p>
               </div>
 

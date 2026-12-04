@@ -6,7 +6,6 @@ import { apiClient } from "@/lib/apiClient";
 import type { Website } from "@/mocks/data/websites.mock";
 import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
-import type { TestPlan } from "@/mocks/data/plans.mock";
 import { StateView } from "@/components/data/StateView";
 import { AdminDashboard } from "@/components/dashboard/AdminDashboard";
 import { QALeadDashboard } from "@/components/dashboard/QALeadDashboard";
@@ -20,7 +19,6 @@ export default function DashboardPage() {
   const [websites, setWebsites] = useState<Website[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
-  const [plans, setPlans] = useState<TestPlan[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -31,13 +29,11 @@ export default function DashboardPage() {
     };
 
     window.addEventListener("testing_agent_tasks_changed", handleUpdate);
-    window.addEventListener("testing_agent_plans_changed", handleUpdate);
     window.addEventListener("testing_agent_websites_changed", handleUpdate);
     window.addEventListener("testing_agent_runs_changed", handleUpdate);
 
     return () => {
       window.removeEventListener("testing_agent_tasks_changed", handleUpdate);
-      window.removeEventListener("testing_agent_plans_changed", handleUpdate);
       window.removeEventListener("testing_agent_websites_changed", handleUpdate);
       window.removeEventListener("testing_agent_runs_changed", handleUpdate);
     };
@@ -46,17 +42,15 @@ export default function DashboardPage() {
   async function loadDashboardData() {
     try {
       setLoading(true);
-      const [fetchedWebsites, fetchedTasks, fetchedRuns, fetchedPlans] =
+      const [fetchedWebsites, fetchedTasks, fetchedRuns] =
         await Promise.all([
           apiClient.getWebsites(),
           apiClient.getTasks(),
           apiClient.getRuns(),
-          apiClient.getPlans(),
         ]);
       setWebsites(fetchedWebsites);
       setTasks(fetchedTasks);
       setRuns(fetchedRuns);
-      setPlans(fetchedPlans);
     } catch {
       toast.error("Failed to load dashboard metrics");
     } finally {
@@ -79,7 +73,6 @@ export default function DashboardPage() {
         websites={websites}
         tasks={tasks}
         runs={runs}
-        plans={plans}
         loading={loading}
         onReload={loadDashboardData}
       />
@@ -92,7 +85,6 @@ export default function DashboardPage() {
         websites={websites}
         tasks={tasks}
         runs={runs}
-        plans={plans}
         loading={loading}
         onReload={loadDashboardData}
       />
@@ -105,7 +97,6 @@ export default function DashboardPage() {
       websites={websites}
       tasks={tasks}
       runs={runs}
-      plans={plans}
       loading={loading}
       onReload={loadDashboardData}
     />

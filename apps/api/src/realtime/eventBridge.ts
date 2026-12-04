@@ -17,15 +17,8 @@ export function getLatestRunFrame(runId: string): string | undefined {
   return latestFrames.get(runId)
 }
 
-export function emitJobEvent(jobId: string, event: string, payload: unknown) {
-  emitter.emit('job', { jobId, event, payload })
-}
-
 export function startEventBridge(io: Server) {
   emitter.on('run', ({ runId, event, payload }) => {
     io.to(`run:${runId}`).emit(event, payload)
-  })
-  emitter.on('job', ({ jobId, event, payload }) => {
-    io.to(`job:${jobId}`).emit(event, payload)
   })
 }

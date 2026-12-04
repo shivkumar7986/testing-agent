@@ -236,9 +236,9 @@ async function main() {
         },
         {
           name: 'qa_lead',
-          description: 'QA Lead who leads the team and can approve plans',
+          description: 'QA Lead who manages autonomous tasks and reviews run reports',
           landingPath: '/dashboard',
-          allowedModules: ['Dashboard', 'websites', 'tasks', 'plans', 'reports', 'settings'],
+          allowedModules: ['Dashboard', 'Websites', 'Tasks', 'Reports', 'Settings'],
         },
       ],
       modules: [

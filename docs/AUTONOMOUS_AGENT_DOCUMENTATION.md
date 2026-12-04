@@ -5,17 +5,17 @@ This document explains **how the Autonomous Agent works end-to-end**, **every fi
 ---
 
 ## Table of Contents
-1. [High-Level Overview & Comparison](#1-high-level-overview--comparison)
+1. [High-Level Overview](#1-high-level-overview)
 2. [System Architecture & Execution Diagrams](#2-system-architecture--execution-diagrams)
 3. [End-to-End Execution Lifecycle](#3-end-to-end-execution-lifecycle)
 4. [Detailed Subsystems](#4-detailed-subsystems)
    - 4.1 [AI Scope & Step Decision Engine](#41-ai-scope--step-decision-engine)
    - 4.2 [DOM Observation, Element Indexing & Vision](#42-dom-observation-element-indexing--vision)
    - 4.3 [Action Execution & Automated Form Standards](#43-action-execution--automated-form-standards)
-   - 4.4 [Expectation Verifier, Passive Detectors & Telemetry](#44-expectation-verifier-passive-detectors--telemetry)
+   - 4.4 [Expectation Verifier, Telemetry & Live Streaming](#44-expectation-verifier-telemetry--live-streaming)
    - 4.5 [Memory, Frontier Cache & Stall Recovery](#45-memory-frontier-cache--stall-recovery)
    - 4.6 [Safety Policy, SSRF Guard, Secret Vault & Approvals](#46-safety-policy-ssrf-guard-secret-vault--approvals)
-   - 4.7 [Plan Export (Autonomous Run -> Deterministic Playwright Plan)](#47-plan-export-autonomous-run---deterministic-playwright-plan)
+   - 4.7 [Report Persistence & Recovery](#47-report-persistence--recovery)
 5. [Complete File-by-File Guide](#5-complete-file-by-file-guide)
    - 5.1 [`packages/shared`](#51-packagesshared)
    - 5.2 [`packages/ai`](#52-packagesai)
@@ -28,17 +28,11 @@ This document explains **how the Autonomous Agent works end-to-end**, **every fi
 
 ---
 
-## 1. High-Level Overview & Comparison
+## 1. High-Level Overview
 
-The platform supports two execution modes stored in `Task.mode` and `Run.mode`:
+The application code now supports one execution workflow: **Autonomous Agent**. A task supplies a natural-language goal, and the agent observes the live site, builds a run-specific `TestScope`, then executes an **Observe -> Think -> Act -> Verify** loop. Runs produce step logs, findings, a report, optional video, and a real-time screencast.
 
-| Aspect | Autonomous Mode (`autonomous`) | Planned Mode (`planned`) |
-|---|---|---|
-| **Planning** | Generates a dynamic `TestScope` checklist from live page observation right when the run starts. | User generates/reviews/approves a static `TestPlan` before running. |
-| **Execution Loop** | Closed **Observe -> Think -> Act -> Verify** loop powered by an LLM (`OllamaProvider` or `GeminiProvider`). | Executes fixed `PlaywrightPlan` steps sequentially via `runPlan`. |
-| **Queue Runner** | Runs asynchronously in the API process via `runQueue` (`apps/api/src/queues/producers.ts`). | Triggered via `runQueue` (`producers.ts`) or standalone BullMQ workers (`apps/worker/src/index.ts`). |
-| **Outputs** | `StepLog[]`, `RunFinding[]`, updated `TestScope` checklist, `BudgetState`, `RecordedStep[]`, `Report`, optional `.webm` video, and live screenshots. | `StepLog[]`, `RunCaseResult[]`, `Report`, optional `.webm` video. |
-| **Reusability** | Verified steps (`verdict === 'met'`) can be exported into a reusable Planned Test via **Export as Test Plan**. | Directly re-runnable deterministic test plan. |
+The Prisma schema, migrations, and existing database records were intentionally left unchanged. Legacy `Task.mode`, `Run.mode`, and plan relations therefore remain in the database for now, but new tasks/runs are autonomous and no Planned-mode creation, approval, execution, or export workflow is exposed by the application.
 
 ---
 
@@ -48,8 +42,11 @@ The platform supports two execution modes stored in `Task.mode` and `Run.mode`:
 
 ```mermaid
 flowchart LR
-  UI["apps/web (Next.js UI)"] -->|REST API| API["apps/api (Express Routes & Services)"]
-  UI <-->|Socket.io / Polling| RT["apps/api/src/realtime (eventBridge + socket)"]
+  UI["apps/web (Next.js UI)"] -->|REST /api/v1 + Socket.IO /socket.io| PROXY["Next.js rewrites (next.config.js)"]
+  PROXY -->|HTTP proxy to INTERNAL_API_URL| API["apps/api (Express Routes & Services)"]
+  API -->|isAllowedWebOrigin (HTTP + Socket.IO CORS)| CORS["apps/api/src/config/cors.ts"]
+  API --> RT["apps/api/src/realtime (eventBridge + socket)"]
+  RT -->|Socket.IO run events| PROXY
   API -->|"enqueue runId"| Q["runQueue (InProcessQueue in producers.ts)"]
   Q --> DB[("MySQL via @testing-agent/db")]
   Q --> AI["@testing-agent/ai (scope, decide, prompts, memory, cache)"]
@@ -75,6 +72,8 @@ sequenceDiagram
   API->>AI: draftTestScope(goal, startPath, observation)
   AI-->>API: TestScope (checklist items chk-1..chk-N)
   API->>User: socket event run.scope
+  Runner->>Browser: Navigate to run URL and capture initial JPEG
+  Runner->>API: onFrame(initial screenshot) -> run.frame
 
   loop Until goal_complete / budget exhausted / stuck / cancelled / fatal_error
     Runner->>Browser: observe() - tag interactive elements with data-agent-id
@@ -97,6 +96,39 @@ sequenceDiagram
   API->>User: socket event run.finished -> Report ready
 ```
 
+### 2.3 Live Screencast & Late-Join Hydration
+
+```mermaid
+sequenceDiagram
+  participant Runner as autonomousRunner.ts
+  participant Session as launchSession() / Chromium
+  participant Bridge as eventBridge.ts
+  participant Socket as socket.ts
+  participant Web as useRunSocket()
+  participant Runs as runs.service.ts
+
+  Runner->>Session: Navigate to start URL
+  Runner->>Session: Capture immediate JPEG before first DOM observation
+  Runner->>Bridge: emit run.frame { image }
+  Bridge->>Bridge: Cache latest image by runId
+  Session-->>Bridge: CDP Page.screencastFrame events
+  Session->>Session: Every 1.4s, screenshot if no frame for 1.2s
+  Session->>Bridge: onFrame(...) for CDP or fallback image
+  Web->>Runs: GET /runs/:id (initial load / 2s polling)
+  Runs-->>Web: latestFrame while run is queued or running
+  Web->>Socket: Connect and emit join:run(runId)
+  Socket->>Bridge: getLatestRunFrame(runId)
+  Bridge-->>Socket: Latest cached image, if present
+  Socket-->>Web: run.frame { image }
+  Bridge->>Bridge: Delete cache on run.finished or run.cancelled
+```
+
+### 2.4 Browser API, Proxy & CORS Flow
+
+In the browser, `getApiBaseUrl()` returns the relative `/api/v1` path and `getWsUrl()` returns the current page origin. `next.config.js` rewrites `/api/v1/:path*` and `/socket.io/:path*` to `INTERNAL_API_URL` (default `http://127.0.0.1:4000`). This keeps browser requests same-origin while allowing the web server and API to run on separate hosts/ports. Server-side API callers can use `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_WS_URL` overrides.
+
+The Express middleware and Socket.IO server both call `isAllowedWebOrigin()`. It accepts requests without an `Origin`, the configured `WEB_ORIGIN`, and HTTP(S) origins using the configured web origin's effective port (including default ports). The helper matches the port, not the hostname; malformed or other-port origins are rejected.
+
 ---
 
 ## 3. End-to-End Execution Lifecycle
@@ -109,7 +141,7 @@ sequenceDiagram
 2. **Starting a Run (`runs.routes.ts` & `runs.service.ts`)**
    - Frontend (`tasks/[id]/page.tsx` -> `handleRunAutonomous`) sends `POST /api/v1/tasks/:id/autonomous-runs`.
    - `runsService.triggerAutonomousRun` creates a `Run` database record (`status: 'queued'`, `mode: 'autonomous'`, incremented `runNumber`), updates `Task.status = 'running'`, and adds `{ runId }` to `runQueue`.
-   - Frontend navigates to `/runs/:id` where `useRunSocket` subscribes to room `run:<runId>` (and falls back to 2-second HTTP polling when WebSocket is disconnected or mock mode is active).
+   - Frontend navigates to `/runs/:id` where `useRunSocket` first fetches the run (including `latestFrame` when available). It opens a Socket.IO connection and joins `run:<runId>` only while the run is queued/running; completed runs do not leave a background polling connection open. On join, the socket immediately replays the backend's cached latest frame, so a reload or late-joining viewer need not wait for the next browser frame. Active runs use the Socket.IO polling-to-WebSocket upgrade when supported plus a 2-second HTTP fallback. After five failed reconnect attempts, the socket stops retrying and HTTP polling continues; mock mode uses the mock socket.
 
 3. **Execution Context & Security Prep (`producers.ts` -> `buildWebsiteExecutionContext` & `executeAutonomousRun`)**
    - `assertSafeTarget` validates `website.baseUrl` against SSRF rules (blocks private/loopback IP ranges unless `ALLOW_PRIVATE_TARGETS === 'true'` or `website.isInternal` is set).
@@ -123,7 +155,7 @@ sequenceDiagram
    - The AI returns structured `TestScope` items (`id`, `area`, `title`, `scenarios`, `risk`, `status: 'pending'`, `evidenceStepIds: []`), which are stored in `Run.testScope` and emitted live via `run.scope`.
 
 5. **Autonomous Control Loop (`runAutonomous` in `autonomousRunner.ts`)**
-   - Launches headless/headed Chromium with `installGuard` (network host & scheme guard), `attachTelemetry` (console, page errors, failed HTTP requests, auto-dismissed JS dialogs), optional `.webm` recording in `/tmp/sentinel-shots/<runId>/`, and a throttled live screenshot frame emitter (`onFrame` -> `run.frame`).
+   - Launches headless/headed Chromium with `installGuard` (network host & scheme guard), `attachTelemetry` (console, page errors, failed HTTP requests, auto-dismissed JS dialogs), optional `.webm` recording in `/tmp/sentinel-shots/<runId>/`, and a live frame emitter (`onFrame` -> `run.frame`). After navigating to the run URL, it emits an initial JPEG before the first DOM observation. `launchSession()` then streams CDP screencast frames and runs a 1.4-second screenshot fallback timer whenever no frame has been sent for 1.2 seconds.
    - On every iteration:
      1. **Check cancellation / budget** (`shouldCancel()`, `budget.exhausted()`).
      2. **Observe DOM** (`observe`): annotates visible interactive controls with `[data-agent-id="e1"]..[data-agent-id="eN"]`, computes SHA1 state `fingerprint`, extracts form/table/dialog/alert structure, masks password values, and checks `wantsVision` to optionally attach a masked JPEG (`captureMaskedVisionJpeg`).
@@ -172,7 +204,7 @@ sequenceDiagram
 
 ### 4.3 Action Execution & Automated Form Standards
 - **`packages/executor/src/autonomous/act.ts`**:
-  - Maps `agentId` back to `[data-agent-id="..."]` across `framePath` and captures a durable `RecordedLocator` (`testid` -> `role` -> `label` -> `css`) for future plan export.
+  - Maps `agentId` back to `[data-agent-id="..."]` across `framePath` and captures a durable `RecordedLocator` (`testid` -> `role` -> `label` -> `css`) as execution evidence.
   - Handles 12 action types: `click`, `fill`, `select`, `check`, `upload`, `hover`, `press`, `scroll`, `navigate`, `goBack`, `standardChecks`, `finish`.
   - **`click`**: checks disabled state (`isDisabled`, `.disabled`, `pointer-events: none`) cleanly; handles checkbox/radio label click fallback when inputs intercept pointer events; waits for open modals/croppers to close; detects final submit labels (`FINAL_SUBMIT_LABEL_RE`) and runs `waitForPostSubmitSettled()` (polls `hasVisibleLoader()` up to 10s, avoiding false matches like `uploader`/`downloader`/`crop`).
   - **`fill`**: resolves `valueRef` via `SecretVault` (masking logged output only for `valueRef` secrets while displaying actual unmasked dummy QA values in logs/UI), fills value, and dispatches `keyup` + `change` + `blur` so client-side validation frameworks react immediately.
@@ -190,7 +222,7 @@ sequenceDiagram
     8. `Invalid credentials rejected` (on compact login forms)
   - Emits each result through `onStandardCheck` with `pageName`, `formName`, `inputName`, `requiredFields`, `testedFields`, `verifiedSummary`, and `semanticSummary`, which `ValidationCoverageCard.tsx` renders in the UI.
 
-### 4.4 Expectation Verifier, Passive Detectors & Telemetry
+### 4.4 Expectation Verifier, Telemetry & Live Streaming
 - **`packages/executor/src/autonomous/telemetry.ts`**:
   - `attachTelemetry(page)` captures and drains per-step: JS `dialog` popups (auto-dismissed, text recorded), `console` errors, `pageerror` exceptions, HTTP responses `>= 400`, and `requestfailed` network errors.
 - **`packages/executor/src/autonomous/verify.ts`**:
@@ -204,6 +236,13 @@ sequenceDiagram
     - Broken images (`naturalWidth === 0` -> `minor`/`major`)
     - Non-semantic clickable tags (`div`/`span`, skipping `label`, capped at 5 per observation -> `info`)
     - Unlabeled enabled form controls (`info`)
+- **Live screencast pipeline**:
+  - `runAutonomous()` emits an initial JPEG immediately after navigating to the start URL and before its first DOM observation, giving the run view an early frame.
+  - `launchSession()` starts a Chrome DevTools Protocol (`Page.screencastFrame`) stream when `onFrame` is configured, throttles duplicate/very rapid frames, and acknowledges CDP frames. Every 1.4 seconds it checks whether a frame has been sent in the last 1.2 seconds; if not, it captures a Playwright screenshot as a fallback. The fallback covers idle pages and unavailable/stalled CDP streaming.
+  - The API `eventBridge` stores the latest `run.frame` image in memory per active run. `join:run` immediately replays the cached frame, and `GET /runs/:id` includes `latestFrame` only while the run is queued/running. The browser hook hydrates from the HTTP response and continues 2-second polling as a fallback. The in-memory entry is removed when the run finishes or is cancelled.
+- **Network & origin flow**:
+  - Browser REST and Socket.IO traffic use same-origin `/api/v1` and `/socket.io` paths, rewritten by Next.js to `INTERNAL_API_URL`.
+  - Express and Socket.IO share `isAllowedWebOrigin()` for origin validation; the helper compares the effective port against `WEB_ORIGIN` and allows HTTP(S) schemes.
 
 ### 4.5 Memory, Frontier Cache & Stall Recovery
 - **`packages/ai/src/agent/memory.ts`**:
@@ -224,11 +263,10 @@ sequenceDiagram
   - `ActionPolicy.evaluate()` checks same-origin + `scope.pathPrefixes`, validates `fill` actions have XOR (`value` OR `valueRef`), and matches destructive keywords (`DESTRUCTIVE` regex on label/hint or open destructive confirmation dialogs).
   - Depending on `SafetyConfig.destructiveMode` (`'ask_approval'` default, `allowDestructive: false`), pauses execution and triggers `onApprovalNeeded` -> WebSocket `run.approval_required` -> user decision via `POST /runs/:id/approvals/:approvalId`.
 
-### 4.7 Plan Export (Autonomous Run -> Deterministic Playwright Plan)
-- **`packages/executor/src/autonomous/planExport.ts`** & **`apps/api/src/modules/runs/runs.service.ts` (`exportPlan`)**:
-  - Filters `Run.recordedSteps` to `verdict === 'met'` steps (dropping `finish`, `standardChecks`, `hover`, `scroll`, `upload`, and optionally `mutating` steps based on `ExportPlanOptions.includeMutating`, capped at 29 steps after an initial `goto startPath`).
-  - Converts each recorded action + `RecordedLocator` into a deterministic `PlaywrightPlan`, runs `lintPlaywrightPlan`, and executes non-destructive `verifyAndHealPlan` (`packages/executor/src/verifyPlan.ts`) against the live target site.
-  - Saves a new Planned `Task` (tags: `['exported', 'autonomous-run']`) + `TestPlan` (`status: 'in_review'`).
+### 4.7 Report Persistence & Recovery
+- Autonomous completion persists the final run state and creates its `Report` with a unique `runId`.
+- Report creation uses an upsert so a concurrent cancellation report cannot cause a second-report uniqueness failure. If cancellation has already written its report, the runner preserves it.
+- `recoverStaleWork()` marks queued/running runs as errored if the API process restarts before they complete. The database schema is unchanged; legacy plan rows are retained and are only cleaned up when their owning task/site is deleted, to respect existing foreign-key constraints.
 
 ---
 
@@ -237,14 +275,14 @@ sequenceDiagram
 ### 5.1 `packages/shared`
 - **`packages/shared/src/agent.ts`**
   - *Purpose*: Central Zod schema and TypeScript type contract shared between frontend, backend, AI package, and Playwright executor.
-  - *How it works*: Defines `RunMode` (`planned | autonomous`), `AgentId` (`/^e\d{1,5}$/`), `AgentAction` (12 union variants), `AgentExpect` (9 assertion kinds), `ChecklistItem`, `TestScope`, `AgentDecision`, `AgentDecisionWire` (openAI/Gemini/Ollama structured wire compatibility), `Finding`, `AutonomousBudget` (`maxSteps=60`, `maxStepsPerItem=8`, `maxWallMs=600_000`), `SafetyConfig`, `ModelRoutingConfig`, `AutonomousConfig`, `RecordedLocator`, `RecordedStep`, `ApprovalPrompt`, `ExportPlanOptions`, and `TerminationReason` (11 states).
+  - *How it works*: Defines `AgentId` (`/^e\d{1,5}$/`), `AgentAction` (12 union variants), `AgentExpect` (9 assertion kinds), `ChecklistItem`, `TestScope`, `AgentDecision`, `AgentDecisionWire` (OpenAI/Gemini/Ollama structured wire compatibility), `Finding`, `AutonomousBudget` (`maxSteps=60`, `maxStepsPerItem=8`, `maxWallMs=600_000`), `SafetyConfig`, `ModelRoutingConfig`, `AutonomousConfig`, `RecordedLocator`, `RecordedStep`, `ApprovalPrompt`, and `TerminationReason` (11 states).
 - **`packages/shared/src/index.ts`**
-  - *Purpose*: Package root barrel exporting deterministic `PlaywrightPlan`, `PlaywrightStep`, `Expect`, `Target`, `secretKey`, `serializeStep`/`deserializeStep`, plus re-exporting everything from `./agent`.
+  - *Purpose*: Package root barrel exporting autonomous task, website, provider, and agent schemas plus `secretKey`.
 
 ### 5.2 `packages/ai`
 - **`packages/ai/src/index.ts`**
   - *Purpose*: LLM provider abstraction (`LLMProvider`), provider clients (`OllamaProvider`, `GeminiProvider`), model routing (`resolveModel`), retry/rate-limit handling, and structured JSON output repair.
-  - *How it works*: Converts Zod schemas to JSON Schema via `zod-to-json-schema`, runs structured generation for both Planned generation (`compilePlaywrightPlan`) and Autonomous calls (`generateStructured`), and handles error normalization (`GenerationError`).
+  - *How it works*: Converts Zod schemas to JSON Schema via `zod-to-json-schema`, runs structured generation for autonomous scope/step/summary calls, and handles provider retries and error normalization (`GenerationError`).
 - **`packages/ai/src/agent/index.ts`**
   - *Purpose*: Barrel file exporting `SCOPE_SYSTEM_PROMPT`, `DECIDE_SYSTEM_PROMPT`, `RunMemory`, `FrontierCache`, `draftTestScope`, and `decideStep`.
 - **`packages/ai/src/agent/prompts.ts`**
@@ -261,7 +299,7 @@ sequenceDiagram
 ### 5.3 `packages/executor`
 - **`packages/executor/src/autonomousRunner.ts`**
   - *Purpose*: Core autonomous orchestrator exposing `observeForScope()` and `runAutonomous()`.
-  - *How it works*: Manages browser lifecycle, video recording, live frames, auto-login (`maybeAutoLogin`), step budget enforcement, loop control (`observe -> detectors -> decideStep -> policy -> act -> verify -> memory`), click-lock invalidation after form edits, `finish` safety gates, and failure screenshots.
+  - *How it works*: Manages browser lifecycle, video recording, an immediate initial screenshot frame after navigation, auto-login (`maybeAutoLogin`), step budget enforcement, loop control (`observe -> detectors -> decideStep -> policy -> act -> verify -> memory`), click-lock invalidation after form edits, `finish` safety gates, and failure screenshots.
 - **`packages/executor/src/autonomous/observe.ts`**
   - *Purpose*: DOM scraper, element indexer (`data-agent-id`), shadow-DOM/iframe crawler, modal-dialog scoping, label extractor, password masker, SHA1 `fingerprint` hasher, text serializer (`serializeObservation`), and `on_demand` vision JPEG capturer (`wantsVision`, `captureMaskedVisionJpeg`).
 - **`packages/executor/src/autonomous/act.ts`**
@@ -276,23 +314,19 @@ sequenceDiagram
   - *Purpose*: Passive anomaly detector (`runDetectors`) translating telemetry and DOM flaws (console errors, failed API responses, broken images, non-semantic clickables, unlabeled controls) into structured `Finding` items.
 - **`packages/executor/src/autonomous/telemetry.ts`**
   - *Purpose*: Playwright listener (`attachTelemetry`) capturing and draining browser console errors, uncaught page errors, failed/4xx/5xx HTTP responses, request failures, and auto-dismissed JS alert/confirm dialogs.
-- **`packages/executor/src/autonomous/planExport.ts`**
-  - *Purpose*: Converts verified `RecordedStep[]` from an autonomous run into a deterministic, linted, and live-verified `PlaywrightPlan` (`exportRunToPlaywrightPlan`).
 - **`packages/executor/src/standardsRunner.ts`**
   - *Purpose*: Automated form & authentication test suite (`runFormStandardChecks`) running empty/required, password masking, case sensitivity, min/max length, email/contact format, whitespace-only, accessibility, and invalid-credential checks using visible-only locators and bounded timeouts.
 - **`packages/executor/src/index.ts`**
-  - *Purpose*: Core executor shared primitives: `SecretVault`, `installGuard` (network host/method policy), `resolveTargetUrl`, locator ladder + DOM healing (`locate`, `healFromDom`), Planned runner (`runPlan`), and module re-exports.
+  - *Purpose*: Shared executor primitives: `SecretVault`, `installGuard` (network host/method policy), `resolveTargetUrl`, and `launchSession()`. The session owns the optional dual-engine live screencast: CDP frames plus a 1.4-second screenshot fallback when the last frame is older than 1.2 seconds.
 - **`packages/executor/src/inspect.ts`**
   - *Purpose*: Live page inspector (`inspectPage`, `inspectLivePage`, `inspectAuthenticatedSite`) and login helper (`submitLoginForm`) used both for initial inspection and autonomous auto-auth (`maybeAutoLogin`).
-- **`packages/executor/src/verifyPlan.ts`**
-  - *Purpose*: Non-destructive pre-save verification & auto-healing engine (`verifyAndHealPlan`) invoked during `exportRunToPlaywrightPlan`.
 - **`packages/executor/src/safeTarget.ts`**
   - *Purpose*: SSRF protection (`assertSafeTarget`) preventing scans against private or loopback network addresses unless explicitly allowed.
 
 ### 5.4 `packages/db`
 - **`packages/db/prisma/schema.prisma`**
   - *Purpose*: Database schema storing autonomous state across:
-    - `Task`: `mode` (`planned | autonomous`), `autonomousConfig` (JSON), `roleId`, `providerKind`, `model`.
+    - `Task`: legacy `mode` and plan relations remain in the unchanged schema; application-created tasks use autonomous execution and `autonomousConfig` (JSON), `roleId`, `providerKind`, `model`.
     - `Run`: `mode`, `goal`, `testScope` (JSON), `budgetState` (JSON), `recordedSteps` (JSON), `terminationReason`, `status`, `executor`, `durationMs`.
     - `RunFinding`: `runId`, `stepId`, `category`, `severity`, `title`, `detail`, `evidence`.
     - `StepLog`: `runId`, `caseId`, `stepId`, `status`, `durationMs`, `checkPerformed`, `requestSummary` (JSON), `responseSummary` (JSON), `errorCategory`, `errorMessage`.
@@ -300,7 +334,7 @@ sequenceDiagram
 
 ### 5.5 `apps/api`
 - **`apps/api/src/queues/producers.ts`**
-  - *Purpose*: In-process queue engine (`planQueue`, `runQueue`) and primary autonomous execution coordinator (`processExecuteRun`, `executeAutonomousRun`, `buildWebsiteExecutionContext`).
+  - *Purpose*: In-process autonomous run queue and execution coordinator (`processExecuteRun`, `executeAutonomousRun`, `buildWebsiteExecutionContext`).
   - *How it works*: Builds vault/policy/session context, executes `observeForScope` + `draftTestScope`, invokes `runAutonomous`, persists `Run.testScope`, `Run.budgetState`, `RunFinding`, `StepLog`, `Report`, handles `pendingApprovals` Promise synchronization, and pushes real-time events via `emitRunEvent`.
 - **`apps/api/src/modules/runs/runs.routes.ts` & `runs.service.ts`**
   - *Purpose*: HTTP API endpoints & business logic for runs:
@@ -308,35 +342,43 @@ sequenceDiagram
     - `POST /tasks/:id/autonomous-runs` (`triggerAutonomousRun`)
     - `POST /runs/:id/rerun`, `POST /runs/:id/cancel` (`markRunCancelled`)
     - `POST /runs/:id/approvals/:approvalId` (`respondToApproval` -> `resolveRunApproval`)
-    - `POST /runs/:id/export-plan` (`exportPlan`)
+  - *Live frame hydration*: `getRunById` includes the in-memory `latestFrame` for queued/running runs, alongside run and report data, so initial page loads and fallback polling can recover the current screencast image.
 - **`apps/api/src/modules/tasks/tasks.service.ts`**
   - *Purpose*: Task CRUD + AI goal autocomplete (`suggestGoal` with 5-minute LRU-like map cache and graceful template fallback).
-- **`apps/api/src/realtime/eventBridge.ts` & `socket.ts`**
-  - *Purpose*: Connects internal `EventEmitter` (`emitRunEvent`) to Socket.io JWT-authenticated client rooms (`join:run` -> `run:${runId}`).
+- **`apps/api/src/config/cors.ts`**
+  - *Purpose*: `isAllowedWebOrigin(origin)` validates browser origins by HTTP(S) scheme and the effective port from `WEB_ORIGIN` (without a hostname comparison); shared by Express and Socket.IO CORS.
+- **`apps/api/src/realtime/eventBridge.ts`**
+  - *Purpose*: Connects internal `EventEmitter` (`emitRunEvent`) to Socket.IO rooms and caches each run's most recent `run.frame` in memory (`getLatestRunFrame`). The cache is cleared on `run.finished` and `run.cancelled`.
+- **`apps/api/src/realtime/socket.ts`**
+  - *Purpose*: Configures JWT-authenticated Socket.IO connections and CORS; `join:run` joins `run:${runId}` and immediately emits the cached frame, when present.
 - **`apps/api/src/utils/sessionVault.ts`**
   - *Purpose*: Encrypts and caches Playwright `storageState` cookies/origins per `(websiteId, roleSlug)` under `/tmp/sentinel-sessions`.
-- **`apps/api/src/utils/formatStepVerification.ts`**
-  - *Purpose*: Enriches step logs with human-readable verification summaries and distinguishes target website bugs from configuration/tool errors (`classifyFailureSource`).
 - **`apps/api/src/app.ts` & `server.ts`**
-  - *Purpose*: Express setup (serving screenshot PNGs at `/api/v1/screenshots/...` and `.webm` videos at `/api/v1/videos/...` with CORS/CORP headers) + HTTP + Socket.io startup + `recoverStaleWork()` cleanup on server restart.
+  - *Purpose*: Express setup using `isAllowedWebOrigin()` for CORS (and serving screenshot PNGs at `/api/v1/screenshots/...` and `.webm` videos at `/api/v1/videos/...` with CORS/CORP headers) + HTTP + Socket.IO startup + `recoverStaleWork()` cleanup on server restart.
 
 ### 5.6 `apps/worker`
 - **`apps/worker/src/index.ts`**
-  - *Purpose*: Standalone BullMQ/Redis worker entry point processing legacy/Redis queues (`plans`, `runs`, `reports`) for static Playwright plans (`runPlan`) and report rollups. *(Note: Live autonomous runs execute through `runQueue` in `apps/api/src/queues/producers.ts`.)*
+  - *Purpose*: Retained no-op compatibility entry point. The legacy BullMQ Planned-mode workers were removed; autonomous runs execute through the API in-process queue.
 
 ### 5.7 `apps/web`
 - **`apps/web/src/lib/socket.ts`**
-  - *Purpose*: React hook `useRunSocket(runId)` subscribing to real-time run events (`run.started`, `step.finished`, `run.frame`, `run.scope`, `run.checklist`, `run.budget`, `run.finding`, `run.approval_required`, `run.approval_resolved`, `run.finished`, `run.cancelled`) with 2s HTTP fallback polling.
+  - *Purpose*: React hook `useRunSocket(runId)` loads run data and `latestFrame`, and connects only while a run is queued/running. It subscribes to real-time run events (`run.started`, `step.finished`, `run.frame`, `run.scope`, `run.checklist`, `run.budget`, `run.finding`, `run.approval_required`, `run.approval_resolved`, `run.finished`, `run.cancelled`), permits Socket.IO's polling-to-WebSocket upgrade, and polls every 2 seconds as a fallback. It stops reconnecting after five failures and closes realtime resources when the run finishes or is cancelled.
+- **`apps/web/src/lib/apiBase.ts`**
+  - *Purpose*: Provides browser-relative `/api/v1` and same-origin WebSocket URLs, with `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_WS_URL` overrides for server-side use.
+- **`apps/web/next.config.js`**
+  - *Purpose*: Rewrites `/api/v1/:path*` and `/socket.io/:path*` to `INTERNAL_API_URL` (default `http://127.0.0.1:4000`) so browser traffic can stay same-origin.
 - **`apps/web/src/lib/apiClient.ts`**
-  - *Purpose*: Typed REST wrapper exposing `suggestTaskGoal`, `triggerAutonomousRun`, `respondToApproval`, `cancelRun`, `exportRunPlan`, etc.
+  - *Purpose*: Typed REST wrapper exposing autonomous task/run operations, approvals, cancellation, and reporting.
 - **`apps/web/src/components/forms/CreateTaskDrawer.tsx`**
-  - *Purpose*: Slide-over form defaulting to `autonomous` mode with website selector, `startPath`, optional `recordVideo` toggle, and live AI goal suggestion bar.
+  - *Purpose*: Slide-over autonomous task form with website selector, `startPath`, optional `recordVideo` toggle, and live AI goal suggestion bar.
 - **`apps/web/src/app/(app)/tasks/[id]/page.tsx`**
-  - *Purpose*: Task detail view displaying autonomous config and the **Run Autonomous Test** trigger (`handleRunAutonomous`).
+  - *Purpose*: Task detail view displaying the goal and autonomous run history, with a **Run Autonomous Test** trigger.
+- **`apps/web/src/components/domain/RunExecutionView.tsx`**
+  - *Purpose*: Shared execution/report dashboard for live screencast, approvals, checklist, bug cards, validation coverage, suggestions, timeline, screenshots, and video.
 - **`apps/web/src/app/(app)/runs/[id]/page.tsx`**
-  - *Purpose*: Live Mission Control view showing target website name, live browser screencast (`run.frame`), budget bar (`stepsUsed / maxSteps`), human-in-the-loop approval banner, checklist progress, grouped bug cards (`Bugs to fix`), validation coverage, minor suggestions, step timeline, screenshots, and video tab.
+  - *Purpose*: Live-run wrapper that uses `useRunSocket` for run/frame hydration and mounts `RunExecutionView` with `variant="run"`.
 - **`apps/web/src/app/(app)/reports/[id]/page.tsx`**
-  - *Purpose*: Post-run report dashboard displaying checklist completion breakdown, actionable bugs, collapsible `MinorSuggestionsCard`, collapsible `ValidationCoverageCard`, `.webm` video playback/download, termination reason summary, and the **Export as Test Plan** modal.
+  - *Purpose*: Report wrapper that loads the completed run and mounts `RunExecutionView` with `variant="report"`.
 - **`apps/web/src/components/domain/ValidationCoverageCard.tsx`**
   - *Purpose*: Groups automated `standardChecks` results (`Validation Standards`) cleanly by Page -> Form -> Field & Rule Status.
 - **`apps/web/src/components/domain/MinorSuggestionsCard.tsx`**

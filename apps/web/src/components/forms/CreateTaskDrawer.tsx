@@ -33,7 +33,6 @@ export function CreateTaskDrawer({
   const [instruction, setInstruction] = useState('')
   const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P1')
   const [role, setRole] = useState('Admin')
-  const [mode, setMode] = useState<'planned' | 'autonomous'>('autonomous')
   const [startPath, setStartPath] = useState('')
   const [recordVideo, setRecordVideo] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -70,7 +69,6 @@ export function CreateTaskDrawer({
         setInstruction(editingTask.prompt || editingTask.instruction || '')
         setPriority(editingTask.priority || 'P1')
         setRole(editingTask.roleName || editingTask.role || 'Admin')
-        setMode(editingTask.mode === 'planned' ? 'planned' : 'autonomous')
         setStartPath(editingTask.autonomousConfig?.startPath || '')
         setRecordVideo(editingTask.autonomousConfig?.recordVideo === true)
         if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
@@ -79,7 +77,6 @@ export function CreateTaskDrawer({
         setInstruction('')
         setPriority('P1')
         setRole('Admin')
-        setMode('autonomous')
         setStartPath('')
         setRecordVideo(false)
         if (formDrawerData?.websiteId) {
@@ -104,7 +101,7 @@ export function CreateTaskDrawer({
   const currentSuggestKey = `${selectedWebsiteId}::${title.trim()}::${startPath.trim()}::${instruction.trim()}`
 
   useEffect(() => {
-    if (!isOpen || mode !== 'autonomous') return
+    if (!isOpen) return
     const trimmedTitle = title.trim()
     const trimmedGoal = instruction.trim()
     if (trimmedTitle.length < 3 || (!goalFocused && !trimmedGoal && suggestTick === 0)) {
@@ -155,7 +152,7 @@ export function CreateTaskDrawer({
       clearTimeout(timer)
       controller.abort()
     }
-  }, [isOpen, mode, selectedWebsiteId, title, startPath, instruction, goalFocused, suggestTick, dismissedKey, currentSuggestKey, keptGoalValue])
+  }, [isOpen, selectedWebsiteId, title, startPath, instruction, goalFocused, suggestTick, dismissedKey, currentSuggestKey, keptGoalValue])
 
   function handleKeepSuggestion() {
     if (!goalSuggestion) return
@@ -183,9 +180,7 @@ export function CreateTaskDrawer({
     e.preventDefault()
     const effectiveInstruction =
       instruction.trim() ||
-      (mode === 'autonomous'
-        ? `Thoroughly test "${title.trim()}"${startPath.trim() ? ` starting at ${startPath.trim()}` : ''}: explore relevant pages, UI, forms, validations, console errors, and network requests.`
-        : '')
+      `Thoroughly test "${title.trim()}"${startPath.trim() ? ` starting at ${startPath.trim()}` : ''}: explore relevant pages, UI, forms, validations, console errors, and network requests.`
     if (!title.trim() || !effectiveInstruction) {
       toast.error('Please fill in all required fields')
       return
@@ -206,8 +201,7 @@ export function CreateTaskDrawer({
           title: title.trim(),
           prompt: effectiveInstruction,
           instruction: effectiveInstruction,
-          mode,
-          ...(autonomousConfig ? { autonomousConfig } : {}),
+          autonomousConfig,
         })
         toast.success('Task updated')
         if (typeof window !== 'undefined') {
@@ -228,8 +222,7 @@ export function CreateTaskDrawer({
         priority,
         role,
         roleName: role,
-        mode,
-        ...(autonomousConfig ? { autonomousConfig } : {}),
+        autonomousConfig,
         status: 'draft',
       })
       toast.success('Task created successfully')
@@ -323,45 +316,6 @@ export function CreateTaskDrawer({
               />
             </div>
 
-            {/*
-            Preserved Execution Mode selector (old Planned Playwright / Autonomous Agent toggle)
-            <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-[var(--text)]">
-                Execution Mode
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMode('planned')}
-                  className={cn(
-                    'px-3 py-2 rounded-lg border text-left transition-all',
-                    mode === 'planned'
-                      ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--text)]'
-                      : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)] hover:text-[var(--text)]'
-                  )}
-                >
-                  <div className="text-[12.5px] font-semibold">Planned</div>
-                  <div className="text-[11px] opacity-80">Generate & approve steps</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMode('autonomous')}
-                  className={cn(
-                    'px-3 py-2 rounded-lg border text-left transition-all',
-                    mode === 'autonomous'
-                      ? 'border-emerald-500 bg-emerald-500/10 text-[var(--text)]'
-                      : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)] hover:text-[var(--text)]'
-                  )}
-                >
-                  <div className="text-[12.5px] font-semibold flex items-center gap-1">
-                    Autonomous Agent
-                  </div>
-                  <div className="text-[11px] opacity-80">Auto-explore & test goal</div>
-                </button>
-              </div>
-            </div>
-            */}
-
             {/* Record Video Toggle */}
             <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-2.5">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -375,8 +329,7 @@ export function CreateTaskDrawer({
               />
             </div>
 
-            {mode === 'autonomous' && (
-              <div className="space-y-1">
+            <div className="space-y-1">
                 <label className="block text-[12px] font-medium text-[var(--text-muted)]">
                   Start Path (optional)
                 </label>
@@ -387,21 +340,17 @@ export function CreateTaskDrawer({
                   onChange={(e) => setStartPath(e.target.value)}
                   className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
                 />
-              </div>
-            )}
+            </div>
 
             {/* Instructions */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                {mode === 'autonomous' ? 'Goal / What to Test (optional)' : 'Instructions'}
+                Goal / What to Test (optional)
               </label>
               <textarea
                 ref={goalTextareaRef}
                 rows={5}
-                required={mode !== 'autonomous'}
-                placeholder={
-                  mode === 'autonomous' ? '' : 'Describe step-by-step what should be tested...'
-                }
+                placeholder="Describe the goal and expected outcome..."
                 value={instruction}
                 onFocus={() => setGoalFocused(true)}
                 onChange={(e) => {
@@ -415,7 +364,7 @@ export function CreateTaskDrawer({
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (mode !== 'autonomous' || !goalSuggestion) return
+                  if (!goalSuggestion) return
                   if (e.key === 'Tab' && !e.shiftKey) {
                     e.preventDefault()
                     handleKeepSuggestion()
@@ -429,14 +378,14 @@ export function CreateTaskDrawer({
                 className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all resize-none"
               />
 
-              {mode === 'autonomous' && suggestLoading && (
+              {suggestLoading && (
                 <div className="flex items-center gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-[12px] text-[var(--text-muted)]">
                   <Sparkles className="h-3.5 w-3.5 text-[var(--primary)] animate-pulse shrink-0" />
                   <span>Drafting AI goal suggestion...</span>
                 </div>
               )}
 
-              {mode === 'autonomous' && !suggestLoading && goalSuggestion && (
+              {!suggestLoading && goalSuggestion && (
                 <div className="rounded-lg border border-dashed border-[var(--primary)]/45 bg-[var(--primary-tint)]/40 p-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--primary)]">

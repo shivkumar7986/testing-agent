@@ -8,25 +8,6 @@ import { useUIStore } from '@/stores/ui.store'
 import { UserRoleMenu } from '@/components/layout/UserRoleMenu'
 import { apiClient } from "@/lib/apiClient"
 
-function getPlanTaskId(planId: string): string | null {
-  if (typeof window === 'undefined') return null
-  try {
-    const rawPlans = localStorage.getItem('testing_agent_mock_plans') || localStorage.getItem('sentinel_mock_plans')
-    if (rawPlans) {
-      const plans = JSON.parse(rawPlans)
-      if (plans[planId]?.taskId) return plans[planId].taskId
-    }
-    const rawTasks = localStorage.getItem('testing_agent_mock_tasks') || localStorage.getItem('sentinel_mock_tasks')
-    if (rawTasks) {
-      const tasks = JSON.parse(rawTasks)
-      const found = tasks.find((t: any) => t.currentPlanId === planId || t.id === planId || t.id === planId.replace('p-', ''))
-      if (found) return found.id
-    }
-  } catch {}
-  if (planId.startsWith('p-')) return planId.replace('p-', '')
-  return null
-}
-
 function getRunTaskId(runId: string): string | null {
   if (typeof window === 'undefined') return null
   try {
@@ -49,7 +30,6 @@ const PATH_LABELS: Record<string, string> = {
   dashboard: 'Dashboard',
   websites: 'Website',
   tasks: 'Tasks',
-  plans: 'Plan',
   runs: 'Run',
   reports: 'Reports',
   settings: 'Settings',
@@ -124,19 +104,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
     return items
   }
 
-  // Module 3: Plans (/plans/[id]) -> Workspace / Tasks / Task / Plan
-  if (module === 'plans' && segments[1]) {
-    const planId = segments[1]
-    const effectiveTaskId = dynamicParentId || getPlanTaskId(planId)
-    return [
-      rootItem,
-      { label: 'Tasks', href: '/tasks' },
-      { label: 'Task', href: effectiveTaskId ? `/tasks/${effectiveTaskId}` : '/tasks' },
-      { label: 'Plan' },
-    ]
-  }
-
-  // Module 4: Runs (/runs/[id]) -> Workspace / Tasks / Task / Run
+  // Module 3: Runs (/runs/[id]) -> Workspace / Tasks / Task / Run
   if (module === 'runs' && segments[1]) {
     const runId = segments[1]
     const effectiveTaskId = dynamicParentId || getRunTaskId(runId)
@@ -148,7 +116,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
     ]
   }
 
-  // Module 5: Reports
+  // Module 4: Reports
   // - /reports -> Workspace / Reports
   // - /reports/compare -> Workspace / Reports / Compare
   // - /reports/[id] -> Workspace / Reports / Report
@@ -166,7 +134,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
     return items
   }
 
-  // Module 6: Settings (/settings, /settings/general, /settings/providers, etc.)
+  // Module 5: Settings (/settings, /settings/general, /settings/providers, etc.)
   if (module === 'settings') {
     const items: BreadcrumbItem[] = [rootItem]
     items.push({ label: 'Settings', href: segments.length > 1 ? '/settings/providers' : undefined })
@@ -178,7 +146,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
     return items
   }
 
-  // Module 7: Users (/users)
+  // Module 6: Users (/users)
   if (module === 'users') {
     return [rootItem, { label: 'Users' }]
   }
@@ -204,9 +172,6 @@ export function Topbar() {
   const [parentTaskId, setParentTaskId] = React.useState<string | null>(() => {
     if (typeof window === 'undefined') return null
     const segments = pathname.split('/').filter(Boolean)
-    if (segments[0] === 'plans' && segments[1]) {
-      return getPlanTaskId(segments[1])
-    }
     if (segments[0] === 'runs' && segments[1]) {
       return getRunTaskId(segments[1])
     }
@@ -219,16 +184,7 @@ export function Topbar() {
       const segments = pathname.split('/').filter(Boolean)
       const module = segments[0]
       const id = segments[1]
-      if (module === 'plans' && id) {
-        const found = getPlanTaskId(id)
-        if (found) {
-          if (mounted) setParentTaskId(found)
-        } else {
-          apiClient.getPlanById(id).then((p) => {
-            if (mounted && p?.taskId) setParentTaskId(p.taskId)
-          })
-        }
-      } else if (module === 'runs' && id) {
+      if (module === 'runs' && id) {
         const found = getRunTaskId(id)
         if (found) {
           if (mounted) setParentTaskId(found)
@@ -244,12 +200,10 @@ export function Topbar() {
 
     resolveParent()
 
-    window.addEventListener('testing_agent_plans_changed', resolveParent)
     window.addEventListener('testing_agent_tasks_changed', resolveParent)
     window.addEventListener('testing_agent_runs_changed', resolveParent)
     return () => {
       mounted = false
-      window.removeEventListener('testing_agent_plans_changed', resolveParent)
       window.removeEventListener('testing_agent_tasks_changed', resolveParent)
       window.removeEventListener('testing_agent_runs_changed', resolveParent)
     }

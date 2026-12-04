@@ -4,7 +4,6 @@ import { usersRouter } from './modules/users/users.routes'
 import { websitesRouter } from './modules/websites/websites.routes'
 import { configsRouter } from './modules/configs/configs.routes'
 import { tasksRouter } from './modules/tasks/tasks.routes'
-import { plansRouter } from './modules/plans/plans.routes'
 import { runsRouter } from './modules/runs/runs.routes'
 import { reportsRouter } from './modules/reports/reports.routes'
 import { providersRouter } from './modules/providers/providers.routes'
@@ -18,10 +17,8 @@ apiRouter.use('/users', usersRouter)
 apiRouter.use('/websites', websitesRouter)
 apiRouter.use('/', configsRouter)
 apiRouter.use('/tasks', tasksRouter)
-apiRouter.use('/', plansRouter)
 apiRouter.use('/', runsRouter)
 apiRouter.use('/', reportsRouter)
 apiRouter.use('/providers', providersRouter)
 apiRouter.use('/dashboard', dashboardRouter)
 apiRouter.use('/', miscRouter)
-

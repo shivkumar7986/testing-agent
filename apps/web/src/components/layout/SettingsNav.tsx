@@ -15,7 +15,7 @@ export function SettingsNav({ action }: SettingsNavProps) {
             AI Providers
           </h1>
           <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
-            Configure your default AI engine, API key, and model for plan generation.
+            Configure the AI provider used for autonomous task execution.
           </p>
         </div>
         {action && <div className="shrink-0">{action}</div>}

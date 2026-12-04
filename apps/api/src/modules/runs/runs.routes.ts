@@ -46,16 +46,6 @@ runsRouter.get('/runs/:id/steps', async (req, res, next) => {
   }
 })
 
-runsRouter.post('/plans/:id/runs', async (req, res, next) => {
-  try {
-    const key = req.headers['idempotency-key'] as string | undefined
-    const run = await runsService.triggerRun(req.params.id, key, req.user!, 'manual')
-    res.status(202).json({ data: run })
-  } catch (err) {
-    next(err)
-  }
-})
-
 runsRouter.post('/tasks/:id/autonomous-runs', async (req, res, next) => {
   try {
     const key = req.headers['idempotency-key'] as string | undefined
@@ -69,10 +59,13 @@ runsRouter.post('/tasks/:id/autonomous-runs', async (req, res, next) => {
 runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
   try {
     const prev = await runsService.getById(req.params.id)
-    const run =
-      prev.mode === 'autonomous' || !prev.planId
-        ? await runsService.triggerAutonomousRun(prev.taskId, { goal: prev.goal ?? undefined }, undefined, req.user!, 'rerun')
-        : await runsService.triggerRun(prev.planId, undefined, req.user!, 'rerun')
+    const run = await runsService.triggerAutonomousRun(
+      prev.taskId,
+      { goal: prev.goal ?? undefined },
+      undefined,
+      req.user!,
+      'rerun'
+    )
     res.status(202).json({ data: run })
   } catch (err) {
     next(err)
@@ -96,14 +89,6 @@ runsRouter.post('/runs/:id/approvals/:approvalId', async (req, res, next) => {
   }
 })
 
-runsRouter.post('/runs/:id/export-plan', async (req, res, next) => {
-  try {
-    res.status(201).json({ data: await runsService.exportPlan(req.params.id, req.body, req.user!) })
-  } catch (err) {
-    next(err)
-  }
-})
-
 runsRouter.post('/step-logs/:id/notes', async (req, res, next) => {
   try {
     res.status(201).json({ data: await runsService.addQaNote(req.params.id, req.body.note, req.user!.sub) })
@@ -119,4 +104,3 @@ runsRouter.delete('/runs/:id', requireRole('admin', 'qa_lead', 'qa_engineer'), a
     next(err)
   }
 })
-

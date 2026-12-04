@@ -28,7 +28,7 @@ export const INITIAL_AUDIT_LOGS: AuditItem[] = [
     actorRole: 'admin',
     action: 'user.role_promoted',
     entity: 'Riya Sharma',
-    diffPreview: 'role: "qa_engineer" → "qa_lead"\npermissions: [website.edit, plan.approve, user.invite_employee]',
+    diffPreview: 'role: "qa_engineer" → "qa_lead"\npermissions: [website.edit, user.invite_employee]',
   },
   {
     id: 'aud-admin-3',
@@ -64,9 +64,9 @@ export const INITIAL_AUDIT_LOGS: AuditItem[] = [
     timestamp: '2026-11-20 16:40:12',
     actor: 'Riya Sharma',
     actorRole: 'qa_lead',
-    action: 'plan.approved',
-    entity: 'plan-108 (v2)',
-    diffPreview: 'status: "in_review" → "approved"\napprovedBy: "Riya Sharma"\nsummary: "Verified login and tracking route assertions"',
+    action: 'task.updated',
+    entity: 'Verify login and tracking routes',
+    diffPreview: 'goal updated: "Verify login and tracking routes"\nupdatedBy: "Riya Sharma"',
   },
   {
     id: 'aud-lead-2',
@@ -100,9 +100,9 @@ export const INITIAL_AUDIT_LOGS: AuditItem[] = [
     timestamp: '2026-11-20 10:02:18',
     actor: 'Riya Sharma',
     actorRole: 'qa_lead',
-    action: 'plan.revision_requested',
-    entity: 'plan-104 (v1)',
-    diffPreview: 'status: "in_review" → "needs_revision"\nfeedbackNote: "Add invalid signature 401 assertion step before final approval"',
+    action: 'task.updated',
+    entity: 'SSO callback token expiry check',
+    diffPreview: 'goal updated to include invalid signature response validation',
   },
   {
     id: 'aud-lead-6',
@@ -149,16 +149,16 @@ export const INITIAL_AUDIT_LOGS: AuditItem[] = [
     actorRole: 'qa_engineer',
     action: 'run.triaged',
     entity: 'run-204 (Dispatcher role redirect)',
-    diffPreview: 'qaNoteAdded: "Failure caused by transient SSO token timeout on route /tracking. Rerunning with v2 plan."\nauthor: "Karan Verma"',
+    diffPreview: 'qaNoteAdded: "Failure caused by transient SSO token timeout on route /tracking. Rerunning the autonomous task."\nauthor: "Karan Verma"',
   },
   {
     id: 'aud-emp-5',
     timestamp: '2026-11-20 11:20:15',
     actor: 'Elena Rostova',
     actorRole: 'qa_engineer',
-    action: 'plan.draft_saved',
+    action: 'task.updated',
     entity: 'SSO callback token expiry check',
-    diffPreview: 'casesCount: 4\nstepsCount: 7\nengine: "gemini-2.5-pro"\nsubmittedTo: "Riya Sharma"',
+    diffPreview: 'goal updated\nengine: "gemini-2.5-pro"',
   },
   {
     id: 'aud-emp-6',
@@ -170,4 +170,3 @@ export const INITIAL_AUDIT_LOGS: AuditItem[] = [
     diffPreview: 'status: "passed"\nenvironment: "production"\ndurationMs: 6800\nengine: "gemini-2.5-flash"',
   },
 ]
-

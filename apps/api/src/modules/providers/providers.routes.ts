@@ -83,17 +83,23 @@ providersRouter.get('/ollama/models', async (_req, res) => {
 providersRouter.get('/usage', requireRole('admin'), async (_req, res, next) => {
   try {
     const since = new Date(Date.now() - 30 * 24 * 3600_000)
-    const rows = await prisma.aiGeneration.findMany({
-      where: { createdAt: { gte: since } },
-      select: { providerKind: true, model: true, tokensIn: true, tokensOut: true, latencyMs: true, status: true },
+    const rows = await prisma.run.findMany({
+      where: { startedAt: { gte: since }, mode: 'autonomous' },
+      select: {
+        status: true,
+        durationMs: true,
+        budgetState: true,
+        task: { select: { providerKind: true, model: true } },
+      },
     })
 
     const grouped = new Map<string, { providerKind: string; model: string; calls: number; totalTokens: number; errors: number; latencySum: number; latencyCount: number }>()
     for (const r of rows) {
-      const key = `${r.providerKind}::${r.model}`
+      const { providerKind, model } = r.task
+      const key = `${providerKind}::${model || ''}`
       const cur = grouped.get(key) ?? {
-        providerKind: r.providerKind,
-        model: r.model,
+        providerKind,
+        model: model || '',
         calls: 0,
         totalTokens: 0,
         errors: 0,
@@ -101,10 +107,11 @@ providersRouter.get('/usage', requireRole('admin'), async (_req, res, next) => {
         latencyCount: 0,
       }
       cur.calls += 1
-      cur.totalTokens += (r.tokensIn || 0) + (r.tokensOut || 0)
-      if (r.status === 'failed') cur.errors += 1
-      if (r.latencyMs) {
-        cur.latencySum += r.latencyMs
+      const budgetState = r.budgetState as Record<string, unknown> | null
+      cur.totalTokens += Number(budgetState?.tokensUsed || 0)
+      if (r.status === 'failed' || r.status === 'error') cur.errors += 1
+      if (r.durationMs) {
+        cur.latencySum += r.durationMs
         cur.latencyCount += 1
       }
       grouped.set(key, cur)
@@ -124,4 +131,3 @@ providersRouter.get('/usage', requireRole('admin'), async (_req, res, next) => {
     next(err)
   }
 })
-

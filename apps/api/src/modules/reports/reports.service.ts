@@ -1,7 +1,6 @@
 import crypto from 'node:crypto'
 import { prisma } from '@testing-agent/db'
 import { AppError } from '../../utils/errors'
-import { enrichStepLogsWithPlan } from '../../utils/formatStepVerification'
 
 export const reportsService = {
   async list() {
@@ -26,14 +25,6 @@ export const reportsService = {
         run: {
           include: {
             task: { include: { website: true } },
-            plan: {
-              include: {
-                cases: {
-                  orderBy: { position: 'asc' },
-                  include: { steps: { orderBy: { position: 'asc' } } },
-                },
-              },
-            },
             stepLogs: { orderBy: { startedAt: 'asc' } },
             findings: { orderBy: { createdAt: 'asc' } },
           },
@@ -45,7 +36,7 @@ export const reportsService = {
       ...report,
       run: {
         ...report.run,
-        stepLogs: enrichStepLogsWithPlan(report.run.stepLogs, report.run.plan),
+        stepLogs: report.run.stepLogs,
       },
     }
   },

@@ -24,21 +24,19 @@ export interface StepLog {
     headers?: Record<string, string>
     bodyPreview?: string
   }
-  errorCategory?: 'assertion_failed' | 'target_unreachable' | 'auth_failed' | 'plan_invalid' | 'engine_error'
+  errorCategory?: 'assertion_failed' | 'target_unreachable' | 'auth_failed' | 'engine_error'
   errorMessage?: string
   qaNotes?: Array<{ id: string; author: string; note: string; createdAt: string }>
 }
 
 export interface Run {
   id: string
-  planId?: string | null
   taskId: string
   taskTitle: string
   websiteName: string
   environment: 'dev' | 'staging' | 'qa' | 'production'
   runNumber: number
   trigger: 'manual' | 'rerun' | 'schedule'
-  mode?: 'planned' | 'autonomous'
   goal?: string | null
   testScope?: {
     goal?: string
@@ -90,7 +88,6 @@ export interface Run {
 export const INITIAL_RUNS: Record<string, Run> = {
   'run-941': {
     id: 'run-941',
-    planId: 'plan-2',
     taskId: 'tsk-200',
     taskTitle: 'Invoice export CSV rules',
     websiteName: 'Billing Admin',
@@ -112,7 +109,6 @@ export const INITIAL_RUNS: Record<string, Run> = {
   },
   'run-940': {
     id: 'run-940',
-    planId: 'plan-1',
     taskId: 'tsk-201',
     taskTitle: 'Dispatcher role redirect',
     websiteName: 'Logistics Portal',
@@ -134,7 +130,6 @@ export const INITIAL_RUNS: Record<string, Run> = {
   },
   'run-939': {
     id: 'run-939',
-    planId: 'plan-3',
     taskId: 'tsk-199',
     taskTitle: 'Guest coupon boundary',
     websiteName: 'Customer Checkout',
@@ -156,7 +151,6 @@ export const INITIAL_RUNS: Record<string, Run> = {
   },
   'run-937': {
     id: 'run-937',
-    planId: 'plan-1',
     taskId: 'tsk-201',
     taskTitle: 'Dispatcher role redirect',
     websiteName: 'Logistics Portal',
@@ -178,7 +172,6 @@ export const INITIAL_RUNS: Record<string, Run> = {
   },
   'run-936': {
     id: 'run-936',
-    planId: 'plan-2',
     taskId: 'tsk-200',
     taskTitle: 'TLS timeout check on /health',
     websiteName: 'Billing Admin',
@@ -201,7 +194,6 @@ export const INITIAL_RUNS: Record<string, Run> = {
   // Alias for backward-compat
   'r1': {
     id: 'run-941',
-    planId: 'plan-2',
     taskId: 'tsk-200',
     taskTitle: 'Invoice export CSV rules',
     websiteName: 'Billing Admin',

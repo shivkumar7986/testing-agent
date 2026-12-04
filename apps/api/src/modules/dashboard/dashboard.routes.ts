@@ -10,7 +10,7 @@ dashboardRouter.get('/summary', async (req, res, next) => {
     const websiteId = req.query.websiteId as string | undefined
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 3600_000)
 
-    const [websitesCount, activeTasksCount, recentRuns, needsApproval] = await Promise.all([
+    const [websitesCount, activeTasksCount, recentRuns] = await Promise.all([
       prisma.website.count({ where: { status: 'active' } }),
       prisma.task.count({ where: { status: { not: 'archived' }, ...(websiteId ? { websiteId } : {}) } }),
       prisma.run.findMany({
@@ -19,12 +19,6 @@ dashboardRouter.get('/summary', async (req, res, next) => {
           ...(websiteId ? { task: { websiteId } } : {}),
         },
         select: { status: true },
-      }),
-      prisma.testPlan.findMany({
-        where: { status: 'in_review' },
-        include: { task: { include: { website: true } } },
-        orderBy: { createdAt: 'desc' },
-        take: 10,
       }),
     ])
 
@@ -38,7 +32,6 @@ dashboardRouter.get('/summary', async (req, res, next) => {
         activeTasksCount,
         runsLast7Days: recentRuns.length,
         passRate,
-        needsApproval,
       },
     })
   } catch (err) {
@@ -70,4 +63,3 @@ dashboardRouter.get('/trends', async (req, res, next) => {
     next(err)
   }
 })
-

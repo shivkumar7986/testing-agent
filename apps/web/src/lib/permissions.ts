@@ -5,7 +5,6 @@ export type Permission =
   | 'config.edit'
   | 'credentials.manage'
   | 'task.create'
-  | 'plan.approve'
   | 'run.trigger'
   | 'report.view'
   | 'audit.view'
@@ -18,7 +17,6 @@ const PERMISSIONS: Record<Permission, UserRole[]> = {
   'config.edit':        ['admin', 'qa_lead'], // Immutable for QA Employee (cannot edit/add/archive)
   'credentials.manage': ['admin'],
   'task.create':        ['admin', 'qa_lead', 'qa_engineer'],
-  'plan.approve':       ['admin', 'qa_lead'], // QA Employee cannot approve plans
   'run.trigger':        ['admin', 'qa_lead', 'qa_engineer'],
   'report.view':        ['admin', 'qa_lead', 'qa_engineer'],
   'audit.view':         ['admin', 'qa_lead'],
@@ -48,7 +46,7 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleMeta> = {
   qa_lead: {
     role: 'qa_lead',
     label: 'QA Lead',
-    desc: 'Manage websites, create tasks, approve plans & invite QA employees',
+    desc: 'Manage websites, create tasks & invite QA employees',
     badgeBg: 'bg-[#f1edf8] dark:bg-emerald-950/60',
     badgeText: 'text-[#7846b9] dark:text-emerald-300',
     border: 'border-[#e1dfec] dark:border-emerald-800',
@@ -56,7 +54,7 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleMeta> = {
   qa_engineer: {
     role: 'qa_engineer',
     label: 'QA Employee',
-    desc: 'Create tasks, write test cases & trigger runs (cannot approve plans)',
+    desc: 'Create autonomous testing tasks, trigger runs & review reports',
     badgeBg: 'bg-emerald-100 dark:bg-emerald-950/60',
     badgeText: 'text-emerald-700 dark:text-emerald-300',
     border: 'border-emerald-200 dark:border-emerald-800',

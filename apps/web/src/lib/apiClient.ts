@@ -121,84 +121,6 @@ async function requestPaginated<T>(
   return { items, meta }
 }
 
-type JobState = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled'
-interface JobStatus {
-  state: JobState
-  stage?: string
-  error?: string
-  errorCode?: string
-  returnvalue?: { planId?: string }
-}
-
-function abortError() {
-  return new DOMException('Plan generation cancelled', 'AbortError')
-}
-
-function sleep(ms: number, signal?: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) return reject(abortError())
-    const onAbort = () => {
-      clearTimeout(t)
-      reject(abortError())
-    }
-    const t = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-async function cancelJobOnServer(jobId: string) {
-  await request(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(() => { })
-}
-
-async function waitForJob(
-  jobId: string,
-  {
-    signal,
-    deadlineMs = 200_000,
-    onStage,
-  }: { signal?: AbortSignal; deadlineMs?: number; onStage?: (stage: string) => void } = {}
-): Promise<{ planId: string }> {
-  const start = Date.now()
-  let delay = 1000
-  let consecutiveErrors = 0
-  try {
-    while (Date.now() - start < deadlineMs) {
-      await sleep(delay, signal)
-      delay = Math.min(delay * 1.3, 3000)
-
-      let job: JobStatus
-      try {
-        job = await request<JobStatus>(`/jobs/${encodeURIComponent(jobId)}`, { signal })
-        consecutiveErrors = 0
-      } catch (e: any) {
-        if (e?.name === 'AbortError') throw e
-        if (e?.status === 404) {
-          throw new Error('Generation job was lost (server restarted?). Please retry.')
-        }
-        if (++consecutiveErrors >= 4) throw e
-        continue
-      }
-
-      if (job.stage) onStage?.(job.stage)
-      if (job.state === 'completed') {
-        if (job.returnvalue?.planId) return { planId: job.returnvalue.planId }
-        throw new Error('Generation finished without a plan.')
-      }
-      if (job.state === 'cancelled') throw abortError()
-      if (job.state === 'failed') throw new Error(job.error || 'AI plan compilation failed.')
-    }
-    throw new Error('Plan generation timed out')
-  } catch (e: any) {
-    if (e?.name === 'AbortError' || e?.message === 'Plan generation timed out') {
-      await cancelJobOnServer(jobId)
-    }
-    throw e
-  }
-}
-
 const realClient = {
   // Auth
   login: (email: string, password: string) =>
@@ -280,71 +202,6 @@ const realClient = {
       signal,
     }),
 
-  // Plans
-  getPlans: () => request<any[]>('/plans'),
-  getPlansByTask: (taskId: string) => request<any[]>(`/tasks/${encodeURIComponent(taskId)}/plans`),
-  getPlanById: (planId: string) => request<any>(`/plans/${encodeURIComponent(planId)}`),
-  generatePlan: async (
-    taskId: string,
-    feedback?: string,
-    opts?: {
-      providerKind?: string
-      model?: string
-      strategy?: string
-      signal?: AbortSignal
-      onStage?: (stage: string) => void
-    }
-  ) => {
-    const res = await request<{ jobId: string; generationId: string }>(
-      `/tasks/${encodeURIComponent(taskId)}/plans/generate`,
-      {
-        method: 'POST',
-        signal: opts?.signal,
-        body: JSON.stringify({
-          feedback,
-          providerKind: opts?.providerKind,
-          model: opts?.model,
-          strategy: opts?.strategy,
-        }),
-      }
-    )
-    const { planId } = await waitForJob(res.jobId, { signal: opts?.signal, onStage: opts?.onStage })
-    return request<any>(`/plans/${encodeURIComponent(planId)}`, { signal: opts?.signal })
-  },
-  regeneratePlan: async (
-    planId: string,
-    feedback?: string,
-    opts?: {
-      providerKind?: string
-      model?: string
-      strategy?: string
-      signal?: AbortSignal
-      onStage?: (stage: string) => void
-    }
-  ) => {
-    const res = await request<{ jobId: string; generationId: string }>(
-      `/plans/${encodeURIComponent(planId)}/regenerate`,
-      {
-        method: 'POST',
-        signal: opts?.signal,
-        body: JSON.stringify({
-          feedback,
-          providerKind: opts?.providerKind,
-          model: opts?.model,
-          strategy: opts?.strategy,
-        }),
-      }
-    )
-    const { planId: nextPlanId } = await waitForJob(res.jobId, { signal: opts?.signal, onStage: opts?.onStage })
-    return request<any>(`/plans/${encodeURIComponent(nextPlanId)}`, { signal: opts?.signal })
-  },
-  approvePlan: (planId: string) => request<any>(`/plans/${planId}/approve`, { method: 'POST' }),
-  rejectPlan: (planId: string, reason?: string) =>
-    request<any>(`/plans/${planId}/reject`, { method: 'POST', body: JSON.stringify({ reason }) }),
-  deletePlan: (planId: string) => request<void>(`/plans/${planId}`, { method: 'DELETE' }),
-  updatePlanCases: (planId: string, cases: any[]) =>
-    request<any>(`/plans/${planId}/cases`, { method: 'PATCH', body: JSON.stringify({ cases }) }),
-
   // Runs
   getRuns: () => request<any[]>('/runs'),
   getRunsPaginated: (params?: {
@@ -358,7 +215,6 @@ const realClient = {
     groupBy?: string
   }) => requestPaginated<Run>('/runs', params || {}),
   getRunById: (id: string) => request<any>(`/runs/${id}`),
-  triggerRun: (planId: string) => request<any>(`/plans/${planId}/runs`, { method: 'POST' }),
   triggerAutonomousRun: (
     taskId: string,
     body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean; recordVideo?: boolean }
@@ -378,22 +234,6 @@ const realClient = {
       `/runs/${runId}/approvals/${approvalId}`,
       { method: 'POST', body: JSON.stringify({ approved }) }
     ),
-  exportRunPlan: (
-    runId: string,
-    options: { includeMutating?: boolean; taskName?: string }
-  ) =>
-    request<{
-      targetTaskId: string
-      planId: string
-      plan: any
-      keptSteps: number
-      droppedSteps: number
-      healedSteps: number
-      needsReview: boolean
-    }>(`/runs/${runId}/export-plan`, {
-      method: 'POST',
-      body: JSON.stringify(options),
-    }),
   addQaNoteToStepLog: (_runId: string, logId: string, note: string) =>
     request<any>(`/step-logs/${logId}/notes`, { method: 'POST', body: JSON.stringify({ note }) }),
 

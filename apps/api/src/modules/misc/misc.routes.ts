@@ -3,7 +3,7 @@ import { Router } from 'express'
 import { prisma } from '@testing-agent/db'
 import { requireAuth } from '../../middleware/auth'
 import { requireRole } from '../../middleware/requireRole'
-import { cancelJob, planQueue, runQueue } from '../../queues/producers'
+import { runQueue } from '../../queues/producers'
 import { hashToken } from '../../utils/crypto'
 import { isPaginatedRequest, parsePagination, resolvePageWindow } from '../../utils/pagination'
 
@@ -86,11 +86,7 @@ function serializeNotification(n: { id: string; type: string; payload: any; read
   let message = p.message || p.title || ''
   let href = p.href || '/dashboard'
 
-  if (normalizedType === 'plan_ready') {
-    title = 'Test Plan Ready for Review'
-    message = p.title ? `AI compiled a test plan for "${p.title}".` : 'A new test plan is ready for review.'
-    if (p.planId) href = `/plans/${p.planId}`
-  } else if (normalizedType === 'run_passed') {
+  if (normalizedType === 'run_passed') {
     title = 'Test Run Passed'
     message = p.title ? `"${p.title}" passed all checks.` : 'Execution completed successfully.'
     if (p.runId) href = `/runs/${p.runId}`
@@ -273,44 +269,9 @@ miscRouter.delete('/tokens/:id', requireRole('admin', 'qa_lead'), async (req, re
 
 miscRouter.post('/settings/kill-switch', requireRole('admin'), async (_req, res, next) => {
   try {
-    await Promise.all([planQueue.obliterate({ force: true }), runQueue.obliterate({ force: true })])
+    await runQueue.obliterate()
     res.json({ data: { drained: true } })
   } catch (err) {
     next(err)
   }
 })
-
-miscRouter.get('/jobs/:id', async (req, res, next) => {
-  try {
-    const job = (await planQueue.getJob(req.params.id)) || (await runQueue.getJob(req.params.id))
-    if (!job) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Job not found' } })
-    if (job.ownerId && job.ownerId !== req.user!.sub && req.user!.role !== 'admin') {
-      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Not authorized to inspect this job' } })
-    }
-    const state = await job.getState()
-    res.json({
-      data: {
-        id: job.id,
-        name: job.name,
-        state,
-        stage: job.stage,
-        progress: job.progress,
-        returnvalue: job.returnvalue,
-        error: job.error,
-        errorCode: job.errorCode,
-      },
-    })
-  } catch (err) {
-    next(err)
-  }
-})
-
-miscRouter.post('/jobs/:id/cancel', async (req, res) => {
-  const job = (await planQueue.getJob(req.params.id)) || (await runQueue.getJob(req.params.id))
-  if (job?.ownerId && job.ownerId !== req.user!.sub && req.user!.role !== 'admin') {
-    return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Not authorized to cancel this job' } })
-  }
-  const cancelled = cancelJob(String(req.params.id))
-  res.json({ data: { cancelled } })
-})
-

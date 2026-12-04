@@ -37,11 +37,7 @@ export function initSocket(server: http.Server) {
     socket.on('leave:run', (runId: string) => {
       socket.leave(`run:${runId}`)
     })
-    socket.on('join:job', (jobId: string) => {
-      socket.join(`job:${jobId}`)
-    })
   })
 
   return io
 }
-

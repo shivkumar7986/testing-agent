@@ -1,8 +1,5 @@
 import { z } from 'zod'
 
-export const RunMode = z.enum(['planned', 'autonomous'])
-export type RunMode = z.infer<typeof RunMode>
-
 export const AgentId = z.string().regex(/^e\d{1,5}$/)
 
 export const AgentAction = z.discriminatedUnion('type', [
@@ -221,12 +218,6 @@ export const ApprovalPrompt = z.object({
 })
 export type ApprovalPrompt = z.infer<typeof ApprovalPrompt>
 
-export const ExportPlanOptions = z.object({
-  includeMutating: z.boolean().default(true),
-  taskName: z.string().min(3).max(120).optional(),
-})
-export type ExportPlanOptions = z.infer<typeof ExportPlanOptions>
-
 export const TerminationReason = z.enum([
   'goal_complete',
   'budget_steps',
@@ -241,4 +232,3 @@ export const TerminationReason = z.enum([
   'fatal_error',
 ])
 export type TerminationReason = z.infer<typeof TerminationReason>
-

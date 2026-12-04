@@ -290,7 +290,7 @@ function WebsitesPageContent() {
                     {(deleteTarget as any).reportCount ?? 0}{' '}
                     {(deleteTarget as any).reportCount === 1 ? 'report' : 'reports'}
                   </span>{' '}
-                  (along with all associated plans, runs, and credentials).
+                  (along with all associated tasks, runs, and credentials).
                 </p>
               </div>
 

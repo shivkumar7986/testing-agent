@@ -17,13 +17,11 @@ import type { PaginationMeta } from "@/lib/pagination";
 import type { Website } from "@/mocks/data/websites.mock";
 import type { Task } from "@/mocks/data/tasks.mock";
 import type { Run } from "@/mocks/data/runs.mock";
-import type { TestPlan } from "@/mocks/data/plans.mock";
 
 interface AdminDashboardProps {
   websites: Website[];
   tasks: Task[];
   runs: Run[];
-  plans: TestPlan[];
   loading: boolean;
   onReload?: () => Promise<void> | void;
 }
@@ -80,7 +78,7 @@ export function AdminDashboard({
           Dashboard
         </h1>
         <p className="text-[13px] text-[var(--text-muted)] mt-1">
-          Overview of registered websites, active tasks, and test plan runs.
+          Overview of registered websites, active tasks, and autonomous runs.
         </p>
       </div>
 
@@ -134,7 +132,7 @@ export function AdminDashboard({
           <Card className="p-4 flex flex-col justify-between h-[105px] hover:border-[var(--primary)]/50 hover:shadow-sm transition-all cursor-pointer">
             <div className="flex items-center justify-between">
               <span className="text-[12px] font-medium text-[var(--text-muted)] group-hover:text-[var(--text)] transition-colors">
-                Plan Runs
+                Autonomous Runs
               </span>
               <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-muted)] group-hover:text-[var(--primary)] transition-colors" />
             </div>

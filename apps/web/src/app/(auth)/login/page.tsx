@@ -10,7 +10,7 @@ import { toast } from 'sonner'
 
 const FLOW_STEPS = [
   { label: 'Goal', nodeClass: 'login-node-1' },
-  { label: 'Plan', nodeClass: 'login-node-2' },
+  { label: 'Explore', nodeClass: 'login-node-2' },
   { label: 'Run', nodeClass: 'login-node-3' },
   { label: 'Report', nodeClass: 'login-node-4' },
 ]
@@ -127,7 +127,7 @@ export default function LoginPage() {
             className="text-[16px] leading-relaxed max-w-[380px]"
             style={{ color: '#354b6b' }}
           >
-            Write a goal, approve the plan, and get a clear test result.
+            Set a goal, let the autonomous agent explore, and get a clear report.
           </p>
         </div>
       </div>

@@ -3,36 +3,25 @@ import { prisma } from '@testing-agent/db'
 import {
   OllamaProvider,
   GeminiProvider,
-  compilePlaywrightPlan,
   draftTestScope,
-  type SiteContext,
   type LLMProvider,
 } from '@testing-agent/ai'
 import {
-  runPlan,
   runAutonomous,
   observeForScope,
   inspectPage,
   inspectAuthenticatedSite,
-  verifyAndHealPlan,
   assertSafeTarget,
   resolveTargetUrl,
   SecretVault,
   type Policy,
-  type StepResult,
   type InspectedPage,
 } from '@testing-agent/executor'
 import {
   AutonomousConfig,
-  deserializeStep,
   secretKey,
-  serializeStep,
   type ApprovalPrompt,
-  type Expect,
-  type PlanStrategy,
-  type PlaywrightPlan,
 } from '@testing-agent/shared'
-import type { Prisma } from '@testing-agent/db'
 
 function buildStdCheckResponseSummary(stdRes: Record<string, any>) {
   const payload: Record<string, any> = {}
@@ -60,76 +49,16 @@ function isAuthTaskGoal(title: string, prompt: string): boolean {
     `${title} ${prompt}`
   )
 }
-import { emitJobEvent, emitRunEvent } from '../realtime/eventBridge'
-
-type ValidationType =
-  | 'route_check'
-  | 'form_structure'
-  | 'auth_response'
-  | 'redirect'
-  | 'navigation'
-  | 'heading'
-  | 'content_rule'
-  | 'custom'
-
-export type JobState = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled'
-
-export interface InMemoryJob<T = unknown> {
-  id: string
-  name: string
-  state: JobState
-  stage?: string
-  progress: number
-  returnvalue: unknown
-  error?: string
-  errorCode?: string
-  ownerId?: string
-  createdAt: number
-  finishedAt?: number
-  controller: AbortController
-  getState: () => Promise<JobState>
-}
-
-export interface PlanJobData {
-  generationId: string
-  taskId: string
-  feedback?: string
-  providerKind?: 'ollama' | 'gemini'
-  model?: string
-  strategy?: PlanStrategy
-  basePlanId?: string
-  actorId: string
-}
+import { emitRunEvent } from '../realtime/eventBridge'
 
 export interface RunJobData {
   runId: string
 }
 
-// 5-minute in-memory cache for DOM inspections per (websiteId, roleSlug, url)
-const inspectCache = new Map<string, { pages: InspectedPage[]; expiresAt: number }>()
-
-export function publicErrorMessage(err: any): string {
-  const code = err?.code as string | undefined
-  switch (code) {
-    case 'SCHEMA_REPAIR_EXHAUSTED':
-      return 'AI could not produce a valid test plan after multiple attempts. Try refining the prompt or switching models.'
-    case 'PROVIDER_AUTH':
-      return 'AI provider authentication failed. Check the API key in Settings → AI Providers.'
-    case 'PROVIDER_RATE_LIMIT':
-      return 'AI provider rate limit or temporary spike reached. Please retry in a moment.'
-    case 'PROVIDER_BLOCKED':
-      return 'AI provider blocked the generation request due to safety/content filters.'
-    case 'OUTPUT_TRUNCATED':
-      return 'AI output was truncated before completion. Try simplifying the task.'
-    case 'UNSAFE_TARGET':
-      return err?.message || 'Target URL is not allowed by security policy.'
-    case 'TIMEOUT':
-      return 'Plan generation timed out before finishing.'
-    case 'CANCELLED':
-      return 'Plan generation was cancelled.'
-    default:
-      return String(err?.message || 'Background job failed').split('\n')[0].slice(0, 300)
-  }
+type InProcessJob = {
+  controller: AbortController
+  status: 'queued' | 'running' | 'finished'
+  finishedAt?: number
 }
 
 export function buildProvider(kind: 'ollama' | 'gemini', row: any, modelOverride?: string): LLMProvider {
@@ -149,87 +78,39 @@ export function buildProvider(kind: 'ollama' | 'gemini', row: any, modelOverride
   )
 }
 
-function mapExpectType(type: Expect['type']): ValidationType {
-  if (type === 'route_check' || type === 'redirect' || type === 'heading' || type === 'content_rule') {
-    return type
+// 5-minute in-memory cache for DOM inspections per (websiteId, roleSlug, url)
+const inspectCache = new Map<string, { pages: InspectedPage[]; expiresAt: number }>()
+
+export function publicErrorMessage(err: any): string {
+  const code = err?.code as string | undefined
+  switch (code) {
+    case 'SCHEMA_REPAIR_EXHAUSTED':
+      return 'AI could not produce a valid structured response. Try again or switch models.'
+    case 'PROVIDER_AUTH':
+      return 'AI provider authentication failed. Check the API key in Settings → AI Providers.'
+    case 'PROVIDER_RATE_LIMIT':
+      return 'AI provider rate limit or temporary spike reached. Please retry in a moment.'
+    case 'PROVIDER_BLOCKED':
+      return 'AI provider blocked the generation request due to safety/content filters.'
+    case 'OUTPUT_TRUNCATED':
+      return 'AI output was truncated before completion. Try simplifying the task.'
+    case 'UNSAFE_TARGET':
+      return err?.message || 'Target URL is not allowed by security policy.'
+    case 'TIMEOUT':
+      return 'The operation timed out.'
+    case 'CANCELLED':
+      return 'The operation was cancelled.'
+    default:
+      return String(err?.message || 'Background job failed').split('\n')[0].slice(0, 300)
   }
-  return 'custom'
-}
-
-export async function insertTestPlanTx(
-  tx: Prisma.TransactionClient,
-  params: {
-    taskId: string
-    finalPlan: PlaywrightPlan
-    engine?: 'ollama' | 'gemini' | null
-    model?: string | null
-    tokensUsed?: number | null
-    summary?: string | null
-    generatedBy?: string
-    status?: 'draft' | 'in_review'
-  }
-) {
-  const latest = await tx.testPlan.findFirst({ where: { taskId: params.taskId }, orderBy: { version: 'desc' } })
-  const nextVersion = (latest?.version ?? 0) + 1
-
-  await tx.testPlan.updateMany({
-    where: { taskId: params.taskId, status: { in: ['draft', 'in_review'] } },
-    data: { status: 'superseded' },
-  })
-
-  const created = await tx.testPlan.create({
-    data: {
-      taskId: params.taskId,
-      version: nextVersion,
-      status: params.status || 'in_review',
-      generatedBy: params.generatedBy || 'ai',
-      engine: params.engine || null,
-      model: params.model || null,
-      tokensUsed: params.tokensUsed ?? null,
-      summary: params.summary || params.finalPlan.summary || `Playwright plan v${nextVersion}`,
-    },
-  })
-
-  for (const [cIdx, c] of params.finalPlan.cases.entries()) {
-    await tx.testCase.create({
-      data: {
-        planId: created.id,
-        position: cIdx + 1,
-        title: c.title,
-        objective: c.objective,
-        expectedOutcome: c.expected_outcome || c.title,
-        isOptional: Boolean(c.is_optional),
-        steps: {
-          create: c.steps.map((s, sIdx) => ({
-            position: sIdx + 1,
-            action: s.title,
-            validationType: mapExpectType(s.expect.type),
-            target: serializeStep(s) as any,
-            expected: s.expect as any,
-          })),
-        },
-      },
-    })
-  }
-
-  return created
-}
-
-function inferStrategyFromPrompt(_prompt: string): PlanStrategy {
-  return 'comprehensive'
 }
 
 function createInProcessQueue<T>(
   name: string,
-  handler: (ctx: {
-    jobId: string
-    data: T
-    signal: AbortSignal
-    setStage: (s: string) => void
-  }) => Promise<unknown>,
+  handler: (ctx: { jobId: string; data: T; signal: AbortSignal }) => Promise<unknown>,
   { concurrency = 2, ttlMs = 60 * 60_000 } = {}
 ) {
-  const jobs = new Map<string, InMemoryJob<T>>()
+  const jobs = new Map<string, InProcessJob>()
   const waiting: Array<() => void> = []
   let running = 0
 
@@ -242,400 +123,49 @@ function createInProcessQueue<T>(
 
   const sweep = setInterval(() => {
     const now = Date.now()
-    for (const [id, j] of jobs) {
-      if (j.finishedAt && now - j.finishedAt > ttlMs) jobs.delete(id)
+    for (const [id, job] of jobs) {
+      if (job.finishedAt && now - job.finishedAt > ttlMs) jobs.delete(id)
     }
   }, 60_000)
   sweep.unref()
 
-  async function execute(job: InMemoryJob<T>, data: T) {
-    if (job.controller.signal.aborted) {
-      job.state = 'cancelled'
-      job.finishedAt = Date.now()
-      running--
-      pump()
-      return
-    }
-    job.state = 'active'
+  async function execute(id: string, job: InProcessJob, data: T) {
     try {
-      job.returnvalue = await handler({
-        jobId: job.id,
-        data,
-        signal: job.controller.signal,
-        setStage: (s: string) => {
-          job.stage = s
-          emitJobEvent(job.id, 'job.progress', { stage: s, status: 'active' })
-        },
-      })
-      if (job.state === 'active') {
-        job.state = 'completed'
-        job.progress = 100
-      }
-    } catch (err: any) {
-      if (job.controller.signal.aborted || err?.name === 'AbortError') {
-        job.state = 'cancelled'
-      } else {
-        job.state = 'failed'
-        job.error = publicErrorMessage(err)
-        job.errorCode = err?.code ?? 'JOB_FAILED'
-        logger.error({ err, jobId: job.id, queue: name }, 'In-process background job failed')
+      if (job.controller.signal.aborted) return
+      job.status = 'running'
+      await handler({ jobId: id, data, signal: job.controller.signal })
+    } catch (err) {
+      if (!job.controller.signal.aborted) {
+        logger.error({ err, jobId: id, queue: name }, 'In-process background job failed')
       }
     } finally {
+      job.status = 'finished'
       job.finishedAt = Date.now()
-      emitJobEvent(job.id, 'job.progress', {
-        status: job.state,
-        ...(job.state === 'completed' ? (job.returnvalue as object) : {}),
-        ...(job.state === 'failed' ? { error: job.error, errorCode: job.errorCode } : {}),
-      })
       running--
       pump()
     }
   }
 
   return {
-    async add(jobName: string, data: T, opts?: { jobId?: string; ownerId?: string }) {
+    async add(_jobName: string, data: T, opts?: { jobId?: string }) {
       const id = opts?.jobId || crypto.randomUUID()
-      const job: InMemoryJob<T> = {
-        id,
-        name: jobName,
-        state: 'queued',
-        progress: 0,
-        returnvalue: null,
-        ownerId: opts?.ownerId,
-        createdAt: Date.now(),
-        controller: new AbortController(),
-        getState: async () => job.state,
-      }
+      const job: InProcessJob = { controller: new AbortController(), status: 'queued' }
       jobs.set(id, job)
-      waiting.push(() => void execute(job, data))
+      waiting.push(() => void execute(id, job, data))
       setImmediate(pump)
-      return job
-    },
-    async getJob(id: string) {
-      return jobs.get(id) ?? null
+      return { id }
     },
     cancel(id: string) {
-      const j = jobs.get(id)
-      if (!j || j.finishedAt) return false
-      j.controller.abort()
-      if (j.state === 'queued') {
-        j.state = 'cancelled'
-        j.finishedAt = Date.now()
-      }
+      const job = jobs.get(id)
+      if (!job || job.status === 'finished') return false
+      job.controller.abort()
       return true
     },
-    async obliterate(_opts?: { force?: boolean }) {
-      for (const j of jobs.values()) j.controller.abort()
+    async obliterate() {
+      for (const job of jobs.values()) job.controller.abort()
       jobs.clear()
       waiting.length = 0
     },
-  }
-}
-
-async function processGeneratePlan({
-  jobId,
-  data,
-  signal,
-  setStage,
-}: {
-  jobId: string
-  data: PlanJobData
-  signal: AbortSignal
-  setStage: (s: string) => void
-}) {
-  const { generationId, taskId, feedback, actorId, strategy, basePlanId } = data
-
-  await prisma.aiGeneration
-    .update({
-      where: { id: generationId },
-      data: { status: 'running' },
-    })
-    .catch(() => { })
-
-  const deadline = AbortSignal.timeout(Number(process.env.PLAN_GEN_DEADLINE_MS) || 180_000)
-  const sig = AbortSignal.any([signal, deadline])
-
-  try {
-    sig.throwIfAborted()
-
-    const task = await prisma.task.findUnique({ where: { id: taskId }, include: { website: true } })
-    if (!task) throw Object.assign(new Error('Task not found'), { code: 'NOT_FOUND' })
-
-    const activeProviderKind = data.providerKind || task.providerKind
-    const activeModel = data.model || task.model || undefined
-
-    const [config, providerRow, basePlanRow] = await Promise.all([
-      prisma.websiteConfig.findFirst({
-        where: { websiteId: task.websiteId, version: task.configVersion },
-        include: { roles: true, modules: true, rules: { where: { isActive: true } } },
-      }),
-      prisma.aiProvider.findUnique({ where: { kind: activeProviderKind } }),
-      basePlanId
-        ? prisma.testPlan.findUnique({
-          where: { id: basePlanId },
-          include: { cases: { orderBy: { position: 'asc' }, include: { steps: { orderBy: { position: 'asc' } } } } },
-        })
-        : Promise.resolve(null),
-    ])
-
-    const provider = buildProvider(activeProviderKind, providerRow, activeModel)
-    const role = config?.roles.find((r) => r.id === task.roleId)
-    const authFlow = (config?.authFlow as Record<string, any>) ?? {}
-
-    const allowPrivate = process.env.ALLOW_PRIVATE_TARGETS === 'true' || Boolean(task.website.isInternal)
-    const baseParsed = await assertSafeTarget(task.website.baseUrl, { allowPrivate })
-    const loginFullUrl = resolveTargetUrl(task.website.loginUrl || '/', task.website.baseUrl)
-    await assertSafeTarget(loginFullUrl, { allowPrivate })
-
-    setStage('inspecting')
-    sig.throwIfAborted()
-
-    // Load credentials into SecretVault for authenticated DOM inspection & pre-save verification
-    const vault = new SecretVault()
-    const allCreds = await prisma.credential.findMany({
-      where: { websiteId: task.websiteId },
-      include: { role: true },
-    })
-    const roleSlugFromTask = role?.name ? secretKey(role.name) : ''
-    const matchedCreds = task.roleId
-      ? allCreds.filter(
-          (c) =>
-            c.roleId === task.roleId ||
-            (roleSlugFromTask && secretKey(c.role?.name || '') === roleSlugFromTask)
-        )
-      : allCreds
-    const creds = matchedCreds.length > 0 ? matchedCreds : allCreds
-    const roleName = role?.name || creds[0]?.role?.name || config?.roles[0]?.name || 'user'
-    const roleSlug = secretKey(roleName)
-    for (const c of creds) {
-      const u = decryptSecret(c.usernameEncrypted)
-      const p = decryptSecret(c.passwordEncrypted)
-      const cName = c.role?.name || 'user'
-      const cSlug = secretKey(cName)
-      vault.set(`${cName}.username`, u)
-      vault.set(`${cName}.password`, p)
-      vault.set(`${cSlug}.username`, u)
-      vault.set(`${cSlug}.password`, p)
-    }
-
-    const promptPaths = [...task.prompt.matchAll(/(?:^|\s)(\/[a-zA-Z0-9_/-]{2,})/g)].map((m) => m[1])
-    const modulePaths = [
-      ...new Set([
-        ...(role?.landingPath ? [role.landingPath] : []),
-        ...(config?.modules ?? []).map((m) => m.path),
-        ...promptPaths,
-      ]),
-    ]
-
-    const cacheKey = `${task.websiteId}::${roleSlug}::${loginFullUrl}`
-    const cached = inspectCache.get(cacheKey)
-    let inspectedPages: InspectedPage[] = []
-    if (cached && cached.expiresAt > Date.now()) {
-      inspectedPages = cached.pages
-    } else {
-      if (creds.length > 0) {
-        const authRes = await inspectAuthenticatedSite({
-          baseUrl: task.website.baseUrl,
-          loginUrl: loginFullUrl,
-          vault,
-          usernameKey: `${roleSlug}.username`,
-          passwordKey: `${roleSlug}.password`,
-          usernameLabel: authFlow.usernameLabel || authFlow.usernameSelector,
-          submitLabel: authFlow.submitLabel,
-          modulePaths,
-          timeoutMs: 10_000,
-          signal: sig,
-          allowPrivate,
-        })
-        if (authRes.ok && authRes.pages.length > 0) {
-          inspectedPages = authRes.pages
-          if (authRes.storageState) {
-            saveSessionState(task.websiteId, roleSlug, authRes.storageState)
-          }
-          inspectCache.set(cacheKey, { pages: authRes.pages, expiresAt: Date.now() + 5 * 60_000 })
-        } else if (!authRes.ok) {
-          logger.warn({ taskId, reason: authRes.reason, detail: authRes.detail }, 'Authenticated DOM inspection failed, falling back')
-        }
-      }
-
-      if (inspectedPages.length === 0) {
-        const inspectRes = await inspectPage(loginFullUrl, {
-          timeoutMs: 8000,
-          signal: sig,
-          allowPrivate,
-        })
-        if (inspectRes.ok) {
-          inspectedPages = [inspectRes.page]
-          inspectCache.set(cacheKey, { pages: inspectedPages, expiresAt: Date.now() + 5 * 60_000 })
-        } else {
-          logger.warn({ taskId, reason: inspectRes.reason, detail: inspectRes.detail }, 'DOM inspection skipped/failed')
-        }
-      }
-    }
-    const inspectedPage = inspectedPages[0] ?? null
-
-    const previousPlan: PlaywrightPlan | null = basePlanRow
-      ? {
-        summary: basePlanRow.summary || '',
-        cases: basePlanRow.cases.map((c) => ({
-          id: c.id,
-          title: c.title,
-          objective: c.objective ?? undefined,
-          expected_outcome: c.expectedOutcome,
-          is_optional: c.isOptional,
-          steps: c.steps.map(deserializeStep),
-        })),
-      }
-      : null
-
-    const detectedLandingPath =
-      role?.landingPath ||
-      (inspectedPages.length > 1 ? inspectedPages[1].pathname : undefined) ||
-      '/'
-    const savedSession = !isAuthTaskGoal(task.title, task.prompt)
-      ? loadSavedSession(task.websiteId, roleSlug)
-      : undefined
-    const hasSavedSession = Boolean(savedSession)
-
-    const siteCtx: SiteContext = {
-      baseUrl: task.website.baseUrl,
-      allowedHost: baseParsed.host,
-      readOnly: false,
-      role: roleName,
-      landingPath: detectedLandingPath,
-      hasSavedSession,
-      secretKeys: { username: `${roleSlug}.username`, password: `${roleSlug}.password` },
-      loginPath: new URL(loginFullUrl).pathname.replace(/\/{2,}/g, '/'),
-      usernameLabel: authFlow.usernameLabel || authFlow.usernameSelector || 'Email',
-      passwordLabel: authFlow.passwordLabel || authFlow.passwordSelector || 'Password',
-      submitLabel: authFlow.submitLabel || 'Sign in',
-      modules: (config?.modules ?? []).map((m) => ({
-        name: m.name,
-        path: m.path,
-        heading: m.expectedHeading || m.name,
-      })),
-      rules: (config?.rules ?? []).map((r) => ({ id: r.id, text: r.text, priority: r.priority })),
-      customInstructions: config?.customInstructions,
-      strategy: strategy || inferStrategyFromPrompt(task.prompt),
-      previousPlan,
-      inspectedPage,
-      inspectedPages,
-    }
-
-    setStage('generating')
-    sig.throwIfAborted()
-
-    const result = await compilePlaywrightPlan(task.prompt, siteCtx, provider, {
-      feedback,
-      modelOverride: activeModel,
-      signal: sig,
-    })
-
-    // Non-destructive pre-save verification & auto-heal against live DOM
-    setStage('verifying')
-    sig.throwIfAborted()
-    let finalPlan = result.plan
-    try {
-      const loginPathNorm = new URL(loginFullUrl).pathname.replace(/\/{2,}/g, '/')
-      const verifyPolicy: Policy = {
-        baseUrl: task.website.baseUrl,
-        allowedHosts: [baseParsed.host],
-        readOnly: false,
-        allowedMutations: [{ method: 'POST', path: loginPathNorm }],
-      }
-      const verified = await verifyAndHealPlan(result.plan, verifyPolicy, vault, {
-        stepTimeoutMs: 2500,
-        maxVerifyMs: 25_000,
-        storageState: savedSession,
-        signal: sig,
-      })
-      finalPlan = verified.plan
-      if (verified.healedCount > 0 || verified.warnings.length > 0) {
-        logger.info(
-          { taskId, healedCount: verified.healedCount, checkedSteps: verified.checkedSteps, warnings: verified.warnings },
-          'Pre-save plan verification completed'
-        )
-      }
-    } catch (verifyErr: any) {
-      logger.warn({ taskId, err: verifyErr?.message }, 'Pre-save verification skipped')
-    }
-
-    setStage('saving')
-    sig.throwIfAborted()
-
-    let plan: { id: string } | null = null
-    for (let retry = 0; retry < 3; retry++) {
-      try {
-        plan = await prisma.$transaction(
-          async (tx) => {
-            const created = await insertTestPlanTx(tx, {
-              taskId,
-              finalPlan,
-              engine: activeProviderKind,
-              model: result.model,
-              tokensUsed: result.tokensIn + result.tokensOut,
-            })
-
-            await tx.task.update({ where: { id: taskId }, data: { status: 'plan_generated' } })
-            await tx.aiGeneration.update({
-              where: { id: generationId },
-              data: {
-                planId: created.id,
-                model: result.model,
-                rawResponse: { final: result.raw, attempts: result.attempts } as any,
-                tokensIn: result.tokensIn,
-                tokensOut: result.tokensOut,
-                latencyMs: result.latencyMs,
-                status: 'succeeded',
-              },
-            })
-            await tx.notification.create({
-              data: { userId: actorId, type: 'plan.ready', payload: { taskId, planId: created.id, title: task.title } },
-            })
-            return created
-          },
-          { timeout: 20_000, maxWait: 5_000 }
-        )
-        break
-      } catch (err: any) {
-        if (err?.code === 'P2002' && retry < 2) continue
-        throw err
-      }
-    }
-
-    if (!plan) throw new Error('Failed to persist plan after retries')
-    return { planId: plan.id }
-  } catch (err: any) {
-    const isCancelled = signal.aborted || err?.name === 'AbortError'
-    const isTimeout = !signal.aborted && deadline.aborted
-    const code = isCancelled ? 'CANCELLED' : isTimeout ? 'TIMEOUT' : err?.code ?? 'GENERATION_FAILED'
-
-    await prisma.aiGeneration
-      .update({
-        where: { id: generationId },
-        data: {
-          status: 'failed',
-          error: isCancelled
-            ? 'Cancelled by user'
-            : String(err?.message ?? err).slice(0, 2000),
-        },
-      })
-      .catch((e) => logger.error({ e, generationId }, 'Failed to record AiGeneration error'))
-
-    if (!isCancelled) {
-      await prisma.notification
-        .create({
-          data: {
-            userId: actorId,
-            type: 'plan.failed',
-            payload: { taskId, error: publicErrorMessage({ ...err, code }) },
-          },
-        })
-        .catch(() => { })
-    }
-
-    if (isTimeout) throw Object.assign(new Error('Plan generation timed out'), { code: 'TIMEOUT' })
-    throw err
   }
 }
 
@@ -918,8 +448,10 @@ async function executeAutonomousRun(params: {
     ? `/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}`
     : undefined
 
-  const createdReport = await prisma.report.create({
-    data: {
+  const createdReport = await prisma.report.upsert({
+    where: { runId },
+    update: {},
+    create: {
       runId,
       summary: {
         mode: 'autonomous',
@@ -1020,16 +552,20 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   const { runId } = data
   const run = await prisma.run.findUnique({
     where: { id: runId },
-    include: {
-      task: { include: { website: true } },
-      plan: { include: { cases: { orderBy: { position: 'asc' }, include: { steps: { orderBy: { position: 'asc' } } } } } },
-    },
+    include: { task: { include: { website: true } } },
   })
   if (!run) throw new Error('Run not found')
 
   if (signal.aborted) {
-    await prisma.run.update({ where: { id: runId }, data: { status: 'cancelled', finishedAt: new Date() } }).catch(() => { })
+    await prisma.run.update({ where: { id: runId }, data: { status: 'cancelled', finishedAt: new Date() } })
     return { cancelled: true }
+  }
+  if (run.mode !== 'autonomous') {
+    await prisma.run.update({
+      where: { id: runId },
+      data: { status: 'error', terminationReason: 'unsupported_mode', finishedAt: new Date() },
+    })
+    throw new Error('Only autonomous runs are supported')
   }
 
   const startedAt = new Date()
@@ -1043,200 +579,28 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         skipSavedSession: authGoal,
       })
 
-    if (run.mode === 'autonomous') {
-      return await executeAutonomousRun({
-        run,
-        startedAt,
-        signal,
-        policy,
-        vault,
-        savedStorageState,
-        primaryCred: !authGoal ? primaryCred : undefined,
-        runRoleSlug,
-      })
-    }
-
-    if (!run.plan) {
-      throw new Error('Planned run is missing its test plan')
-    }
-
-    const pwPlan: PlaywrightPlan = {
-      summary: run.plan.summary || '',
-      cases: run.plan.cases.map((c) => ({
-        id: c.id,
-        title: c.title,
-        objective: c.objective ?? undefined,
-        expected_outcome: c.expectedOutcome,
-        is_optional: c.isOptional,
-        steps: c.steps.map(deserializeStep),
-      })),
-    }
-
-    const stepResults: StepResult[] = []
-    const runOut = await runPlan(pwPlan, policy, vault, {
-      runId,
-      stepTimeoutMs: env.STEP_TIMEOUT_MS,
-      shotDir: process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots',
-      recordVideo: (run.task.autonomousConfig as any)?.recordVideo !== false,
-      shouldCancel: () => signal.aborted,
-      storageState: savedStorageState,
-      autoAuth: !authGoal ? primaryCred : undefined,
-      onSaveStorageState: (st) => saveSessionState(run.task.websiteId, runRoleSlug, st),
-      onStandardCheck: async (stdRes) => {
-        const now = new Date()
-        const stepLog = await prisma.stepLog.create({
-          data: {
-            runId,
-            caseId: '00000000-0000-4000-8000-000000000001',
-            stepId: crypto.randomUUID(),
-            status: stdRes.status,
-            startedAt: new Date(now.getTime() - (stdRes.ms || 0)),
-            endedAt: now,
-            durationMs: stdRes.ms || 0,
-            checkPerformed: stdRes.ruleName,
-            responseSummary: buildStdCheckResponseSummary(stdRes),
-            errorCategory: stdRes.status === 'failed' ? 'assertion_failed' : undefined,
-            errorMessage: stdRes.error,
-          },
-        })
-        emitRunEvent(runId, 'step.finished', stepLog)
-      },
-      onFrame: (image) => {
-        emitRunEvent(runId, 'run.frame', { image })
-      },
-      onStepFinished: async (res) => {
-        stepResults.push(res)
-        const now = new Date()
-        const caseId = res.caseId || run.plan!.cases[0]?.id
-        if (!caseId) return
-        const stepLog = await prisma.stepLog.create({
-          data: {
-            runId,
-            caseId,
-            stepId: res.id,
-            status: res.status,
-            startedAt: new Date(now.getTime() - res.ms),
-            endedAt: now,
-            durationMs: res.ms,
-            checkPerformed: `${res.title} (${res.check}${res.healed ? ', healed' : ''})`,
-            responseSummary: res.screenshot
-              ? ({ screenshot: res.screenshot, blocked: (res as any).blocked ?? undefined } as any)
-              : undefined,
-            errorCategory: res.errorCategory ?? (res.status === 'failed' ? 'assertion_failed' : undefined),
-            errorMessage: res.error,
-            requestSummary: res.errorDetail ? ({ detail: res.errorDetail } as any) : undefined,
-          },
-        })
-        emitRunEvent(runId, 'step.finished', stepLog)
-      },
+    return await executeAutonomousRun({
+      run,
+      startedAt,
+      signal,
+      policy,
+      vault,
+      savedStorageState,
+      primaryCred: !authGoal ? primaryCred : undefined,
+      runRoleSlug,
     })
-
-    if (signal.aborted) {
-      const finishedAt = new Date()
-      const cancelledRun = await prisma.run.update({
-        where: { id: runId },
-        data: { status: 'cancelled', finishedAt, durationMs: finishedAt.getTime() - startedAt.getTime() },
-        include: { stepLogs: true, caseResults: true },
-      })
-      emitRunEvent(runId, 'run.finished', {
-        ...cancelledRun,
-        taskTitle: run.task.title,
-        websiteName: run.task.website.name,
-        environment: run.task.website.environment,
-      })
-      return { cancelled: true }
-    }
-
-    let allRequiredPassed = true
-    const caseRows = run.plan!.cases.map((c) => {
-      const cSteps = stepResults.filter((r) => r.caseId === c.id)
-      const executed = cSteps.filter((r) => r.status !== 'skipped')
-      const status =
-        executed.length === 0
-          ? 'skipped'
-          : cSteps.some((r) => r.status === 'failed')
-            ? 'failed'
-            : 'passed'
-      if (!c.isOptional && status !== 'passed') allRequiredPassed = false
-      return {
-        runId,
-        caseId: c.id,
-        status: status as 'passed' | 'failed' | 'skipped',
-        durationMs: cSteps.reduce((sum, r) => sum + r.ms, 0),
-      }
-    })
-    if (caseRows.length > 0) {
-      await prisma.runCaseResult.createMany({ data: caseRows })
-    }
-
-    const finishedAt = new Date()
-    const finalStatus = allRequiredPassed ? 'passed' : 'failed'
-    const finishedRun = await prisma.run.update({
-      where: { id: runId },
-      data: { status: finalStatus, finishedAt, durationMs: finishedAt.getTime() - startedAt.getTime() },
-      include: { stepLogs: true, caseResults: true },
-    })
-
-    const totalCases = run.plan!.cases.length
-    const passedCases = caseRows.filter((r) => r.status === 'passed').length
-    const passRate = totalCases ? Math.round((passedCases / totalCases) * 10000) / 100 : 0
-
-    await prisma.task.update({
-      where: { id: run.taskId },
-      data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
-    })
-    const videoFilename = runOut.videoPath ? runOut.videoPath.split('/').pop() : undefined
-    const videoUrl = videoFilename ? `/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}` : undefined
-
-    const createdReport = await prisma.report.create({
-      data: {
-        runId,
-        summary: {
-          totalCases,
-          passedCases,
-          totalSteps: stepResults.length,
-          passedSteps: stepResults.filter((r) => r.status === 'passed').length,
-          ...(videoUrl ? { videoUrl } : {}),
-        },
-        passRate,
-        shareToken: crypto.randomBytes(16).toString('hex'),
-      },
-    })
-
-    await prisma.notification.create({
-      data: {
-        userId: run.triggeredById,
-        type: finalStatus === 'passed' ? 'run.passed' : 'run.failed',
-        payload: { runId, taskId: run.taskId, title: run.task.title },
-      },
-    })
-
-    emitRunEvent(runId, 'run.finished', {
-      ...finishedRun,
-      taskTitle: run.task.title,
-      websiteName: run.task.website.name,
-      environment: run.task.website.environment,
-      report: { id: createdReport.id },
-      ...(videoUrl ? { videoUrl } : {}),
-    })
-    return { runId, status: finalStatus }
   } catch (err: any) {
-    logger.error({ err, runId }, 'Playwright run execution errored')
     const finishedAt = new Date()
     const errMsg = publicErrorMessage(err)
-    if (run.mode === 'autonomous') {
-      await prisma.runFinding
-        .create({
-          data: {
-            runId,
-            category: 'console_network',
-            severity: 'critical',
-            title: 'Autonomous Run Error',
-            detail: `${errMsg}${err?.message && err.message !== errMsg ? ` (${String(err.message).slice(0, 300)})` : ''}`,
-          },
-        })
-        .catch(() => {})
-    }
+    await prisma.runFinding.create({
+      data: {
+        runId,
+        category: 'console_network',
+        severity: 'critical',
+        title: 'Autonomous Run Error',
+        detail: `${errMsg}${err?.message && err.message !== errMsg ? ` (${String(err.message).slice(0, 300)})` : ''}`,
+      },
+    }).catch(() => {})
     const erroredRun = await prisma.run.update({
       where: { id: runId },
       data: {
@@ -1245,14 +609,30 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         finishedAt,
         durationMs: finishedAt.getTime() - startedAt.getTime(),
       },
-      include: { stepLogs: true, caseResults: true, findings: true },
+      include: { stepLogs: true, findings: true },
     })
     await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
+    const report = await prisma.report.upsert({
+      where: { runId },
+      update: {},
+      create: {
+        runId,
+        summary: {
+          mode: 'autonomous',
+          terminationReason: erroredRun.terminationReason,
+          terminationDetail: errMsg,
+          totalSteps: erroredRun.stepLogs.length,
+          findingsCount: erroredRun.findings.length,
+        },
+        passRate: 0,
+      },
+    })
     emitRunEvent(runId, 'run.finished', {
       ...erroredRun,
       taskTitle: run.task.title,
       websiteName: run.task.website.name,
       environment: run.task.website.environment,
+      report: { id: report.id },
     })
     throw err
   }
@@ -1260,38 +640,21 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
 
 export async function recoverStaleWork() {
   try {
-    const [genRes, runRes] = await Promise.all([
-      prisma.aiGeneration.updateMany({
-        where: { status: { in: ['queued', 'running'] } },
-        data: { status: 'failed', error: 'Server restarted before generation completed' },
-      }),
-      prisma.run.updateMany({
-        where: { status: { in: ['queued', 'running'] } },
-        data: { status: 'error', finishedAt: new Date() },
-      }),
-    ])
-    if (genRes.count > 0 || runRes.count > 0) {
-      logger.warn({ staleGenerations: genRes.count, staleRuns: runRes.count }, 'Recovered stale jobs after restart')
+    const result = await prisma.run.updateMany({
+      where: { status: { in: ['queued', 'running'] } },
+      data: { status: 'error', finishedAt: new Date() },
+    })
+    if (result.count > 0) {
+      logger.warn({ staleRuns: result.count }, 'Recovered stale runs after restart')
     }
   } catch (err) {
     logger.error({ err }, 'Failed to recover stale jobs')
   }
 }
 
-export const planQueue = createInProcessQueue<PlanJobData>('plan', processGeneratePlan, {
-  concurrency: Number(process.env.PLAN_QUEUE_CONCURRENCY) || 2,
-})
 export const runQueue = createInProcessQueue<RunJobData>('run', processExecuteRun, {
   concurrency: Number(process.env.RUN_QUEUE_CONCURRENCY) || 2,
 })
-
-export function cancelJob(jobId: string): boolean {
-  return planQueue.cancel(jobId) || runQueue.cancel(jobId)
-}
-
-export function markJobCancelled(jobId: string) {
-  cancelJob(jobId)
-}
 
 export function markRunCancelled(runId: string) {
   runQueue.cancel(`run-${runId}`)

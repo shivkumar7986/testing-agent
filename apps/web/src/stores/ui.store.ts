@@ -7,7 +7,6 @@ export type FormDrawerType =
   | 'create-task'
   | 'add-user'
   | 'edit-user'
-  | 'generate-plan'
   | null
 
 export interface FormDrawerData {
@@ -15,9 +14,6 @@ export interface FormDrawerData {
   member?: any
   task?: any
   taskId?: string
-  nextVersion?: number
-  currentVersion?: number
-  mode?: 'create' | 'regenerate'
   [key: string]: any
 }
 

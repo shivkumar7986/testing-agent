@@ -221,10 +221,10 @@ export function EditUserDrawer({
                     className={selectClasses}
                   >
                     <option value="qa_engineer">
-                      QA Employee (Create tasks, edit plans, run tests)
+                      QA Employee (Create autonomous tasks and run tests)
                     </option>
                     <option value="qa_lead">
-                      QA Lead (Approve plans, manage team, configure websites)
+                      QA Lead (Manage team, tasks, and website configuration)
                     </option>
                     <option value="admin">
                       Admin (Full system control, governance &amp; settings)

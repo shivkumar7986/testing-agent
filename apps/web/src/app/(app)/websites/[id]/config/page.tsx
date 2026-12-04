@@ -1196,7 +1196,7 @@ export default function WebsiteConfigPage({
                 Business Rules
               </h2>
               <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
-                Domain invariants verified during plan generation and content
+                Domain invariants verified during autonomous goal analysis and execution
                 assertions.
               </p>
             </div>
@@ -1683,7 +1683,7 @@ export default function WebsiteConfigPage({
         onClose={() => setRuleModalOpen(false)}
         onSubmit={handleSaveRuleModal}
         title={editingRule ? "Edit Business Rule" : "Add Business Rule"}
-        description="Invariants verified during test plan generation and AI execution assertions."
+        description="Invariants verified during autonomous goal analysis and AI execution assertions."
         submitLabel={editingRule ? "Update Rule" : "Add Rule"}
       >
         <div className="space-y-1.5">
