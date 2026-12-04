@@ -5,6 +5,7 @@ import cors from 'cors'
 import helmet from 'helmet'
 import cookieParser from 'cookie-parser'
 import { env } from './config/env'
+import { isAllowedWebOrigin } from './config/cors'
 import { requestId } from './middleware/requestId'
 import { errorHandler } from './middleware/errorHandler'
 import { apiRouter } from './routes'
@@ -12,7 +13,12 @@ import { apiRouter } from './routes'
 export function createApp() {
     const app = express()
     app.use(helmet())
-    app.use(cors({ origin: env.WEB_ORIGIN, credentials: true }))
+    app.use(
+      cors({
+        origin: (origin, cb) => cb(null, isAllowedWebOrigin(origin)),
+        credentials: true,
+      })
+    )
     app.use(express.json({ limit: '2mb' }))
     app.use(cookieParser())
     app.use(requestId)

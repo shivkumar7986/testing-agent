@@ -5,10 +5,10 @@ import { io } from 'socket.io-client'
 import { mockSocket } from '@/mocks/mockSocket'
 import type { Run, StepLog } from '@/mocks/data/runs.mock'
 import { apiClient } from '@/lib/apiClient'
+import { getWsUrl } from '@/lib/apiBase'
 import { useAuthStore } from '@/stores/auth.store'
 
 const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS !== 'false'
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:4000'
 
 export function useRunSocket(runId: string) {
   const [run, setRun] = useState<Run | null>(null)
@@ -59,7 +59,7 @@ export function useRunSocket(runId: string) {
     }
 
     const token = useAuthStore.getState().accessToken
-    const socket = io(WS_URL, { auth: { token }, transports: ['websocket'] })
+    const socket = io(getWsUrl(), { auth: { token }, transports: ['polling', 'websocket'] })
 
     socket.on('connect', () => socket.emit('join:run', runId))
     socket.on('run.started', () => {

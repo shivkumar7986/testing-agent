@@ -2,11 +2,15 @@ import type http from 'node:http'
 import { Server } from 'socket.io'
 import jwt from 'jsonwebtoken'
 import { env } from '../config/env'
+import { isAllowedWebOrigin } from '../config/cors'
 import type { AuthPayload } from '../middleware/auth'
 
 export function initSocket(server: http.Server) {
   const io = new Server(server, {
-    cors: { origin: env.WEB_ORIGIN, credentials: true },
+    cors: {
+      origin: (origin, cb) => cb(null, isAllowedWebOrigin(origin)),
+      credentials: true,
+    },
   })
 
   io.use((socket, next) => {

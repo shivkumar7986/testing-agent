@@ -7,7 +7,8 @@ import type { Run } from '@/mocks/data/runs.mock'
 import type { Member } from '@/mocks/data/users.mock'
 import type { AuditItem } from '@/mocks/data/audit.mock'
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
+import { getApiBaseUrl } from '@/lib/apiBase'
+
 const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
 
 export class ApiError extends Error {
@@ -26,7 +27,7 @@ let refreshInFlight: Promise<boolean> | null = null
 export function refreshSession(): Promise<boolean> {
   refreshInFlight ??= (async () => {
     try {
-      const r = await fetch(`${API_BASE}/auth/refresh`, { method: 'POST', credentials: 'include' })
+      const r = await fetch(`${getApiBaseUrl()}/auth/refresh`, { method: 'POST', credentials: 'include' })
       if (!r.ok) return false
       const { data } = await r.json()
       useAuthStore.getState().setAuth(data.user, data.accessToken)
@@ -54,7 +55,7 @@ async function requestEnvelope<T>(
     headers.set('Authorization', `Bearer ${accessToken}`)
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
     credentials: 'include',
     headers,
