@@ -10,6 +10,9 @@ export interface TelemetryCollector {
   drain(): TelemetrySnapshot
 }
 
+const DESTRUCTIVE_DIALOG_RE =
+  /\b(delete|remove|destroy|deactivate|archive|revoke|purge|terminate|log ?out|sign ?out|permanently)\b/i
+
 export function attachTelemetry(page: Page): TelemetryCollector {
   let consoleErrors: string[] = []
   let failedRequests: Array<{ method: string; url: string; status: number }> = []
@@ -17,8 +20,18 @@ export function attachTelemetry(page: Page): TelemetryCollector {
 
   page.on('dialog', (dialog) => {
     const txt = dialog.message().replace(/\s+/g, ' ').trim().slice(0, 240)
-    if (txt) dialogMessages.push(`Browser ${dialog.type()}: ${txt}`)
-    void dialog.dismiss().catch(() => {})
+    const dtype = dialog.type()
+    const isDestructive = DESTRUCTIVE_DIALOG_RE.test(txt)
+    if (txt) {
+      dialogMessages.push(
+        `Browser ${dtype} (${isDestructive ? 'dismissed' : 'accepted'}): ${txt}`
+      )
+    }
+    if (dtype === 'alert' || (dtype === 'confirm' && !isDestructive)) {
+      void dialog.accept().catch(() => {})
+    } else {
+      void dialog.dismiss().catch(() => {})
+    }
   })
 
   page.on('console', (msg) => {
@@ -65,4 +78,3 @@ export function attachTelemetry(page: Page): TelemetryCollector {
     },
   }
 }
-

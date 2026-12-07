@@ -1,4 +1,5 @@
 import { prisma } from '@testing-agent/db'
+import { buildFallbackRunOverview } from '@testing-agent/ai'
 import type { ModelRoutingConfig } from '@testing-agent/shared'
 import {
   buildWebsiteExecutionContext,
@@ -130,6 +131,36 @@ export const runsService = {
       (totalCases > 0 ? Math.round((passedCases / totalCases) * 100) : 0)
 
     const reportSummary = (run.report?.summary as Record<string, any> | undefined) || undefined
+    let overview = reportSummary?.overview ?? null
+    if (!overview && ['passed', 'failed', 'error', 'cancelled'].includes(run.status)) {
+      overview = buildFallbackRunOverview({
+        goal: run.goal || run.task.prompt || run.task.title,
+        websiteName: run.task.website.name,
+        startUrl: (run.testScope as any)?.startPath,
+        finalStatus: run.status,
+        terminationReason: run.terminationReason,
+        terminationDetail: reportSummary?.terminationDetail,
+        scope: run.testScope as any,
+        steps: run.stepLogs.map((step: any) => ({
+          stepId: step.requestSummary?.autonomousStepId || step.stepId,
+          status: step.status,
+          checkPerformed: step.checkPerformed,
+          thought: step.requestSummary?.thought,
+          actions: step.requestSummary?.actions,
+          verdict: step.responseSummary?.verdict,
+          detail: step.responseSummary?.detail,
+          preUrl: step.requestSummary?.preUrl,
+          postUrl: step.requestSummary?.postUrl,
+          errorMessage: step.errorMessage,
+        })),
+        findings: run.findings.map((finding) => ({
+          category: finding.category,
+          severity: finding.severity,
+          title: finding.title,
+          detail: finding.detail,
+        })),
+      })
+    }
 
     return {
       ...run,
@@ -141,6 +172,7 @@ export const runsService = {
       totalCases,
       passedCases,
       failedCases,
+      overview,
       videoUrl: reportSummary?.videoUrl ?? null,
       latestFrame:
         run.status === 'running' || run.status === 'queued'
@@ -278,4 +310,3 @@ export const runsService = {
     })
   },
 }
-

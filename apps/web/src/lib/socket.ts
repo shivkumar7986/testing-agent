@@ -7,9 +7,11 @@ import type { Run, StepLog } from '@/mocks/data/runs.mock'
 import { apiClient } from '@/lib/apiClient'
 import { getWsUrl } from '@/lib/apiBase'
 import { useAuthStore } from '@/stores/auth.store'
+import type { RunOverviewSummary } from '@testing-agent/shared'
 
 const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS !== 'false'
 const isActiveRun = (status: string) => status === 'running' || status === 'queued'
+type RunFinishedPayload = Omit<Run, 'overview'> & { overview?: RunOverviewSummary | null }
 
 export function useRunSocket(runId: string) {
   const accessToken = useAuthStore((s) => s.accessToken)
@@ -47,6 +49,17 @@ export function useRunSocket(runId: string) {
       }
     }
 
+    const hydrateFinishedRun = () => {
+      apiClient
+        .getRunById(runId)
+        .then((finishedRun) => {
+          if (mounted && finishedRun) setRun({ ...finishedRun })
+        })
+        .catch((err) => {
+          if (mounted) console.error('Failed to hydrate the finished run.', err)
+        })
+    }
+
     const startRealtime = () => {
       if (USE_MOCKS) {
         unsubscribe = mockSocket.subscribe(`run:${runId}`, (event, payload) => {
@@ -58,11 +71,12 @@ export function useRunSocket(runId: string) {
             setRun((prev) => (prev ? { ...prev, stepLogs: [...prev.stepLogs, payload as StepLog] } : prev))
           } else if (event === 'run.finished') {
             setIsLive(false)
-            setRun({ ...(payload as Run) })
+            setRun({ ...(payload as RunFinishedPayload) })
             stopRealtime()
           } else if (event === 'run.cancelled') {
             setIsLive(false)
             setRun((prev) => (prev ? { ...prev, status: 'cancelled' } : prev))
+            hydrateFinishedRun()
             stopRealtime()
           }
         })
@@ -136,7 +150,7 @@ export function useRunSocket(runId: string) {
           })
         }
       })
-      socket.on('run.finished', (payload: Run) => {
+      socket.on('run.finished', (payload: RunFinishedPayload) => {
         if (mounted) {
           setIsLive(false)
           setLiveFrame(null)
@@ -149,6 +163,7 @@ export function useRunSocket(runId: string) {
           setIsLive(false)
           setLiveFrame(null)
           setRun((prev) => (prev ? { ...prev, status: 'cancelled' } : prev))
+          hydrateFinishedRun()
           stopRealtime()
         }
       })

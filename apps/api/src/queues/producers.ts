@@ -1,9 +1,12 @@
 import crypto from 'node:crypto'
+import path from 'node:path'
 import { prisma } from '@testing-agent/db'
 import {
   OllamaProvider,
   GeminiProvider,
   draftTestScope,
+  summarizeRun,
+  buildFallbackRunOverview,
   type LLMProvider,
 } from '@testing-agent/ai'
 import {
@@ -45,9 +48,25 @@ import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
 
 function isAuthTaskGoal(title: string, prompt: string): boolean {
-  return /\b(login|log\s*in|sign\s*in|sign\s*up|register|logout|log\s*out|unauthori[sz]ed|invalid\s+credentials)\b/i.test(
+  return /\b(new\s+user|fresh\s+user|new\s+account|create\s+account|guest\s+user|without\s+login|logged\s*out|unauthenticated|sign[\s-]*up|register|registration|login|log[\s-]*in|sign[\s-]*in|logout|log[\s-]*out|unauthori[sz]ed|invalid\s+credentials)\b/i.test(
     `${title} ${prompt}`
   )
+}
+
+function extractSameOriginGoalTarget(goal: string, baseUrl: string): string | undefined {
+  const expectedOrigin = new URL(baseUrl).origin
+  for (const match of goal.matchAll(/\bhttps?:\/\/[^\s<>"'`]+/gi)) {
+    const candidate = match[0].replace(/[),.;!?]+$/, '')
+    try {
+      const target = new URL(candidate)
+      if (target.origin === expectedOrigin) {
+        return `${target.pathname}${target.search}`
+      }
+    } catch {
+      continue
+    }
+  }
+  return undefined
 }
 import { emitRunEvent } from '../realtime/eventBridge'
 
@@ -230,10 +249,14 @@ async function executeAutonomousRun(params: {
       loginPath = undefined
     }
   }
-  const authGoal = isAuthTaskGoal(run.task.title, run.task.prompt)
-  const initialTarget = config.startPath || (authGoal && loginPath ? loginPath : '/')
+  const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
+  const goalTarget = !config.startPath
+    ? extractSameOriginGoalTarget(config.goal, policy.baseUrl)
+    : undefined
+  const initialTarget = config.startPath || goalTarget || (authGoal && loginPath ? loginPath : '/')
   const startUrl = resolveTargetUrl(initialTarget, policy.baseUrl)
-  const startPath = new URL(startUrl).pathname
+  const startUrlParts = new URL(startUrl)
+  const startPath = `${startUrlParts.pathname}${startUrlParts.search}`
 
   const initialObs = await observeForScope(policy, startUrl, {
     storageState: savedStorageState,
@@ -443,30 +466,69 @@ async function executeAutonomousRun(params: {
     data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
   })
 
-  const videoFilename = result.videoPath ? result.videoPath.split('/').pop() : undefined
+  const videoFilename = result.videoPath ? path.basename(result.videoPath) : undefined
   const videoUrl = videoFilename
-    ? `/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}`
+    ? `/api/v1/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}`
     : undefined
 
+  const overviewInput = {
+    goal: config.goal,
+    websiteName: run.task.website.name,
+    startUrl,
+    finalStatus,
+    terminationReason: result.reason,
+    terminationDetail: result.error,
+    scope: result.scope,
+    steps: finishedRun.stepLogs.map((step: any) => ({
+      stepId: step.requestSummary?.autonomousStepId || step.stepId,
+      status: step.status,
+      checkPerformed: step.checkPerformed,
+      thought: step.requestSummary?.thought,
+      actions: step.requestSummary?.actions,
+      verdict: step.responseSummary?.verdict,
+      detail: step.responseSummary?.detail,
+      preUrl: step.requestSummary?.preUrl,
+      postUrl: step.requestSummary?.postUrl,
+      errorMessage: step.errorMessage,
+    })),
+    findings: finishedRun.findings.map((finding: any) => ({
+      category: finding.category,
+      severity: finding.severity,
+      title: finding.title,
+      detail: finding.detail,
+    })),
+    model: run.task.model || undefined,
+    routing: config.routing,
+  }
+  let overview
+  try {
+    overview = await summarizeRun(provider, overviewInput)
+  } catch (err) {
+    logger.warn({ err, runId }, 'AI run overview generation failed; using fallback summary')
+    overview = buildFallbackRunOverview(overviewInput)
+  }
+
+  const reportSummary = {
+    mode: 'autonomous',
+    terminationReason: result.reason,
+    ...(result.error ? { terminationDetail: result.error } : {}),
+    totalItems,
+    passedItems,
+    failedItems,
+    blockedItems,
+    unresolved,
+    totalSteps,
+    passedSteps,
+    findingsCount: finishedRun.findings.length,
+    ...(videoUrl ? { videoUrl } : {}),
+    overview,
+  }
   const createdReport = await prisma.report.upsert({
     where: { runId },
-    update: {},
+    update: { summary: reportSummary },
     create: {
       runId,
-      summary: {
-        mode: 'autonomous',
-        terminationReason: result.reason,
-        ...(result.error ? { terminationDetail: result.error } : {}),
-        totalItems,
-        passedItems,
-        failedItems,
-        blockedItems,
-        unresolved,
-        totalSteps,
-        passedSteps,
-        findingsCount: finishedRun.findings.length,
-        ...(videoUrl ? { videoUrl } : {}),
-      },
+      summary: reportSummary,
       passRate,
       shareToken: crypto.randomBytes(16).toString('hex'),
     },
@@ -478,6 +540,7 @@ async function executeAutonomousRun(params: {
     websiteName: run.task.website.name,
     environment: run.task.website.environment,
     passRate,
+    overview,
     report: { id: createdReport.id },
     ...(videoUrl ? { videoUrl } : {}),
   })
@@ -573,7 +636,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   emitRunEvent(runId, 'run.started', { runId })
 
   try {
-    const authGoal = isAuthTaskGoal(run.task.title, run.task.prompt)
+    const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
     const { policy, vault, savedStorageState, primaryCred, runRoleSlug } =
       await buildWebsiteExecutionContext(run.task.website, run.task.roleId, {
         skipSavedSession: authGoal,
@@ -612,18 +675,48 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       include: { stepLogs: true, findings: true },
     })
     await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
+    const overviewInput = {
+      goal: run.goal || run.task.prompt || run.task.title,
+      websiteName: run.task.website.name,
+      startUrl: (erroredRun.testScope as any)?.startPath,
+      finalStatus: 'error',
+      terminationReason: erroredRun.terminationReason,
+      terminationDetail: errMsg,
+      scope: erroredRun.testScope as any,
+      steps: erroredRun.stepLogs.map((step: any) => ({
+        stepId: step.requestSummary?.autonomousStepId || step.stepId,
+        status: step.status,
+        checkPerformed: step.checkPerformed,
+        thought: step.requestSummary?.thought,
+        actions: step.requestSummary?.actions,
+        verdict: step.responseSummary?.verdict,
+        detail: step.responseSummary?.detail,
+        preUrl: step.requestSummary?.preUrl,
+        postUrl: step.requestSummary?.postUrl,
+        errorMessage: step.errorMessage,
+      })),
+      findings: erroredRun.findings.map((finding: any) => ({
+        category: finding.category,
+        severity: finding.severity,
+        title: finding.title,
+        detail: finding.detail,
+      })),
+    }
+    const overview = buildFallbackRunOverview(overviewInput)
+    const reportSummary = {
+      mode: 'autonomous',
+      terminationReason: erroredRun.terminationReason,
+      terminationDetail: errMsg,
+      totalSteps: erroredRun.stepLogs.length,
+      findingsCount: erroredRun.findings.length,
+      overview,
+    }
     const report = await prisma.report.upsert({
       where: { runId },
-      update: {},
+      update: { summary: reportSummary },
       create: {
         runId,
-        summary: {
-          mode: 'autonomous',
-          terminationReason: erroredRun.terminationReason,
-          terminationDetail: errMsg,
-          totalSteps: erroredRun.stepLogs.length,
-          findingsCount: erroredRun.findings.length,
-        },
+        summary: reportSummary,
         passRate: 0,
       },
     })
@@ -632,6 +725,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       taskTitle: run.task.title,
       websiteName: run.task.website.name,
       environment: run.task.website.environment,
+      overview,
       report: { id: report.id },
     })
     throw err

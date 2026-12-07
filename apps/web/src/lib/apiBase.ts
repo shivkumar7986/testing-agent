@@ -6,8 +6,12 @@ export function getApiBaseUrl(): string {
 }
 
 export function getWsUrl(): string {
+  const configuredUrl = process.env.NEXT_PUBLIC_WS_URL
   if (typeof window !== 'undefined') {
-    return window.location.origin
+    if (configuredUrl) return configuredUrl.replace(/\/+$/, '')
+    const url = new URL(window.location.origin)
+    url.port = process.env.NEXT_PUBLIC_WS_PORT || '4000'
+    return url.origin
   }
-  return (process.env.NEXT_PUBLIC_WS_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '')
+  return (configuredUrl || 'http://127.0.0.1:4000').replace(/\/+$/, '')
 }

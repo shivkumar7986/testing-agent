@@ -1,4 +1,5 @@
 import type { StatusValue } from '@/components/domain/StatusBadge'
+import type { RunOverviewSummary } from '@testing-agent/shared'
 
 export interface StepLog {
   id: string
@@ -6,7 +7,7 @@ export interface StepLog {
   caseId: string
   stepId: string
   caseTitle: string
-  action: string
+  action?: string
   validationType: string
   status: StatusValue
   startedAt: string
@@ -14,15 +15,25 @@ export interface StepLog {
   durationMs: number
   checkPerformed: string
   requestSummary?: {
-    method: string
-    url: string
+    method?: string
+    url?: string
     headers?: Record<string, string>
     body?: any
+    autonomousStepId?: string
+    thought?: string
+    actions?: string[]
+    blockedReasons?: string[]
+    expect?: { kind?: string; text?: string }
+    preUrl?: string
+    postUrl?: string
   }
   responseSummary?: {
-    statusCode: number
+    statusCode?: number
     headers?: Record<string, string>
     bodyPreview?: string
+    detail?: string
+    verdict?: string
+    screenshot?: string
   }
   errorCategory?: 'assertion_failed' | 'target_unreachable' | 'auth_failed' | 'engine_error'
   errorMessage?: string
@@ -60,6 +71,7 @@ export interface Run {
     tokensUsed?: number
   } | null
   terminationReason?: string | null
+  overview?: RunOverviewSummary | null
   videoUrl?: string | null
   report?: { id: string } | null
   findings?: Array<{

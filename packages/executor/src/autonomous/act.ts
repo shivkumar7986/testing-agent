@@ -3,7 +3,7 @@ import type { FrameLocator, Locator, Page } from 'playwright'
 import type { AgentAction, RecordedLocator } from '@testing-agent/shared'
 import { resolveTargetUrl, type SecretVault } from '../index'
 import { runFormStandardChecks, type StandardCheckResult } from '../standardsRunner'
-import type { Observation, ObservedElement } from './observe'
+import { waitForAnimationsSettled, type Observation, type ObservedElement } from './observe'
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff
@@ -27,8 +27,8 @@ function buildDemoPng(width = 256, height = 256): Buffer {
   const ihdr = Buffer.alloc(13)
   ihdr.writeUInt32BE(width, 0)
   ihdr.writeUInt32BE(height, 4)
-  ihdr[8] = 8 // bit depth
-  ihdr[9] = 2 // RGB
+  ihdr[8] = 8
+  ihdr[9] = 2
   const rowSize = 1 + width * 3
   const raw = Buffer.alloc(rowSize * height)
   for (let y = 0; y < height; y++) {
@@ -71,9 +71,10 @@ export interface ActResult {
 async function resolveHandle(
   page: Page,
   agentId: string,
-  framePath?: string[]
+  elInfo?: ObservedElement
 ): Promise<Locator | null> {
   let scope: Page | FrameLocator = page
+  const framePath = elInfo?.framePath
   if (framePath && framePath.length > 0) {
     for (const sel of framePath) {
       scope = scope.frameLocator(sel)
@@ -81,7 +82,17 @@ async function resolveHandle(
   }
   const loc = scope.locator(`[data-agent-id="${agentId}"]`)
   const count = await loc.count().catch(() => 0)
-  return count === 1 ? loc.first() : null
+  if (count === 1) return loc.first()
+
+  if (elInfo?.role && elInfo.name.trim()) {
+    const validRoles = ['button', 'link', 'textbox', 'combobox', 'checkbox', 'radio', 'tab', 'menuitem', 'option']
+    if (validRoles.includes(elInfo.role)) {
+      const byRole = scope.getByRole(elInfo.role as any, { name: elInfo.name.trim(), exact: false })
+      const rc = await byRole.count().catch(() => 0)
+      if (rc === 1) return byRole.first()
+    }
+  }
+  return null
 }
 
 export async function captureRobustLocator(
@@ -112,21 +123,113 @@ export async function captureRobustLocator(
 }
 
 const FINAL_SUBMIT_LABEL_RE =
-  /\b(register|submit|confirm|create|finish|complete|sign\s*up|save(?:\s+(?:profile|account|changes|user|and\s+continue))?)\b/i
+  /\b(register|submit|confirm|create|finish|complete|save(?:\s+(?:profile|account|changes|user|and\s+continue))?)\b/i
+
+const MODAL_CLOSE_LABEL_RE = /\b(close|cancel|dismiss|add image|crop|save image|apply|done)\b|×|✕/i
 
 function isFinalSubmitLabel(label: string): boolean {
-  return FINAL_SUBMIT_LABEL_RE.test(label) && !/\b(add image|crop|close|cancel|preview)\b/i.test(label)
+  return FINAL_SUBMIT_LABEL_RE.test(label) && !/\b(add image|crop|close|cancel|preview|sign\s*up)\b/i.test(label)
 }
 
-async function waitForDomQuiet(page: Page, maxMs = 2500) {
+async function waitForElementStable(loc: Locator, maxMs = 800): Promise<void> {
+  const deadline = Date.now() + maxMs
+  let prev = ''
+  while (Date.now() < deadline) {
+    const box = await loc.boundingBox().catch(() => null)
+    if (!box) return
+    const key = `${Math.round(box.x)},${Math.round(box.y)},${Math.round(box.width)},${Math.round(box.height)}`
+    if (key === prev) return
+    prev = key
+    await new Promise((r) => setTimeout(r, 90))
+  }
+}
+
+async function diagnoseInterceptor(loc: Locator): Promise<string> {
+  return loc
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect()
+      const cx = Math.min(window.innerWidth - 1, Math.max(0, r.left + r.width / 2))
+      const cy = Math.min(window.innerHeight - 1, Math.max(0, r.top + r.height / 2))
+      const hit = document.elementFromPoint(cx, cy) as HTMLElement | null
+      if (!hit || hit === el || el.contains(hit)) return ''
+      const tag = hit.tagName.toLowerCase()
+      const id = hit.id ? `#${hit.id}` : ''
+      const cls =
+        typeof hit.className === 'string' && hit.className.trim()
+          ? `.${hit.className.trim().split(/\s+/).slice(0, 2).join('.')}`
+          : ''
+      const txt = (hit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+      return `<${tag}${id}${cls}>${txt ? ` ("${txt}")` : ''}`
+    })
+    .catch(() => '')
+}
+
+async function waitForActionSettled(page: Page, maxMs = 2200) {
   await page.waitForLoadState('domcontentloaded', { timeout: maxMs }).catch(() => {})
-  await page.waitForTimeout(300)
+  await page
+    .evaluate((limitMs) => {
+      return new Promise<void>((resolve) => {
+        let timer = setTimeout(done, 260)
+        const hard = setTimeout(done, limitMs)
+        const obs = new MutationObserver(() => {
+          clearTimeout(timer)
+          timer = setTimeout(done, 260)
+        })
+        function done() {
+          clearTimeout(timer)
+          clearTimeout(hard)
+          obs.disconnect()
+          resolve()
+        }
+        if (document.body) {
+          obs.observe(document.body, { childList: true, subtree: true, attributes: false })
+        } else {
+          done()
+        }
+      })
+    }, maxMs)
+    .catch(() => {})
+  await waitForAnimationsSettled(page, 1200)
+}
+
+async function waitForCascadingOrProgressiveChange(
+  page: Page,
+  preSnapshot: { controlCount: number; selectSignature: string },
+  maxMs = 1800
+): Promise<void> {
+  const deadline = Date.now() + maxMs
+  let detectedChange = false
+  while (Date.now() < deadline) {
+    const snap = await page
+      .evaluate(() => {
+        const vis = (el: Element) => {
+          const s = window.getComputedStyle(el)
+          const r = el.getBoundingClientRect()
+          return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+        }
+        const controls = Array.from(document.querySelectorAll('input:not([type="hidden"]), select, textarea')).filter(vis)
+        const selects = Array.from(document.querySelectorAll('select')).map(
+          (s) => `${s.id || s.name}:${s.options.length}:${s.disabled ? '0' : '1'}`
+        )
+        return { controlCount: controls.length, selectSignature: selects.join('|') }
+      })
+      .catch(() => preSnapshot)
+
+    if (
+      snap.controlCount !== preSnapshot.controlCount ||
+      snap.selectSignature !== preSnapshot.selectSignature
+    ) {
+      detectedChange = true
+      break
+    }
+    await page.waitForTimeout(140).catch(() => {})
+  }
+  await waitForActionSettled(page, detectedChange ? 1200 : 600)
 }
 
 async function hasVisibleLoader(page: Page): Promise<boolean> {
   return page
     .evaluate(() => {
-      // Require token boundaries so substrings like "uploader" or "downloader" never match "loader"
       const tokenLoaderRe = /(^|[-_\s])(pre-?loader|page-?loader|loading|spinner)([-_\s]|$)/i
       const ignoreRe = /(upload|download|lazy|crop|avatar|carousel|slider)/i
       const candidates = Array.from(
@@ -136,11 +239,8 @@ async function hasVisibleLoader(page: Page): Promise<boolean> {
       )
       const loaderVisible = candidates.some((el) => {
         const tag = el.tagName.toLowerCase()
-        if (tag === 'script' || tag === 'style' || tag === 'link' || tag === 'input' || tag === 'label') {
-          return false
-        }
+        if (['script', 'style', 'link', 'input', 'label'].includes(tag)) return false
         if (el.closest('[hidden], .d-none, .hidden')) return false
-        // Ignore outer wrapper containers that hold interactive form inputs
         if (el.querySelectorAll('input, select, textarea').length > 0 && el.getAttribute('aria-busy') !== 'true') {
           return false
         }
@@ -180,11 +280,8 @@ async function waitForPostSubmitSettled(
   let sawLoader = await hasVisibleLoader(page)
 
   await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {})
-  if (!sawLoader) {
-    sawLoader = await hasVisibleLoader(page)
-  }
+  if (!sawLoader) sawLoader = await hasVisibleLoader(page)
 
-  // Always poll up to 10s whenever a real loader is active so stillLoading never fires prematurely
   const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
     const busy = await hasVisibleLoader(page)
@@ -193,19 +290,17 @@ async function waitForPostSubmitSettled(
     await page.waitForTimeout(350).catch(() => {})
   }
 
-  if (sawLoader) {
-    await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {})
-    await page.waitForTimeout(300).catch(() => {})
-    const postDeadline = Date.now() + 3000
-    while (Date.now() < postDeadline) {
-      if (!(await hasVisibleLoader(page))) break
-      await page.waitForTimeout(300).catch(() => {})
-    }
-  }
-
   const stillLoading = await hasVisibleLoader(page)
-  const waitedMs = Date.now() - startedAt
-  return { sawLoader: sawLoader || stillLoading, stillLoading, waitedMs }
+  return { sawLoader: sawLoader || stillLoading, stillLoading, waitedMs: Date.now() - startedAt }
+}
+
+function normalizeDateInput(val: string): string {
+  const trimmed = val.trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed
+  const dmy = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/)
+  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`
+  const parsed = new Date(trimmed)
+  return !Number.isNaN(parsed.getTime()) ? parsed.toISOString().slice(0, 10) : trimmed
 }
 
 export async function act(
@@ -242,13 +337,13 @@ async function executeAction(
 
     case 'goBack':
       await page.goBack({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {})
-      await waitForDomQuiet(page)
+      await waitForActionSettled(page)
       return { stale: false, summary: 'Navigated back' }
 
     case 'navigate': {
       const targetUrl = resolveTargetUrl(action.path, baseUrl)
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
-      await waitForDomQuiet(page)
+      await waitForActionSettled(page)
       return { stale: false, summary: `Opened ${action.path}` }
     }
 
@@ -258,7 +353,7 @@ async function executeAction(
       const dy = action.direction === 'down' ? stepY : -stepY
       if (action.agentId) {
         const elInfo = obs.elements.find((e) => e.id === action.agentId)
-        const loc = await resolveHandle(page, action.agentId, elInfo?.framePath)
+        const loc = await resolveHandle(page, action.agentId, elInfo)
         if (loc) await loc.evaluate((el, y) => el.scrollBy(0, y), dy).catch(() => {})
       } else {
         const preY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
@@ -283,11 +378,11 @@ async function executeAction(
     case 'press': {
       if (action.agentId) {
         const elInfo = obs.elements.find((e) => e.id === action.agentId)
-        const loc = await resolveHandle(page, action.agentId, elInfo?.framePath)
+        const loc = await resolveHandle(page, action.agentId, elInfo)
         if (!loc) return { stale: true, summary: `Stale handle ${action.agentId}` }
         const captured = await captureRobustLocator(loc, elInfo)
         await loc.press(action.key)
-        await waitForDomQuiet(page)
+        await waitForActionSettled(page)
         return {
           stale: false,
           locator: captured,
@@ -309,7 +404,7 @@ async function executeAction(
             .catch(() => {})
         }
       }
-      await waitForDomQuiet(page)
+      await waitForActionSettled(page)
       return { stale: false, summary: `Pressed ${action.key}` }
     }
 
@@ -320,11 +415,17 @@ async function executeAction(
     case 'check':
     case 'upload': {
       const elInfo = obs.elements.find((e) => e.id === action.agentId)
-      const loc = await resolveHandle(page, action.agentId, elInfo?.framePath)
+      const loc = await resolveHandle(page, action.agentId, elInfo)
       if (!loc) return { stale: true, summary: `Stale handle ${action.agentId}` }
+
+      await loc.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => {})
+      if (elInfo?.inDialog || obs.dialogs.length > 0) {
+        await waitForElementStable(loc, 800)
+      }
 
       const captured = await captureRobustLocator(loc, elInfo)
       const label = elInfo?.name || action.agentId
+
       if (action.type === 'click') {
         const isDisabled = await loc.isDisabled().catch(() => false)
         const cssDisabled = await loc
@@ -333,13 +434,13 @@ async function executeAction(
         if (isDisabled || cssDisabled) {
           return {
             stale: false,
-            error: `Button "${label}" is DISABLED — inspect the page for empty required fields, dependent dropdowns (State/City), unselected chips/pills (Preferred Work Location / Skills), or Experience before clicking it.`,
+            error: `Button "${label}" is DISABLED — fill remaining missing_required fields in FORM_STATUS first.`,
             summary: `Click "${label}" skipped (disabled)`,
           }
         }
         let clicked = false
         try {
-          await loc.click({ timeout: 6000 })
+          await loc.click({ timeout: 5000 })
           clicked = true
         } catch (clickErr: any) {
           const msg = String(clickErr?.message || clickErr)
@@ -356,44 +457,44 @@ async function executeAction(
             }
           }
           if (!clicked && /timeout|intercepts pointer events|disabled/i.test(msg)) {
+            const interceptor = await diagnoseInterceptor(loc)
             return {
               stale: false,
-              error: obs.dialogs.length > 0
-                ? `Click on "${label}" was blocked by an open modal (${obs.dialogs[0]?.title || 'Dialog'}). Click its modal action ("Add Image" / close button) or press Escape first.`
-                : `Click on "${label}" timed out or was blocked (check if required fields are empty or an overlay is covering the page).`,
+              error: interceptor
+                ? `Click on "${label}" was intercepted by ${interceptor} — close that overlay or open its parent menu first.`
+                : obs.dialogs.length > 0
+                  ? `Click on "${label}" was blocked by open modal (${obs.dialogs[0]?.title || 'Dialog'}).`
+                  : `Click on "${label}" timed out or was blocked by an overlay.`,
               summary: `Click "${label}" blocked`,
             }
           }
           if (!clicked) throw clickErr
         }
-        await waitForDomQuiet(page)
-        if (obs.dialogs.length > 0 || /add image|crop|save image|apply|close/i.test(label)) {
+
+        await waitForActionSettled(page)
+
+        if (obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
           await page
             .waitForFunction(
               () => {
                 const dialogs = Array.from(
                   document.querySelectorAll(
-                    '[role="dialog"], dialog[open], .jconfirm.jconfirm-open, .modal.show, .modal.in, .modal'
+                    '[role="dialog"][aria-modal="true"], dialog[open], .jconfirm.jconfirm-open, .modal.show, .modal.in, .modal[style*="display: block"], .modal[style*="display:block"], .ui-dialog'
                   )
                 )
                 return !dialogs.some((el) => {
                   const s = window.getComputedStyle(el)
                   const r = el.getBoundingClientRect()
-                  return (
-                    s.display !== 'none' &&
-                    s.visibility !== 'hidden' &&
-                    s.opacity !== '0' &&
-                    r.width > 50 &&
-                    r.height > 50
-                  )
+                  return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 80
                 })
               },
               undefined,
-              { timeout: 5000 }
+              { timeout: 3500 }
             )
             .catch(() => {})
-          await page.waitForTimeout(250).catch(() => {})
+          await waitForAnimationsSettled(page, 600)
         }
+
         const isSubmission = isFinalSubmitLabel(label)
         if (isSubmission) {
           const settled = await waitForPostSubmitSettled(page)
@@ -414,6 +515,7 @@ async function executeAction(
         }
         return { stale: false, locator: captured, framePath: elInfo?.framePath, summary: `Clicked "${label}"` }
       }
+
       if (action.type === 'upload') {
         const isPdf = action.fileKind === 'pdf'
         const payload = isPdf
@@ -425,8 +527,15 @@ async function executeAction(
             type: ((el as HTMLInputElement).type || '').toLowerCase(),
           }))
           .catch(() => ({ tag: '', type: '' }))
+
         if (tagInfo.tag === 'input' && tagInfo.type === 'file') {
           await loc.setInputFiles(payload, { timeout: 6000 })
+          await loc
+            .evaluate((el) => {
+              el.dispatchEvent(new Event('input', { bubbles: true }))
+              el.dispatchEvent(new Event('change', { bubbles: true }))
+            })
+            .catch(() => {})
         } else {
           const chooserPromise = page.waitForEvent('filechooser', { timeout: 2500 }).catch(() => null)
           await loc.click({ timeout: 4000 }).catch(() => {})
@@ -434,15 +543,34 @@ async function executeAction(
           if (chooser) {
             await chooser.setFiles(payload)
           } else {
-            const visibleInput = page.locator('input[type="file"]:visible').first()
-            const targetInput = (await visibleInput.count()) > 0
-              ? visibleInput
+            const containerFileId = await loc
+              .evaluate((el) => {
+                const container =
+                  el.closest('.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, form') ||
+                  el.parentElement
+                const inp = container?.querySelector('input[type="file"]') as HTMLInputElement | null
+                if (!inp) return null
+                if (!inp.getAttribute('data-agent-file-target')) {
+                  inp.setAttribute('data-agent-file-target', '1')
+                }
+                return '[data-agent-file-target="1"]'
+              })
+              .catch(() => null)
+
+            const targetInput = containerFileId
+              ? page.locator(containerFileId).first()
               : page.locator('input[type="file"]').first()
             await targetInput.setInputFiles(payload, { timeout: 5000 })
+            await targetInput
+              .evaluate((el) => {
+                el.dispatchEvent(new Event('input', { bubbles: true }))
+                el.dispatchEvent(new Event('change', { bubbles: true }))
+              })
+              .catch(() => {})
           }
         }
-        await waitForDomQuiet(page)
-        await page.waitForTimeout(600).catch(() => {})
+        await waitForActionSettled(page, 2200)
+        await waitForAnimationsSettled(page, 1200)
         return {
           stale: false,
           locator: captured,
@@ -450,42 +578,14 @@ async function executeAction(
           summary: `Uploaded ${payload.name} to "${label}"`,
         }
       }
+
       if (action.type === 'hover') {
         await loc.hover({ timeout: 5000 })
         await page.waitForTimeout(250)
         return { stale: false, locator: captured, framePath: elInfo?.framePath, summary: `Hovered "${label}"` }
       }
+
       if (action.type === 'check') {
-        const preToggle = await loc
-          .evaluate((el) => {
-            const tag = el.tagName.toLowerCase()
-            if (tag === 'input') {
-              const t = ((el as HTMLInputElement).type || '').toLowerCase()
-              if (t === 'checkbox' || t === 'radio') return (el as HTMLInputElement).checked
-            }
-            if (tag === 'label') {
-              const forId = el.getAttribute('for') || ''
-              const linked = (
-                (forId ? document.getElementById(forId) : null) ||
-                el.querySelector('input[type="checkbox"], input[type="radio"]')
-              ) as HTMLInputElement | null
-              if (linked) return linked.checked
-              const cls = typeof el.className === 'string' ? el.className : ''
-              if (/(^|\s)(active|selected|checked|is-active|is-selected|is-checked)(\s|$)/i.test(cls)) {
-                return true
-              }
-            }
-            return null
-          })
-          .catch(() => null)
-        if (preToggle !== null && preToggle === action.checked) {
-          return {
-            stale: false,
-            locator: captured,
-            framePath: elInfo?.framePath,
-            summary: `${action.checked ? 'Checked' : 'Unchecked'} "${label}"`,
-          }
-        }
         try {
           await loc.setChecked(action.checked, { timeout: 3500 })
         } catch {
@@ -499,10 +599,10 @@ async function executeAction(
           if (labelLoc && (await labelLoc.count().catch(() => 0)) > 0) {
             await labelLoc.click({ timeout: 3500 })
           } else {
-            await loc.click({ timeout: 3500 }).catch(() => loc.click({ force: true, timeout: 3500 }))
+            await loc.click({ timeout: 3500 })
           }
         }
-        await waitForDomQuiet(page, 1000)
+        await waitForActionSettled(page, 1200)
         return {
           stale: false,
           locator: captured,
@@ -510,43 +610,108 @@ async function executeAction(
           summary: `${action.checked ? 'Checked' : 'Unchecked'} "${label}"`,
         }
       }
+
       if (action.type === 'select') {
         const opt = action.option
-        const selected = await loc
-          .selectOption({ label: opt }, { timeout: 4000 })
-          .then(() => true)
-          .catch(() =>
-            loc
-              .selectOption(opt, { timeout: 3000 })
-              .then(() => true)
-              .catch(async () => {
-                // Fuzzy match & force-select in case custom dropdown (Select2/Chosen) hides native <select>
-                return loc.evaluate((el, target) => {
-                  const sel = el as HTMLSelectElement
-                  if (!sel || !sel.options) return false
-                  const q = String(target).trim().toLowerCase()
-                  const idx = Array.from(sel.options).findIndex(
-                    (o) =>
-                      o.value.trim().toLowerCase() === q ||
-                      o.text.trim().toLowerCase() === q ||
-                      o.text.trim().toLowerCase().includes(q)
-                  )
-                  if (idx < 0) return false
-                  sel.selectedIndex = idx
-                  sel.dispatchEvent(new Event('input', { bubbles: true }))
-                  sel.dispatchEvent(new Event('change', { bubbles: true }))
-                  return true
-                }, opt)
-              })
-          )
+        const preSnap = await page
+          .evaluate(() => {
+            const vis = (el: Element) => {
+              const s = window.getComputedStyle(el)
+              const r = el.getBoundingClientRect()
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+            }
+            const controls = Array.from(document.querySelectorAll('input:not([type="hidden"]), select, textarea')).filter(vis)
+            const selects = Array.from(document.querySelectorAll('select')).map(
+              (s) => `${s.id || s.name}:${s.options.length}:${s.disabled ? '0' : '1'}`
+            )
+            return { controlCount: controls.length, selectSignature: selects.join('|') }
+          })
+          .catch(() => ({ controlCount: 0, selectSignature: '' }))
+
+        const isNativeSelect = await loc
+          .evaluate((el) => el.tagName.toLowerCase() === 'select')
+          .catch(() => false)
+
+        let selected = false
+        if (isNativeSelect) {
+          selected = await loc
+            .selectOption({ label: opt }, { timeout: 4000 })
+            .then(() => true)
+            .catch(() =>
+              loc
+                .selectOption(opt, { timeout: 3000 })
+                .then(() => true)
+                .catch(() =>
+                  loc.evaluate((el, target) => {
+                    const sel = el as HTMLSelectElement
+                    if (!sel || !sel.options) return false
+                    const q = String(target).trim().toLowerCase()
+                    const idx = Array.from(sel.options).findIndex(
+                      (o) =>
+                        o.value.trim().toLowerCase() === q ||
+                        o.text.trim().toLowerCase() === q ||
+                        o.text.trim().toLowerCase().includes(q)
+                    )
+                    if (idx < 0) return false
+                    sel.selectedIndex = idx
+                    sel.dispatchEvent(new Event('input', { bubbles: true }))
+                    sel.dispatchEvent(new Event('change', { bubbles: true }))
+                    return true
+                  }, opt)
+                )
+            )
+        } else {
+          await loc.click({ timeout: 4000 }).catch(() => {})
+          await page.waitForTimeout(250)
+
+          const focusedIsInput = await page
+            .evaluate(() => {
+              const a = document.activeElement
+              return Boolean(a && (a.tagName === 'INPUT' || a.getAttribute('role') === 'combobox'))
+            })
+            .catch(() => false)
+
+          const optionSelectors =
+            '[role="option"]:visible, [role="menuitem"]:visible, .select2-results__option:visible, .ant-select-item-option:visible, [data-radix-collection-item]:visible, .MuiMenuItem-root:visible, li[data-value]:visible'
+
+          let optLoc = page.locator(optionSelectors).filter({ hasText: opt }).first()
+          if ((await optLoc.count().catch(() => 0)) === 0 && focusedIsInput) {
+            await page.keyboard.type(opt, { delay: 25 }).catch(() => {})
+            await page.waitForTimeout(300)
+            optLoc = page.locator(optionSelectors).filter({ hasText: opt }).first()
+          }
+          if ((await optLoc.count().catch(() => 0)) > 0) {
+            await optLoc.click({ timeout: 4000 })
+            selected = true
+          }
+        }
+
         if (!selected) {
+          const availableOpts = isNativeSelect
+            ? await loc
+                .evaluate((el, query) => {
+                  const sel = el as HTMLSelectElement
+                  const q = String(query || '').trim().toLowerCase()
+                  const all = Array.from(sel.options || [])
+                    .map((o) => (o.text || o.value || '').replace(/\s+/g, ' ').trim())
+                    .filter((t) => t && !/^(select|choose|--)/i.test(t))
+                  const prefix = q.slice(0, 2)
+                  const matching = prefix ? all.filter((t) => t.toLowerCase().startsWith(prefix)) : []
+                  const merged = Array.from(new Set([...matching, ...all]))
+                  return merged.slice(0, 20)
+                }, opt)
+                .catch(() => [] as string[])
+            : []
+          const availHint = availableOpts.length
+            ? `. Available options: [${availableOpts.join(', ')}]. Pick an EXACT option from this list.`
+            : ''
           return {
             stale: false,
-            error: `Option "${opt}" not found in "${label}"`,
+            error: `Option "${opt}" not found in "${label}"${availHint}`,
             summary: `Could not select "${opt}" in "${label}"`,
           }
         }
-        await waitForDomQuiet(page, 1200)
+        await waitForCascadingOrProgressiveChange(page, preSnap, 1800)
         return {
           stale: false,
           locator: captured,
@@ -554,26 +719,37 @@ async function executeAction(
           summary: `Selected "${opt}" in "${label}"`,
         }
       }
+
       // fill
-      let rawVal = action.valueRef
-        ? vault.resolve(`{{${action.valueRef}}}`)
-        : action.value ?? ''
+      let rawVal = action.valueRef ? vault.resolve(`{{${action.valueRef}}}`) : (action.value ?? '')
       const inputMeta = await loc
         .evaluate((el) => ({
           readOnly: Boolean((el as HTMLInputElement).readOnly),
           inputType: ((el as HTMLInputElement).type || '').toLowerCase(),
+          isContentEditable: el.getAttribute('contenteditable') === 'true',
         }))
-        .catch(() => ({ readOnly: false, inputType: '' }))
+        .catch(() => ({ readOnly: false, inputType: '', isContentEditable: false }))
+
       if (inputMeta.inputType === 'number' && !/^-?\d+(\.\d+)?$/.test(rawVal.trim())) {
         const digits = rawVal.replace(/[^0-9.-]/g, '')
         rawVal = /^-?\d+(\.\d+)?$/.test(digits) ? digits : '9901'
       }
-      if (inputMeta.readOnly) {
+      if (inputMeta.inputType === 'date') {
+        rawVal = normalizeDateInput(rawVal)
+      }
+
+      if (inputMeta.isContentEditable) {
+        await loc.click({ timeout: 4000 })
+        await page.keyboard.press('ControlOrMeta+A').catch(() => {})
+        await page.keyboard.press('Backspace').catch(() => {})
+        await page.keyboard.type(rawVal, { delay: 10 })
+      } else if (inputMeta.readOnly) {
         await loc.evaluate((el, v) => {
-          const inp = el as HTMLInputElement
-          inp.value = v
-          inp.dispatchEvent(new Event('input', { bubbles: true }))
-          inp.dispatchEvent(new Event('change', { bubbles: true }))
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+          if (setter) setter.call(el, v)
+          else (el as HTMLInputElement).value = v
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
         }, rawVal)
       } else {
         await loc.fill(rawVal, { timeout: 6000 })
@@ -595,4 +771,3 @@ async function executeAction(
     }
   }
 }
-

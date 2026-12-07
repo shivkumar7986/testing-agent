@@ -1,13 +1,16 @@
 import { AgentDecision, AgentDecisionWire, type ModelRoutingConfig, type TestScope } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
 import type { AgentHint, StepSummary } from './memory'
-import { DECIDE_SYSTEM_PROMPT } from './prompts'
+import { buildDecideSystemPrompt } from './prompts'
 
 export interface DecideContext {
   goal: string
   scope: TestScope
   loginPath?: string
   observationText: string
+  pageType?: string
+  hasOverlay?: boolean
+  hasForm?: boolean
   recentSteps: StepSummary[]
   findingTitles: string[]
   triedActionsCount: number
@@ -31,7 +34,10 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
 
   const recentText = ctx.recentSteps.length
     ? ctx.recentSteps
-        .map((s) => `${s.stepId}: ${s.actions.join(', ')} -> ${s.verdict} (${s.thought})`)
+        .map(
+          (s) =>
+            `${s.stepId}: ${s.actions.join(', ')} -> ${s.verdict}${s.diff ? ` [${s.diff}]` : ''} (${s.thought})`
+        )
         .join('\n')
     : '(none yet)'
 
@@ -49,9 +55,15 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     .filter(Boolean)
     .join('\n\n')
 
+  const systemPrompt = buildDecideSystemPrompt({
+    hasOverlay: Boolean(ctx.hasOverlay),
+    hasForm: Boolean(ctx.hasForm),
+    pageType: ctx.pageType,
+  })
+
   return provider.generateStructured({
     purpose: 'step',
-    system: DECIDE_SYSTEM_PROMPT,
+    system: systemPrompt,
     messages: [{ role: 'user', content: userContent }],
     schema: AgentDecision,
     wireSchema: AgentDecisionWire,
@@ -65,4 +77,3 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     temperature: 0.1,
   })
 }
-

@@ -95,7 +95,7 @@ export interface AutonomousRunResult {
 }
 
 async function safeObserve(
-  page: import('playwright').Page,
+  page: Page,
   telemetry: ReturnType<typeof attachTelemetry>,
   vault?: SecretVault
 ): Promise<Observation> {
@@ -112,7 +112,7 @@ async function safeObserve(
   }
 }
 
-async function maybeAutoLogin(page: import('playwright').Page, autoAuth?: RunOptions['autoAuth']): Promise<boolean> {
+async function maybeAutoLogin(page: Page, autoAuth?: RunOptions['autoAuth']): Promise<boolean> {
   if (!autoAuth) return false
   let currentPath = ''
   let loginPath = ''
@@ -122,14 +122,10 @@ async function maybeAutoLogin(page: import('playwright').Page, autoAuth?: RunOpt
   } catch {
     return false
   }
-  // Never mistake an authenticated create/edit/profile form (like /admin/staff/add) for a login page
-  if (/\/(add|edit|create|update|profile|change[-_]?password|reset[-_]?password)(\/|$)/i.test(currentPath)) {
+  if (/\/(add|edit|create|update|profile|change[-_]?password|reset[-_]?password|regist|sign[-_]?up)(\/|$)/i.test(currentPath)) {
     return false
   }
-  const hasPassword = await page
-    .locator('input[type="password"]:visible')
-    .count()
-    .catch(() => 0)
+  const hasPassword = await page.locator('input[type="password"]:visible').count().catch(() => 0)
   if (hasPassword === 0) return false
 
   const isExplicitLoginPath =
@@ -146,15 +142,11 @@ async function maybeAutoLogin(page: import('playwright').Page, autoAuth?: RunOpt
   return true
 }
 
-/**
- * Passive single-page observation used before drafting the autonomous TestScope.
- */
 async function gotoWithFallback(page: Page, target: string, timeoutMs = 30_000): Promise<void> {
   try {
     await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
   } catch (err: any) {
     if (!/timeout/i.test(String(err?.message || err))) throw err
-    // Fallback to 'commit' in case a slow third-party script delays domcontentloaded
     await page.goto(target, { waitUntil: 'commit', timeout: 15_000 })
     await page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => {})
   }
@@ -209,7 +201,7 @@ export async function runAutonomous(
   })
 
   const origin = new URL(opts.policy.baseUrl).origin
-  const actionPolicy = new ActionPolicy(opts.config.safety, opts.scope, origin)
+  const actionPolicy = new ActionPolicy(opts.config.safety, opts.scope, origin, opts.loginPath)
   const budget = new Budget(opts.config.budget)
   const memory = new RunMemory(opts.scope)
   const frontier = new FrontierCache()
@@ -296,17 +288,14 @@ export async function runAutonomous(
       }
 
       const serialized = serializeObservationOrDiff(obs, prevObs, stepsSinceFull)
-      if (serialized.isFull) {
-        stepsSinceFull = 0
-      } else {
-        stepsSinceFull++
-      }
+      stepsSinceFull = serialized.isFull ? 0 : stepsSinceFull + 1
 
       const useVision = wantsVision(
         opts.config.vision,
         opts.provider.capabilities.vision,
         obs,
-        lastVerdict
+        lastVerdict,
+        { stepIndex, prevObs }
       )
       const screenshotBase64 = useVision ? await captureMaskedVisionJpeg(session.page) : undefined
 
@@ -317,6 +306,9 @@ export async function runAutonomous(
           scope: memory.scope,
           loginPath: opts.loginPath,
           observationText: serialized.text,
+          pageType: obs.pageType,
+          hasOverlay: obs.dialogs.length > 0 || obs.hasFloatingPopup,
+          hasForm: obs.forms.length > 0 || obs.pageType === 'form_progressive',
           recentSteps: memory.recentSteps,
           findingTitles: memory.findingTitles,
           triedActionsCount: memory.triedActionKeys.size,
@@ -337,7 +329,7 @@ export async function runAutonomous(
         llmFailures++
         const msg = String(err?.message || err).slice(0, 300)
         pendingNotes.push(
-          `Your previous reply was rejected: ${msg.slice(0, 160)}. Reply with valid enum values and at most 16 actions.`
+          `Your previous reply was rejected: ${msg.slice(0, 160)}. Reply with valid enum values and at most 8 actions.`
         )
         if (llmFailures >= 3) {
           reason = 'llm_failure'
@@ -347,7 +339,6 @@ export async function runAutonomous(
         continue
       }
       llmFailures = 0
-
       pendingHints = []
       pendingNotes = []
 
@@ -364,52 +355,17 @@ export async function runAutonomous(
 
       const finishAction = decision.actions.find((a) => a.type === 'finish')
       if (finishAction) {
-        const pendingSubmitBtn = /regist|signup|sign-up|create|checkout|booking/i.test(obs.pathname)
-          ? obs.elements.find(
-              (e) =>
-                e.state.enabled &&
-                (e.role === 'button' || e.role === 'link') &&
-                /^(register|confirm|submit|create\s*account|save\s*profile|complete\s*registration|submit\s*form)$/i.test(
-                  e.name.trim()
-                )
-            )
-          : undefined
+        const updateRejections: string[] = []
+        memory.applyItemUpdates(decision.itemUpdates, updateRejections)
+        if (updateRejections.length) pendingNotes.push(...updateRejections)
 
-        memory.applyItemUpdates(decision.itemUpdates, pendingNotes)
-        if (pendingSubmitBtn && finishRejections < 2 && budget.stepsLeft() > 1) {
-          for (const it of memory.scope.items) {
-            if (
-              it.status === 'passed' &&
-              /\b(register|create|submit|sign\s*up)\b/i.test(it.title)
-            ) {
-              it.status = 'in_progress'
-              it.note = undefined
-            }
-          }
-          finishRejections++
-          const msg = `finish rejected: "${pendingSubmitBtn.id}: ${pendingSubmitBtn.name}" button is still enabled on ${obs.pathname}. Preview is NOT final registration — click "${pendingSubmitBtn.id}" (${pendingSubmitBtn.name}) now and verify submission succeeds before finishing!`
-          pendingNotes.push(msg)
-          await hooks.onStep?.({
-            stepId,
-            index: stepIndex,
-            decision,
-            actionSummaries: ['Finish rejected — pending final submit'],
-            blockedReasons: [msg],
-            verify: { verdict: 'not_met', detail: msg, findings: [] },
-            preUrl: obs.url,
-            postUrl: obs.url,
-            durationMs: Date.now() - stepStart,
-          })
-          await hooks.onChecklist?.(memory.scope)
-          await hooks.onBudget?.(budget.snapshot())
-          continue
-        }
         const open = memory.scope.items.filter(
           (i) => i.status === 'pending' || i.status === 'in_progress'
         )
         if (open.length && finishRejections < 2 && budget.stepsLeft() > 1) {
           finishRejections++
-          const msg = `finish rejected: ${open.length} items unresolved (${open.map((i) => i.id).join(', ')}). Test them, or mark each blocked or skipped with a note.`
+          const extra = updateRejections.length ? ` Reason: ${updateRejections.join(' ')}` : ''
+          const msg = `finish rejected: ${open.length} items unresolved (${open.map((i) => i.id).join(', ')}). Test them, or mark each failed/blocked/skipped with a note.${extra}`
           pendingNotes.push(msg)
           await hooks.onStep?.({
             stepId,
@@ -473,56 +429,56 @@ export async function runAutonomous(
       }> = []
       const actionSummaries: string[] = []
       const blockedReasons: string[] = []
+      const skippedLabels: string[] = []
       const stdFindings: Finding[] = []
       let ranStandardChecksCount = 0
       let submissionCtx: VerifyContext | undefined
-      let currentObs = obs
+      const currentObs = obs
       let mutatedInTurn = false
 
+      const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
+      const currentBasePath = currentObs.pathname.split('?')[0].replace(/\/+$/, '').toLowerCase()
+
       for (const action of decision.actions) {
+        const targetId = 'agentId' in action && action.agentId ? action.agentId : ''
+        const targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
+        const targetSig = targetEl?.sig
+
+        // Mid-form reload guardrail: prevent clicking a header/sidebar link that reloads the current form route
         if (
-          action.type === 'upload' &&
-          memory.hasUploadedImage &&
-          currentObs.dialogs.length === 0 &&
-          !currentObs.elements.some((e) => e.role === 'file' || /^add image$/i.test(e.name)) &&
-          !currentObs.alerts.some((a) => /upload|profile image|missing/i.test(a))
+          action.type === 'click' &&
+          targetEl &&
+          (targetEl.region === 'header' || targetEl.region === 'sidebar') &&
+          targetEl.role === 'link' &&
+          currentObs.forms.length > 0 &&
+          filledFormCount >= 2
         ) {
-          blockedReasons.push('Profile image already uploaded')
-          pendingNotes.push(
-            'Image is ALREADY uploaded! Do NOT call upload again — complete remaining sections (Preferred Work Location, Skills, Personal Experience, State, City, etc.) and click Preview/Submit.'
+          const hint = (targetEl.actionHint || '').toLowerCase()
+          const pointsToCurrentRoute = Boolean(
+            currentBasePath && currentBasePath !== '/' && hint.includes(currentBasePath)
           )
-          continue
+          const looksLikeSelfRegNav =
+            /regist|sign[-_]?up|join/i.test(currentBasePath) &&
+            /\b(join|register|sign\s*up)\b/i.test(targetEl.name)
+          if (pointsToCurrentRoute || looksLikeSelfRegNav) {
+            const reasonMsg = `Blocked clicking navbar link "${targetEl.name}" because it reloads ${currentBasePath} and wipes your filled form fields. Use the form's own Preview/Submit button inside [MAIN] (and fill any missing_required fields first).`
+            blockedReasons.push(`Blocked mid-form reload link "${targetEl.name}"`)
+            pendingNotes.push(reasonMsg)
+            continue
+          }
         }
-        if (!mutatedInTurn && memory.alreadyTried(currentObs.fingerprint, action)) {
-          const targetId = 'agentId' in action && action.agentId ? action.agentId : ''
-          const targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
+
+        if (!mutatedInTurn && memory.alreadyTried(currentObs.fingerprint, action, targetSig)) {
           const humanTarget =
             targetEl?.name?.trim() ||
             targetEl?.actionHint?.trim() ||
             (action.type === 'navigate' ? action.path : '') ||
             action.type
-          const detail =
-            action.type === 'navigate'
-              ? `${action.type}(${action.path})`
-              : targetId
-                ? `${action.type}(${targetId})`
-                : action.type
-          const shortReason =
-            action.type === 'click'
-              ? `Click "${humanTarget}" skipped — page did not change`
-              : action.type === 'fill'
-                ? `Fill "${humanTarget}" skipped — already entered`
-                : action.type === 'navigate'
-                  ? `Open ${action.path} skipped — already on this page`
-                  : `${action.type} "${humanTarget}" skipped — no page change`
-          blockedReasons.push(shortReason)
+          skippedLabels.push(`${targetId || action.type} "${humanTarget}"`)
+          blockedReasons.push(`${action.type} "${humanTarget}" skipped — already tried`)
           const altIds = cachedFrontier.untriedElementIds.filter((id) => id !== targetId).slice(0, 6)
           pendingNotes.push(
-            action.type === 'scroll'
-              ? 'Already scrolled repeatedly without new fields. Interact with visible checkboxes, dropdowns, or buttons instead of scrolling.'
-              : action.type === 'upload'
-                ? 'Already tried upload in this state. Do NOT re-upload — fill Preferred Work Location, Skills, Personal Experience, or click Preview/Submit.'
-                : `Skipped duplicate ${detail} (already tried on ${targetId || 'this state'}). Pick a DIFFERENT element${altIds.length ? ` (untried: ${altIds.join(', ')})` : ''} or move to the next checklist item.`
+            `Skipped duplicate ${action.type} on "${humanTarget}". Pick a DIFFERENT element${altIds.length ? ` (untried: ${altIds.join(', ')})` : ''} or move to the next checklist item.`
           )
           continue
         }
@@ -535,16 +491,12 @@ export async function runAutonomous(
           continue
         }
         if (verdict.kind === 'needs_approval') {
-          const targetEl =
-            'agentId' in action && action.agentId
-              ? currentObs.elements.find((e) => e.id === action.agentId)
-              : undefined
           const approved = hooks.onApprovalNeeded
             ? await hooks.onApprovalNeeded({
                 approvalId: crypto.randomUUID(),
                 runId: opts.runId,
                 action,
-                elementLabel: targetEl?.name || targetEl?.actionHint || ('agentId' in action ? String(action.agentId) : action.type),
+                elementLabel: targetEl?.name || targetEl?.actionHint || targetId || action.type,
                 reason: verdict.reason,
                 expiresAt: new Date(Date.now() + 60_000).toISOString(),
               })
@@ -566,9 +518,11 @@ export async function runAutonomous(
           hooks.onStandardCheck
         )
 
+        actionSummaries.push(res.summary)
+
         if (action.type === 'standardChecks' && (!res.standardChecks || res.standardChecks.length === 0)) {
           pendingNotes.push(
-            'standardChecks ran 0 checks on that element — pick the actual form submit button or reveal conditional form fields (e.g. dropdowns/checkboxes) first.'
+            'standardChecks ran 0 checks on that element — pick the actual form submit button or reveal conditional form fields first.'
           )
         }
 
@@ -596,19 +550,17 @@ export async function runAutonomous(
         if (res.stale) {
           pendingHints.push('stale_handle')
           pendingNotes.push(`Handle for ${action.type} became stale; re-observe and pick the fresh element ID.`)
-          actionSummaries.push(res.summary)
           break
         }
 
         if (res.error) {
-          if (/DISABLED|blocked/i.test(res.error)) {
-            memory.triedActionKeys.add(memory.actionKey(currentObs.fingerprint, action))
+          if (/DISABLED|blocked|intercepted/i.test(res.error)) {
+            memory.triedActionKeys.add(memory.actionKey(currentObs.fingerprint, action, targetSig))
           }
-          pendingNotes.push(`Action error: ${res.error}. Try another element, value, or mark item blocked/failed and move on.`)
+          pendingNotes.push(`Action error: ${res.error}. Try another element, value, or mark item blocked/failed.`)
         } else {
           if (action.type === 'fill' || action.type === 'select' || action.type === 'check' || action.type === 'upload') {
             mutatedInTurn = true
-            // Form values changed: allow re-clicking submit/next buttons on this page state
             const clickPrefix = `${currentObs.fingerprint}|click|`
             for (const key of Array.from(memory.triedActionKeys)) {
               if (key.startsWith(clickPrefix)) {
@@ -616,20 +568,14 @@ export async function runAutonomous(
               }
             }
           }
-          if (action.type === 'upload') {
-            memory.hasUploadedImage = true
-          }
+          if (action.type === 'upload') memory.hasUploadedImage = true
           if (res.isSubmission) {
-            const clickedEl =
-              'agentId' in action && action.agentId
-                ? currentObs.elements.find((e) => e.id === action.agentId)
-                : undefined
             submissionCtx = {
               isSubmission: true,
               sawLoader: res.sawLoader,
               stillLoading: res.stillLoading,
               waitedMs: res.waitedMs,
-              submitLabel: clickedEl?.name || 'Submit',
+              submitLabel: targetEl?.name || 'Submit',
             }
           }
           executedActions.push(action)
@@ -639,84 +585,38 @@ export async function runAutonomous(
             framePath: res.framePath,
             url: currentObs.url,
           })
+          // Allow batching all consecutive `fill` actions; stop after reactive actions
+          if (action.type !== 'fill') {
+            break
+          }
         }
-        actionSummaries.push(res.summary)
+      }
+
+      if (executedActions.length === 0 && skippedLabels.length > 0) {
+        pendingNotes.push(`DO NOT pick any of these already-skipped controls again: [${skippedLabels.join(', ')}].`)
       }
 
       const post = await safeObserve(session.page, telemetry, opts.vault)
-      const resetNavAction = executedActions.some(
-        (a) =>
-          a.type === 'navigate' ||
-          a.type === 'goBack' ||
-          (a.type === 'click' &&
-            /\b(join as pro|reset|home)\b/i.test(obs.elements.find((e) => e.id === a.agentId)?.name || ''))
-      )
-      if (post.pathname !== obs.pathname || resetNavAction) {
+      if (post.pathname !== obs.pathname) {
         memory.hasUploadedImage = false
       }
       const verify = await verifyExpectation(session.page, decision.expect, obs, post, stepId, submissionCtx)
-      if (submissionCtx?.isSubmission) {
-        if (verify.verdict === 'met') {
-          pendingNotes.push(
-            `Final submission ("${submissionCtx.submitLabel}") completed (${verify.detail}). Mark the current checklist item "passed" NOW with a clear summary note and call finish if all items are settled — do NOT restart the form.`
-          )
-        } else if (submissionCtx.stillLoading || verify.findings.some((f) => f.source === 'verifier')) {
-          pendingNotes.push(
-            `Submission issue detected and logged (${verify.detail}). Do NOT restart the form by clicking navigation links like "JOIN AS PRO". Fix a missing field only if immediately clear on this screen; otherwise mark this checklist item "failed" with the bug explanation and call finish.`
-          )
-        }
-      }
+
       if (ranStandardChecksCount > 0) {
         memory.hasRanValidationChecks = true
         if (stdFindings.length === 0 && decision.expect.kind === 'validation_error') {
           verify.verdict = 'met'
           verify.detail = `Form standard validation checks passed (${ranStandardChecksCount}/${ranStandardChecksCount})`
-          pendingNotes.push(
-            `standardChecks passed (${ranStandardChecksCount}/${ranStandardChecksCount}). Mark the validation checklist item "passed" NOW and immediately proceed to filling and submitting the form.`
-          )
-        } else if (stdFindings.length > 0) {
-          pendingNotes.push(
-            `standardChecks finished (${ranStandardChecksCount} checks run, ${stdFindings.length} validation failure(s) logged). Mark the validation checklist item failed (with note) and proceed to the next checklist item — do not repeat standardChecks.`
-          )
         }
       } else if (decision.expect.kind === 'validation_error' && verify.verdict === 'met') {
         memory.hasRanValidationChecks = true
       }
+
       if (executedActions.length === 0 && verify.verdict === 'met') {
         verify.verdict = 'not_met'
         verify.detail = actionSummaries.join('; ') || blockedReasons.join('; ') || 'No action executed'
       }
-      if (
-        verify.verdict === 'not_met' &&
-        (actionSummaries.some((s) => /disabled|blocked/i.test(s)) || verify.detail.startsWith('URL stayed at'))
-      ) {
-        const pageErrors = Array.from(
-          new Set([
-            ...post.alerts,
-            ...verify.findings.filter((f) => f.severity !== 'info').map((f) => f.detail),
-          ])
-        ).slice(0, 5)
-        const emptyControls = post.elements
-          .filter(
-            (e) =>
-              e.state.enabled &&
-              ((e.role === 'textbox' && !e.state.value) ||
-                (e.role === 'combobox' && (!e.state.value || /^select\b/i.test(e.state.value))))
-          )
-          .map((e) => `${e.id}:"${e.name}"`)
-          .slice(0, 8)
-        if (pageErrors.length || emptyControls.length) {
-          pendingNotes.push(
-            `Form blocked submission.${
-              pageErrors.length ? ` Page validation errors: [${pageErrors.join(' | ')}].` : ''
-            }${
-              emptyControls.length
-                ? ` Empty/unselected fields still remaining: [${emptyControls.join(', ')}]. Fill ALL of them (even without *) before clicking Preview/Submit!`
-                : ''
-            }`
-          )
-        }
-      }
+
       lastVerdict = verify.verdict
 
       for (const cap of stepCaptures) {
@@ -755,7 +655,12 @@ export async function runAutonomous(
         stepId,
         post.url,
         opts.config.budget.maxStepsPerItem,
-        { rejectionNotes: pendingNotes }
+        {
+          rejectionNotes: pendingNotes,
+          diff: verify.diffSummary,
+          sigLookup: (a) =>
+            'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
+        }
       )
       if (executedActions.length === 0 && blockedReasons.length > 0) {
         memory.note(blockedReasons.join('; '))

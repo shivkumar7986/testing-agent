@@ -9,10 +9,6 @@ const nextConfig = {
         source: '/api/v1/:path*',
         destination: `${apiOrigin}/api/v1/:path*`,
       },
-      {
-        source: '/socket.io/:path*',
-        destination: `${apiOrigin}/socket.io/:path*`,
-      },
     ]
   },
 }

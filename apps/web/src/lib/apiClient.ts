@@ -214,7 +214,7 @@ const realClient = {
     taskId?: string
     groupBy?: string
   }) => requestPaginated<Run>('/runs', params || {}),
-  getRunById: (id: string) => request<any>(`/runs/${id}`),
+  getRunById: (id: string) => request<Run>(`/runs/${id}`),
   triggerAutonomousRun: (
     taskId: string,
     body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean; recordVideo?: boolean }

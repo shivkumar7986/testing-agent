@@ -5,6 +5,7 @@ export interface StepSummary {
   thought: string
   actions: string[]
   verdict: 'met' | 'not_met' | 'unclear'
+  diff?: string
   url: string
 }
 
@@ -18,6 +19,7 @@ export class RunMemory {
   readonly recentSteps: StepSummary[] = []
   private readonly failedStepIds = new Set<string>()
   private consecutiveStalls = 0
+  private consecutiveNoOpSteps = 0
   private consecutiveScrolls = 0
   private forcedChanges = 0
   private activeItemId: string | undefined
@@ -33,9 +35,9 @@ export class RunMemory {
     return this.scope.items.find((i) => i.id === id)
   }
 
-  actionKey(fingerprint: string, a: AgentAction): string {
+  actionKey(fingerprint: string, a: AgentAction, elementSig?: string): string {
     if (a.type === 'standardChecks') return `${fingerprint}|standardChecks`
-    const target = 'agentId' in a ? a.agentId : 'path' in a ? a.path : ''
+    const target = elementSig || ('agentId' in a ? a.agentId : 'path' in a ? a.path : '')
     const val =
       'value' in a && a.value !== undefined
         ? `=${a.value}`
@@ -48,10 +50,10 @@ export class RunMemory {
     return `${fingerprint}|${a.type}|${target}${val}${extra}`
   }
 
-  alreadyTried(fingerprint: string, a: AgentAction): boolean {
+  alreadyTried(fingerprint: string, a: AgentAction, elementSig?: string): boolean {
     if (a.type === 'scroll') return this.consecutiveScrolls >= 8
     if (a.type === 'finish' || a.type === 'goBack') return false
-    return this.triedActionKeys.has(this.actionKey(fingerprint, a))
+    return this.triedActionKeys.has(this.actionKey(fingerprint, a, elementSig))
   }
 
   note(msg: string) {
@@ -75,11 +77,22 @@ export class RunMemory {
     stepId: string,
     url: string,
     maxStepsPerItem = 8,
-    opts?: { skipItemUpdates?: boolean; rejectionNotes?: string[] }
+    opts?: {
+      skipItemUpdates?: boolean
+      rejectionNotes?: string[]
+      sigLookup?: (a: AgentAction) => string | undefined
+      diff?: string
+    }
   ) {
+    if (actions.length === 0) {
+      this.consecutiveNoOpSteps++
+    } else {
+      this.consecutiveNoOpSteps = 0
+    }
+
     const actionsToTrack = verdict !== 'met' && actions.length > 1 ? [actions[0]] : actions
     for (const a of actionsToTrack) {
-      this.triedActionKeys.add(this.actionKey(preFingerprint, a))
+      this.triedActionKeys.add(this.actionKey(preFingerprint, a, opts?.sigLookup?.(a)))
     }
     if (actions.length > 0 && actions.every((a) => a.type === 'scroll')) {
       this.consecutiveScrolls++
@@ -114,8 +127,7 @@ export class RunMemory {
       ? 0
       : this.applyItemUpdates(decision.itemUpdates, opts?.rejectionNotes)
     const metAction =
-      verdict === 'met' &&
-      actions.some((a) => a.type !== 'scroll' && a.type !== 'hover')
+      verdict === 'met' && actions.some((a) => a.type !== 'scroll' && a.type !== 'hover')
     const madeProgress = isNewState || accepted > 0 || metAction
     if (madeProgress) {
       this.consecutiveStalls = 0
@@ -129,6 +141,7 @@ export class RunMemory {
       thought: decision.thought,
       actions: actions.map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`),
       verdict,
+      diff: opts?.diff,
       url,
     })
     if (this.recentSteps.length > 6) {
@@ -136,15 +149,17 @@ export class RunMemory {
     }
   }
 
-  applyItemUpdates(updates: AgentDecision['itemUpdates'], rejectionNotes?: string[]): number {
+  applyItemUpdates(updates: AgentDecision['itemUpdates'], rejectionNotes: string[] = []): number {
     let accepted = 0
     for (const u of updates) {
       const item = this.item(u.itemId)
       if (!item) continue
-      // Only allow marking passed if there is at least one evidence step and the latest evidence step did not fail
       const lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
       if (u.status === 'passed' && (!lastStepId || this.failedStepIds.has(lastStepId))) {
         if (item.status === 'pending') item.status = 'in_progress'
+        rejectionNotes.push(
+          `Cannot mark ${item.id} ("${item.title}") passed because its latest step failed or has no passing evidence. Either run a successful step for it OR mark it "failed" / "blocked" with a clear note.`
+        )
         continue
       }
       if (
@@ -156,7 +171,7 @@ export class RunMemory {
       ) {
         if (item.status === 'pending') item.status = 'in_progress'
         rejectionNotes?.push(
-          `Cannot mark ${item.id} ("${item.title}") passed yet — run standardChecks (once form inputs are visible) or trigger a validation_error check first.`
+          `Cannot mark ${item.id} ("${item.title}") passed yet — run standardChecks or trigger a validation_error check first.`
         )
         continue
       }
@@ -170,7 +185,12 @@ export class RunMemory {
   }
 
   checkStall(): 'stuck' | 'force_change' | null {
-    if (this.consecutiveStalls < 4) return null
+    const noOpThresholdReached = this.consecutiveNoOpSteps >= 3
+    if (!noOpThresholdReached && this.consecutiveStalls < 4) return null
+    if (noOpThresholdReached) {
+      this.consecutiveNoOpSteps = 0
+      this.consecutiveStalls = 0
+    }
     this.consecutiveStalls = 0
     this.forcedChanges++
     if (this.activeItemId) {
@@ -189,4 +209,3 @@ export class RunMemory {
     }
   }
 }
-

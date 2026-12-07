@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import Link from 'next/link'
 import {
   ArrowLeft,
@@ -26,6 +26,7 @@ import {
 } from '@/components/domain/ValidationCoverageCard'
 import { MinorSuggestionsCard } from '@/components/domain/MinorSuggestionsCard'
 import type { Run, StepLog } from '@/mocks/data/runs.mock'
+import type { RunOverviewSummary } from '@testing-agent/shared'
 import { getApiBaseUrl } from '@/lib/apiBase'
 import { formatDuration } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -54,6 +55,7 @@ type BugCardView = {
 }
 
 const SEV_RANK: Record<string, number> = { critical: 0, major: 1, minor: 2, info: 3 }
+const isFinishedRun = (status: string) => ['passed', 'failed', 'error', 'cancelled'].includes(status)
 
 function extractAutoStepId(log: StepLog): string | null {
   const fromReq = (log as any)?.requestSummary?.autonomousStepId
@@ -74,8 +76,33 @@ function cleanStepTitle(raw?: string): string {
     .replace(/\s*\((route_check|content_rule|redirect|heading)(?:,\s*healed)?\)\s*$/i, '')
 }
 
+function getStepTitle(log: StepLog): string {
+  const action = typeof log.action === 'string' ? log.action : ''
+  const requestActions = (log as any)?.requestSummary?.actions
+  const actionSummary = Array.isArray(requestActions)
+    ? requestActions.filter((item: unknown): item is string => typeof item === 'string').join('; ')
+    : ''
+  return cleanStepTitle(action || actionSummary || log.checkPerformed) || 'Agent step'
+}
+
+function describeExpectation(expect?: { kind?: string; text?: string }): string | null {
+  if (!expect?.kind) return null
+  const labels: Record<string, string> = {
+    url_changes: 'The page URL should change.',
+    dialog_opens: 'A dialog should open.',
+    dialog_closes: 'The dialog should close.',
+    text_appears: `The text "${expect.text || ''}" should appear.`,
+    text_disappears: `The text "${expect.text || ''}" should disappear.`,
+    rows_change: 'The visible rows should change.',
+    state_toggles: 'The control or UI state should update.',
+    validation_error: 'A validation message should appear.',
+    no_change: 'The page should remain unchanged.',
+  }
+  return labels[expect.kind] || `Expected result: ${expect.kind.replaceAll('_', ' ')}.`
+}
+
 function inferActionKind(log: StepLog): string {
-  const s = `${cleanStepTitle(log.action)} ${((log as any)?.requestSummary?.actions || []).join(' ')}`
+  const s = `${getStepTitle(log)} ${((log as any)?.requestSummary?.actions || []).join(' ')}`
   if (/^opened\b|^navigat|goto|route_check/i.test(s)) return 'Navigate'
   if (/^filled\b|\bfill\b|\btyped\b/i.test(s)) return 'Input'
   if (/^selected\b|\bselect\b/i.test(s)) return 'Select'
@@ -98,6 +125,218 @@ function formatClockTime(iso?: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+}
+
+function formatVideoTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00'
+  const total = Math.floor(sec)
+  const mins = Math.floor(total / 60)
+  const rem = total % 60
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+}
+
+function ExecutionVideoPlayer({
+  videoUrl,
+  fallbackDurationMs,
+}: {
+  videoUrl: string
+  fallbackDurationMs?: number
+}) {
+  const videoRef = React.useRef<HTMLVideoElement | null>(null)
+  const containerRef = React.useRef<HTMLDivElement | null>(null)
+  const [isPlaying, setIsPlaying] = useState(false)
+  const [isMuted, setIsMuted] = useState(false)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [duration, setDuration] = useState(
+    fallbackDurationMs && fallbackDurationMs > 0 ? fallbackDurationMs / 1000 : 0
+  )
+  const [playbackRate, setPlaybackRate] = useState(1)
+  const [playbackError, setPlaybackError] = useState<string | null>(null)
+
+  const effectiveDuration =
+    Number.isFinite(duration) && duration > 0
+      ? duration
+      : fallbackDurationMs && fallbackDurationMs > 0
+        ? fallbackDurationMs / 1000
+        : Math.max(currentTime, 1)
+
+  const seekBy = React.useCallback(
+    (deltaSec: number) => {
+      const el = videoRef.current
+      if (!el) return
+      const next = Math.max(0, Math.min(effectiveDuration, (el.currentTime || 0) + deltaSec))
+      el.currentTime = next
+      setCurrentTime(next)
+    },
+    [effectiveDuration]
+  )
+
+  const togglePlay = React.useCallback(() => {
+    const el = videoRef.current
+    if (!el) return
+    if (el.paused) {
+      void el.play().then(() => setPlaybackError(null)).catch(() => {
+        setPlaybackError('The recording could not be played. Check that the video file is valid.')
+      })
+    } else {
+      el.pause()
+    }
+  }, [])
+
+  const toggleMute = React.useCallback(() => {
+    const el = videoRef.current
+    if (!el) return
+    el.muted = !el.muted
+    setIsMuted(el.muted)
+  }, [])
+
+  const toggleFullscreen = React.useCallback(() => {
+    const target = containerRef.current || videoRef.current
+    if (!target) return
+    if (!document.fullscreenElement) {
+      void target.requestFullscreen?.().catch(() => {})
+    } else {
+      void document.exitFullscreen?.().catch(() => {})
+    }
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName?.toLowerCase()
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable
+      ) return
+      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        togglePlay()
+      } else if (e.key.toLowerCase() === 'j' || (e.key === 'ArrowLeft' && !e.shiftKey)) {
+        e.preventDefault()
+        seekBy(-5)
+      } else if (e.key.toLowerCase() === 'l' || (e.key === 'ArrowRight' && !e.shiftKey)) {
+        e.preventDefault()
+        seekBy(5)
+      } else if (e.key === 'ArrowLeft' && e.shiftKey) {
+        e.preventDefault()
+        seekBy(-10)
+      } else if (e.key === 'ArrowRight' && e.shiftKey) {
+        e.preventDefault()
+        seekBy(10)
+      } else if (e.key.toLowerCase() === 'm') {
+        e.preventDefault()
+        toggleMute()
+      } else if (e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        toggleFullscreen()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [seekBy, toggleFullscreen, toggleMute, togglePlay])
+
+  const progressPct = Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100))
+
+  return (
+    <div ref={containerRef} className="space-y-3 bg-[var(--surface)] rounded-lg">
+      <video
+        ref={videoRef}
+        src={videoUrl}
+        playsInline
+        preload="metadata"
+        onClick={togglePlay}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onError={() => setPlaybackError('The video file could not be loaded. Verify that it exists and is a valid WebM recording.')}
+        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration
+          if (Number.isFinite(d) && d > 0) setDuration(d)
+        }}
+        onDurationChange={(e) => {
+          const d = e.currentTarget.duration
+          if (Number.isFinite(d) && d > 0) setDuration(d)
+        }}
+        className="w-full max-h-[520px] rounded-lg border border-[var(--border)] bg-black cursor-pointer"
+      />
+
+      {playbackError && (
+        <p role="alert" className="text-sm text-rose-600 dark:text-rose-400">
+          {playbackError}
+        </p>
+      )}
+
+      <input
+        type="range"
+        min={0}
+        max={effectiveDuration}
+        step={0.1}
+        value={Math.min(currentTime, effectiveDuration)}
+        onChange={(e) => {
+          const val = Number(e.target.value)
+          if (videoRef.current) videoRef.current.currentTime = val
+          setCurrentTime(val)
+        }}
+        aria-label="Seek video timeline"
+        className="w-full accent-[var(--primary)] cursor-pointer"
+      />
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" variant="secondary" size="sm" onClick={togglePlay}>
+            {isPlaying ? 'Pause' : 'Play'}
+          </Button>
+          <Button type="button" variant="secondary" size="sm" onClick={() => seekBy(-10)}>
+            -10s
+          </Button>
+          <Button type="button" variant="secondary" size="sm" onClick={() => seekBy(-5)}>
+            -5s
+          </Button>
+          <Button type="button" variant="secondary" size="sm" onClick={() => seekBy(5)}>
+            +5s
+          </Button>
+          <Button type="button" variant="secondary" size="sm" onClick={() => seekBy(10)}>
+            +10s
+          </Button>
+          <span className="ml-2 mono-data text-[var(--text-muted)] tabular-nums">
+            {formatVideoTime(currentTime)} / {formatVideoTime(effectiveDuration)} ({Math.round(progressPct)}%)
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <select
+            value={playbackRate}
+            onChange={(e) => {
+              const rate = Number(e.target.value)
+              setPlaybackRate(rate)
+              if (videoRef.current) videoRef.current.playbackRate = rate
+            }}
+            aria-label="Playback speed"
+            className="h-8 px-2 rounded-md border border-[var(--border)] bg-[var(--surface-elevated)] text-[12px] text-[var(--text)]"
+          >
+            {[0.75, 1, 1.25, 1.5, 2].map((rate) => (
+              <option key={rate} value={rate}>{rate}x</option>
+            ))}
+          </select>
+          <Button type="button" variant="secondary" size="sm" onClick={toggleMute}>
+            {isMuted ? 'Unmute' : 'Mute'}
+          </Button>
+          <Button type="button" variant="secondary" size="sm" onClick={toggleFullscreen}>
+            Fullscreen
+          </Button>
+        </div>
+      </div>
+
+      <div className="text-[11px] text-[var(--text-muted)]">
+        Shortcuts: <span className="mono-data">Space/K</span> Play/Pause ·{' '}
+        <span className="mono-data">J/←</span> -5s · <span className="mono-data">L/→</span> +5s ·{' '}
+        <span className="mono-data">Shift+←/→</span> ±10s · <span className="mono-data">M</span> Mute ·{' '}
+        <span className="mono-data">F</span> Fullscreen
+      </div>
+    </div>
+  )
 }
 
 function resolveScreenshotUrl(log: StepLog | null): string | null {
@@ -272,16 +511,24 @@ export function RunExecutionView({
   onCancel,
   onRerun,
 }: RunExecutionViewProps) {
-  const [activeTab, setActiveTab] = useState<'cases' | 'bugs' | 'video'>('cases')
+  const [activeTab, setActiveTab] = useState<'overview' | 'cases' | 'bugs' | 'video'>(() =>
+    variant === 'report' || isFinishedRun(run.status) ? 'overview' : 'cases'
+  )
   const [caseFilter, setCaseFilter] = useState<'all' | 'failed' | 'passed'>('all')
-  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null)
+  const [expandedCaseId, setExpandedCaseId] = useState<string | null | undefined>(undefined)
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null)
+  const [screenshotStepId, setScreenshotStepId] = useState<string | null>(null)
   const [caseSubTab, setCaseSubTab] = useState<'trace' | 'network'>('trace')
   const [expandedBugKeys, setExpandedBugKeys] = useState<Record<string, boolean>>({})
   const [showLiveStream, setShowLiveStream] = useState(true)
 
   const isLive = run.status === 'running' || run.status === 'queued'
+  const overview: RunOverviewSummary | null | undefined = run.overview
   const fallbackPath = run.testScope?.startPath || '/'
+
+  useEffect(() => {
+    if (isFinishedRun(run.status)) setActiveTab('overview')
+  }, [run.status])
 
   const sortedFindings: FindingItem[] = [...((run as any).findings || [])].sort(
     (a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
@@ -352,7 +599,9 @@ export function RunExecutionView({
     typeof rawVideoUrl === 'string' && rawVideoUrl
       ? rawVideoUrl.startsWith('http')
         ? rawVideoUrl
-        : `${getApiBaseUrl()}${rawVideoUrl}`
+        : rawVideoUrl.startsWith('/api/v1/')
+          ? rawVideoUrl
+          : `${getApiBaseUrl()}${rawVideoUrl}`
       : null
 
   type TestCaseGroup = {
@@ -457,7 +706,7 @@ export function RunExecutionView({
         return {
           stepId: s.id,
           stepNum: stepNumberByLogId.get(s.id) || 1,
-          title: cleanStepTitle(s.action),
+          title: getStepTitle(s),
           url: (s as any)?.requestSummary?.postUrl || (s as any)?.requestSummary?.preUrl || fallbackPath,
           shotUrl,
         }
@@ -493,24 +742,14 @@ export function RunExecutionView({
     caseFilter === 'all' ? true : tc.status === caseFilter
   )
 
-  const selectedCase =
-    filteredCases.find((c) => c.id === selectedCaseId) ||
-    testCasesList.find((c) => c.id === selectedCaseId) ||
-    filteredCases.find((c) => c.status === 'failed') ||
-    filteredCases[0] ||
-    testCasesList[0] ||
-    null
-
-  const effectiveCaseSubTab: 'trace' | 'network' =
-    caseSubTab === 'network' && (!selectedCase || selectedCase.findings.length === 0)
-      ? 'trace'
-      : caseSubTab
-
   function jumpToStep(logId?: string | null) {
     if (logId) {
       setHighlightedStepId(logId)
+      setScreenshotStepId(null)
       const ownerCase = testCasesList.find((tc) => tc.steps.some((s) => s.id === logId))
-      if (ownerCase) setSelectedCaseId(ownerCase.id)
+      if (ownerCase) {
+        setExpandedCaseId(ownerCase.id)
+      }
     }
     setCaseFilter('all')
     setCaseSubTab('trace')
@@ -791,10 +1030,11 @@ export function RunExecutionView({
         <div className="flex items-center gap-6">
           {(
             [
+              { id: 'overview', label: 'Overview' },
               { id: 'cases', label: `Test Cases (${testCasesList.length})` },
               { id: 'bugs', label: `Bugs (${bugCards.length})` },
               ...(fullVideoUrl ? [{ id: 'video' as const, label: 'Video' }] : []),
-            ] satisfies Array<{ id: 'cases' | 'bugs' | 'video'; label: string }>
+            ] satisfies Array<{ id: 'overview' | 'cases' | 'bugs' | 'video'; label: string }>
           ).map((t) => (
             <button
               key={t.id}
@@ -859,18 +1099,116 @@ export function RunExecutionView({
         </div>
       )}
 
-      {/* ==================== TAB 1: TEST CASES (Master-Detail) ==================== */}
+      {/* ==================== TAB 1: OVERVIEW ==================== */}
+      {activeTab === 'overview' && (
+        <div className="space-y-4">
+          <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6 space-y-3">
+            <div>
+              <span
+                className={cn(
+                  'inline-flex items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold',
+                  isLive
+                    ? 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)]'
+                    : overview?.goalAchieved
+                      ? 'border-emerald-700/15 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300'
+                      : overview?.verdict === 'cancelled'
+                        ? 'border-amber-700/15 bg-amber-50 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300'
+                        : 'border-rose-700/15 bg-rose-50 text-rose-800 dark:bg-rose-950/30 dark:text-rose-300'
+                )}
+              >
+                {isLive
+                  ? run.status === 'queued' ? 'Waiting to start' : 'Run in progress'
+                  : overview?.goalAchieved
+                    ? 'Goal Achieved'
+                    : overview?.verdict === 'cancelled'
+                      ? 'Stopped Early'
+                      : 'Goal Not Completed'}
+              </span>
+            </div>
+            <h2 className="text-xl font-semibold tracking-tight text-[var(--text)]">
+              {isLive
+                ? run.status === 'queued' ? 'Your run is queued' : 'Your run is underway'
+                : overview?.headline || `Run ${run.status}`}
+            </h2>
+            <p className="max-w-3xl text-sm leading-6 text-[var(--text-muted)]">
+              {isLive
+                ? `The run is testing “${run.goal || run.taskTitle}”. The outcome summary will appear here when it finishes.`
+                : overview?.plainSummary || `The run ${run.status}. Review the test cases and findings below for execution details.`}
+            </p>
+          </section>
+
+          {!isLive && overview?.issue && (
+            <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+              <h3 className="text-sm font-semibold text-[var(--text)]">What went wrong</h3>
+              <dl className="mt-4 grid gap-4 sm:grid-cols-3">
+                {([
+                  ['Why it failed', overview.issue.why],
+                  ['Where it happened', overview.issue.where],
+                  ['How it happened', overview.issue.how],
+                ] as const).map(([label, detail]) => (
+                  <div key={label} className="space-y-1.5">
+                    <dt className="text-xs font-medium text-[var(--text-muted)]">{label}</dt>
+                    <dd className="text-sm leading-5 text-[var(--text)]">{detail}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          )}
+
+          {!isLive && Boolean(overview?.achieved.length) && (
+            <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
+              <h3 className="text-sm font-semibold text-[var(--text)]">What the run achieved</h3>
+              <ul className="mt-3 space-y-2">
+                {overview?.achieved.map((item, index) => (
+                  <li key={`${index}-${item}`} className="flex items-start gap-2.5 text-sm leading-5 text-[var(--text-muted)]">
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          <footer className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)]/50 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-sm leading-5 text-[var(--text-muted)]">
+              {isLive
+                ? 'You can follow the live execution and inspect each step.'
+                : overview?.nextStep || 'Review the test cases and findings for more details.'}
+            </p>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab('cases')}
+                className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)]"
+              >
+                View Test Cases
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('bugs')}
+                className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)]"
+              >
+                View Bugs ({bugCards.length})
+              </button>
+            </div>
+          </footer>
+        </div>
+      )}
+
+      {/* ==================== TAB 1: TEST CASES ==================== */}
       {activeTab === 'cases' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Left Test Case List */}
-          <div className="lg:col-span-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-            <div className="px-3.5 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2">
+        <div className="space-y-3">
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+            <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 {(['all', 'failed', 'passed'] as const).map((f) => (
                   <button
                     key={f}
                     type="button"
-                    onClick={() => setCaseFilter(f)}
+                    onClick={() => {
+                      setCaseFilter(f)
+                      setExpandedCaseId(undefined)
+                    }}
                     className={cn(
                       'px-2.5 py-1 rounded-md text-[12px] font-medium capitalize transition-colors cursor-pointer',
                       caseFilter === f
@@ -882,109 +1220,70 @@ export function RunExecutionView({
                   </button>
                 ))}
               </div>
-              <span className="text-[11.5px] text-[var(--text-muted)]">
-                {filteredCases.length} cases
-              </span>
-            </div>
-
-            <div className="max-h-[660px] overflow-y-auto divide-y divide-[var(--border)]">
-              {filteredCases.length === 0 ? (
-                <div className="py-10 text-center text-[12.5px] text-[var(--text-muted)]">
-                  No test cases match this filter.
-                </div>
-              ) : (
-                filteredCases.map((tc) => {
-                  const active = selectedCase?.id === tc.id
-                  const dotCls =
-                    tc.status === 'passed'
-                      ? 'bg-emerald-500'
-                      : tc.status === 'failed'
-                        ? 'bg-rose-500'
-                        : tc.status === 'in_progress'
-                          ? 'bg-sky-500 animate-pulse'
-                          : 'bg-neutral-400'
-                  return (
-                    <button
-                      key={tc.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedCaseId(tc.id)
-                        setHighlightedStepId(null)
-                        setCaseSubTab('trace')
-                      }}
-                      className={cn(
-                        'w-full text-left px-4 py-3 transition-colors cursor-pointer',
-                        active ? 'bg-[var(--surface-elevated)]' : 'hover:bg-[var(--hover-row)]'
-                      )}
-                    >
-                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                        <span className="inline-flex items-center gap-1.5 mono-data">
-                          <span className={cn('h-1.5 w-1.5 rounded-full', dotCls)} />
-                          {tc.code} · {tc.area}
-                        </span>
-                        <span className="mono-data">{formatSec(tc.durationMs)}</span>
-                      </div>
-                      <div className="text-[12.5px] font-medium text-[var(--text)] mt-1 line-clamp-2">
-                        {tc.title}
-                      </div>
-                    </button>
-                  )
-                })
-              )}
+              <span className="text-[11.5px] text-[var(--text-muted)]">{filteredCases.length} cases</span>
             </div>
           </div>
 
-          {/* Right Test Case Detail */}
-          <div className="lg:col-span-8 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-5">
-            {!selectedCase ? (
-              <div className="py-16 text-center text-[13px] text-[var(--text-muted)]">
-                Select any test case on the left to inspect its steps, errors, and screenshots.
-              </div>
-            ) : (
-              <>
-                {/* Case Header */}
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                    <span
-                      className={cn(
-                        'inline-flex items-center gap-1.5 font-semibold capitalize',
-                        selectedCase.status === 'passed'
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : selectedCase.status === 'failed'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-[var(--text-muted)]'
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'h-1.5 w-1.5 rounded-full',
-                          selectedCase.status === 'passed'
-                            ? 'bg-emerald-500'
-                            : selectedCase.status === 'failed'
-                              ? 'bg-rose-500'
-                              : 'bg-neutral-400'
-                        )}
-                      />
-                      {selectedCase.rawStatus}
-                    </span>
-                    <span className="mono-data text-[var(--text-muted)]">{selectedCase.code}</span>
-                    <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] font-medium text-[var(--text)] capitalize">
-                      {selectedCase.area}
-                    </span>
-                    <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[11px] text-[var(--text-muted)] capitalize">
-                      {selectedCase.risk}
-                    </span>
-                  </div>
+          {filteredCases.length === 0 ? (
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] py-10 text-center text-[12.5px] text-[var(--text-muted)]">
+              No test cases match this filter.
+            </div>
+          ) : (
+            filteredCases.map((testCase) => {
+              const selectedCase = testCase
+              const effectiveCaseSubTab: 'trace' | 'network' =
+                caseSubTab === 'network' && selectedCase.findings.length === 0 ? 'trace' : caseSubTab
+              const isExpanded =
+                expandedCaseId === undefined
+                  ? testCase.id === filteredCases[0]?.id
+                  : expandedCaseId === testCase.id
+              const dotCls =
+                testCase.status === 'passed'
+                  ? 'bg-emerald-500'
+                  : testCase.status === 'failed'
+                    ? 'bg-rose-500'
+                    : testCase.status === 'in_progress'
+                      ? 'bg-sky-500 animate-pulse'
+                      : 'bg-neutral-400'
 
-                  <h2 className="text-[17px] font-bold text-[var(--text)] leading-snug">
-                    {selectedCase.title}
-                  </h2>
+              return (
+                <section key={testCase.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    onClick={() => {
+                      setExpandedCaseId(isExpanded ? null : testCase.id)
+                      setHighlightedStepId(null)
+                      setScreenshotStepId(null)
+                      setCaseSubTab('trace')
+                    }}
+                    className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                        <span className="inline-flex items-center gap-1.5 mono-data">
+                          <span className={cn('h-1.5 w-1.5 rounded-full', dotCls)} />
+                          {testCase.rawStatus}
+                        </span>
+                        <span className="mono-data">{testCase.code}</span>
+                        <span className="capitalize">{testCase.area}</span>
+                        <span className="capitalize">{testCase.risk} risk</span>
+                        <span className="mono-data">{testCase.steps.length} steps · {formatSec(testCase.durationMs)}</span>
+                      </div>
+                      <div className="text-[13px] font-semibold text-[var(--text)] leading-snug">
+                        {testCase.title}
+                      </div>
+                    </div>
+                    {isExpanded ? (
+                      <ChevronUp className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                  </button>
 
-                  <div className="text-[12px] mono-data text-[var(--text-muted)]">
-                    {fallbackPath} · Chromium · {selectedCase.steps.length} steps · {formatSec(selectedCase.durationMs)}
-                  </div>
-                </div>
-
+                  {isExpanded && (
+                    <div className="border-t border-[var(--border)] p-4 sm:p-5 space-y-5">
+                      <>
                 {/* Case Detail Sub-tabs */}
                 <div className="flex items-center gap-6 border-b border-[var(--border)]">
                   {(
@@ -1068,6 +1367,7 @@ export function RunExecutionView({
                           {selectedCase.steps.map((log, sIdx) => {
                             const isFail = log.status === 'failed'
                             const isHl = highlightedStepId === log.id
+                            const showScreenshot = screenshotStepId === log.id
                             const dotCls =
                               log.status === 'passed'
                                 ? 'bg-emerald-500'
@@ -1079,6 +1379,15 @@ export function RunExecutionView({
                               log.errorMessage ||
                               (log as any)?.responseSummary?.detail ||
                               ((log as any)?.requestSummary?.blockedReasons || []).join('; ')
+                            const requestSummary = (log as any)?.requestSummary || {}
+                            const responseSummary = (log as any)?.responseSummary || {}
+                            const actions = Array.isArray(requestSummary.actions)
+                              ? requestSummary.actions.filter((item: unknown): item is string => typeof item === 'string')
+                              : []
+                            const expected = describeExpectation(requestSummary.expect)
+                            const relatedFindings = selectedCase.findings.filter(
+                              (finding) => finding.stepId === extractAutoStepId(log)
+                            )
                             return (
                               <div
                                 key={log.id}
@@ -1098,21 +1407,20 @@ export function RunExecutionView({
                                     <span className="text-[11.5px] mono-data text-[var(--text-muted)] w-5 shrink-0">
                                       {sIdx + 1}.
                                     </span>
-                                    <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotCls)} />
+                                    <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotCls)}                                     />
                                     <span className="text-[12.5px] mono-data text-[var(--text)] truncate">
-                                      {cleanStepTitle(log.action) || 'Executed step'}
+                                      {getStepTitle(log)}
                                     </span>
                                   </button>
                                   <div className="flex items-center gap-3 shrink-0">
                                     {stepShot && (
                                       <button
                                         type="button"
-                                        onClick={() =>
-                                          setHighlightedStepId((prev) => (prev === log.id ? null : log.id))
-                                        }
+                                        onClick={() => setScreenshotStepId((prev) => (prev === log.id ? null : log.id))}
                                         className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                        aria-expanded={showScreenshot}
                                       >
-                                        {isHl ? 'Hide Screenshot' : 'Screenshot'}
+                                        {showScreenshot ? 'Hide Screenshot' : 'Screenshot'}
                                       </button>
                                     )}
                                     <span className="text-[11.5px] mono-data text-[var(--text-muted)]">
@@ -1137,20 +1445,48 @@ export function RunExecutionView({
 
                                 {isHl && (
                                   <div className="mt-2 pl-9 space-y-2 text-[11.5px]">
-                                    {isFail && errMsg && (
-                                      <div className="mono-data text-rose-600 dark:text-rose-400">
-                                        {errMsg}
+                                    {requestSummary.thought && (
+                                      <div className="text-[var(--text-muted)]">
+                                        <span className="font-semibold text-[var(--text)]">Agent intent: </span>
+                                        {requestSummary.thought}
                                       </div>
                                     )}
+                                    {actions.length > 0 && (
+                                      <div className="text-[var(--text-muted)]">
+                                        <span className="font-semibold text-[var(--text)]">Action: </span>
+                                        {actions.join('; ')}
+                                      </div>
+                                    )}
+                                    {expected && (
+                                      <div className="text-[var(--text-muted)]">
+                                        <span className="font-semibold text-[var(--text)]">Expected: </span>
+                                        {expected}
+                                      </div>
+                                    )}
+                                    <div className={cn('text-[var(--text-muted)]', isFail && 'text-rose-600 dark:text-rose-400')}>
+                                      <span className="font-semibold text-[var(--text)]">
+                                        {isFail ? 'Observed / error: ' : 'Result: '}
+                                      </span>
+                                      {responseSummary.detail ||
+                                        errMsg ||
+                                        (log as any).verifiedSummary ||
+                                        (isFail ? 'The expected result was not confirmed.' : 'Verified cleanly.')}
+                                    </div>
+                                    {relatedFindings.map((finding) => (
+                                      <div
+                                        key={finding.id}
+                                        className="rounded-md border border-rose-500/20 bg-rose-500/[0.04] px-2.5 py-2 text-rose-700 dark:text-rose-300"
+                                      >
+                                        <span className="font-semibold">{finding.title}: </span>
+                                        {finding.detail}
+                                      </div>
+                                    ))}
                                     {!isFail && (
                                       <div className="text-[var(--text-muted)]">
-                                        {(log as any)?.responseSummary?.detail ||
-                                          (log as any).verifiedSummary ||
-                                          'Verified cleanly.'}{' '}
-                                        ({(log as any)?.requestSummary?.postUrl || (log as any)?.requestSummary?.preUrl || fallbackPath})
+                                        Page: {requestSummary.postUrl || requestSummary.preUrl || fallbackPath}
                                       </div>
                                     )}
-                                    {stepShot && (
+                                    {stepShot && showScreenshot && (
                                       <div className="rounded-lg border border-[var(--border)] bg-black/5 p-2">
                                         <img
                                           src={stepShot}
@@ -1189,9 +1525,13 @@ export function RunExecutionView({
                     ))}
                   </div>
                 )}
-              </>
-            )}
-          </div>
+                      </>
+                    </div>
+                  )}
+                </section>
+              )
+            })
+          )}
         </div>
       )}
 
@@ -1302,11 +1642,7 @@ export function RunExecutionView({
               Download .webm
             </a>
           </div>
-          <video
-            src={fullVideoUrl}
-            controls
-            className="w-full max-h-[540px] rounded-lg border border-[var(--border)] bg-black"
-          />
+          <ExecutionVideoPlayer videoUrl={fullVideoUrl} fallbackDurationMs={run.durationMs} />
         </div>
       )}
     </div>

@@ -29,7 +29,7 @@ export class FrontierCache {
         e.state.enabled &&
         !e.occluded &&
         !e.nonSemantic &&
-        !this.hasTriedElement(obs.fingerprint, e.id, triedKeys)
+        !this.hasTriedElement(obs.fingerprint, e.sig, e.id, triedKeys)
     )
     const entry: CachedFrontier = {
       fingerprint: obs.fingerprint,
@@ -49,14 +49,15 @@ export class FrontierCache {
     return this.states.get(fingerprint)?.untriedElementSigs ?? []
   }
 
-  private hasTriedElement(fp: string, id: string, triedKeys: Set<string>): boolean {
+  private hasTriedElement(fp: string, sig: string, id: string, triedKeys: Set<string>): boolean {
     const prefix = `${fp}|`
     for (const key of triedKeys) {
       if (!key.startsWith(prefix)) continue
-      const parts = key.split('|')
-      // key format: `${fingerprint}|${type}|${target}[=val][:key]`
-      const targetPart = parts[2]?.split(/[=:]/)[0]
-      if (targetPart === id) return true
+      const rest = key.slice(prefix.length)
+      const sep = rest.indexOf('|')
+      if (sep < 0) continue
+      const targetPart = rest.slice(sep + 1).split(/[=:]/)[0]
+      if (targetPart === sig || targetPart === id) return true
     }
     return false
   }

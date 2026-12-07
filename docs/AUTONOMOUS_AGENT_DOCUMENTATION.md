@@ -125,7 +125,7 @@ sequenceDiagram
 
 ### 2.4 Browser API, Proxy & CORS Flow
 
-In the browser, `getApiBaseUrl()` returns the relative `/api/v1` path and `getWsUrl()` returns the current page origin. `next.config.js` rewrites `/api/v1/:path*` and `/socket.io/:path*` to `INTERNAL_API_URL` (default `http://127.0.0.1:4000`). This keeps browser requests same-origin while allowing the web server and API to run on separate hosts/ports. Server-side API callers can use `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_WS_URL` overrides.
+In the browser, `getApiBaseUrl()` returns the relative `/api/v1` path, which `next.config.js` rewrites to `INTERNAL_API_URL` (default `http://127.0.0.1:4000`). Socket.IO connects directly to the API host on port `NEXT_PUBLIC_WS_PORT` (default `4000`) to avoid routing long-polling and WebSocket upgrade traffic through the Next.js rewrite proxy. Set `NEXT_PUBLIC_WS_URL` to the externally reachable API origin when it does not share the web host or needs a different scheme/port. These public variables must be present when building the web app.
 
 The Express middleware and Socket.IO server both call `isAllowedWebOrigin()`. It accepts requests without an `Origin`, the configured `WEB_ORIGIN`, and HTTP(S) origins using the configured web origin's effective port (including default ports). The helper matches the port, not the hostname; malformed or other-port origins are rejected.
 
@@ -141,7 +141,7 @@ The Express middleware and Socket.IO server both call `isAllowedWebOrigin()`. It
 2. **Starting a Run (`runs.routes.ts` & `runs.service.ts`)**
    - Frontend (`tasks/[id]/page.tsx` -> `handleRunAutonomous`) sends `POST /api/v1/tasks/:id/autonomous-runs`.
    - `runsService.triggerAutonomousRun` creates a `Run` database record (`status: 'queued'`, `mode: 'autonomous'`, incremented `runNumber`), updates `Task.status = 'running'`, and adds `{ runId }` to `runQueue`.
-   - Frontend navigates to `/runs/:id` where `useRunSocket` first fetches the run (including `latestFrame` when available). It opens a Socket.IO connection and joins `run:<runId>` only while the run is queued/running; completed runs do not leave a background polling connection open. On join, the socket immediately replays the backend's cached latest frame, so a reload or late-joining viewer need not wait for the next browser frame. Active runs use the Socket.IO polling-to-WebSocket upgrade when supported plus a 2-second HTTP fallback. After five failed reconnect attempts, the socket stops retrying and HTTP polling continues; mock mode uses the mock socket.
+   - Frontend navigates to `/runs/:id` where `useRunSocket` first fetches the run (including `latestFrame` when available). It opens a direct-to-API Socket.IO connection and joins `run:<runId>` only while the run is queued/running; completed runs do not leave a background polling connection open. On join, the socket immediately replays the backend's cached latest frame, so a reload or late-joining viewer need not wait for the next browser frame. Active runs use the Socket.IO polling-to-WebSocket upgrade plus a 2-second HTTP fallback. After five failed reconnect attempts, the socket stops retrying and HTTP polling continues; mock mode uses the mock socket.
 
 3. **Execution Context & Security Prep (`producers.ts` -> `buildWebsiteExecutionContext` & `executeAutonomousRun`)**
    - `assertSafeTarget` validates `website.baseUrl` against SSRF rules (blocks private/loopback IP ranges unless `ALLOW_PRIVATE_TARGETS === 'true'` or `website.isInternal` is set).
@@ -241,7 +241,7 @@ The Express middleware and Socket.IO server both call `isAllowedWebOrigin()`. It
   - `launchSession()` starts a Chrome DevTools Protocol (`Page.screencastFrame`) stream when `onFrame` is configured, throttles duplicate/very rapid frames, and acknowledges CDP frames. Every 1.4 seconds it checks whether a frame has been sent in the last 1.2 seconds; if not, it captures a Playwright screenshot as a fallback. The fallback covers idle pages and unavailable/stalled CDP streaming.
   - The API `eventBridge` stores the latest `run.frame` image in memory per active run. `join:run` immediately replays the cached frame, and `GET /runs/:id` includes `latestFrame` only while the run is queued/running. The browser hook hydrates from the HTTP response and continues 2-second polling as a fallback. The in-memory entry is removed when the run finishes or is cancelled.
 - **Network & origin flow**:
-  - Browser REST and Socket.IO traffic use same-origin `/api/v1` and `/socket.io` paths, rewritten by Next.js to `INTERNAL_API_URL`.
+  - Browser REST uses same-origin `/api/v1`, rewritten by Next.js to `INTERNAL_API_URL`. Socket.IO connects directly to the API origin to avoid Next.js proxy failures with long polling and WebSocket upgrades.
   - Express and Socket.IO share `isAllowedWebOrigin()` for origin validation; the helper compares the effective port against `WEB_ORIGIN` and allows HTTP(S) schemes.
 
 ### 4.5 Memory, Frontier Cache & Stall Recovery
@@ -364,9 +364,9 @@ The Express middleware and Socket.IO server both call `isAllowedWebOrigin()`. It
 - **`apps/web/src/lib/socket.ts`**
   - *Purpose*: React hook `useRunSocket(runId)` loads run data and `latestFrame`, and connects only while a run is queued/running. It subscribes to real-time run events (`run.started`, `step.finished`, `run.frame`, `run.scope`, `run.checklist`, `run.budget`, `run.finding`, `run.approval_required`, `run.approval_resolved`, `run.finished`, `run.cancelled`), permits Socket.IO's polling-to-WebSocket upgrade, and polls every 2 seconds as a fallback. It stops reconnecting after five failures and closes realtime resources when the run finishes or is cancelled.
 - **`apps/web/src/lib/apiBase.ts`**
-  - *Purpose*: Provides browser-relative `/api/v1` and same-origin WebSocket URLs, with `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_WS_URL` overrides for server-side use.
+  - *Purpose*: Provides browser-relative `/api/v1` and a direct API Socket.IO URL. `NEXT_PUBLIC_WS_URL` overrides the URL; otherwise the current hostname and protocol are used with `NEXT_PUBLIC_WS_PORT` (default `4000`).
 - **`apps/web/next.config.js`**
-  - *Purpose*: Rewrites `/api/v1/:path*` and `/socket.io/:path*` to `INTERNAL_API_URL` (default `http://127.0.0.1:4000`) so browser traffic can stay same-origin.
+  - *Purpose*: Rewrites browser REST requests at `/api/v1/:path*` to `INTERNAL_API_URL` (default `http://127.0.0.1:4000`). Socket.IO bypasses this rewrite and connects directly to the API.
 - **`apps/web/src/lib/apiClient.ts`**
   - *Purpose*: Typed REST wrapper exposing autonomous task/run operations, approvals, cancellation, and reporting.
 - **`apps/web/src/components/forms/CreateTaskDrawer.tsx`**
@@ -374,7 +374,7 @@ The Express middleware and Socket.IO server both call `isAllowedWebOrigin()`. It
 - **`apps/web/src/app/(app)/tasks/[id]/page.tsx`**
   - *Purpose*: Task detail view displaying the goal and autonomous run history, with a **Run Autonomous Test** trigger.
 - **`apps/web/src/components/domain/RunExecutionView.tsx`**
-  - *Purpose*: Shared execution/report dashboard for live screencast, approvals, checklist, bug cards, validation coverage, suggestions, timeline, screenshots, and video.
+  - *Purpose*: Shared execution/report dashboard for live screencast, approvals, checklist, bug cards, validation coverage, suggestions, timeline, screenshots, and video. The step waterfall labels actions from persisted `checkPerformed`/action summaries, expands to show agent intent, action, expected and observed result, and related findings; screenshots remain hidden until explicitly opened.
 - **`apps/web/src/app/(app)/runs/[id]/page.tsx`**
   - *Purpose*: Live-run wrapper that uses `useRunSocket` for run/frame hydration and mounts `RunExecutionView` with `variant="run"`.
 - **`apps/web/src/app/(app)/reports/[id]/page.tsx`**

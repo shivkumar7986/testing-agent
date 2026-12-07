@@ -6,13 +6,15 @@ export type PolicyVerdict =
   | { kind: 'block'; reason: string }
   | { kind: 'needs_approval'; reason: string }
 
-const DESTRUCTIVE = /\b(delete|remove|destroy|deactivate|deactive|archive|revoke|reset|purge|terminate|log ?out|sign ?out)\b/i
+const DESTRUCTIVE =
+  /\b(delete|remove|destroy|deactivate|deactive|archive|revoke|reset|purge|terminate|log ?out|sign ?out)\b/i
 
 export class ActionPolicy {
   constructor(
     private cfg: SafetyConfig,
     private scope: TestScope,
-    private origin: string
+    private origin: string,
+    private loginPath?: string
   ) {}
 
   check(a: AgentAction, obs: Observation, item?: ChecklistItem): PolicyVerdict {
@@ -26,7 +28,17 @@ export class ActionPolicy {
         if (u.origin !== this.origin) {
           return { kind: 'block', reason: `Off-origin navigation blocked (${u.origin})` }
         }
-        const inScope = this.scope.pathPrefixes.some((p) => u.pathname.includes(p.replace(/\/+$/, '')))
+        const normTarget = u.pathname.replace(/\/+$/, '') || '/'
+        const normLogin = this.loginPath ? this.loginPath.replace(/\/+$/, '') : undefined
+        const isLoginRoute = Boolean(normLogin && normTarget === normLogin)
+        const allowsAll = this.scope.pathPrefixes.some((p) => p.trim() === '/')
+        const inScope =
+          allowsAll ||
+          isLoginRoute ||
+          this.scope.pathPrefixes.some((p) => {
+            const clean = p.replace(/\/+$/, '')
+            return clean ? normTarget.startsWith(clean) || normTarget.includes(clean) : true
+          })
         if (!inScope) {
           return { kind: 'block', reason: `Navigation "${u.pathname}" left allowed scope` }
         }
@@ -76,8 +88,6 @@ export class ActionPolicy {
       }
     }
 
-    // Both production and staging allow all non-destructive actions (including form submits, edits, filters).
     return { kind: 'allow' }
   }
 }
-

@@ -8,6 +8,7 @@ import type { Observation } from './observe'
 export interface VerifyOutcome {
   verdict: 'met' | 'not_met' | 'unclear'
   detail: string
+  diffSummary?: string
   findings: Finding[]
 }
 
@@ -23,6 +24,25 @@ function makeFindingFp(tag: string, pathname: string, msg: string): string {
   return crypto.createHash('sha1').update(`${tag}|${pathname}|${msg.slice(0, 80)}`).digest('hex').slice(0, 16)
 }
 
+function buildSemanticDiff(pre: Observation, post: Observation): string {
+  const parts: string[] = []
+  if (post.pathname !== pre.pathname) parts.push(`URL ${pre.pathname} -> ${post.pathname}`)
+  if (post.dialogs.length > pre.dialogs.length) {
+    parts.push(`opened overlay "${post.dialogs[0]?.title || 'Dialog'}"`)
+  } else if (post.dialogs.length < pre.dialogs.length) {
+    parts.push('closed overlay')
+  }
+  if (post.hasFloatingPopup && !pre.hasFloatingPopup) parts.push('popup menu opened')
+  const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
+  if (newAlerts.length) parts.push(`new alerts: "${newAlerts[0].slice(0, 80)}"`)
+  const preRows = pre.tables.map((t) => t.rowCount).join(',')
+  const postRows = post.tables.map((t) => t.rowCount).join(',')
+  if (preRows !== postRows) parts.push(`table rows ${preRows} -> ${postRows}`)
+  if (parts.length === 0 && post.fingerprint !== pre.fingerprint) parts.push('DOM state updated')
+  if (parts.length === 0) parts.push('no visible UI change')
+  return parts.join('; ')
+}
+
 export async function verifyExpectation(
   page: Page,
   expect: AgentExpect,
@@ -33,79 +53,117 @@ export async function verifyExpectation(
 ): Promise<VerifyOutcome> {
   const findings = runDetectors(post, stepId)
   const pageError = await readVisiblePageError(page)
+  const diffSummary = buildSemanticDiff(pre, post)
 
   let met = false
   let detail = ''
 
-  switch (expect.kind) {
-    case 'url_changes':
-      met = post.pathname !== pre.pathname || post.url !== pre.url
-      detail = met ? `Navigated to ${post.pathname}` : `URL stayed at ${post.pathname}`
-      break
-    case 'dialog_opens':
-      met = post.dialogs.length > pre.dialogs.length
-      detail = met ? `Dialog opened (${post.dialogs[0]?.title || 'Dialog'})` : 'No dialog opened'
-      break
-    case 'dialog_closes':
-      met =
-        post.dialogs.length < pre.dialogs.length ||
-        (pre.dialogs.length === 0 && post.dialogs.length === 0 && post.fingerprint !== pre.fingerprint)
-      detail = met ? 'Dialog closed' : 'Dialog remained open'
-      break
-    case 'text_appears': {
-      const needle = (expect.text || '').toLowerCase()
-      const selectedLabels = await page
-        .evaluate(() =>
-          Array.from(document.querySelectorAll('select'))
-            .map((s) => s.options[s.selectedIndex]?.text || s.value || '')
-            .filter(Boolean)
+  const evaluateExpect = async () => {
+    switch (expect.kind) {
+      case 'url_changes':
+        met = post.pathname !== pre.pathname || post.url !== pre.url
+        detail = met ? `Navigated to ${post.pathname}` : `URL stayed at ${post.pathname}`
+        break
+      case 'dialog_opens':
+        met = post.dialogs.length > pre.dialogs.length || (post.hasFloatingPopup && !pre.hasFloatingPopup)
+        detail = met
+          ? `Overlay opened (${post.dialogs[0]?.title || 'Popup'})`
+          : 'No dialog or popup opened'
+        break
+      case 'dialog_closes':
+        met =
+          post.dialogs.length < pre.dialogs.length ||
+          (pre.hasFloatingPopup && !post.hasFloatingPopup) ||
+          (pre.dialogs.length === 0 && post.dialogs.length === 0 && post.fingerprint !== pre.fingerprint)
+        detail = met ? 'Overlay closed' : 'Overlay remained open'
+        break
+      case 'text_appears': {
+        const needle = (expect.text || '').toLowerCase()
+        const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 6000)).catch(() => '')
+        const haystack = [
+          post.title,
+          ...post.headings,
+          ...post.alerts,
+          ...post.elements.map((e) => e.name),
+          ...post.elements.map((e) => e.state.value || ''),
+          ...post.tables.flatMap((t) => t.sampleRows.flat()),
+          bodyText,
+        ]
+          .join(' ')
+          .toLowerCase()
+        met = needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint
+        detail = met ? `Visible text "${expect.text || 'update'}" confirmed` : `Expected "${expect.text}" not visible`
+        break
+      }
+      case 'text_disappears': {
+        const needle = (expect.text || '').toLowerCase()
+        const haystack = [post.title, ...post.headings, ...post.alerts, ...post.elements.map((e) => e.name)]
+          .join(' ')
+          .toLowerCase()
+        met = needle ? !haystack.includes(needle) : post.fingerprint !== pre.fingerprint
+        detail = met ? `Text "${expect.text || ''}" disappeared` : `Text "${expect.text}" still visible`
+        break
+      }
+      case 'rows_change': {
+        const preRows = pre.tables.map((t) => t.rowCount).join(',')
+        const postRows = post.tables.map((t) => t.rowCount).join(',')
+        met = preRows !== postRows || post.fingerprint !== pre.fingerprint
+        detail = met ? `Table rows updated (${preRows} -> ${postRows})` : 'Table rows unchanged'
+        break
+      }
+      case 'state_toggles':
+        met = post.fingerprint !== pre.fingerprint
+        detail = met ? `UI state updated (${diffSummary})` : 'UI state did not change'
+        break
+      case 'validation_error':
+        met = Boolean(
+          pageError || post.alerts.length > pre.alerts.length || post.elements.some((e) => e.inlineError)
         )
-        .catch(() => [] as string[])
-      const bodyText = await page
-        .evaluate(() => (document.body?.innerText || '').slice(0, 6000))
-        .catch(() => '')
-      const haystack = [
-        post.title,
-        ...post.headings,
-        ...post.alerts,
-        ...post.elements.map((e) => e.name),
-        ...post.elements.map((e) => e.state.value || ''),
-        ...post.tables.flatMap((t) => t.sampleRows.flat()),
-        ...selectedLabels,
-        bodyText,
-      ]
-        .join(' ')
-        .toLowerCase()
-      met = needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint
-      detail = met ? `Visible text "${expect.text || 'update'}" confirmed` : `Expected "${expect.text}" not visible`
-      break
+        detail = met
+          ? `Validation feedback shown: ${pageError || post.alerts[0] || 'inline field error'}`
+          : 'No validation error shown'
+        break
+      case 'no_change':
+        met = post.pathname === pre.pathname
+        detail = met ? 'Page stayed on expected route' : `Unexpected redirect to ${post.pathname}`
+        break
     }
-    case 'text_disappears': {
-      const needle = (expect.text || '').toLowerCase()
-      const haystack = [post.title, ...post.headings, ...post.alerts, ...post.elements.map((e) => e.name)].join(' ').toLowerCase()
-      met = needle ? !haystack.includes(needle) : post.fingerprint !== pre.fingerprint
-      detail = met ? `Text "${expect.text || ''}" disappeared` : `Text "${expect.text}" still visible`
-      break
+  }
+
+  await evaluateExpect()
+
+  if (!met && !ctx?.isSubmission && (expect.kind === 'text_appears' || expect.kind === 'url_changes')) {
+    await page.waitForTimeout(450).catch(() => {})
+    const liveUrl = new URL(page.url())
+    const livePath = `${liveUrl.pathname}${liveUrl.search}`
+    if (expect.kind === 'url_changes' && livePath !== pre.pathname) {
+      met = true
+      detail = `Navigated to ${livePath}`
+    } else if (expect.kind === 'text_appears' && expect.text) {
+      const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
+      if (bodyText.includes(expect.text.toLowerCase())) {
+        met = true
+        detail = `Visible text "${expect.text}" confirmed after render`
+      }
     }
-    case 'rows_change': {
-      const preRows = pre.tables.map((t) => t.rowCount).join(',')
-      const postRows = post.tables.map((t) => t.rowCount).join(',')
-      met = preRows !== postRows || post.fingerprint !== pre.fingerprint
-      detail = met ? `Table rows updated (${preRows} -> ${postRows})` : 'Table rows unchanged'
-      break
+  }
+
+  // Do not false-fail text_appears when a clean route navigation succeeded with zero errors
+  if (!met && !ctx?.isSubmission && expect.kind === 'text_appears') {
+    const preBase = pre.pathname.split('?')[0]
+    const postBase = post.pathname.split('?')[0]
+    const nonStaticFailedReqs = post.telemetry.failedRequests.filter(
+      (r) => !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url)
+    )
+    if (
+      postBase !== preBase &&
+      !pageError &&
+      post.telemetry.consoleErrors.length === 0 &&
+      nonStaticFailedReqs.length === 0
+    ) {
+      met = true
+      detail = `Navigated cleanly to ${post.pathname}`
     }
-    case 'state_toggles':
-      met = post.fingerprint !== pre.fingerprint
-      detail = met ? 'UI state updated' : 'UI state did not change'
-      break
-    case 'validation_error':
-      met = Boolean(pageError || post.alerts.length > pre.alerts.length)
-      detail = met ? `Validation feedback shown: ${pageError || post.alerts[0]}` : 'No validation error shown'
-      break
-    case 'no_change':
-      met = post.pathname === pre.pathname
-      detail = met ? 'Page stayed on expected route' : `Unexpected redirect to ${post.pathname}`
-      break
   }
 
   let emittedSubmissionFinding = false
@@ -120,50 +178,49 @@ export async function verifyExpectation(
     const pageErrorIsPositive =
       Boolean(pageError) &&
       /\b(success|registered|saved|created|thank|welcome|submitted|verified|completed|done)\b/i.test(pageError!)
-    const newPageError =
-      pageError && !pre.alerts.includes(pageError) && !pageErrorIsPositive ? pageError : null
+    const newPageError = pageError && !pre.alerts.includes(pageError) && !pageErrorIsPositive ? pageError : null
     const hasErrorAlert =
       (Boolean(newPageError) &&
         (/\b(error|fail|invalid|required|missing|please enter|unable|already|taken|must be|denied|exception)\b/i.test(
           newPageError!
         ) ||
           (!urlChanged && !uiChanged))) ||
-      newAlerts.some((a) => /\b(error|failed|invalid|required|missing|please enter|unable|already exists|taken|must be)\b/i.test(a))
-    const hasErrorDialog = post.telemetry.dialogMessages.some((m) => /\b(error|fail|invalid|unable|required|already)\b/i.test(m))
+      newAlerts.some((a) =>
+        /\b(error|failed|invalid|required|missing|please enter|unable|already exists|taken|must be)\b/i.test(a)
+      )
     const hasPositiveDialog =
       pageErrorIsPositive ||
-      newAlerts.some((a) => /\b(success|registered|saved|created|thank|welcome|submitted|verified|completed)\b/i.test(a)) ||
+      newAlerts.some((a) =>
+        /\b(success|registered|saved|created|thank|welcome|submitted|verified|completed)\b/i.test(a)
+      ) ||
       post.telemetry.dialogMessages.some((m) =>
         /\b(success|registered|saved|created|thank|welcome|submitted|done|complete)\b/i.test(m)
       )
-    const hasConsoleErrNoProgress = post.telemetry.consoleErrors.length > 0 && !urlChanged && !uiChanged
 
     if (ctx.stillLoading) {
       const waitedLabel = ctx.waitedMs ? `>${Math.max(1, Math.round(ctx.waitedMs / 1000))}s` : '>10s'
       met = false
-      detail = `Loading screen stayed active after clicking "${label}" and did not complete within ${waitedLabel}`
+      detail = `Loading screen stayed active after clicking "${label}" (${waitedLabel})`
       emittedSubmissionFinding = true
       findings.push({
         id: crypto.randomUUID(),
         category: 'functional',
         severity: 'major',
         title: `Submission stayed stuck on loading screen after clicking "${label}"`,
-        detail: `After clicking "${label}", the website displayed a loading overlay/spinner that remained stuck for ${waitedLabel} with no completion or redirect.`,
+        detail,
         source: 'verifier',
         stepId,
         url: post.url,
         fingerprint: makeFindingFp('stuck-loader', post.pathname, label),
         evidence: {},
       })
-    } else if (failedApiRequests.length > 0 || hasErrorAlert || hasErrorDialog || hasConsoleErrNoProgress) {
+    } else if (failedApiRequests.length > 0 || hasErrorAlert) {
       const errReason =
         newPageError ||
         newAlerts[0] ||
-        post.telemetry.dialogMessages[0] ||
         (failedApiRequests[0]
           ? `${failedApiRequests[0].method} ${failedApiRequests[0].url} returned HTTP ${failedApiRequests[0].status || 'network failure'}`
-          : post.telemetry.consoleErrors[0]) ||
-        'Unknown submission error'
+          : 'Submission error')
       met = false
       detail = `Submission failed after clicking "${label}": ${errReason}`
       emittedSubmissionFinding = true
@@ -181,9 +238,7 @@ export async function verifyExpectation(
       })
     } else if (!urlChanged && !uiChanged && !hasPositiveDialog) {
       met = false
-      detail = ctx.sawLoader
-        ? `Loading screen finished after clicking "${label}", but the page remained unchanged with no confirmation or error`
-        : `No navigation, loading progress, confirmation, or error occurred after clicking "${label}"`
+      detail = `No navigation, confirmation, or error occurred after clicking "${label}"`
       emittedSubmissionFinding = true
       findings.push({
         id: crypto.randomUUID(),
@@ -198,69 +253,24 @@ export async function verifyExpectation(
         evidence: {},
       })
     } else if (!met && (urlChanged || uiChanged || hasPositiveDialog)) {
-      // Sites often use loading screens, redirects, or confirmation dialogs without showing literal "Success" text
       met = true
-      detail = urlChanged
-        ? `Submitted "${label}" and navigated to ${post.pathname}`
-        : hasPositiveDialog
-          ? `Submitted "${label}" (${post.telemetry.dialogMessages[0]})`
-          : ctx.sawLoader
-            ? `Submitted "${label}" — loading screen finished and page updated`
-            : `Submitted "${label}" — page state updated without errors`
-    }
-
-    if (met && !hasPositiveDialog) {
-      const postBodyText = await page
-        .evaluate(() => (document.body?.innerText || '').slice(0, 4000))
-        .catch(() => '')
-      const postTextCombined = [post.title, ...post.headings, ...post.alerts, postBodyText].join(' ')
-      const hasConfirmationCue =
-        /\b(success(?:ful|fully)?|thank\s+you|welcome|congratulations|profile\s+(?:created|saved|updated)|account\s+created|registration\s+(?:complete|completed|successful)|successfully\s+(?:registered|submitted|saved)|submitted\s+successfully|check\s+your\s+email|verification\s+sent)\b/i.test(
-          postTextCombined
-        )
-      if (!hasConfirmationCue) {
-        findings.push({
-          id: crypto.randomUUID(),
-          category: 'functional',
-          severity: 'minor',
-          title: `No confirmation message shown after submitting "${label}"`,
-          detail: ctx.sawLoader
-            ? `After clicking "${label}", the loading screen finished and the page transitioned/reset without displaying a visible success or confirmation message to the user.`
-            : `After clicking "${label}", the page updated/redirected cleanly without displaying a visible success or confirmation message to the user.`,
-          source: 'verifier',
-          stepId,
-          url: post.url,
-          fingerprint: makeFindingFp('submit-noconfirm', post.pathname, label),
-          evidence: {},
-        })
-      }
+      detail = `Submitted "${label}" (${diffSummary})`
     }
   }
 
+  let verdict: 'met' | 'not_met' | 'unclear' = met ? 'met' : 'not_met'
   if (
     !met &&
+    !ctx?.isSubmission &&
     !emittedSubmissionFinding &&
-    pageError &&
-    !/\b(success|registered|saved|created|thank|welcome|submitted|verified|completed)\b/i.test(pageError)
+    !pageError &&
+    post.fingerprint !== pre.fingerprint &&
+    post.telemetry.consoleErrors.length === 0 &&
+    post.telemetry.failedRequests.length === 0
   ) {
-    findings.push({
-      id: crypto.randomUUID(),
-      category: 'functional',
-      severity: 'major',
-      title: `Page error after action: ${pageError.slice(0, 100)}`,
-      detail: pageError,
-      source: 'verifier',
-      stepId,
-      url: post.url,
-      fingerprint: makeFindingFp('pageerr', post.pathname, pageError),
-      evidence: {},
-    })
+    verdict = 'unclear'
+    detail = `${detail} — however UI updated (${diffSummary})`
   }
 
-  return {
-    verdict: met ? 'met' : 'not_met',
-    detail,
-    findings,
-  }
+  return { verdict, detail, diffSummary, findings }
 }
-

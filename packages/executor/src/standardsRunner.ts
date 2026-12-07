@@ -19,12 +19,39 @@ export interface StandardCheckResult {
 interface FormField {
   selector: string
   tag: 'input' | 'textarea'
-  kind: 'email' | 'password' | 'phone' | 'number' | 'url' | 'textarea' | 'text'
+  kind: 'email' | 'password' | 'phone' | 'number' | 'url' | 'date' | 'textarea' | 'text'
   labelName: string
   required: boolean
   minLength: number | null
   maxLength: number | null
+  minAttr: string | null
+  maxAttr: string | null
   hasLabel: boolean
+}
+
+interface SelectControl {
+  selector: string
+  labelName: string
+  required: boolean
+  initialIndex: number
+  isCurrentlyPlaceholder: boolean
+  placeholderIndex: number
+  validOptionIndex: number
+  optionCount: number
+}
+
+interface CheckboxControl {
+  selector: string
+  labelName: string
+  required: boolean
+  initialChecked: boolean
+}
+
+interface FileControl {
+  selector: string
+  labelName: string
+  required: boolean
+  accept: string
 }
 
 interface SemanticInventory {
@@ -39,6 +66,11 @@ interface SemanticInventory {
   summary: string
 }
 
+interface BaselineContext {
+  submitDisabledAtBaseline: boolean
+  baselineErrors: string[]
+}
+
 const FILL_TIMEOUT_MS = 1500
 const BLUR_TIMEOUT_MS = 1000
 
@@ -48,7 +80,15 @@ function visibleLocator(page: Page, selector: string) {
 
 async function safeFill(page: Page, selector: string, value: string): Promise<boolean> {
   try {
-    await visibleLocator(page, selector).fill(value, { timeout: FILL_TIMEOUT_MS })
+    const loc = visibleLocator(page, selector)
+    await loc.fill(value, { timeout: FILL_TIMEOUT_MS })
+    await loc
+      .evaluate((el) => {
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }))
+        el.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      .catch(() => {})
     return true
   } catch {
     return false
@@ -65,7 +105,60 @@ async function safeInputValue(page: Page, selector: string): Promise<string> {
     .catch(() => '')
 }
 
-export async function readVisiblePageError(page: Page): Promise<string | null> {
+async function safeSelectIndex(page: Page, selector: string, index: number): Promise<boolean> {
+  if (index < 0) return false
+  try {
+    const loc = visibleLocator(page, selector)
+    await loc.selectOption({ index }, { timeout: FILL_TIMEOUT_MS }).catch(async () => {
+      await loc.evaluate((el, idx) => {
+        const sel = el as HTMLSelectElement
+        if (sel && sel.options && idx >= 0 && idx < sel.options.length) {
+          sel.selectedIndex = idx
+          sel.dispatchEvent(new Event('input', { bubbles: true }))
+          sel.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+      }, index)
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function safeSetChecked(page: Page, selector: string, checked: boolean): Promise<boolean> {
+  try {
+    const loc = visibleLocator(page, selector)
+    await loc.setChecked(checked, { timeout: FILL_TIMEOUT_MS }).catch(async () => {
+      await loc.evaluate((el, val) => {
+        const inp = el as HTMLInputElement
+        if (inp.checked !== val) {
+          inp.checked = val
+          inp.dispatchEvent(new Event('input', { bubbles: true }))
+          inp.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+      }, checked)
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function isSubmitControlDisabled(page: Page, submitSelector: string): Promise<boolean> {
+  return visibleLocator(page, submitSelector)
+    .evaluate(
+      (el) =>
+        Boolean((el as HTMLButtonElement).disabled) ||
+        el.getAttribute('aria-disabled') === 'true' ||
+        el.classList.contains('disabled') ||
+        window.getComputedStyle(el).pointerEvents === 'none',
+      undefined,
+      { timeout: 1500 } as any
+    )
+    .catch(() => false)
+}
+
+export async function readVisiblePageErrors(page: Page): Promise<string[]> {
   return page
     .evaluate(() => {
       const selectors = [
@@ -81,12 +174,12 @@ export async function readVisiblePageError(page: Page): Promise<string | null> {
         '.invalid-feedback',
         '.error-message',
         '.form-error',
-        '.text-danger',
+        'label.error',
+        'small.text-danger',
+        'p.text-danger',
+        'span.text-danger',
+        'div.text-danger',
         '[class*="toast"]',
-        '[class*="error"]',
-        '[class*="danger"]',
-        '[class*="rose"]',
-        '[class*="red-"]',
       ]
       const seen = new Set<string>()
       const candidates: string[] = []
@@ -94,19 +187,27 @@ export async function readVisiblePageError(page: Page): Promise<string | null> {
         const nodes = Array.from(document.querySelectorAll(sel))
         for (const node of nodes) {
           const el = node as HTMLElement
+          if (el.closest('button, a')) continue
+          if (el.children.length > 2) continue
           const rect = el.getBoundingClientRect()
           const style = window.getComputedStyle(el)
           if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) continue
           const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
-          if (txt.length >= 3 && txt.length <= 240 && !seen.has(txt)) {
+          if (/^[*\s]+$/.test(txt)) continue
+          if (txt.length >= 4 && txt.length <= 240 && !seen.has(txt)) {
             seen.add(txt)
             candidates.push(txt)
           }
         }
       }
-      return candidates[0] || null
+      return candidates.slice(0, 12)
     })
-    .catch(() => null)
+    .catch(() => [])
+}
+
+export async function readVisiblePageError(page: Page): Promise<string | null> {
+  const list = await readVisiblePageErrors(page)
+  return list[0] || null
 }
 
 async function detectForm(
@@ -116,6 +217,9 @@ async function detectForm(
   pageName: string
   formName: string
   fields: FormField[]
+  selects: SelectControl[]
+  checkboxes: CheckboxControl[]
+  files: FileControl[]
   submitSelector: string | null
   inventory: SemanticInventory
 }> {
@@ -158,9 +262,7 @@ async function detectForm(
     if (hintForm && isVisibleEl(hintForm)) {
       targetForm = hintForm
     } else if (visibleForms.length > 0) {
-      targetForm = visibleForms
-        .slice()
-        .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
+      targetForm = visibleForms.slice().sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
     } else if (countVisibleInputs(document.body) >= 2 || hintEl) {
       targetForm = document.body
     }
@@ -173,11 +275,7 @@ async function detectForm(
       .find((t) => t.length >= 2 && t.length <= 45)
     const docTitleHead = cleanText((document.title || '').split(/[|\-—–]/)[0])
     const pageName =
-      pageHeading ||
-      (routeSegment ? humanize(routeSegment) : '') ||
-      docTitleHead ||
-      window.location.pathname ||
-      'Page'
+      pageHeading || (routeSegment ? humanize(routeSegment) : '') || docTitleHead || window.location.pathname || 'Page'
 
     const emptyInventory: SemanticInventory = {
       requiredFields: [],
@@ -190,7 +288,18 @@ async function detectForm(
       fileNames: [],
       summary: 'No form controls detected',
     }
-    if (!targetForm) return { pageName, formName: 'Form', fields: [], submitSelector: null, inventory: emptyInventory }
+    if (!targetForm) {
+      return {
+        pageName,
+        formName: 'Form',
+        fields: [],
+        selects: [],
+        checkboxes: [],
+        files: [],
+        submitSelector: null,
+        inventory: emptyInventory,
+      }
+    }
 
     const formHeading = Array.from(
       targetForm.querySelectorAll('h1, h2, h3, legend, .card-title, .form-title, .modal-title')
@@ -212,16 +321,29 @@ async function detectForm(
         ? pageName
         : `${pageName} Form`
 
+    const scopePrefix = targetForm.tagName.toLowerCase() === 'form' ? 'form ' : ''
+
+    const buildSelector = (el: Element, tag: string, idx: number, extraFilter = '') => {
+      const id = el.getAttribute('id') || ''
+      const name = el.getAttribute('name') || ''
+      const agentId = el.getAttribute('data-agent-id') || ''
+      if (id) return `#${CSS.escape(id)}`
+      if (agentId) return `[data-agent-id="${CSS.escape(agentId)}"]`
+      if (name) return `${scopePrefix}${tag}${extraFilter}[name="${name.replace(/"/g, '\\"')}"]`
+      return `${scopePrefix}${tag}${extraFilter}:nth-of-type(${idx + 1})`
+    }
+
     const resolveFieldMeta = (el: Element, idx: number) => {
       const name = el.getAttribute('name') || ''
       const id = el.getAttribute('id') || ''
       const placeholder = el.getAttribute('placeholder') || ''
       const labelFor = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null
       const closestLabel = el.closest('label')
+      const container = el.closest('.form-group, .field, .mb-3, .col, td, fieldset')
       const containerLabel =
-        (
-          el.closest('.form-group, .field, .mb-3, .col, td') || el.closest('div')
-        )?.querySelector('label, .form-label, .control-label') || null
+        container && container.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 2
+          ? container.querySelector('label, .form-label, .control-label, legend')
+          : null
       const rawLabel =
         el.getAttribute('aria-label') ||
         labelFor?.textContent ||
@@ -251,18 +373,17 @@ async function detectForm(
             el.getAttribute('aria-labelledby') ||
             placeholder ||
             labelFor ||
-            closestLabel
+            closestLabel ||
+            containerLabel
         ),
       }
     }
 
-    const scopePrefix = targetForm.tagName.toLowerCase() === 'form' ? 'form ' : ''
     const inputs = Array.from(targetForm.querySelectorAll('input, textarea')).filter((el) => {
       const html = el as HTMLInputElement
-      if (!isVisibleEl(html)) return false
-      if (html.disabled || html.readOnly) return false
+      if (!isVisibleEl(html) || html.disabled || html.readOnly) return false
       const t = (el.getAttribute('type') || 'text').toLowerCase()
-      return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+      return !['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio', 'file'].includes(t)
     })
 
     const fields: FormField[] = inputs.map((el, idx) => {
@@ -274,75 +395,119 @@ async function detectForm(
       const meta = resolveFieldMeta(el, idx)
       const combined = `${name} ${id} ${placeholder} ${meta.labelName}`.toLowerCase()
 
-      let selector = ''
-      if (id) selector = `#${CSS.escape(id)}`
-      else if (name) selector = `${scopePrefix}${tag}[name="${name.replace(/"/g, '\\"')}"]`
-      else selector = `${scopePrefix}${tag}:nth-of-type(${idx + 1})`
-
       let kind: FormField['kind'] = 'text'
       if (type === 'password') kind = 'password'
+      else if (type === 'date') kind = 'date'
       else if (type === 'email' || /email|e-mail/.test(combined)) kind = 'email'
       else if (type === 'tel' || /\b(phone|mobile|contact|tel)\b/.test(combined)) kind = 'phone'
-      else if (type === 'url' || /\b(url|website)\b/.test(combined)) kind = 'url'
-      else if (type === 'number' || /\b(pin\s*code|zip|postal|age|experience)\b/.test(combined)) kind = 'number'
-      else if (tag === 'textarea') kind = 'textarea'
+      else if (type === 'url' || /\b(website|homepage|portfolio\s*url)\b/.test(combined)) kind = 'url'
+      else if (type === 'number' || /\b(pin\s*code|zip|postal|age|experience|quantity|qty)\b/.test(combined)) {
+        kind = 'number'
+      } else if (tag === 'textarea') kind = 'textarea'
 
       const minLenAttr = el.getAttribute('minlength')
       const maxLenAttr = el.getAttribute('maxlength')
 
       return {
-        selector,
+        selector: buildSelector(el, tag, idx),
         tag,
         kind,
         labelName: meta.labelName,
         required: meta.isReq,
         minLength: minLenAttr ? Number(minLenAttr) : null,
         maxLength: maxLenAttr ? Number(maxLenAttr) : null,
+        minAttr: el.getAttribute('min'),
+        maxAttr: el.getAttribute('max'),
         hasLabel: meta.hasLabel,
       }
     })
 
-    // Collect semantic controls across the entire form
-    const visibleSelects = Array.from(targetForm.querySelectorAll('select')).filter(isVisibleEl)
+    const isPlaceholderOpt = (opt?: HTMLOptionElement) => {
+      if (!opt) return true
+      const val = (opt.value || '').trim()
+      const txt = (opt.text || '').trim()
+      return !val || /^(select|choose|pick|--|all\s+|$)/i.test(txt)
+    }
+
+    const visibleSelects = Array.from(targetForm.querySelectorAll('select')).filter(
+      (s) => isVisibleEl(s) && !(s as HTMLSelectElement).disabled
+    )
+    const selects: SelectControl[] = []
     const selectNames: string[] = []
     let selectEmptyCount = 0
     const requiredSet = new Set<string>(fields.filter((f) => f.required).map((f) => f.labelName))
-    visibleSelects.forEach((sel, i) => {
+
+    visibleSelects.forEach((el, i) => {
+      const sel = el as HTMLSelectElement
       const meta = resolveFieldMeta(sel, i)
-      const nm = cleanText(sel.getAttribute('name') || meta.labelName) || `Select ${i + 1}`
+      const opts = Array.from(sel.options)
+      const firstOptTxt = opts[0]?.text?.trim() || ''
+      const nm = cleanText(meta.labelName || sel.getAttribute('name') || firstOptTxt) || `Select ${i + 1}`
+      const isReq = meta.isReq || firstOptTxt.includes('*')
       selectNames.push(humanize(nm))
-      if (meta.isReq) requiredSet.add(humanize(nm))
-      const optCount = (sel as HTMLSelectElement).options.length
-      if (optCount <= 1) selectEmptyCount++
+      if (isReq) requiredSet.add(humanize(nm))
+
+      const placeholderIndex = opts.findIndex((o) => isPlaceholderOpt(o))
+      const validOptionIndex = opts.findIndex((o) => !o.disabled && !isPlaceholderOpt(o))
+      if (validOptionIndex < 0) selectEmptyCount++
+
+      selects.push({
+        selector: buildSelector(sel, 'select', i),
+        labelName: humanize(nm).slice(0, 60),
+        required: isReq,
+        initialIndex: sel.selectedIndex,
+        isCurrentlyPlaceholder: isPlaceholderOpt(opts[sel.selectedIndex]),
+        placeholderIndex,
+        validOptionIndex,
+        optionCount: opts.length,
+      })
     })
 
-    const visibleCheckboxes = Array.from(targetForm.querySelectorAll('input[type="checkbox"]')).filter(isVisibleEl)
+    const visibleCheckboxes = Array.from(targetForm.querySelectorAll('input[type="checkbox"]')).filter(
+      (c) => isVisibleEl(c) && !(c as HTMLInputElement).disabled
+    )
+    const checkboxes: CheckboxControl[] = []
     const checkboxGroupSet = new Set<string>()
     visibleCheckboxes.forEach((cb, i) => {
+      const inp = cb as HTMLInputElement
+      const meta = resolveFieldMeta(cb, i)
       const grp = cleanText(
         cb.getAttribute('name') ||
           cb.closest('.form-group, .field, section, fieldset, div')?.querySelector('label, h4, h5, legend')?.textContent ||
           `Checkbox ${i + 1}`
       )
       if (grp) checkboxGroupSet.add(humanize(grp).slice(0, 40))
+      const isReq = meta.isReq || /\b(agree|terms|privacy|consent|accept)\b/i.test(meta.labelName)
+      if (isReq) requiredSet.add(meta.labelName)
+      checkboxes.push({
+        selector: buildSelector(cb, 'input', i, '[type="checkbox"]'),
+        labelName: meta.labelName,
+        required: isReq,
+        initialChecked: inp.checked,
+      })
     })
 
     const visibleRadios = Array.from(targetForm.querySelectorAll('input[type="radio"]')).filter(isVisibleEl)
     const radioGroupSet = new Set<string>()
     visibleRadios.forEach((rb, i) => {
-      const nm = cleanText(rb.getAttribute('name') || `Radio ${i + 1}`)
-      radioGroupSet.add(humanize(nm))
+      radioGroupSet.add(humanize(cleanText(rb.getAttribute('name') || `Radio ${i + 1}`)))
     })
 
     const textareaNames = fields.filter((f) => f.tag === 'textarea').map((f) => f.labelName)
-
     const allFiles = Array.from(targetForm.querySelectorAll('input[type="file"]'))
+    const files: FileControl[] = []
     const fileNames: string[] = []
     allFiles.forEach((fl, i) => {
       const meta = resolveFieldMeta(fl, i)
       const label = meta.labelName || `File Upload ${i + 1}`
       fileNames.push(label)
       if (meta.isReq) requiredSet.add(label)
+      files.push({
+        selector: buildSelector(fl, 'input', i, '[type="file"]'),
+        labelName: label,
+        required: meta.isReq,
+        accept: (fl.getAttribute('accept') || '').trim(),
+      })
     })
 
     const summaryParts: string[] = []
@@ -397,12 +562,10 @@ async function detectForm(
       if (sid) submitSelector = `#${CSS.escape(sid)}`
       else if (sAgent) submitSelector = `[data-agent-id="${sAgent}"]`
       else if (stype === 'submit') submitSelector = `${scopePrefix}${stag}[type="submit"]`
-      else if (stxt) {
-        submitSelector = `${scopePrefix}${stag}:has-text("${stxt.slice(0, 40)}")`
-      }
+      else if (stxt) submitSelector = `${scopePrefix}${stag}:has-text("${stxt.slice(0, 40)}")`
     }
 
-    return { pageName, formName, fields, submitSelector, inventory }
+    return { pageName, formName, fields, selects, checkboxes, files, submitSelector, inventory }
   }, formAgentId || null)
 }
 
@@ -411,20 +574,14 @@ async function checkSubmissionBlocked(
   submitSelector: string,
   targetSelector: string,
   startUrl: string,
-  allowDisabledSubmit = false,
-  waitMs = 280
+  opts: {
+    allowAlreadyDisabledSubmit?: boolean
+    baseline?: BaselineContext
+    waitMs?: number
+  } = {}
 ): Promise<{ ok: boolean; reason: string; pageError: string | null }> {
-  const isSubmitDisabled = await visibleLocator(page, submitSelector)
-    .evaluate(
-      (el) =>
-        Boolean((el as HTMLButtonElement).disabled) ||
-        el.getAttribute('aria-disabled') === 'true' ||
-        el.classList.contains('disabled') ||
-        window.getComputedStyle(el).pointerEvents === 'none',
-      undefined,
-      { timeout: 1500 } as any
-    )
-    .catch(() => false)
+  const waitMs = opts.waitMs ?? 260
+  const isSubmitDisabled = await isSubmitControlDisabled(page, submitSelector)
 
   if (!isSubmitDisabled) {
     await visibleLocator(page, submitSelector).click({ timeout: 2000 }).catch(() => {})
@@ -433,20 +590,58 @@ async function checkSubmissionBlocked(
   }
   await page.waitForTimeout(waitMs)
 
-  const [nativeState, pageError] = await Promise.all([
+  const [fieldState, pageErrors] = await Promise.all([
     page.evaluate((sel) => {
-      const el = document.querySelector(sel) as HTMLInputElement | null
+      const el = document.querySelector(sel) as HTMLInputElement | HTMLSelectElement | null
       const nativeInvalid = el?.validity ? !el.validity.valid : false
       const nativeMsg = el?.validationMessage || ''
       const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
+
+      let fieldError = ''
+      if (el) {
+        const describedBy = el.getAttribute('aria-describedby')
+        if (describedBy) {
+          for (const id of describedBy.split(/\s+/)) {
+            const node = document.getElementById(id)
+            if (node) {
+              const s = window.getComputedStyle(node)
+              if (s.display !== 'none' && s.visibility !== 'hidden') {
+                const t = (node.textContent || '').replace(/\s+/g, ' ').trim()
+                if (t.length >= 4) {
+                  fieldError = t.slice(0, 160)
+                  break
+                }
+              }
+            }
+          }
+        }
+        if (!fieldError) {
+          const group = el.closest('.form-group, .field, .mb-3, .col, td, fieldset') || el.parentElement
+          const errNode = group?.querySelector(
+            '.invalid-feedback, .error-message, .form-error, label.error, small.text-danger, p.text-danger, span.text-danger, [role="alert"]'
+          )
+          if (errNode && !errNode.closest('button, a')) {
+            const s = window.getComputedStyle(errNode)
+            const r = errNode.getBoundingClientRect()
+            if (s.display !== 'none' && s.visibility !== 'hidden' && r.height > 0) {
+              const t = (errNode.textContent || '').replace(/\s+/g, ' ').trim()
+              if (t.length >= 4 && !/^[*\s]+$/.test(t)) {
+                fieldError = t.slice(0, 160)
+              }
+            }
+          }
+        }
+      }
+
       return {
         url: window.location.href,
         nativeInvalid,
         nativeMsg,
         ariaInvalid,
+        fieldError,
       }
     }, targetSelector),
-    readVisiblePageError(page),
+    readVisiblePageErrors(page),
   ])
 
   const normalizePath = (rawUrl: string) => {
@@ -456,57 +651,143 @@ async function checkSubmissionBlocked(
       return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
     }
   }
-  const stayed = normalizePath(nativeState.url) === normalizePath(startUrl)
-  if (!stayed) {
+
+  if (normalizePath(fieldState.url) !== normalizePath(startUrl)) {
     await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
     return {
       ok: false,
-      reason: `Form submitted and navigated to ${nativeState.url}`,
-      pageError,
+      reason: `Form submitted and navigated to ${fieldState.url}`,
+      pageError: pageErrors[0] || null,
     }
   }
-  if (allowDisabledSubmit && isSubmitDisabled) {
+
+  const baselineErrSet = new Set(opts.baseline?.baselineErrors ?? [])
+  const newPageError = pageErrors.find((e) => !baselineErrSet.has(e)) || null
+  const topPageError = newPageError || pageErrors[0] || null
+
+  // 1. Direct field-level validation (HTML5 validity, aria-invalid, field-group inline error, or newly appeared error)
+  if (fieldState.nativeInvalid || fieldState.ariaInvalid || fieldState.fieldError || newPageError) {
+    const signal =
+      fieldState.fieldError ||
+      newPageError ||
+      fieldState.nativeMsg ||
+      (fieldState.ariaInvalid ? 'aria-invalid="true"' : 'Native validation blocked')
+    return { ok: true, reason: signal, pageError: topPageError }
+  }
+
+  // 2. Reactive disable: submit was ENABLED at valid baseline and became DISABLED after mutating this field
+  const newlyDisabledByMutation = Boolean(
+    opts.baseline && !opts.baseline.submitDisabledAtBaseline && isSubmitDisabled
+  )
+  if (newlyDisabledByMutation) {
     return {
       ok: true,
-      reason: pageError || 'Submit control is disabled while required fields are empty',
-      pageError,
+      reason: 'Submit control dynamically disabled when field became invalid/empty',
+      pageError: topPageError,
     }
   }
-  const signal = pageError || nativeState.nativeMsg || (nativeState.ariaInvalid ? 'aria-invalid' : '')
-  return {
-    ok: Boolean(nativeState.nativeInvalid || nativeState.ariaInvalid || pageError),
-    reason: signal || 'No validation error message displayed on the website',
-    pageError,
+
+  // 3. All-empty check may legitimately keep submit disabled
+  if (opts.allowAlreadyDisabledSubmit && isSubmitDisabled) {
+    return {
+      ok: true,
+      reason: topPageError || 'Submit control is disabled while required fields are empty',
+      pageError: topPageError,
+    }
   }
+
+  // 4. If submit was NOT disabled and we had no baseline error diffing (e.g., wrong creds check)
+  if (!opts.baseline && !isSubmitDisabled && topPageError) {
+    return { ok: true, reason: topPageError, pageError: topPageError }
+  }
+
+  const reason = isSubmitDisabled
+    ? 'Submit stayed disabled (likely due to another unmet control) and no field-level validation message appeared'
+    : 'No validation error message displayed on the website'
+  return { ok: false, reason, pageError: topPageError }
 }
 
 function dummyForField(f: FormField): string {
   switch (f.kind) {
     case 'email':
       return 'qatest991@example.com'
-    case 'password':
-      return 'QaPass@123'
+    case 'password': {
+      const base = 'QaPass@123'
+      return f.minLength && f.minLength > base.length ? `${base}${'1'.repeat(f.minLength - base.length)}` : base
+    }
     case 'phone':
       return '9876543210'
-    case 'number':
-      return '12345'
+    case 'date': {
+      if (f.minAttr && /^\d{4}-\d{2}-\d{2}$/.test(f.minAttr)) return f.minAttr
+      return '2026-06-15'
+    }
+    case 'number': {
+      const minNum = f.minAttr !== null && !Number.isNaN(Number(f.minAttr)) ? Number(f.minAttr) : null
+      const maxNum = f.maxAttr !== null && !Number.isNaN(Number(f.maxAttr)) ? Number(f.maxAttr) : null
+      if (minNum !== null && maxNum !== null) return String(Math.round((minNum + maxNum) / 2))
+      if (minNum !== null) return String(Math.max(minNum, 1))
+      if (maxNum !== null) return String(Math.min(maxNum, 10))
+      if (/pin|zip|postal/i.test(f.labelName)) return '160001'
+      if (/age/i.test(f.labelName)) return '25'
+      if (/exp/i.test(f.labelName)) return '3'
+      return '12'
+    }
     case 'url':
-      return /\b(http|website|link)\b/i.test(f.labelName) ? 'https://example.com/qatest' : 'qatest991'
-    case 'textarea':
-      return 'Experienced professional QA test profile description containing comprehensive background details to cleanly meet minimum bio length requirements during validation testing.'
-    default:
-      if (/address/i.test(f.labelName)) return '123 Demo Test Street'
-      if (/company/i.test(f.labelName)) return 'Demo QA Corp'
-      if (/\bname\b/i.test(f.labelName) && !/user/i.test(f.labelName)) return 'QA Test User'
-      return 'qatest_user1'
+      return 'https://example.com/qatest'
+    case 'textarea': {
+      const base =
+        'Experienced professional QA test profile description containing comprehensive background details to cleanly meet minimum length requirements.'
+      if (f.minLength && f.minLength > base.length) {
+        return `${base} ${'Additional verified background information. '.repeat(Math.ceil((f.minLength - base.length) / 40))}`.slice(
+          0,
+          f.maxLength || Math.max(f.minLength + 10, 300)
+        )
+      }
+      return base
+    }
+    default: {
+      let val = 'qatest_user1'
+      if (/address/i.test(f.labelName)) val = '123 Demo Test Street'
+      else if (/company/i.test(f.labelName)) val = 'Demo QA Corp'
+      else if (/\bname\b/i.test(f.labelName) && !/user/i.test(f.labelName)) val = 'QA Test User'
+      if (f.minLength && val.length < f.minLength) val = val.padEnd(f.minLength, 'x')
+      if (f.maxLength && val.length > f.maxLength) val = val.slice(0, f.maxLength)
+      return val
+    }
   }
 }
 
-async function fillValidBaseline(page: Page, fields: FormField[], excludeSelector?: string) {
+async function fillValidBaseline(
+  page: Page,
+  fields: FormField[],
+  selects: SelectControl[],
+  checkboxes: CheckboxControl[],
+  touchedSelects: Set<string>,
+  touchedCheckboxes: Set<string>,
+  submitSelector: string
+): Promise<BaselineContext> {
   for (const f of fields) {
-    if (excludeSelector && f.selector === excludeSelector) continue
     await safeFill(page, f.selector, dummyForField(f))
   }
+  // Only populate selects that are currently empty/placeholder so pre-selected progressive gates stay intact
+  for (const s of selects) {
+    if (s.isCurrentlyPlaceholder && s.validOptionIndex >= 0) {
+      const changed = await safeSelectIndex(page, s.selector, s.validOptionIndex)
+      if (changed) touchedSelects.add(s.selector)
+    }
+  }
+  for (const cb of checkboxes) {
+    if (cb.required && !cb.initialChecked) {
+      const changed = await safeSetChecked(page, cb.selector, true)
+      if (changed) touchedCheckboxes.add(cb.selector)
+    }
+  }
+  await page.waitForTimeout(200)
+  const [submitDisabledAtBaseline, baselineErrors] = await Promise.all([
+    isSubmitControlDisabled(page, submitSelector),
+    readVisiblePageErrors(page),
+  ])
+  return { submitDisabledAtBaseline, baselineErrors }
 }
 
 export async function runFormStandardChecks(
@@ -515,11 +796,18 @@ export async function runFormStandardChecks(
   formAgentId?: string,
   resetByReload = true
 ): Promise<StandardCheckResult[]> {
-  const { pageName, formName, fields, submitSelector, inventory } = await detectForm(page, formAgentId)
-  if (fields.length === 0 || !submitSelector) return []
+  const { pageName, formName, fields, selects, checkboxes, files, submitSelector, inventory } = await detectForm(
+    page,
+    formAgentId
+  )
+  if ((fields.length === 0 && selects.length === 0) || !submitSelector) return []
 
   const results: StandardCheckResult[] = []
   const startUrl = page.url()
+  const touchedSelects = new Set<string>()
+  const touchedCheckboxes = new Set<string>()
+  const touchedFiles = new Set<string>()
+
   const emit = async (r: StandardCheckResult) => {
     const enriched: StandardCheckResult = {
       pageName,
@@ -535,36 +823,80 @@ export async function runFormStandardChecks(
   const passwordFields = fields.filter((f) => f.kind === 'password')
   const emailFields = fields.filter((f) => f.kind === 'email')
   const phoneFields = fields.filter((f) => f.kind === 'phone')
+  const urlFields = fields.filter((f) => f.kind === 'url')
+  const numberFields = fields.filter((f) => f.kind === 'number')
+  const dateFields = fields.filter((f) => f.kind === 'date')
   const requiredInputs = fields.filter((f) => f.required)
   const textOrEmailFields = fields.filter(
     (f) => f.kind === 'text' || f.kind === 'email' || f.kind === 'textarea' || f.kind === 'url'
   )
   const textOrEmail = emailFields[0] || fields.find((f) => f.kind === 'text') || fields[0]
 
-  // 1. Empty & Per-Field Required Validation
+  // 1. Empty & Per-Field Required Validation (Inputs + Required Selects + Required Checkboxes)
   {
     const t0 = Date.now()
-    for (const f of fields) {
-      await safeFill(page, f.selector, '')
-    }
-    const emptyAll = await checkSubmissionBlocked(page, submitSelector, fields[0].selector, startUrl, true, 260)
+    for (const f of fields) await safeFill(page, f.selector, '')
+    const firstTarget = fields[0]?.selector || selects[0]?.selector || submitSelector
+    const emptyAll = await checkSubmissionBlocked(page, submitSelector, firstTarget, startUrl, {
+      allowAlreadyDisabledSubmit: true,
+      waitMs: 260,
+    })
+
     const testedNames: string[] = []
     const failedEmpty: string[] = []
-    if (!emptyAll.ok) {
-      failedEmpty.push(`All empty (${emptyAll.reason})`)
-    }
+    if (!emptyAll.ok) failedEmpty.push(`All empty (${emptyAll.reason})`)
+
+    const baseline = await fillValidBaseline(
+      page,
+      fields,
+      selects,
+      checkboxes,
+      touchedSelects,
+      touchedCheckboxes,
+      submitSelector
+    )
 
     const perFieldTargets = (requiredInputs.length > 0 ? requiredInputs : fields).slice(0, 10)
-    if (perFieldTargets.length > 0) {
-      await fillValidBaseline(page, fields)
-      for (const rf of perFieldTargets) {
-        testedNames.push(rf.labelName)
-        await safeFill(page, rf.selector, '')
-        await safeBlur(page, rf.selector)
-        const res = await checkSubmissionBlocked(page, submitSelector, rf.selector, startUrl, true, 220)
-        if (!res.ok) failedEmpty.push(`${rf.labelName} (${res.reason})`)
-        await safeFill(page, rf.selector, dummyForField(rf))
-      }
+    for (const rf of perFieldTargets) {
+      testedNames.push(rf.labelName)
+      await safeFill(page, rf.selector, '')
+      await safeBlur(page, rf.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, rf.selector, startUrl, {
+        baseline,
+        waitMs: 220,
+      })
+      if (!res.ok) failedEmpty.push(`${rf.labelName} (${res.reason})`)
+      await safeFill(page, rf.selector, dummyForField(rf))
+    }
+
+    // Negative check on required selects that had a placeholder option (never reset pre-selected gate selects)
+    const testableSelects = selects
+      .filter((s) => s.required && s.isCurrentlyPlaceholder && s.placeholderIndex >= 0 && s.validOptionIndex >= 0)
+      .slice(0, 4)
+    for (const sel of testableSelects) {
+      testedNames.push(sel.labelName)
+      await safeSelectIndex(page, sel.selector, sel.placeholderIndex)
+      await safeBlur(page, sel.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, sel.selector, startUrl, {
+        baseline,
+        waitMs: 220,
+      })
+      if (!res.ok) failedEmpty.push(`${sel.labelName} unselected (${res.reason})`)
+      await safeSelectIndex(page, sel.selector, sel.validOptionIndex)
+    }
+
+    // Negative check on required checkboxes (e.g. Terms & Conditions)
+    const testableCheckboxes = checkboxes.filter((c) => c.required).slice(0, 3)
+    for (const cb of testableCheckboxes) {
+      testedNames.push(cb.labelName)
+      await safeSetChecked(page, cb.selector, false)
+      await safeBlur(page, cb.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, cb.selector, startUrl, {
+        baseline,
+        waitMs: 220,
+      })
+      if (!res.ok) failedEmpty.push(`${cb.labelName} unchecked (${res.reason})`)
+      await safeSetChecked(page, cb.selector, true)
     }
 
     const ok = failedEmpty.length === 0
@@ -577,13 +909,13 @@ export async function runFormStandardChecks(
       inputName: testedNames.join(', ') || 'All Required Fields',
       testedFields: testedNames.length ? testedNames : fields.map((f) => f.labelName),
       verifiedSummary: ok
-        ? `Verified required/empty validation across ${testedNames.length || fields.length} field(s)`
+        ? `Verified required/empty validation across ${testedNames.length || fields.length} control(s)`
         : undefined,
       error: ok ? undefined : `Required validation failed on: ${failedEmpty.slice(0, 4).join('; ')}`,
     })
   }
 
-  // 2. Password masked check (type="password") across ALL password inputs
+  // 2. Password masking
   if (passwordFields.length > 0) {
     const t0 = Date.now()
     const testedNames: string[] = []
@@ -611,38 +943,44 @@ export async function runFormStandardChecks(
     })
   }
 
-  // 3. Lowercase & Uppercase validation (case handling + confirm-password case mismatch)
-  {
+  // 3. Lowercase & Uppercase validation (confirm-password mismatch + case handling)
+  if (fields.length > 0) {
     const t0 = Date.now()
     const testedNames: string[] = []
     const caseFailures: string[] = []
-    await fillValidBaseline(page, fields)
+    const baseline = await fillValidBaseline(
+      page,
+      fields,
+      selects,
+      checkboxes,
+      touchedSelects,
+      touchedCheckboxes,
+      submitSelector
+    )
 
     if (passwordFields.length >= 2) {
       await safeFill(page, passwordFields[0].selector, 'QaPass@123')
       await safeFill(page, passwordFields[1].selector, 'qapass@123')
-      const mismatchRes = await checkSubmissionBlocked(page, submitSelector, passwordFields[1].selector, startUrl, true, 240)
+      await safeBlur(page, passwordFields[1].selector)
+      const mismatchRes = await checkSubmissionBlocked(page, submitSelector, passwordFields[1].selector, startUrl, {
+        baseline,
+        waitMs: 240,
+      })
       testedNames.push(passwordFields[0].labelName, passwordFields[1].labelName)
       if (!mismatchRes.ok) {
         caseFailures.push(`Case mismatch allowed between ${passwordFields[0].labelName} & ${passwordFields[1].labelName}`)
       }
-    } else if (passwordFields.length === 1) {
-      testedNames.push(passwordFields[0].labelName)
-      await safeFill(page, passwordFields[0].selector, 'lowercaseonly')
-      await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl, true, 180)
-      await safeFill(page, passwordFields[0].selector, 'UPPERCASEONLY')
-      await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl, true, 180)
+      await safeFill(page, passwordFields[1].selector, 'QaPass@123')
     }
 
     const caseTextTargets = [...fields.filter((f) => f.kind === 'text').slice(0, 2), ...emailFields.slice(0, 1)]
     for (const tf of caseTextTargets) {
       if (!testedNames.includes(tf.labelName)) testedNames.push(tf.labelName)
-      const lowerSample = tf.kind === 'email' ? 'qatest@example.com' : 'qatestuser'
-      const upperSample = tf.kind === 'email' ? 'QATEST@EXAMPLE.COM' : 'QATESTUSER'
-      await safeFill(page, tf.selector, lowerSample)
+      await safeFill(page, tf.selector, tf.kind === 'email' ? 'qatest@example.com' : 'qatestuser')
       await safeBlur(page, tf.selector)
-      await safeFill(page, tf.selector, upperSample)
+      await safeFill(page, tf.selector, tf.kind === 'email' ? 'QATEST@EXAMPLE.COM' : 'QATESTUSER')
       await safeBlur(page, tf.selector)
+      await safeFill(page, tf.selector, dummyForField(tf))
     }
 
     const ok = caseFailures.length === 0
@@ -654,49 +992,70 @@ export async function runFormStandardChecks(
       ms: Date.now() - t0,
       inputName: testedNames.join(', ') || 'Text & Password Fields',
       testedFields: testedNames,
-      verifiedSummary: ok
-        ? `Tested lowercase/uppercase handling & case sensitivity across ${testedNames.length} field(s)`
-        : undefined,
+      verifiedSummary: ok ? `Tested lowercase/uppercase handling across ${testedNames.length} field(s)` : undefined,
       error: ok ? undefined : caseFailures.join('; '),
     })
   }
 
-  // 4. Min & Max Length across text, password, phone, email, and textarea fields
-  {
+  // 4. Min & Max Length across password, minlength/phone, and text/textarea fields
+  if (fields.length > 0) {
     const t0 = Date.now()
     const testedNames: string[] = []
     const lenFailures: string[] = []
-    await fillValidBaseline(page, fields)
+    const baseline = await fillValidBaseline(
+      page,
+      fields,
+      selects,
+      checkboxes,
+      touchedSelects,
+      touchedCheckboxes,
+      submitSelector
+    )
 
     for (const pf of passwordFields) {
       testedNames.push(pf.minLength ? `${pf.labelName} (min ${pf.minLength})` : pf.labelName)
       await safeFill(page, pf.selector, 'a')
-      const res = await checkSubmissionBlocked(page, submitSelector, pf.selector, startUrl, true, 240)
+      await safeBlur(page, pf.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, pf.selector, startUrl, {
+        baseline,
+        waitMs: 240,
+      })
       if (!res.ok) lenFailures.push(`${pf.labelName} accepted 1-char password`)
       await safeFill(page, pf.selector, dummyForField(pf))
     }
 
-    const minLenOthers = fields.filter((f) => f.kind !== 'password' && (f.minLength || f.kind === 'phone')).slice(0, 4)
+    const minLenOthers = fields
+      .filter((f) => f.kind !== 'password' && ((f.minLength && f.minLength > 1) || f.kind === 'phone'))
+      .slice(0, 4)
     for (const mf of minLenOthers) {
       const tagLabel = mf.minLength ? `${mf.labelName} (min ${mf.minLength})` : mf.labelName
       if (!testedNames.includes(tagLabel)) testedNames.push(tagLabel)
       await safeFill(page, mf.selector, mf.kind === 'phone' ? '12' : 'a')
-      const res = await checkSubmissionBlocked(page, submitSelector, mf.selector, startUrl, true, 200)
-      if (mf.minLength && !res.ok) {
-        lenFailures.push(`${mf.labelName} violated minlength=${mf.minLength}`)
+      await safeBlur(page, mf.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, mf.selector, startUrl, {
+        baseline,
+        waitMs: 200,
+      })
+      if ((mf.minLength || mf.required) && !res.ok) {
+        lenFailures.push(`${mf.labelName} accepted too-short input`)
       }
       await safeFill(page, mf.selector, dummyForField(mf))
     }
 
-    const maxTargets = fields.filter((f) => f.kind !== 'number' || f.maxLength).slice(0, 8)
+    const maxTargets = fields.filter((f) => f.kind !== 'date' && (f.kind !== 'number' || f.maxLength)).slice(0, 8)
     for (const xf of maxTargets) {
       const maxLim = xf.maxLength || 255
-      const tagLabel = xf.maxLength ? `${xf.labelName} (max ${maxLim})` : xf.labelName
-      if (!testedNames.some((n) => n.startsWith(xf.labelName))) testedNames.push(tagLabel)
+      if (!testedNames.some((n) => n.startsWith(xf.labelName))) {
+        testedNames.push(xf.maxLength ? `${xf.labelName} (max ${maxLim})` : xf.labelName)
+      }
       await safeFill(page, xf.selector, 'a'.repeat(maxLim + 20))
       const actualVal = await safeInputValue(page, xf.selector)
       if (actualVal.length > maxLim && xf.maxLength) {
-        const res = await checkSubmissionBlocked(page, submitSelector, xf.selector, startUrl, true, 200)
+        await safeBlur(page, xf.selector)
+        const res = await checkSubmissionBlocked(page, submitSelector, xf.selector, startUrl, {
+          baseline,
+          waitMs: 200,
+        })
         if (!res.ok) lenFailures.push(`${xf.labelName} exceeded maxlength=${maxLim}`)
       }
       await safeFill(page, xf.selector, dummyForField(xf))
@@ -711,24 +1070,34 @@ export async function runFormStandardChecks(
       ms: Date.now() - t0,
       inputName: testedNames.join(', '),
       testedFields: testedNames,
-      verifiedSummary: ok
-        ? `Verified min/max length boundaries across ${testedNames.length} field(s)`
-        : undefined,
+      verifiedSummary: ok ? `Verified min/max length boundaries across ${testedNames.length} field(s)` : undefined,
       error: ok ? undefined : lenFailures.slice(0, 4).join('; '),
     })
   }
 
-  // 5. Email & Contact Format Validation across all email / phone fields
-  if (emailFields.length > 0 || phoneFields.length > 0) {
+  // 5. Email, Contact & URL Format Validation
+  if (emailFields.length > 0 || phoneFields.length > 0 || urlFields.length > 0) {
     const t0 = Date.now()
     const testedNames: string[] = []
     const fmtFailures: string[] = []
-    await fillValidBaseline(page, fields)
+    const baseline = await fillValidBaseline(
+      page,
+      fields,
+      selects,
+      checkboxes,
+      touchedSelects,
+      touchedCheckboxes,
+      submitSelector
+    )
 
     for (const ef of emailFields) {
       testedNames.push(ef.labelName)
       await safeFill(page, ef.selector, 'invalid-email')
-      const res = await checkSubmissionBlocked(page, submitSelector, ef.selector, startUrl, true, 240)
+      await safeBlur(page, ef.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, ef.selector, startUrl, {
+        baseline,
+        waitMs: 240,
+      })
       if (!res.ok) fmtFailures.push(`${ef.labelName} accepted invalid email ("invalid-email")`)
       await safeFill(page, ef.selector, dummyForField(ef))
     }
@@ -738,43 +1107,156 @@ export async function runFormStandardChecks(
       await safeFill(page, ph.selector, 'abcd-invalid')
       const actual = await safeInputValue(page, ph.selector)
       if (actual === 'abcd-invalid') {
-        const res = await checkSubmissionBlocked(page, submitSelector, ph.selector, startUrl, true, 220)
+        await safeBlur(page, ph.selector)
+        const res = await checkSubmissionBlocked(page, submitSelector, ph.selector, startUrl, {
+          baseline,
+          waitMs: 220,
+        })
         if (!res.ok && ph.required) fmtFailures.push(`${ph.labelName} accepted non-numeric letters`)
       }
       await safeFill(page, ph.selector, dummyForField(ph))
     }
 
+    for (const uf of urlFields) {
+      testedNames.push(uf.labelName)
+      await safeFill(page, uf.selector, 'not-a-valid-url')
+      await safeBlur(page, uf.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, uf.selector, startUrl, {
+        baseline,
+        waitMs: 220,
+      })
+      if (!res.ok && uf.required) fmtFailures.push(`${uf.labelName} accepted invalid URL ("not-a-valid-url")`)
+      await safeFill(page, uf.selector, dummyForField(uf))
+    }
+
     const ok = fmtFailures.length === 0
     await emit({
       ruleId: 'STD-EMAIL',
-      ruleName: 'Email & contact format validation',
-      category: 'Email & Format',
+      ruleName: 'Email, contact & URL format validation',
+      category: 'Format Validation',
       status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
       inputName: testedNames.join(', '),
       testedFields: testedNames,
-      verifiedSummary: ok
-        ? `Verified format validation across ${testedNames.join(', ')}`
-        : undefined,
+      verifiedSummary: ok ? `Verified format validation across ${testedNames.join(', ')}` : undefined,
       error: ok ? undefined : fmtFailures.join('; '),
     })
   }
 
-  // 6. Whitespace-only rejection across text, email & textarea inputs
+  // 6. Number & Date Range Validation
+  if (numberFields.length > 0 || dateFields.length > 0) {
+    const t0 = Date.now()
+    const testedNames: string[] = []
+    const rangeFailures: string[] = []
+    const baseline = await fillValidBaseline(
+      page,
+      fields,
+      selects,
+      checkboxes,
+      touchedSelects,
+      touchedCheckboxes,
+      submitSelector
+    )
+
+    for (const nf of numberFields.slice(0, 4)) {
+      const minNum = nf.minAttr !== null && !Number.isNaN(Number(nf.minAttr)) ? Number(nf.minAttr) : null
+      const maxNum = nf.maxAttr !== null && !Number.isNaN(Number(nf.maxAttr)) ? Number(nf.maxAttr) : null
+      const shouldRejectNegative =
+        (minNum !== null && minNum >= 0) ||
+        /\b(pin|zip|postal|age|experience|qty|quantity|count|price|salary|amount)\b/i.test(nf.labelName)
+
+      if (minNum !== null || shouldRejectNegative) {
+        testedNames.push(nf.labelName)
+        const badVal = minNum !== null ? String(minNum - 1) : '-5'
+        await safeFill(page, nf.selector, badVal)
+        const actual = await safeInputValue(page, nf.selector)
+        if (actual === badVal) {
+          await safeBlur(page, nf.selector)
+          const res = await checkSubmissionBlocked(page, submitSelector, nf.selector, startUrl, {
+            baseline,
+            waitMs: 200,
+          })
+          if (!res.ok && (nf.required || minNum !== null)) {
+            rangeFailures.push(`${nf.labelName} accepted out-of-range value "${badVal}"`)
+          }
+        }
+        await safeFill(page, nf.selector, dummyForField(nf))
+      }
+
+      if (maxNum !== null) {
+        if (!testedNames.includes(nf.labelName)) testedNames.push(nf.labelName)
+        const overVal = String(maxNum + 10)
+        await safeFill(page, nf.selector, overVal)
+        const actual = await safeInputValue(page, nf.selector)
+        if (actual === overVal) {
+          await safeBlur(page, nf.selector)
+          const res = await checkSubmissionBlocked(page, submitSelector, nf.selector, startUrl, {
+            baseline,
+            waitMs: 200,
+          })
+          if (!res.ok) rangeFailures.push(`${nf.labelName} exceeded max=${maxNum}`)
+        }
+        await safeFill(page, nf.selector, dummyForField(nf))
+      }
+    }
+
+    for (const df of dateFields.slice(0, 3)) {
+      if (df.minAttr || df.maxAttr) {
+        testedNames.push(df.labelName)
+        const badDate = df.minAttr ? '1900-01-01' : '2099-12-31'
+        await safeFill(page, df.selector, badDate)
+        await safeBlur(page, df.selector)
+        const res = await checkSubmissionBlocked(page, submitSelector, df.selector, startUrl, {
+          baseline,
+          waitMs: 200,
+        })
+        if (!res.ok) rangeFailures.push(`${df.labelName} accepted out-of-bounds date "${badDate}"`)
+        await safeFill(page, df.selector, dummyForField(df))
+      }
+    }
+
+    if (testedNames.length > 0) {
+      const ok = rangeFailures.length === 0
+      await emit({
+        ruleId: 'STD-NUMBER-DATE',
+        ruleName: 'Number & date boundary validation',
+        category: 'Range Validation',
+        status: ok ? 'passed' : 'failed',
+        ms: Date.now() - t0,
+        inputName: testedNames.join(', '),
+        testedFields: testedNames,
+        verifiedSummary: ok ? `Verified numeric/date range checks on ${testedNames.join(', ')}` : undefined,
+        error: ok ? undefined : rangeFailures.slice(0, 4).join('; '),
+      })
+    }
+  }
+
+  // 7. Whitespace-only rejection
   if (textOrEmailFields.length > 0) {
     const t0 = Date.now()
-    const spaceTargets = (requiredInputs.length > 0
-      ? textOrEmailFields.filter((f) => f.required)
-      : textOrEmailFields
+    const spaceTargets = (
+      requiredInputs.length > 0 ? textOrEmailFields.filter((f) => f.required) : textOrEmailFields
     ).slice(0, 6)
     const testedNames: string[] = []
     const spaceFailures: string[] = []
-    await fillValidBaseline(page, fields)
+    const baseline = await fillValidBaseline(
+      page,
+      fields,
+      selects,
+      checkboxes,
+      touchedSelects,
+      touchedCheckboxes,
+      submitSelector
+    )
 
     for (const sf of spaceTargets) {
       testedNames.push(sf.labelName)
       await safeFill(page, sf.selector, '   ')
-      const res = await checkSubmissionBlocked(page, submitSelector, sf.selector, startUrl, true, 200)
+      await safeBlur(page, sf.selector)
+      const res = await checkSubmissionBlocked(page, submitSelector, sf.selector, startUrl, {
+        baseline,
+        waitMs: 200,
+      })
       if (!res.ok) spaceFailures.push(`${sf.labelName} accepted spaces-only`)
       await safeFill(page, sf.selector, dummyForField(sf))
     }
@@ -788,59 +1270,100 @@ export async function runFormStandardChecks(
       ms: Date.now() - t0,
       inputName: testedNames.join(', '),
       testedFields: testedNames,
-      verifiedSummary: ok
-        ? `Verified whitespace-only rejection on ${testedNames.length} field(s)`
-        : undefined,
+      verifiedSummary: ok ? `Verified whitespace-only rejection on ${testedNames.length} field(s)` : undefined,
       error: ok ? undefined : spaceFailures.slice(0, 4).join('; '),
     })
   }
 
-  // 7. Semantic Form Controls (Select, Checkbox, Radio, Textarea, File)
+  // 8. File Input Type Validation (rejects disallowed .txt when accept restricts to images/PDF)
+  if (files.length > 0) {
+    const t0 = Date.now()
+    const testedNames: string[] = []
+    const fileFailures: string[] = []
+    const preFileErrors = await readVisiblePageErrors(page)
+
+    for (const fl of files.slice(0, 2)) {
+      testedNames.push(fl.labelName)
+      const expectsImageOrPdf =
+        /image|png|jpe?g|webp|pdf/i.test(fl.accept) ||
+        /\b(image|photo|avatar|logo|picture|resume|cv|pdf)\b/i.test(fl.labelName)
+      if (!expectsImageOrPdf) continue
+
+      if (!fl.accept) {
+        fileFailures.push(`${fl.labelName} is missing an "accept" file-type filter attribute`)
+      }
+
+      const loc = page.locator(fl.selector).first()
+      const exists = (await loc.count().catch(() => 0)) > 0
+      if (exists) {
+        try {
+          await loc.setInputFiles(
+            { name: 'invalid-test.txt', mimeType: 'text/plain', buffer: Buffer.from('not an image') },
+            { timeout: 1500 }
+          )
+          touchedFiles.add(fl.selector)
+          await page.waitForTimeout(350)
+
+          const postErrors = await readVisiblePageErrors(page)
+          const newErr = postErrors.find((e) => !preFileErrors.includes(e))
+          const fileRejectedByJs = await loc
+            .evaluate((el) => ((el as HTMLInputElement).files?.length ?? 0) === 0)
+            .catch(() => false)
+
+          if (!newErr && !fileRejectedByJs) {
+            fileFailures.push(`${fl.labelName} accepted invalid .txt file without showing an error`)
+          }
+          // Close any crop/alert modal if one opened and clear the test file
+          await page.keyboard.press('Escape').catch(() => {})
+          await loc.setInputFiles([]).catch(() => {})
+        } catch {
+          // Ignore non-writable hidden inputs
+        }
+      }
+    }
+
+    if (testedNames.length > 0) {
+      const ok = fileFailures.length === 0
+      await emit({
+        ruleId: 'STD-FILE-TYPE',
+        ruleName: 'File upload type restriction check',
+        category: 'File Validation',
+        status: ok ? 'passed' : 'failed',
+        ms: Date.now() - t0,
+        inputName: testedNames.join(', '),
+        testedFields: testedNames,
+        verifiedSummary: ok ? `Verified file type restrictions on ${testedNames.join(', ')}` : undefined,
+        error: ok ? undefined : fileFailures.slice(0, 3).join('; '),
+      })
+    }
+  }
+
+  // 9. Semantic Form Controls & Accessibility
   {
     const t0 = Date.now()
-    const semanticItems: string[] = []
-    if (inventory.selectNames.length) {
-      semanticItems.push(`Select (${inventory.selectNames.length}): ${inventory.selectNames.join(', ')}`)
-    }
-    if (inventory.checkboxCount > 0) {
-      semanticItems.push(
-        `Checkbox (${inventory.checkboxCount})${inventory.checkboxGroups.length ? `: ${inventory.checkboxGroups.join(', ')}` : ''}`
-      )
-    }
-    if (inventory.radioGroups.length > 0) {
-      semanticItems.push(`Radio (${inventory.radioGroups.length}): ${inventory.radioGroups.join(', ')}`)
-    }
-    if (inventory.textareaNames.length > 0) {
-      semanticItems.push(`Textarea (${inventory.textareaNames.length}): ${inventory.textareaNames.join(', ')}`)
-    }
-    if (inventory.fileNames.length > 0) {
-      semanticItems.push(`File (${inventory.fileNames.length}): ${inventory.fileNames.join(', ')}`)
-    }
     const unlabeledCount = fields.filter((f) => !f.hasLabel).length
-    const semanticIssues: string[] = []
-    if (unlabeledCount > 0) {
-      semanticIssues.push(`${unlabeledCount} form input(s) missing accessible label/placeholder`)
-    }
-    const ok = semanticIssues.length === 0
+    const ok = unlabeledCount === 0
     await emit({
       ruleId: 'STD-SEMANTIC',
       ruleName: 'Semantic form controls & accessibility',
       category: 'Semantic Controls',
       status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
-      inputName: semanticItems.join(' | ') || 'Standard Input Controls',
-      testedFields: semanticItems.length ? semanticItems : ['Standard inputs'],
+      inputName: inventory.summary,
+      testedFields: [inventory.summary],
       verifiedSummary: ok ? inventory.summary : undefined,
-      error: ok ? undefined : semanticIssues.join('; '),
+      error: ok ? undefined : `${unlabeledCount} form input(s) missing accessible label/placeholder`,
     })
   }
 
-  // 8. Wrong credentials rejected (only on compact login/auth forms)
+  // 10. Wrong credentials rejected (compact login forms)
   if (textOrEmail && passwordFields.length === 1 && fields.length <= 4) {
     const t0 = Date.now()
     await safeFill(page, textOrEmail.selector, 'wrong.user@example.com')
     await safeFill(page, passwordFields[0].selector, 'WrongPass@999')
-    const res = await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl)
+    const res = await checkSubmissionBlocked(page, submitSelector, passwordFields[0].selector, startUrl, {
+      waitMs: 400,
+    })
     await emit({
       ruleId: 'STD-WRONG-CREDS',
       ruleName: 'Invalid credentials rejected',
@@ -854,13 +1377,28 @@ export async function runFormStandardChecks(
     })
   }
 
+  // Safe cleanup: never call form.reset() on progressive forms because it collapses parent gate dropdowns
   if (resetByReload) {
     await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
   } else {
     for (const f of fields) {
       await safeFill(page, f.selector, '')
     }
-    await safeBlur(page, fields[0].selector)
+    for (const s of selects) {
+      if (touchedSelects.has(s.selector) && s.initialIndex >= 0) {
+        await safeSelectIndex(page, s.selector, s.initialIndex)
+      }
+    }
+    for (const cb of checkboxes) {
+      if (touchedCheckboxes.has(cb.selector)) {
+        await safeSetChecked(page, cb.selector, cb.initialChecked)
+      }
+    }
+    for (const sel of touchedFiles) {
+      await page.locator(sel).first().setInputFiles([]).catch(() => {})
+    }
+    if (fields[0]) await safeBlur(page, fields[0].selector)
   }
+
   return results
 }

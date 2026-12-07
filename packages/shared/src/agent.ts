@@ -8,7 +8,7 @@ export const AgentAction = z.discriminatedUnion('type', [
     type: z.literal('fill'),
     agentId: AgentId,
     value: z.string().max(500).optional(),
-    valueRef: z.string().regex(/^secret:[A-Z0-9_]+$/).optional(),
+    valueRef: z.string().regex(/^secret:[a-zA-Z0-9_.-]+$/).optional(),
   }),
   z.object({ type: z.literal('select'), agentId: AgentId, option: z.string().max(200) }),
   z.object({ type: z.literal('check'), agentId: AgentId, checked: z.boolean() }),
@@ -73,7 +73,7 @@ export type TestScope = z.infer<typeof TestScope>
 export const AgentDecision = z.object({
   thought: z.string().max(300),
   checklistItemId: z.string().optional(),
-  actions: z.array(AgentAction).min(1).max(20),
+  actions: z.array(AgentAction).min(1).max(8),
   expect: AgentExpect,
   itemUpdates: z
     .array(
@@ -116,7 +116,7 @@ export const AgentActionWire = z.object({
 })
 
 export const AgentDecisionWire = AgentDecision.extend({
-  actions: z.array(AgentActionWire).min(1).max(20),
+  actions: z.array(AgentActionWire).min(1).max(8),
 })
 
 export const FindingCategory = z.enum(['functional', 'form_validation', 'console_network', 'ui_accessibility'])
@@ -155,7 +155,6 @@ export const AutonomousBudget = z.object({
 export type AutonomousBudget = z.infer<typeof AutonomousBudget>
 
 export const SafetyConfig = z.object({
-  // Both production and staging allow full functional testing unless explicitly restricted.
   allowDestructive: z.boolean().default(false),
   destructiveMode: z.enum(['block', 'ask_approval', 'allow']).default('ask_approval'),
   allowedDestructive: z.array(z.string()).default([]),
