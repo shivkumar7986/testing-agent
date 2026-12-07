@@ -25,6 +25,11 @@ import {
   secretKey,
   type ApprovalPrompt,
 } from '@testing-agent/shared'
+import { env } from '../config/env'
+import { decryptSecret } from '../utils/crypto'
+import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
+import { logger } from '../utils/logger'
+import { emitRunEvent } from '../realtime/eventBridge'
 
 function buildStdCheckResponseSummary(stdRes: Record<string, any>) {
   const payload: Record<string, any> = {}
@@ -42,10 +47,16 @@ function buildStdCheckResponseSummary(stdRes: Record<string, any>) {
   if (stdRes.semanticSummary) payload.semanticSummary = stdRes.semanticSummary
   return Object.keys(payload).length > 0 ? (payload as any) : undefined
 }
-import { env } from '../config/env'
-import { decryptSecret } from '../utils/crypto'
-import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
-import { logger } from '../utils/logger'
+
+function buildAllowedHosts(host: string): string[] {
+  const hosts = new Set<string>([host])
+  if (host.startsWith('www.')) {
+    hosts.add(host.slice(4))
+  } else if (!/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?$/i.test(host)) {
+    hosts.add(`www.${host}`)
+  }
+  return Array.from(hosts)
+}
 
 function isAuthTaskGoal(title: string, prompt: string): boolean {
   return /\b(new\s+user|fresh\s+user|new\s+account|create\s+account|guest\s+user|without\s+login|logged\s*out|unauthenticated|sign[\s-]*up|register|registration|login|log[\s-]*in|sign[\s-]*in|logout|log[\s-]*out|unauthori[sz]ed|invalid\s+credentials)\b/i.test(
@@ -54,12 +65,13 @@ function isAuthTaskGoal(title: string, prompt: string): boolean {
 }
 
 function extractSameOriginGoalTarget(goal: string, baseUrl: string): string | undefined {
-  const expectedOrigin = new URL(baseUrl).origin
+  const baseParsed = new URL(baseUrl)
+  const allowedHosts = new Set(buildAllowedHosts(baseParsed.host).map((h) => h.toLowerCase()))
   for (const match of goal.matchAll(/\bhttps?:\/\/[^\s<>"'`]+/gi)) {
     const candidate = match[0].replace(/[),.;!?]+$/, '')
     try {
       const target = new URL(candidate)
-      if (target.origin === expectedOrigin) {
+      if (target.protocol === baseParsed.protocol && allowedHosts.has(target.host.toLowerCase())) {
         return `${target.pathname}${target.search}`
       }
     } catch {
@@ -68,7 +80,6 @@ function extractSameOriginGoalTarget(goal: string, baseUrl: string): string | un
   }
   return undefined
 }
-import { emitRunEvent } from '../realtime/eventBridge'
 
 export interface RunJobData {
   runId: string
@@ -290,6 +301,7 @@ async function executeAutonomousRun(params: {
 
   const AUTO_CASE_ID = '00000000-0000-4000-8000-000000000002'
   let criticalFindings = 0
+  let majorFunctionalFindings = 0
   let totalSteps = 0
   let passedSteps = 0
 
@@ -307,7 +319,7 @@ async function executeAutonomousRun(params: {
       storageState: savedStorageState,
       autoAuth: primaryCred,
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
-      shotDir: process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots',
+      shotDir: path.resolve(process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots'),
       signal,
       onSaveStorageState: (st) => saveSessionState(run.task.websiteId, runRoleSlug, st),
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
@@ -350,6 +362,7 @@ async function executeAutonomousRun(params: {
       },
       onFinding: async (f) => {
         if (f.severity === 'critical') criticalFindings++
+        if (f.severity === 'major' && f.category === 'functional') majorFunctionalFindings++
         const row = await prisma.runFinding.create({
           data: {
             runId,
@@ -384,7 +397,7 @@ async function executeAutonomousRun(params: {
       },
       onStep: async (ev) => {
         totalSteps++
-        const status = ev.verify.verdict === 'not_met' ? 'failed' : 'passed'
+        const status = ev.verify.verdict === 'met' ? 'passed' : 'failed'
         if (status === 'passed') passedSteps++
         const now = new Date()
         const stepSummary =
@@ -443,33 +456,21 @@ async function executeAutonomousRun(params: {
             failedItems === 0 &&
             blockedItems === 0 &&
             unresolved === 0 &&
-            criticalFindings === 0
+            criticalFindings === 0 &&
+            majorFunctionalFindings === 0
           ? 'passed'
           : 'failed'
-
-  const finishedRun = await prisma.run.update({
-    where: { id: runId },
-    data: {
-      status: finalStatus,
-      terminationReason: result.reason,
-      budgetState: result.budget as any,
-      testScope: result.scope as any,
-      recordedSteps: result.recordedSteps as any,
-      finishedAt,
-      durationMs: finishedAt.getTime() - startedAt.getTime(),
-    },
-    include: { stepLogs: true, findings: true },
-  })
-
-  await prisma.task.update({
-    where: { id: run.taskId },
-    data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
-  })
 
   const videoFilename = result.videoPath ? path.basename(result.videoPath) : undefined
   const videoUrl = videoFilename
     ? `/api/v1/videos/${encodeURIComponent(runId)}/${encodeURIComponent(videoFilename)}`
     : undefined
+
+  // Fetch steps & findings and upsert Report BEFORE marking Run finished so GET /runs/:id never sees report:null / videoUrl:null
+  const [stepLogs, findings] = await Promise.all([
+    prisma.stepLog.findMany({ where: { runId }, orderBy: { startedAt: 'asc' } }),
+    prisma.runFinding.findMany({ where: { runId }, orderBy: { createdAt: 'asc' } }),
+  ])
 
   const overviewInput = {
     goal: config.goal,
@@ -479,19 +480,20 @@ async function executeAutonomousRun(params: {
     terminationReason: result.reason,
     terminationDetail: result.error,
     scope: result.scope,
-    steps: finishedRun.stepLogs.map((step: any) => ({
+    steps: stepLogs.map((step: any) => ({
       stepId: step.requestSummary?.autonomousStepId || step.stepId,
       status: step.status,
       checkPerformed: step.checkPerformed,
       thought: step.requestSummary?.thought,
       actions: step.requestSummary?.actions,
+      blockedReasons: step.requestSummary?.blockedReasons,
       verdict: step.responseSummary?.verdict,
       detail: step.responseSummary?.detail,
       preUrl: step.requestSummary?.preUrl,
       postUrl: step.requestSummary?.postUrl,
       errorMessage: step.errorMessage,
     })),
-    findings: finishedRun.findings.map((finding: any) => ({
+    findings: findings.map((finding: any) => ({
       category: finding.category,
       severity: finding.severity,
       title: finding.title,
@@ -519,19 +521,38 @@ async function executeAutonomousRun(params: {
     unresolved,
     totalSteps,
     passedSteps,
-    findingsCount: finishedRun.findings.length,
+    findingsCount: findings.length,
     ...(videoUrl ? { videoUrl } : {}),
     overview,
   }
   const createdReport = await prisma.report.upsert({
     where: { runId },
-    update: { summary: reportSummary },
+    update: { summary: reportSummary, passRate },
     create: {
       runId,
       summary: reportSummary,
       passRate,
       shareToken: crypto.randomBytes(16).toString('hex'),
     },
+  })
+
+  const finishedRun = await prisma.run.update({
+    where: { id: runId },
+    data: {
+      status: finalStatus,
+      terminationReason: result.reason,
+      budgetState: result.budget as any,
+      testScope: result.scope as any,
+      recordedSteps: result.recordedSteps as any,
+      finishedAt,
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+    },
+    include: { stepLogs: true, findings: true },
+  })
+
+  await prisma.task.update({
+    where: { id: run.taskId },
+    data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
   })
 
   emitRunEvent(runId, 'run.finished', {
@@ -603,7 +624,7 @@ export async function buildWebsiteExecutionContext(
 
   const policy: Policy = {
     baseUrl: website.baseUrl,
-    allowedHosts: [baseParsed.host],
+    allowedHosts: buildAllowedHosts(baseParsed.host),
     readOnly: false,
     allowedMutations: [{ method: 'POST', path: loginPath }],
   }
@@ -664,38 +685,32 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         detail: `${errMsg}${err?.message && err.message !== errMsg ? ` (${String(err.message).slice(0, 300)})` : ''}`,
       },
     }).catch(() => {})
-    const erroredRun = await prisma.run.update({
-      where: { id: runId },
-      data: {
-        status: 'error',
-        terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
-        finishedAt,
-        durationMs: finishedAt.getTime() - startedAt.getTime(),
-      },
-      include: { stepLogs: true, findings: true },
-    })
-    await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
+    const [stepLogs, findings] = await Promise.all([
+      prisma.stepLog.findMany({ where: { runId }, orderBy: { startedAt: 'asc' } }),
+      prisma.runFinding.findMany({ where: { runId }, orderBy: { createdAt: 'asc' } }),
+    ])
     const overviewInput = {
       goal: run.goal || run.task.prompt || run.task.title,
       websiteName: run.task.website.name,
-      startUrl: (erroredRun.testScope as any)?.startPath,
+      startUrl: (run.testScope as any)?.startPath,
       finalStatus: 'error',
-      terminationReason: erroredRun.terminationReason,
+      terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
       terminationDetail: errMsg,
-      scope: erroredRun.testScope as any,
-      steps: erroredRun.stepLogs.map((step: any) => ({
+      scope: run.testScope as any,
+      steps: stepLogs.map((step: any) => ({
         stepId: step.requestSummary?.autonomousStepId || step.stepId,
         status: step.status,
         checkPerformed: step.checkPerformed,
         thought: step.requestSummary?.thought,
         actions: step.requestSummary?.actions,
+        blockedReasons: step.requestSummary?.blockedReasons,
         verdict: step.responseSummary?.verdict,
         detail: step.responseSummary?.detail,
         preUrl: step.requestSummary?.preUrl,
         postUrl: step.requestSummary?.postUrl,
         errorMessage: step.errorMessage,
       })),
-      findings: erroredRun.findings.map((finding: any) => ({
+      findings: findings.map((finding: any) => ({
         category: finding.category,
         severity: finding.severity,
         title: finding.title,
@@ -705,10 +720,10 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
     const overview = buildFallbackRunOverview(overviewInput)
     const reportSummary = {
       mode: 'autonomous',
-      terminationReason: erroredRun.terminationReason,
+      terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
       terminationDetail: errMsg,
-      totalSteps: erroredRun.stepLogs.length,
-      findingsCount: erroredRun.findings.length,
+      totalSteps: stepLogs.length,
+      findingsCount: findings.length,
       overview,
     }
     const report = await prisma.report.upsert({
@@ -720,6 +735,17 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         passRate: 0,
       },
     })
+    const erroredRun = await prisma.run.update({
+      where: { id: runId },
+      data: {
+        status: 'error',
+        terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
+        finishedAt,
+        durationMs: finishedAt.getTime() - startedAt.getTime(),
+      },
+      include: { stepLogs: true, findings: true },
+    })
+    await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
     emitRunEvent(runId, 'run.finished', {
       ...erroredRun,
       taskTitle: run.task.title,

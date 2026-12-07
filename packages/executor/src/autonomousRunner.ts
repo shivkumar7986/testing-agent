@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import type { Page } from 'playwright'
 import type {
@@ -435,6 +436,7 @@ export async function runAutonomous(
       let submissionCtx: VerifyContext | undefined
       const currentObs = obs
       let mutatedInTurn = false
+      let actedInsideDialog = false
 
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath = currentObs.pathname.split('?')[0].replace(/\/+$/, '').toLowerCase()
@@ -522,7 +524,7 @@ export async function runAutonomous(
 
         if (action.type === 'standardChecks' && (!res.standardChecks || res.standardChecks.length === 0)) {
           pendingNotes.push(
-            'standardChecks ran 0 checks on that element — pick the actual form submit button or reveal conditional form fields first.'
+            'standardChecks ran 0 checks because the active form/modal does not have a visible Submit button yet. Do NOT leave the modal or touch footer Contact/Get-In-Touch forms — fill the currently visible field(s) inside the modal first to reveal the remaining fields and Submit button.'
           )
         }
 
@@ -559,6 +561,7 @@ export async function runAutonomous(
           }
           pendingNotes.push(`Action error: ${res.error}. Try another element, value, or mark item blocked/failed.`)
         } else {
+          if (targetEl?.inDialog) actedInsideDialog = true
           if (action.type === 'fill' || action.type === 'select' || action.type === 'check' || action.type === 'upload') {
             mutatedInTurn = true
             const clickPrefix = `${currentObs.fingerprint}|click|`
@@ -585,8 +588,8 @@ export async function runAutonomous(
             framePath: res.framePath,
             url: currentObs.url,
           })
-          // Allow batching all consecutive `fill` actions; stop after reactive actions
-          if (action.type !== 'fill') {
+          // Allow batching consecutive `fill` actions unless a progressive fill revealed new fields
+          if (action.type !== 'fill' || res.revealedNewFields) {
             break
           }
         }
@@ -600,7 +603,35 @@ export async function runAutonomous(
       if (post.pathname !== obs.pathname) {
         memory.hasUploadedImage = false
       }
+
+      // Unlock Next/Submit/Preview click keys after form mutation or modal open/close
+      if (mutatedInTurn || obs.dialogs.length !== post.dialogs.length || actedInsideDialog) {
+        const prePrefix = `${obs.fingerprint}|click|`
+        const postPrefix = `${post.fingerprint}|click|`
+        for (const key of Array.from(memory.triedActionKeys)) {
+          if (
+            key.startsWith(prePrefix) ||
+            key.startsWith(postPrefix) ||
+            (obs.dialogs.length > post.dialogs.length && key.includes('|click|'))
+          ) {
+            memory.triedActionKeys.delete(key)
+          }
+        }
+      }
+
       const verify = await verifyExpectation(session.page, decision.expect, obs, post, stepId, submissionCtx)
+
+      if (submissionCtx?.isSubmission && verify.verdict === 'met') {
+        memory.hasSubmittedForm = true
+      }
+
+      if (
+        decision.expect.kind === 'text_appears' &&
+        /\b(success|thank|submitted|confirmed|registered)\b/i.test(decision.expect.text || '') &&
+        verify.verdict === 'unclear'
+      ) {
+        verify.verdict = 'not_met'
+      }
 
       if (ranStandardChecksCount > 0) {
         memory.hasRanValidationChecks = true
@@ -612,7 +643,7 @@ export async function runAutonomous(
         memory.hasRanValidationChecks = true
       }
 
-      if (executedActions.length === 0 && verify.verdict === 'met') {
+      if (executedActions.length === 0 && verify.verdict !== 'not_met') {
         verify.verdict = 'not_met'
         verify.detail = actionSummaries.join('; ') || blockedReasons.join('; ') || 'No action executed'
       }
@@ -637,10 +668,11 @@ export async function runAutonomous(
         })
       }
 
+      // Capture step screenshot for every step so UI always has visual evidence
       let screenshotPath: string | undefined
-      if (verify.verdict === 'not_met') {
-        const shotFile = path.join(session.shotDir, `${stepId}.png`)
-        await session.page.screenshot({ path: shotFile, fullPage: false }).catch(() => {})
+      const shotFile = path.join(session.shotDir, `${stepId}.png`)
+      await session.page.screenshot({ path: shotFile, fullPage: false }).catch(() => {})
+      if (fs.existsSync(shotFile)) {
         screenshotPath = shotFile
       }
 

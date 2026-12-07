@@ -12,6 +12,8 @@ import { apiRouter } from './routes'
 
 export function createApp() {
     const app = express()
+    const shotRoot = path.resolve(process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots')
+
     app.use(helmet())
     app.use(
       cors({
@@ -36,12 +38,14 @@ export function createApp() {
             res.status(400).json({ error: { code: 'INVALID_FILENAME', message: 'Invalid screenshot path' } })
             return
         }
-        const fullPath = path.join('/tmp/sentinel-shots', safeDir, safeName)
+        const fullPath = path.join(shotRoot, safeDir, safeName)
         if (!fs.existsSync(fullPath)) {
+            console.warn('[media] screenshot not found:', fullPath)
             res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Screenshot not found' } })
             return
         }
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+        res.setHeader('Cache-Control', 'public, max-age=86400')
         res.sendFile(fullPath)
     })
     app.get('/api/v1/videos/:runDir/:filename', (req, res) => {
@@ -56,9 +60,9 @@ export function createApp() {
             res.status(400).json({ error: { code: 'INVALID_FILENAME', message: 'Invalid video path' } })
             return
         }
-        const shotRoot = process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots'
         const fullPath = path.join(shotRoot, safeDir, safeName)
         if (!fs.existsSync(fullPath)) {
+            console.warn('[media] video not found:', fullPath)
             res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Video not found' } })
             return
         }
@@ -76,8 +80,9 @@ export function createApp() {
             res.status(400).json({ error: { code: 'INVALID_FILENAME', message: 'Invalid screenshot filename' } })
             return
         }
-        const fullPath = path.join('/tmp/sentinel-shots', safeName)
+        const fullPath = path.join(shotRoot, safeName)
         if (!fs.existsSync(fullPath)) {
+            console.warn('[media] screenshot not found:', fullPath)
             res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Screenshot not found' } })
             return
         }

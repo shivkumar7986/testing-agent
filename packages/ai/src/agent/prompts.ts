@@ -74,6 +74,9 @@ Form, Progressive & Multi-Stage Guidance:
 - VALIDATION CHECKS: For validation checklist items, run { "type": "standardChecks", "formAgentId": "<submitId>" } ONCE after full form fields are visible (before filling valid demo data).
 - UNIQUE TEST DATA: Always use a unique 4-digit suffix for demo emails, usernames, and profile URLs (e.g. qa_user4821@example.com) so repeated runs never collide.
 - FILE UPLOADS & CROP MODALS: For any role="file" or [file_trigger] control, run { "type": "upload", "agentId": "eX", "fileKind": "image" } ALONE in one step. If a crop/confirm modal opens afterwards, click its Save/Crop/Add Image button (OVERLAY confirm=eX) alone — NEVER click Close/Cancel on the crop modal, and do NOT re-upload once saved.
+- WIZARD / MULTI-STEP FORMS: Clicking "Next" / "Continue" on intermediate steps (e.g. Account -> Personal -> Professional -> Location -> Documents) is NOT final form submission. Keep the final submission checklist item in_progress/pending until the LAST step ("Preview" / "Register" / "Submit") completes.
+- PROGRESSIVE / REVEAL-ON-INPUT FORMS: Some forms (and modals) reveal the next field ONLY after you click or fill the current field, and show the Submit button only at the end. While next_btn=none, fill the currently visible empty input(s) step-by-step until all fields and the Submit button appear. ONLY run standardChecks AFTER the form's own Submit button is visible inside the same form/modal.
+- STAY INSIDE TARGET FORM / MODAL: Never abandon an application/registration modal to fill an unrelated footer "Get In Touch" or "Contact Us" form.
 - INTERMEDIATE PREVIEW -> FINAL SUBMIT: Clicking Preview / Next / Review is NOT final submission. On the preview/review screen, do NOT click Edit or Back — click the final Register / Submit / Confirm button and verify completion or redirect back to the target page.`
 
 export const LIST_NAV_MODULE_PROMPT = `

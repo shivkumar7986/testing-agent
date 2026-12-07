@@ -343,11 +343,15 @@ function resolveScreenshotUrl(log: StepLog | null): string | null {
   if (!log) return null
   const rawShot = (log as any)?.responseSummary?.screenshot
   if (typeof rawShot !== 'string' || !rawShot) return null
-  const shotRel = rawShot.includes('/sentinel-shots/')
-    ? rawShot.split('/sentinel-shots/').pop()
-    : rawShot.split('/').pop()
-  if (!shotRel) return null
-  return `${getApiBaseUrl()}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
+  if (rawShot.startsWith('http://') || rawShot.startsWith('https://')) return rawShot
+  const apiBase = getApiBaseUrl().replace(/\/+$/, '')
+  if (rawShot.startsWith('/api/v1/screenshots/')) {
+    return `${apiBase}${rawShot.replace(/^\/api\/v1/, '')}`
+  }
+  const parts = rawShot.replace(/\\/g, '/').split('/').filter(Boolean)
+  if (parts.length === 0) return null
+  const shotRel = parts.length >= 2 ? parts.slice(-2).join('/') : parts[0]
+  return `${apiBase}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
 }
 
 function explainStepFailure(
@@ -594,14 +598,14 @@ export function RunExecutionView({
     (s: any) => s.status === 'failed' && s.failureSource === 'config_or_tool'
   )
 
+  // Always resolve relative /api/v1/videos/... or /videos/... against getApiBaseUrl() (API host/port)
+  const apiBase = getApiBaseUrl().replace(/\/+$/, '')
   const rawVideoUrl = (run as any)?.report?.summary?.videoUrl || (run as any)?.videoUrl
   const fullVideoUrl =
     typeof rawVideoUrl === 'string' && rawVideoUrl
       ? rawVideoUrl.startsWith('http')
         ? rawVideoUrl
-        : rawVideoUrl.startsWith('/api/v1/')
-          ? rawVideoUrl
-          : `${getApiBaseUrl()}${rawVideoUrl}`
+        : `${apiBase}${rawVideoUrl.replace(/^\/api\/v1(?=\/)/, '')}`
       : null
 
   type TestCaseGroup = {
@@ -825,7 +829,7 @@ export function RunExecutionView({
               </span>
             )}
             {isLive && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400 text-[11px] font-semibold mono-data uppercase">
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400 text-[11px] font-semibold mono-data uppercase">
                 <Radio className="h-3 w-3 animate-pulse" /> Live
               </span>
             )}
@@ -1407,7 +1411,7 @@ export function RunExecutionView({
                                     <span className="text-[11.5px] mono-data text-[var(--text-muted)] w-5 shrink-0">
                                       {sIdx + 1}.
                                     </span>
-                                    <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotCls)}                                     />
+                                    <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotCls)} />
                                     <span className="text-[12.5px] mono-data text-[var(--text)] truncate">
                                       {getStepTitle(log)}
                                     </span>
@@ -1416,7 +1420,9 @@ export function RunExecutionView({
                                     {stepShot && (
                                       <button
                                         type="button"
-                                        onClick={() => setScreenshotStepId((prev) => (prev === log.id ? null : log.id))}
+                                        onClick={() =>
+                                          setScreenshotStepId((prev) => (prev === log.id ? null : log.id))
+                                        }
                                         className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                                         aria-expanded={showScreenshot}
                                       >
@@ -1486,15 +1492,16 @@ export function RunExecutionView({
                                         Page: {requestSummary.postUrl || requestSummary.preUrl || fallbackPath}
                                       </div>
                                     )}
-                                    {stepShot && showScreenshot && (
-                                      <div className="rounded-lg border border-[var(--border)] bg-black/5 p-2">
-                                        <img
-                                          src={stepShot}
-                                          alt={`Step ${sIdx + 1} screenshot`}
-                                          className="w-full max-h-[380px] object-contain rounded border border-[var(--border)]"
-                                        />
-                                      </div>
-                                    )}
+                                  </div>
+                                )}
+
+                                {stepShot && showScreenshot && (
+                                  <div className="mt-2 ml-9 rounded-lg border border-[var(--border)] bg-black/5 p-2">
+                                    <img
+                                      src={stepShot}
+                                      alt={`Step ${sIdx + 1} screenshot`}
+                                      className="w-full max-h-[380px] object-contain rounded border border-[var(--border)]"
+                                    />
                                   </div>
                                 )}
                               </div>

@@ -18,6 +18,7 @@ export class RunMemory {
   readonly findingTitles: string[] = []
   readonly recentSteps: StepSummary[] = []
   private readonly failedStepIds = new Set<string>()
+  private readonly unclearStepIds = new Set<string>()
   private consecutiveStalls = 0
   private consecutiveNoOpSteps = 0
   private consecutiveScrolls = 0
@@ -25,6 +26,7 @@ export class RunMemory {
   private activeItemId: string | undefined
   hasUploadedImage = false
   hasRanValidationChecks = false
+  hasSubmittedForm = false
 
   constructor(scope: TestScope) {
     this.scope = structuredClone(scope)
@@ -105,6 +107,8 @@ export class RunMemory {
 
     if (verdict === 'not_met') {
       this.failedStepIds.add(stepId)
+    } else if (verdict === 'unclear') {
+      this.unclearStepIds.add(stepId)
     }
     if (decision.checklistItemId) {
       this.activeItemId = decision.checklistItemId
@@ -155,10 +159,26 @@ export class RunMemory {
       const item = this.item(u.itemId)
       if (!item) continue
       const lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
-      if (u.status === 'passed' && (!lastStepId || this.failedStepIds.has(lastStepId))) {
+      if (
+        u.status === 'passed' &&
+        (!lastStepId || this.failedStepIds.has(lastStepId) || this.unclearStepIds.has(lastStepId))
+      ) {
         if (item.status === 'pending') item.status = 'in_progress'
         rejectionNotes.push(
-          `Cannot mark ${item.id} ("${item.title}") passed because its latest step failed or has no passing evidence. Either run a successful step for it OR mark it "failed" / "blocked" with a clear note.`
+          `Cannot mark ${item.id} ("${item.title}") passed because its latest step failed, was unclear, or has no passing evidence. Either run a successful step for it OR mark it "failed" / "blocked" with a clear note.`
+        )
+        continue
+      }
+      if (
+        u.status === 'passed' &&
+        !this.hasSubmittedForm &&
+        item.risk === 'mutating' &&
+        item.area === 'forms' &&
+        /\b(submit|register|apply|confirm|success\s+message|confirmation)\b/i.test(item.title)
+      ) {
+        if (item.status === 'pending') item.status = 'in_progress'
+        rejectionNotes.push(
+          `Cannot mark ${item.id} ("${item.title}") passed yet — you have not actually clicked the final Submit/Register button and confirmed submission.`
         )
         continue
       }

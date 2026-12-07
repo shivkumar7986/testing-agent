@@ -91,6 +91,7 @@ export interface Observation {
   breadcrumbs: string[]
   wizardStep?: string
   headings: string[]
+  bodyTextSample?: string
   dialogs: Array<{ title: string; closeId?: string; confirmId?: string; confirmLabel?: string }>
   hasFloatingPopup: boolean
   alerts: string[]
@@ -232,7 +233,7 @@ async function observeFrameElements(
       const isCollapsedAncestor = (el: Element): boolean => {
         let cur: Element | null = el.parentElement
         let hops = 0
-        while (cur && cur !== document.body && hops < 6) {
+        while (cur && cur !== document.body && hops < 8) {
           const s = window.getComputedStyle(cur)
           const r = cur.getBoundingClientRect()
           if (
@@ -267,6 +268,22 @@ async function observeFrameElements(
         return r.width > 160 && r.height > 100 && r.bottom > 0 && r.top < window.innerHeight
       }
 
+      const pickTopDialog = (list: Element[]): Element | null => {
+        if (list.length === 0) return null
+        let best = list[list.length - 1]
+        let bestZ = -Infinity
+        for (let i = 0; i < list.length; i++) {
+          const el = list[i]
+          const z = parseInt(window.getComputedStyle(el).zIndex || '0', 10)
+          const effZ = Number.isFinite(z) ? z : 0
+          if (effZ >= bestZ) {
+            bestZ = effZ
+            best = el
+          }
+        }
+        return best
+      }
+
       const findActiveDialog = (): Element | null => {
         if (!withSummary) return null
         const explicitSel = [
@@ -284,10 +301,9 @@ async function observeFrameElements(
           '.offcanvas.show',
         ].join(',')
 
-        const explicit = Array.from(document.querySelectorAll(explicitSel)).find(isDialogVis)
-        if (explicit) return explicit
+        const explicitList = Array.from(document.querySelectorAll(explicitSel)).filter(isDialogVis)
+        if (explicitList.length > 0) return pickTopDialog(explicitList)
 
-        // Fallback for visible cropper / Bootstrap / custom fixed modals without .show
         const cropperHost = Array.from(
           document.querySelectorAll('.croppie-container, .cropper-container, [id*="crop" i][class*="modal" i]')
         ).find(isVis)
@@ -296,13 +312,22 @@ async function observeFrameElements(
           if (modalWrap && isDialogVis(modalWrap)) return modalWrap
         }
 
-        const fixedDialog = Array.from(document.querySelectorAll('[role="dialog"], .modal')).find((el) => {
+        const fixedDialogs = Array.from(
+          document.querySelectorAll('[role="dialog"], .modal, [class*="modal" i], [class*="popup" i], [class*="apply" i], [class*="dialog" i]')
+        ).filter((el) => {
           if (!isDialogVis(el)) return false
           const s = window.getComputedStyle(el)
+          const r = el.getBoundingClientRect()
           const z = parseInt(s.zIndex || '0', 10)
-          return (s.position === 'fixed' || z >= 50) && parseFloat(s.opacity || '1') > 0.2
+          if (parseFloat(s.opacity || '1') <= 0.2) return false
+          if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || z >= 50)) return true
+          if (s.position === 'fixed' && r.width > 240 && r.height > 180) {
+            const ctrlCount = Array.from(el.querySelectorAll('input:not([type="hidden"]), select, textarea, button')).filter(isVis).length
+            return ctrlCount >= 2
+          }
+          return false
         })
-        return fixedDialog || null
+        return pickTopDialog(fixedDialogs)
       }
 
       const activeDialog = findActiveDialog()
@@ -385,19 +410,22 @@ async function observeFrameElements(
       const scanRoot = activeDialog || document.body || document.documentElement
       collect(scanRoot, false)
 
-      // Detect hidden <input type="file"> and surface its nearest visible upload trigger
+      // Detect hidden <input type="file"> ONLY when its field container is visible (prevents hidden wizard step leakage)
       const fileTriggerMap = new Map<Element, string>()
       if (scanRoot) {
         for (const fileInp of Array.from(scanRoot.querySelectorAll('input[type="file"]'))) {
           if (isVis(fileInp)) continue
-          const idAttr = fileInp.id || ''
           const group =
-            fileInp.closest('.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, div') ||
-            fileInp.parentElement
+            fileInp.closest(
+              '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, section, fieldset'
+            ) || fileInp.parentElement
+          if (!group || !isVis(group) || isCollapsedAncestor(group)) continue
+
+          const idAttr = fileInp.id || ''
           const forLblNode = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null
           const groupLabel = firstNonEmpty(
             forLblNode && !isErrorLabelNode(forLblNode) ? forLblNode.textContent : '',
-            group?.querySelector('label:not(.error), h4, h5, h6, p')?.textContent,
+            group.querySelector('label:not(.error), h4, h5, h6, p')?.textContent,
             fileInp.getAttribute('aria-label'),
             humanizeId(fileInp.getAttribute('name') || idAttr),
             'Upload File'
@@ -406,13 +434,12 @@ async function observeFrameElements(
           const visibleTrigger =
             (forLblNode && isVis(forLblNode) ? forLblNode : null) ||
             fileInp.closest('label') ||
-            (group
-              ? Array.from(
-                  group.querySelectorAll(
-                    'button, label, [role="button"], [class*="upload" i], [class*="camera" i], [class*="avatar" i], [class*="pic" i], i, svg'
-                  )
-                ).find((n) => n !== fileInp && isVis(n))
-              : null)
+            Array.from(
+              group.querySelectorAll(
+                'button, label, [role="button"], [class*="upload" i], [class*="camera" i], [class*="avatar" i], [class*="pic" i], i, svg'
+              )
+            ).find((n) => n !== fileInp && isVis(n)) ||
+            null
 
           if (visibleTrigger && isVis(visibleTrigger)) {
             fileTriggerMap.set(visibleTrigger, groupLabel)
@@ -472,7 +499,6 @@ async function observeFrameElements(
         return fileTriggerMap.has(el)
       }
 
-      // Prioritize form controls & submit/preview buttons inside MAIN so they never get truncated by 95-slot cap
       const sortMainSmart = (list: Element[]) =>
         list.slice().sort((a, b) => {
           const pa = isPriorityFormControl(a) ? 0 : 1
@@ -504,7 +530,9 @@ async function observeFrameElements(
 
       pushBucket('popup', 40)
       if (activeDialog) {
-        pushBucket('modal', 110, true)
+        for (const el of buckets.modal.slice(0, 110)) {
+          orderedWithRegion.push({ el, region: 'modal' })
+        }
       } else {
         pushBucket('tabs', 20)
         pushBucket('main', 100, true)
@@ -552,7 +580,7 @@ async function observeFrameElements(
         const group = el.closest('.form-group, .field, .mb-3, .input-group, fieldset')
         if (group) {
           const errNode = group.querySelector(
-            '.invalid-feedback, .error-message, .form-error, label.error, .help-block, [role="alert"], small.text-danger, p.text-danger'
+            '.invalid-feedback, .error-message, .form-error, label.error, .help-block, [role="alert"], small.text-danger, p.text-danger, [class*="text-red-"]'
           )
           if (errNode && isVis(errNode)) {
             const t = norm(errNode.textContent || '')
@@ -645,7 +673,6 @@ async function observeFrameElements(
         const inp = el as HTMLInputElement
         const idAttr = el.id || ''
 
-        // Ignore empty / whitespace-only labels and jQuery Validate <label class="error" for="...">
         const forLabelNodes = idAttr
           ? Array.from(document.querySelectorAll(`label[for="${CSS.escape(idAttr)}"]`))
           : []
@@ -700,7 +727,6 @@ async function observeFrameElements(
           .filter(Boolean)
           .join(' ')
 
-        // Every candidate is normalized before fallback so whitespace-only labels NEVER blank out placeholders!
         const name = firstNonEmpty(
           isFileTrigger ? fileTriggerMap.get(el) : '',
           el.getAttribute('aria-label'),
@@ -904,6 +930,7 @@ async function observeFrameElements(
             sampleRows: string[][]
           }>,
           brokenImages: [] as Array<{ src: string; alt: string }>,
+          uploadedPreviewSig: '',
           formState: [] as string[],
           pager: '',
           hasCanvasOrSvgChart: false,
@@ -919,7 +946,7 @@ async function observeFrameElements(
       const alertSet = new Set<string>()
       for (const node of Array.from(
         document.querySelectorAll(
-          '[role="alert"], [role="status"], .alert, .toast, .toast-message, .swal2-html-container, .invalid-feedback, .help-block, label.error, .error-message, .form-error, small.text-danger, p.text-danger, div.text-danger'
+          '[role="alert"], [role="status"], .alert, .toast, .toast-message, .swal2-html-container, .invalid-feedback, .help-block, label.error, .error-message, .form-error, small.text-danger, p.text-danger, div.text-danger, [class*="text-red-"]'
         )
       )) {
         if (!isVis(node) || node.children.length > 2) continue
@@ -1046,6 +1073,18 @@ async function observeFrameElements(
         .slice(0, 10)
         .map((img) => ({ src: (img.src || '').slice(0, 160), alt: img.alt || '' }))
 
+      // Track visible cropped/uploaded image previews so saving a crop modal always updates fingerprint
+      const uploadedPreviewSig = Array.from(
+        document.querySelectorAll('img[src^="data:image"], img[src^="blob:"]')
+      )
+        .filter(isVis)
+        .map((img) => {
+          const s = img.getAttribute('src') || ''
+          return `${s.length}:${s.slice(-24)}`
+        })
+        .slice(0, 6)
+        .join('|')
+
       const activeNavNode = document.querySelector(
         'nav [aria-current="page"], aside .active, .sidebar .active, nav a.active'
       )
@@ -1134,9 +1173,10 @@ async function observeFrameElements(
       if (visiblePwdCount > 0 && visibleInputCount <= 4) {
         pageType = 'auth'
       } else if (
-        visibleSelectOrChoiceCount >= 1 &&
-        visibleInputCount <= 3 &&
-        (!hasVisibleSubmitOrNext || isOnboardingOrRegRoute)
+        (visibleSelectOrChoiceCount >= 1 &&
+          visibleInputCount <= 3 &&
+          (!hasVisibleSubmitOrNext || isOnboardingOrRegRoute)) ||
+        (visibleInputCount >= 1 && !hasVisibleSubmitOrNext)
       ) {
         pageType = 'form_progressive'
       } else if (wizardStep && visibleInputCount >= 2) {
@@ -1154,7 +1194,13 @@ async function observeFrameElements(
       const formState = Array.from(document.querySelectorAll('input, select, textarea'))
         .filter((x) => {
           const t = ((x as HTMLInputElement).type || '').toLowerCase()
-          return isVis(x) || t === 'checkbox' || t === 'radio' || t === 'file'
+          if (t === 'file') {
+            const grp =
+              x.closest('.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, section, fieldset') ||
+              x.parentElement
+            return isVis(x) || Boolean(grp && isVis(grp) && !isCollapsedAncestor(grp))
+          }
+          return isVis(x) || t === 'checkbox' || t === 'radio'
         })
         .map((x) => {
           const f = x as HTMLInputElement
@@ -1165,9 +1211,13 @@ async function observeFrameElements(
                 ? f.checked
                   ? '1'
                   : '0'
-                : f.value
-                  ? '1'
-                  : '0'
+                : f.type === 'password'
+                  ? f.value
+                    ? `1:${f.value.length}:${Array.from(f.value).reduce((acc, ch) => acc + ch.charCodeAt(0), 0)}`
+                    : '0'
+                  : f.value
+                    ? '1'
+                    : '0'
           return `${f.name || f.id}:${filled}${f.getAttribute('aria-invalid') === 'true' ? '!' : ''}`
         })
 
@@ -1187,6 +1237,8 @@ async function observeFrameElements(
           footerRect.bottom > 0
       )
 
+      const bodyTextSample = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 4000)
+
       return {
         url: window.location.href,
         pathname: `${window.location.pathname}${window.location.search}`,
@@ -1197,12 +1249,14 @@ async function observeFrameElements(
         breadcrumbs,
         wizardStep,
         headings,
+        bodyTextSample,
         dialogs,
         hasFloatingPopup: visiblePopups.length > 0,
         alerts,
         forms,
         tables,
         brokenImages,
+        uploadedPreviewSig,
         elements,
         nextIdx: idx,
         formState,
@@ -1271,6 +1325,7 @@ export async function observe(
   const h = (s: string) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 8)
   const fpSource = JSON.stringify({
     path: mainRaw.pathname,
+    wizardStep: mainRaw.wizardStep || '',
     dialogs: mainRaw.dialogs.map((d) => d.title),
     popup: mainRaw.hasFloatingPopup,
     headings: mainRaw.headings.slice(0, 5),
@@ -1278,6 +1333,7 @@ export async function observe(
     pager: mainRaw.pager,
     scrollBucket: Math.floor((mainRaw.scroll?.scrollY || 0) / 400),
     form: h(mainRaw.formState.join(',')),
+    uploadedPreview: mainRaw.uploadedPreviewSig || '',
     alerts: h(mergedAlerts.join('~')),
     els: allElements
       .map(
@@ -1287,6 +1343,8 @@ export async function observe(
       .join(';'),
   })
   const fingerprint = crypto.createHash('sha1').update(fpSource).digest('hex').slice(0, 12)
+
+  const bodyTextSample = vault ? vault.scrub(mainRaw.bodyTextSample || '') : (mainRaw.bodyTextSample || '')
 
   return {
     url: mainRaw.url,
@@ -1298,6 +1356,7 @@ export async function observe(
     breadcrumbs: mainRaw.breadcrumbs,
     wizardStep: mainRaw.wizardStep,
     headings: mainRaw.headings,
+    bodyTextSample,
     dialogs: mainRaw.dialogs,
     hasFloatingPopup: mainRaw.hasFloatingPopup,
     alerts: mergedAlerts,
@@ -1363,7 +1422,9 @@ export function serializeObservation(obs: Observation): string {
     metaBits,
     `HEADINGS: ${obs.headings.map(esc).join(' | ') || 'none'}${obs.breadcrumbs.length ? ` · BREADCRUMBS: ${obs.breadcrumbs.map(esc).join(' > ')}` : ''}`,
     ...(obs.pageType === 'form_progressive'
-      ? ['PROGRESSIVE_GATE: Select/choose the visible dropdown or option controls first to reveal the remaining form fields.']
+      ? [
+          'PROGRESSIVE_GATE: Submit button is not visible yet. Fields reveal step-by-step as you click/fill/select the currently visible controls. Fill the visible empty input(s) first — do NOT run standardChecks or scroll to page footer forms until the Submit button appears.',
+        ]
       : []),
     ...(obs.scroll
       ? [

@@ -11,6 +11,7 @@ export interface SummarizeRunStepInput {
   checkPerformed?: string | null
   thought?: string
   actions?: string[]
+  blockedReasons?: string[]
   verdict?: string
   detail?: string
   preUrl?: string
@@ -181,11 +182,22 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   ].filter(Boolean)
   const where = whereParts.join(' ') || shortPath(input.startUrl)
 
+  const isStuckOrBudget =
+    input.terminationReason === 'stuck' || Boolean(input.terminationReason?.startsWith('budget_'))
+  const usableItemNote =
+    firstProblemItem?.note && !/^successfully\b/i.test(firstProblemItem.note.trim())
+      ? firstProblemItem.note
+      : undefined
+
   const why = cleanText(
     input.terminationDetail ||
-      firstProblemItem?.note ||
-      topBug?.title ||
+      (isStuckOrBudget
+        ? lastFailedStep?.blockedReasons?.[0] || reasonToPlainText(input.terminationReason)
+        : undefined) ||
+      usableItemNote ||
+      lastFailedStep?.blockedReasons?.[0] ||
       lastFailedStep?.errorMessage ||
+      topBug?.title ||
       lastFailedStep?.detail ||
       reasonToPlainText(input.terminationReason),
     300
@@ -194,15 +206,23 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   const endIdx = lastFailedIdx >= 0 ? lastFailedIdx + 1 : input.steps.length
   const recentBeforeFail = input.steps
     .slice(0, endIdx)
-    .filter((s) => s.actions?.length || s.detail || s.checkPerformed)
+    .filter((s) => s.actions?.length || s.blockedReasons?.length || s.checkPerformed || s.detail)
     .slice(-3)
-    .map((s) => cleanText(s.actions?.[0] || s.detail || s.checkPerformed, 90))
+    .map((s) =>
+      cleanText(
+        s.actions?.[0] || s.blockedReasons?.[0] || s.checkPerformed || s.detail,
+        90
+      )
+    )
     .filter(Boolean)
 
   const how = recentBeforeFail.length
     ? cleanText(
         `The test performed: ${recentBeforeFail.join(' -> ')}. Then it could not continue because: ${
-          lastFailedStep?.detail || lastFailedStep?.errorMessage || firstProblemItem?.note || why
+          lastFailedStep?.blockedReasons?.[0] ||
+          lastFailedStep?.errorMessage ||
+          lastFailedStep?.detail ||
+          why
         }`,
         380
       )
@@ -256,7 +276,9 @@ export async function summarizeRun(
       (i) => `- [${i.status}] ${i.title}${i.note ? ` — ${i.note}` : ''}`
     )
     const stepLines = input.steps.slice(0, 20).map((s, idx) => {
-      const act = s.actions?.length ? s.actions.join('; ') : s.checkPerformed || s.thought || ''
+      const act = s.actions?.length
+        ? s.actions.join('; ')
+        : s.blockedReasons?.[0] || s.checkPerformed || s.thought || ''
       const res = s.detail || s.errorMessage || s.status
       return `${idx + 1}. [${s.status}] ${cleanText(act, 120)} => ${cleanText(res, 140)} (${shortPath(s.postUrl || s.preUrl)})`
     })

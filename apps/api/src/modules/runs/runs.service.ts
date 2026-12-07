@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { prisma } from '@testing-agent/db'
 import { buildFallbackRunOverview } from '@testing-agent/ai'
 import type { ModelRoutingConfig } from '@testing-agent/shared'
@@ -10,6 +12,20 @@ import {
 import { emitRunEvent, getLatestRunFrame } from '../../realtime/eventBridge'
 import { AppError } from '../../utils/errors'
 import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
+
+function findRecordedVideoUrl(runId: string): string | null {
+  try {
+    const shotRoot = path.resolve(process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots')
+    const safeDir = runId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const dir = path.join(shotRoot, safeDir)
+    if (!fs.existsSync(dir)) return null
+    const webm = fs.readdirSync(dir).find((f) => f.endsWith('.webm'))
+    if (!webm) return null
+    return `/api/v1/videos/${encodeURIComponent(safeDir)}/${encodeURIComponent(webm)}`
+  } catch {
+    return null
+  }
+}
 
 export const runsService = {
   async list(filters: {
@@ -123,14 +139,27 @@ export const runsService = {
       },
     })
     if (!run) throw new AppError(404, 'NOT_FOUND', 'Run not found')
-    const totalCases = run.caseResults.length
-    const passedCases = run.caseResults.filter((c) => c.status === 'passed').length
-    const failedCases = run.caseResults.filter((c) => c.status === 'failed' || c.status === 'error').length
+    const reportSummary = (run.report?.summary as Record<string, any> | undefined) || undefined
+    const isAuto = run.mode === 'autonomous'
+    const scopeItems: any[] = Array.isArray((run.testScope as any)?.items) ? (run.testScope as any).items : []
+    const totalCases = isAuto
+      ? typeof reportSummary?.totalItems === 'number'
+        ? reportSummary.totalItems
+        : scopeItems.length
+      : run.caseResults.length
+    const passedCases = isAuto
+      ? typeof reportSummary?.passedItems === 'number'
+        ? reportSummary.passedItems
+        : scopeItems.filter((i) => i.status === 'passed').length
+      : run.caseResults.filter((c) => c.status === 'passed').length
+    const failedCases = isAuto
+      ? typeof reportSummary?.failedItems === 'number'
+        ? reportSummary.failedItems
+        : scopeItems.filter((i) => i.status === 'failed' || i.status === 'blocked').length
+      : run.caseResults.filter((c) => c.status === 'failed' || c.status === 'error').length
     const computedPassRate =
       run.report?.passRate ??
       (totalCases > 0 ? Math.round((passedCases / totalCases) * 100) : 0)
-
-    const reportSummary = (run.report?.summary as Record<string, any> | undefined) || undefined
     let overview = reportSummary?.overview ?? null
     if (!overview && ['passed', 'failed', 'error', 'cancelled'].includes(run.status)) {
       overview = buildFallbackRunOverview({
@@ -147,6 +176,7 @@ export const runsService = {
           checkPerformed: step.checkPerformed,
           thought: step.requestSummary?.thought,
           actions: step.requestSummary?.actions,
+          blockedReasons: step.requestSummary?.blockedReasons,
           verdict: step.responseSummary?.verdict,
           detail: step.responseSummary?.detail,
           preUrl: step.requestSummary?.preUrl,
@@ -162,6 +192,12 @@ export const runsService = {
       })
     }
 
+    const resolvedVideoUrl =
+      reportSummary?.videoUrl ??
+      (['passed', 'failed', 'error', 'cancelled'].includes(run.status)
+        ? findRecordedVideoUrl(run.id)
+        : null)
+
     return {
       ...run,
       taskTitle: run.task.title,
@@ -173,7 +209,7 @@ export const runsService = {
       passedCases,
       failedCases,
       overview,
-      videoUrl: reportSummary?.videoUrl ?? null,
+      videoUrl: resolvedVideoUrl,
       latestFrame:
         run.status === 'running' || run.status === 'queued'
           ? getLatestRunFrame(run.id) ?? null

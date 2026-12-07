@@ -134,7 +134,7 @@ function ConfigSideDrawer({
             <button
               type="submit"
               disabled={loading}
-              className="h-10 px-5 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50 cursor-pointer flex items-center gap-2"
+              className="h-10 px-5 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none disabled:opacity-50 cursor-pointer flex items-center gap-2"
             >
               {loading ? (
                 <>
@@ -724,7 +724,7 @@ export default function WebsiteConfigPage({
                 websiteId: website?.id || params.id,
               })
             }
-            className="gap-1.5 font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-lg px-4 py-2 text-[13px] shadow-none h-9"
+            className="gap-1.5 font-medium bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] rounded-lg px-4 py-2 text-[13px] shadow-none h-9"
           >
             <Sparkles className="h-4 w-4" /> Create task
           </Button>
@@ -775,7 +775,7 @@ export default function WebsiteConfigPage({
                 <button
                   type="button"
                   onClick={handleOpenAddRole}
-                  className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                  className="h-8 px-3.5 text-[12px] font-medium bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] rounded-[6px] transition-colors shadow-none cursor-pointer"
                 >
                   + Add role
                 </button>
@@ -878,7 +878,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={() => handleSaveSection("roles")}
-                className="h-10 px-4 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save roles
               </button>
@@ -912,7 +912,7 @@ export default function WebsiteConfigPage({
                 <button
                   type="button"
                   onClick={handleOpenAddModule}
-                  className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                  className="h-8 px-3.5 text-[12px] font-medium bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] rounded-[6px] transition-colors shadow-none cursor-pointer"
                 >
                   + Add module
                 </button>
@@ -1014,7 +1014,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={() => handleSaveSection("modules")}
-                className="h-10 px-4 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save modules
               </button>
@@ -1177,7 +1177,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={handleSaveAuthFlow}
-                className="h-10 px-4 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save auth flow
               </button>
@@ -1204,7 +1204,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={handleOpenAddRule}
-                className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                className="h-8 px-3.5 text-[12px] font-medium bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] rounded-[6px] transition-colors shadow-none cursor-pointer"
               >
                 + Add rule
               </button>
@@ -1305,7 +1305,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={() => handleSaveSection("business rules")}
-                className="h-10 px-4 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save business rules
               </button>
@@ -1405,7 +1405,7 @@ export default function WebsiteConfigPage({
               <button
                 type="button"
                 onClick={handleSaveInstructions}
-                className="h-10 px-4 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
+                className="h-10 px-4 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none shrink-0 cursor-pointer"
               >
                 Save instructions
               </button>
@@ -1440,7 +1440,7 @@ export default function WebsiteConfigPage({
                 <button
                   type="button"
                   onClick={handleOpenAddCredential}
-                  className="h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white rounded-[6px] transition-colors shadow-none cursor-pointer"
+                  className="h-8 px-3.5 text-[12px] font-medium bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] rounded-[6px] transition-colors shadow-none cursor-pointer"
                 >
                   + Add credential
                 </button>

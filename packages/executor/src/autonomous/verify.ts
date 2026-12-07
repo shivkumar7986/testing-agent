@@ -91,8 +91,45 @@ export async function verifyExpectation(
         ]
           .join(' ')
           .toLowerCase()
-        met = needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint
-        detail = met ? `Visible text "${expect.text || 'update'}" confirmed` : `Expected "${expect.text}" not visible`
+
+        const preHaystack = [
+          pre.title,
+          ...pre.headings,
+          ...pre.alerts,
+          ...pre.elements.map((e) => e.name),
+          pre.bodyTextSample || '',
+        ]
+          .join(' ')
+          .toLowerCase()
+
+        const foundNow = needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint
+        const alreadyInPre = Boolean(needle && preHaystack.includes(needle))
+
+        if (foundNow && alreadyInPre) {
+          const preFieldKeys = pre.formState.map((s) => s.split(':')[0]).join(',')
+          const postFieldKeys = post.formState.map((s) => s.split(':')[0]).join(',')
+          const progressed =
+            post.pathname !== pre.pathname ||
+            post.wizardStep !== pre.wizardStep ||
+            preFieldKeys !== postFieldKeys ||
+            pre.headings.join('|') !== post.headings.join('|') ||
+            post.dialogs.length !== pre.dialogs.length
+          const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
+          const newErr =
+            newAlerts.find((a) => /\b(error|required|invalid|missing|please|fail)\b/i.test(a)) ||
+            (pageError && !pre.alerts.includes(pageError) ? pageError : null)
+
+          if (progressed && !newErr) {
+            met = true
+            detail = `Progressed and confirmed "${expect.text}"`
+          } else {
+            met = false
+            detail = `Text "${expect.text}" was already on page and step did not advance${newErr ? ` (${newErr})` : ''}`
+          }
+        } else {
+          met = foundNow
+          detail = met ? `Visible text "${expect.text || 'update'}" confirmed` : `Expected "${expect.text}" not visible`
+        }
         break
       }
       case 'text_disappears': {
@@ -139,7 +176,7 @@ export async function verifyExpectation(
     if (expect.kind === 'url_changes' && livePath !== pre.pathname) {
       met = true
       detail = `Navigated to ${livePath}`
-    } else if (expect.kind === 'text_appears' && expect.text) {
+    } else if (expect.kind === 'text_appears' && expect.text && !detail.includes('already on page')) {
       const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
       if (bodyText.includes(expect.text.toLowerCase())) {
         met = true
@@ -264,6 +301,7 @@ export async function verifyExpectation(
     !ctx?.isSubmission &&
     !emittedSubmissionFinding &&
     !pageError &&
+    !detail.includes('already on page') &&
     post.fingerprint !== pre.fingerprint &&
     post.telemetry.consoleErrors.length === 0 &&
     post.telemetry.failedRequests.length === 0

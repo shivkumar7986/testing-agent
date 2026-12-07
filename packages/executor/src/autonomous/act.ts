@@ -65,6 +65,7 @@ export interface ActResult {
   sawLoader?: boolean
   stillLoading?: boolean
   waitedMs?: number
+  revealedNewFields?: boolean
   summary: string
 }
 
@@ -356,14 +357,56 @@ async function executeAction(
         const loc = await resolveHandle(page, action.agentId, elInfo)
         if (loc) await loc.evaluate((el, y) => el.scrollBy(0, y), dy).catch(() => {})
       } else {
-        const preY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
-        await page.mouse.wheel(0, dy).catch(() => {})
-        await page.waitForTimeout(250)
-        const postY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
-        if (postY === preY) {
-          await page
-            .evaluate((y) => window.scrollBy({ top: y, behavior: 'instant' as ScrollBehavior }), dy)
-            .catch(() => {})
+        let scrolledModal = false
+        if (obs.dialogs.length > 0) {
+          scrolledModal = await page
+            .evaluate((y) => {
+              const modalSel =
+                '[role="dialog"], dialog[open], .modal.show, .modal.in, .modal[style*="display: block"], .modal[style*="display:block"], .jconfirm.jconfirm-open'
+              const dialogs = Array.from(document.querySelectorAll(modalSel)).filter((el) => {
+                const s = window.getComputedStyle(el)
+                const r = el.getBoundingClientRect()
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 160 && r.height > 100
+              })
+              if (dialogs.length === 0) return false
+              let topDialog = dialogs[dialogs.length - 1]
+              let bestZ = -Infinity
+              for (const d of dialogs) {
+                const z = parseInt(window.getComputedStyle(d).zIndex || '0', 10)
+                const effZ = Number.isFinite(z) ? z : 0
+                if (effZ >= bestZ) {
+                  bestZ = effZ
+                  topDialog = d
+                }
+              }
+              const candidates = [topDialog, ...Array.from(topDialog.querySelectorAll('*'))]
+              const scrollables = candidates.filter((el) => {
+                const s = window.getComputedStyle(el)
+                return (
+                  (s.overflowY === 'auto' || s.overflowY === 'scroll') &&
+                  el.scrollHeight > el.clientHeight + 20
+                )
+              })
+              scrollables.sort((a, b) => b.scrollHeight - a.scrollHeight)
+              for (const target of scrollables) {
+                const before = target.scrollTop
+                target.scrollBy(0, y)
+                if (target.scrollTop !== before) return true
+              }
+              return false
+            }, dy)
+            .catch(() => false)
+        }
+        if (!scrolledModal) {
+          const preY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
+          await page.mouse.wheel(0, dy).catch(() => {})
+          await page.waitForTimeout(250)
+          const postY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
+          if (postY === preY) {
+            await page
+              .evaluate((y) => window.scrollBy({ top: y, behavior: 'instant' as ScrollBehavior }), dy)
+              .catch(() => {})
+          }
         }
       }
       await page.waitForTimeout(250)
@@ -473,6 +516,17 @@ async function executeAction(
 
         await waitForActionSettled(page)
 
+        if (/\b(next|continue|preview)\b/i.test(label)) {
+          await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
+          const deadline = Date.now() + 1500
+          while (Date.now() < deadline) {
+            const btnDisabled = await loc.isDisabled().catch(() => false)
+            if (!btnDisabled) break
+            await page.waitForTimeout(150)
+          }
+          await waitForAnimationsSettled(page, 800)
+        }
+
         if (obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
           await page
             .waitForFunction(
@@ -528,6 +582,18 @@ async function executeAction(
           }))
           .catch(() => ({ tag: '', type: '' }))
 
+        if (
+          tagInfo.tag === 'textarea' ||
+          tagInfo.tag === 'select' ||
+          (tagInfo.tag === 'input' && tagInfo.type !== 'file')
+        ) {
+          return {
+            stale: false,
+            error: `Element "${label}" is a ${tagInfo.tag} (${tagInfo.type || 'text'}) field, not a file upload control. Use upload only on role="file" or [file_trigger] elements.`,
+            summary: `Upload skipped — "${label}" is not a file input`,
+          }
+        }
+
         if (tagInfo.tag === 'input' && tagInfo.type === 'file') {
           await loc.setInputFiles(payload, { timeout: 6000 })
           await loc
@@ -546,7 +612,7 @@ async function executeAction(
             const containerFileId = await loc
               .evaluate((el) => {
                 const container =
-                  el.closest('.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, form') ||
+                  el.closest('.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col') ||
                   el.parentElement
                 const inp = container?.querySelector('input[type="file"]') as HTMLInputElement | null
                 if (!inp) return null
@@ -557,9 +623,14 @@ async function executeAction(
               })
               .catch(() => null)
 
-            const targetInput = containerFileId
-              ? page.locator(containerFileId).first()
-              : page.locator('input[type="file"]').first()
+            if (!containerFileId) {
+              return {
+                stale: false,
+                error: `No file input found inside "${label}" container. Pick the actual role="file" element instead.`,
+                summary: `Upload skipped — no file input in "${label}"`,
+              }
+            }
+            const targetInput = page.locator(containerFileId).first()
             await targetInput.setInputFiles(payload, { timeout: 5000 })
             await targetInput
               .evaluate((el) => {
@@ -738,11 +809,13 @@ async function executeAction(
         rawVal = normalizeDateInput(rawVal)
       }
 
+      let revealedNewFields = false
       if (inputMeta.isContentEditable) {
         await loc.click({ timeout: 4000 })
         await page.keyboard.press('ControlOrMeta+A').catch(() => {})
         await page.keyboard.press('Backspace').catch(() => {})
         await page.keyboard.type(rawVal, { delay: 10 })
+        await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
       } else if (inputMeta.readOnly) {
         await loc.evaluate((el, v) => {
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
@@ -751,21 +824,46 @@ async function executeAction(
           el.dispatchEvent(new Event('input', { bubbles: true }))
           el.dispatchEvent(new Event('change', { bubbles: true }))
         }, rawVal)
+        await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
       } else {
+        const countVisibleControls = () =>
+          page
+            .evaluate(() =>
+              Array.from(document.querySelectorAll('input:not([type="hidden"]), select, textarea, button')).filter(
+                (el) => {
+                  const s = getComputedStyle(el)
+                  const r = el.getBoundingClientRect()
+                  return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+                }
+              ).length
+            )
+            .catch(() => 0)
+        const preVisCount = await countVisibleControls()
+        await loc.click({ timeout: 3000 }).catch(() => {})
+        await loc.focus().catch(() => {})
         await loc.fill(rawVal, { timeout: 6000 })
         await loc
           .evaluate((el) => {
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+            el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }))
             el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }))
             el.dispatchEvent(new Event('change', { bubbles: true }))
           })
           .catch(() => {})
+        await page.waitForTimeout(180)
+        await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
+        const postVisCount = await countVisibleControls()
+        if (postVisCount > preVisCount) {
+          revealedNewFields = true
+          await waitForAnimationsSettled(page, 600)
+        }
       }
-      await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
       const displayVal = action.valueRef ? '[secret]' : rawVal.slice(0, 60)
       return {
         stale: false,
         locator: captured,
         framePath: elInfo?.framePath,
+        ...(revealedNewFields ? { revealedNewFields: true } : {}),
         summary: `Filled "${label}" ("${displayVal}")`,
       }
     }
