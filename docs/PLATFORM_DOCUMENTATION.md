@@ -1,7 +1,7 @@
 # Autonomous Web Testing Platform — Complete Working Guide
 
 > **Prepared For:** Leadership & Team Overview  
-> **Purpose:** Simple, module-by-module walkthrough of how our QA Testing Dashboard works from start to finish.
+> **Purpose:** Simple, module-by-module walkthrough of how our AI QA Testing Dashboard works from start to finish.
 
 ---
 
@@ -10,33 +10,21 @@
 Our platform is an **AI-powered Automated Website Testing Dashboard**.  
 Instead of writing manual test code, anyone on the QA team can simply:
 
-1. **Add a Website** (with optional login roles & test credentials).
-2. **Create a Task in plain English** (for example: *"Test the job application form and verify validation rules"*).
+1. **Add a Website** (with optional test login credentials).
+2. **Create a Task in plain English** (for example: _"Test the job application form and verify validation rules"_).
 3. **Click Run** — our AI opens a real browser, tests the website live like a human user, checks form validations automatically, captures screenshots & video, and catches bugs.
 4. **Review the Report** — get a simple plain-English summary of what passed, what failed, why it failed, and how to fix it.
 
 ```mermaid
 flowchart LR
-    A["1. Add Website<br/>(URL, Env, Roles & Login)"] --> B["2. Create Task<br/>(Write Goal in Plain English)"]
+    A["1. Add Website<br/>(URL, Env &amp; Login)"] --> B["2. Create Task<br/>(Write Goal in Plain English)"]
     B --> C["3. Watch Live Run<br/>(Live Browser + AI Checklist)"]
-    C --> D["4. Review & Share Report<br/>(Summary, Bugs, Screenshots, Video)"]
+    C --> D["4. Review &amp; Share Report<br/>(Summary, Bugs, Screenshots, Video)"]
 ```
 
 ---
 
-## 2. User Roles & Permissions
-
-The platform supports **3 user roles** so every team member gets the exact access they need:
-
-| Role | What They Can Do |
-| :--- | :--- |
-| **Admin** | Full platform control: manage all users, configure AI providers (Gemini / Ollama), manage websites & credentials, run tests, view audit logs, and control global settings. |
-| **QA Lead** | Add/manage websites & website settings, create & run tasks, review/compare reports, view audit logs, and invite/manage QA Employees. |
-| **QA Employee** | Create testing tasks, run or re-run tests, watch live executions, add notes on steps, and view/export reports. |
-
----
-
-## 3. Complete Module-by-Module Working
+## 2. Complete Module-by-Module Working
 
 ---
 
@@ -45,7 +33,7 @@ The platform supports **3 user roles** so every team member gets the exact acces
 - **Secure Sign-In:** Users log in with their work email and password. After 5 wrong password attempts, accounts temporarily lock for safety.
 - **Auto Idle Protection:** If a user leaves the dashboard idle for too long, a session pop-up asks whether to stay signed in or log out.
 - **Easy Navigation:**
-  - **Left Sidebar:** Quick access to **Dashboard, Websites, Tasks, Reports, Users, and Settings**.
+  - **Left Sidebar:** Quick access to **Dashboard, Websites, Tasks, Reports, and Settings**.
   - **Quick Search (`Cmd/Ctrl + K`):** Instantly jump to any website, task, report, or setting from anywhere.
   - **Light & Dark Theme:** Switch seamlessly between Light Mode and Dark Mode.
 
@@ -53,7 +41,7 @@ The platform supports **3 user roles** so every team member gets the exact acces
 
 ### Module 2: Dashboard (`/dashboard`)
 
-The Dashboard is the home screen showing overall QA health at a glance, customized by user role (**Admin**, **QA Lead**, or **QA Employee**):
+The Dashboard is the home screen showing overall QA health at a glance:
 
 - **Key Metrics (KPIs):**
   - Total active websites
@@ -72,8 +60,7 @@ This module is where all target websites/apps to be tested are registered and co
 - **Websites Directory:** Lists every website with its **Name**, **URL**, **Environment Badge** (`Dev`, `Staging`, `QA`, `Production`), **Status** (`Active` / `Archived`), and quick actions (**Configure**, **Archive**, **Restore**).
 - **Add Website Drawer:** Add a new website by entering its Name, Base URL, Login URL, Environment, and whether it is an Internal/Private site.
 - **Website Configuration (`/websites/:id/config`):**
-  - **Website Roles:** Define test user roles for that site (e.g., `Admin`, `Candidate`, `Pro User`, `Customer`) and their starting pages.
-  - **Encrypted Credentials Vault:** Store test usernames and passwords per role securely (encrypted so passwords are never exposed in plain text or shared with AI models).
+  - **Test Accounts & Login Vault:** Store test usernames and passwords securely (encrypted so passwords are never exposed in plain text or shared with AI models).
   - **Saved Login Sessions:** Automatically remembers logged-in sessions so repeated tests don't waste time logging in again (unless testing a fresh sign-up/login flow).
   - **Business Rules & Modules:** Optional instructions or known page modules that guide the AI on domain-specific rules.
 
@@ -81,12 +68,12 @@ This module is where all target websites/apps to be tested are registered and co
 
 ### Module 4: Tasks (`/tasks`)
 
-A **Task** defines *what* you want the AI to test on a website.
+A **Task** defines _what_ you want the AI to test on a website.
 
 - **Tasks List:** Searchable & filterable table (by website, status, or keyword) showing each task's Title, Target Website, Last Run Status, Pass Rate, and one-click **Run Now** button.
 - **Create Task Drawer:**
-  1. Select **Website** and **Test Role** (if login is needed).
-  2. Write the **Testing Goal** in simple English (e.g., *"Register as a new user, validate all required fields, and confirm successful submission"*).
+  1. Select **Website** and test account (if login is needed).
+  2. Write the **Testing Goal** in simple English (e.g., _"Register as a new user, validate all required fields, and confirm successful submission"_).
   3. **AI Goal Helper:** Click to automatically improve or generate a clear testing goal.
   4. **Execution Settings (Optional):**
      - **Step Limit:** Maximum steps the AI can take (default `60`).
@@ -120,6 +107,7 @@ When a user clicks **Run**, the platform opens the **Live Run Screen** where eve
 Once a run finishes (or while inspecting a run/report), all results are organized into **4 clear tabs**:
 
 #### Tab 1: Overview (Executive Summary)
+
 - **Verdict Banner:** Clearly shows **Goal Achieved**, **Goal Not Completed**, or **Stopped Early**.
 - **Plain-English Summary:** Non-technical explanation of what was tested and the final outcome.
 - **Clickable Test Checks Strip:** Quick pills for every check (`TC-1`, `TC-2`, ...) with color dots (Green = Passed, Amber = Blocked, Red = Failed) and inline bug badges (`2 bugs`). Clicking any pill jumps straight to that check's details.
@@ -127,6 +115,7 @@ Once a run finishes (or while inspecting a run/report), all results are organize
 - **What the Run Achieved + Next Step:** Highlights everything that worked and suggests the clearest next action.
 
 #### Tab 2: Test Cases (Step-by-Step Proof)
+
 - **Status Filters:** Filter cases by `All`, `Failed`, `Blocked`, and `Passed`.
 - **Root Cause & Suggested Fix:** Plain explanation of any failure and what to check.
 - **Step Waterfall Timeline:** Every browser action executed (Navigate, Fill, Select, Upload, Click, Validate) with timing. Clicking any step expands:
@@ -137,6 +126,7 @@ Once a run finishes (or while inspecting a run/report), all results are organize
 - **Network & Console Sub-Tab:** Shows technical browser console errors or failed API calls linked to that test case.
 
 #### Tab 3: Bugs & Form Validation Coverage
+
 - **Category Filters:** Filter bugs by `All`, `Form Validation`, `Functional`, `Console & Network`, or `Other` (automatically merges duplicate console/HTTP errors so counts stay clean).
 - **Bug Cards (`B1`, `B2`, ...):** Each bug expands to show **Expected Behavior vs. Actual Behavior**, **Suggested Fix**, and a **View Step →** button that jumps directly to the failing step.
 - **Automated Form Validation Coverage:** Shows all built-in form checks automatically verified by the platform:
@@ -151,55 +141,37 @@ Once a run finishes (or while inspecting a run/report), all results are organize
 - **Minor Suggestions Card:** Lists helpful non-blocking UI/accessibility improvements (like missing labels or broken images).
 
 #### Tab 4: Video Recording
+
 - Full **WebM video replay** of the entire browser test session from start to finish.
 - Includes timeline scrubber, **Play/Pause**, **-10s / -5s / +5s / +10s** skip buttons, **Playback Speed (`0.75x` to `2x`)**, Mute, Fullscreen, and keyboard shortcuts.
 
 ---
 
-### Module 7: Reports & Run Comparison (`/reports`)
+### Module 7: Reports (`/reports`)
 
 Every finished run automatically generates a permanent **QA Report**.
 
 - **Reports Hub (`/reports`):** Searchable list of all completed test runs showing Website, Task, Pass Rate %, Bugs Found, Duration, and Date.
 - **View Full Report (`/reports/:id`):** Opens the complete 4-tab inspector (Overview, Test Cases, Bugs, Video).
-- **Compare Two Runs (`/reports/compare`):** Select any two runs of a task to compare them side-by-side — immediately see:
-  - Which checks newly failed (**Regressions**)
-  - Which checks were fixed (**Improvements**)
-  - Speed / duration differences step by step
 - **Share & Export:**
   - **Share Link:** Generate a secure temporary shareable link (e.g., valid for 72 hours) to send to developers or stakeholders.
   - **Export Data:** Download the full report as **JSON** or a step-by-step **CSV** spreadsheet.
 
 ---
 
-### Module 8: Team / Users (`/users`)
+### Module 8: Settings — AI Providers (`/settings/providers`)
 
-- **Team Directory:** View all team members with their Name, Email, Role badge (`Admin`, `QA Lead`, `QA Employee`), Account Status (`Active` / `Disabled`), and Last Login time.
-- **Manage Members:**
-  - **Admin** can add, edit, change roles, or disable any user.
-  - **QA Lead** can add and manage **QA Employees**.
+Manage and switch the AI engine powering autonomous testing directly from the dashboard:
 
----
-
-### Module 9: Settings (`/settings`)
-
-Settings are neatly divided into 3 sub-sections:
-
-1. **General Settings (`/settings/general`):**
-   - Configure workspace defaults (default step budgets, retention preferences).
-   - **API Tokens:** Create or revoke named API tokens for CI/CD integrations.
-   - **Emergency Kill-Switch (Admin Only):** One-click emergency button to immediately stop all running/queued tests across the workspace.
-2. **AI Providers (`/settings/providers` — Admin Only):**
-   - Configure **Google Gemini** (cloud AI with API key) or **Ollama** (private local AI server).
-   - Enable/disable providers, choose the default AI model, run a live **Test Connection** check, and view 30-day AI usage statistics.
-3. **Audit Log (`/settings/audit` — Admin & QA Lead):**
-   - Complete chronological history of important workspace actions (user logins, website/credential changes, user role updates, settings edits) showing **Who did it, What changed, and When**.
+- **Google Gemini (Cloud AI):** Configure your encrypted Gemini API key, select the default model, and enable/disable vision capabilities.
+- **Ollama (Local / Private AI):** Connect to a self-hosted Ollama server via Base URL and pick from available local models.
+- **Default Provider & Live Health Check:** Toggle which provider is active by default, run a one-click **Test Connection** check, and view 30-day AI usage statistics.
 
 ---
 
-## 4. Summary of Key Benefits for Management
+## 3. Summary of Key Benefits for Management
 
 - **Faster QA Cycles:** Create and run full end-to-end tests in minutes using plain English instead of days of manual scripting.
 - **Complete Proof for Every Bug:** Developers receive exact reproduction steps, Expected vs. Actual comparisons, per-step screenshots, network/console logs, and full video recordings.
 - **Zero Technical Barrier for Stakeholders:** The Overview tab translates technical test runs into clear business-friendly summaries ready for product and leadership reviews.
-- **Safe for Staging & Live Environments:** Built-in credential encryption, destructive-action approvals, and an Admin kill-switch keep testing safe and controlled.
+- **Safe for Staging & Live Environments:** Built-in credential encryption and destructive-action approvals keep automated testing safe and controlled.
