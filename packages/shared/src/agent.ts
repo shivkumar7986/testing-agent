@@ -70,6 +70,20 @@ export const TestScope = z.object({
 })
 export type TestScope = z.infer<typeof TestScope>
 
+export const FindingCategory = z.enum(['functional', 'form_validation', 'console_network', 'ui_accessibility'])
+export type FindingCategory = z.infer<typeof FindingCategory>
+
+export const FindingSeverity = z.enum(['critical', 'major', 'minor', 'info'])
+export type FindingSeverity = z.infer<typeof FindingSeverity>
+
+export const ModelReportedIssue = z.object({
+  category: FindingCategory,
+  severity: FindingSeverity,
+  title: z.string().max(160),
+  detail: z.string().max(500),
+})
+export type ModelReportedIssue = z.infer<typeof ModelReportedIssue>
+
 export const AgentDecision = z.object({
   thought: z.string().max(300),
   checklistItemId: z.string().optional(),
@@ -84,6 +98,7 @@ export const AgentDecision = z.object({
       })
     )
     .default([]),
+  reportedIssues: z.array(ModelReportedIssue).max(5).default([]),
 })
 export type AgentDecision = z.infer<typeof AgentDecision>
 
@@ -118,12 +133,6 @@ export const AgentActionWire = z.object({
 export const AgentDecisionWire = AgentDecision.extend({
   actions: z.array(AgentActionWire).min(1).max(8),
 })
-
-export const FindingCategory = z.enum(['functional', 'form_validation', 'console_network', 'ui_accessibility'])
-export type FindingCategory = z.infer<typeof FindingCategory>
-
-export const FindingSeverity = z.enum(['critical', 'major', 'minor', 'info'])
-export type FindingSeverity = z.infer<typeof FindingSeverity>
 
 export const Finding = z.object({
   id: z.string(),
@@ -178,6 +187,7 @@ export const AutonomousConfig = z.object({
   routing: ModelRoutingConfig.optional(),
   vision: z.enum(['off', 'on_demand']).default('off'),
   recordVideo: z.boolean().default(true),
+  viewport: z.enum(['desktop', 'tablet', 'mobile']).default('desktop'),
 })
 export type AutonomousConfig = z.infer<typeof AutonomousConfig>
 

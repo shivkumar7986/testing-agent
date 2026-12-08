@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chromium, type BrowserContext, type Page, type Request } from 'playwright'
+import { DOM_HELPERS_INIT_SCRIPT } from './autonomous/domHelpers'
 export {
   inspectPage,
   inspectLivePage,
@@ -28,6 +29,7 @@ export type RunOptions = {
   stepTimeoutMs?: number
   shotDir?: string
   recordVideo?: boolean
+  viewport?: 'desktop' | 'tablet' | 'mobile'
   onFrame?: (dataUrl: string) => void
   storageState?: any
   autoAuth?: {
@@ -124,13 +126,25 @@ export async function installGuard(context: BrowserContext, p: Policy, blocked: 
 
 const safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_')
 
+function resolveViewport(preset?: 'desktop' | 'tablet' | 'mobile'): { width: number; height: number } {
+  switch (preset) {
+    case 'tablet':
+      return { width: 768, height: 1024 }
+    case 'mobile':
+      return { width: 390, height: 844 }
+    default:
+      return { width: 1280, height: 800 }
+  }
+}
+
 export async function launchSession(
   policy: Policy,
-  opts: Pick<RunOptions, 'runId' | 'stepTimeoutMs' | 'shotDir' | 'onFrame' | 'storageState' | 'recordVideo'> = {}
+  opts: Pick<RunOptions, 'runId' | 'stepTimeoutMs' | 'shotDir' | 'onFrame' | 'storageState' | 'recordVideo' | 'viewport'> = {}
 ) {
   const stepTimeout = opts.stepTimeoutMs ?? 8000
   const shotDir = path.join(opts.shotDir ?? '/tmp/sentinel-shots', safeName(opts.runId ?? 'local'))
   fs.mkdirSync(shotDir, { recursive: true })
+  const viewport = resolveViewport(opts.viewport)
 
   const blocked: string[] = []
   const headless = process.env.PLAYWRIGHT_HEADLESS !== 'false'
@@ -144,13 +158,14 @@ export async function launchSession(
   try {
     const context = await browser.newContext({
       serviceWorkers: 'block',
-      acceptDownloads: false,
-      viewport: { width: 1280, height: 800 },
-      ...(opts.recordVideo !== false ? { recordVideo: { dir: shotDir, size: { width: 1280, height: 800 } } } : {}),
+      acceptDownloads: true,
+      viewport,
+      ...(opts.recordVideo !== false ? { recordVideo: { dir: shotDir, size: viewport } } : {}),
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
     })
     // Guard against esbuild/tsx keepNames helper (__name) inside browser evaluate() calls
     await context.addInitScript('window.__name = window.__name || function(t){ return t; };')
+    await context.addInitScript(DOM_HELPERS_INIT_SCRIPT)
     await installGuard(context, policy, blocked)
     const page = await context.newPage()
     page.setDefaultTimeout(stepTimeout)
@@ -174,8 +189,8 @@ export async function launchSession(
         await cdp.send('Page.startScreencast', {
           format: 'jpeg',
           quality: 62,
-          maxWidth: 1280,
-          maxHeight: 800,
+          maxWidth: viewport.width,
+          maxHeight: viewport.height,
           everyNthFrame: 3,
         })
       } catch {

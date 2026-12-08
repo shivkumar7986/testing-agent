@@ -463,6 +463,14 @@ function clampStructuredOutput(raw: any): void {
       }
     }
   }
+  if (Array.isArray(raw.reportedIssues)) {
+    if (raw.reportedIssues.length > 5) raw.reportedIssues = raw.reportedIssues.slice(0, 5)
+    for (const iss of raw.reportedIssues) {
+      if (!iss || typeof iss !== 'object') continue
+      if (typeof iss.title === 'string') iss.title = clampStr(iss.title, 160)
+      if (typeof iss.detail === 'string') iss.detail = clampStr(iss.detail, 500)
+    }
+  }
   if (Array.isArray(raw.items)) {
     if (raw.items.length > 40) raw.items = raw.items.slice(0, 40)
     for (const it of raw.items) {

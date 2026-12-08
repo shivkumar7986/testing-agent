@@ -1,4 +1,4 @@
-import type { Page } from 'playwright'
+import type { Page, Route } from 'playwright'
 import { EXPLICIT_MODAL_SELECTOR, FALLBACK_MODAL_SELECTOR } from './autonomous/observe'
 
 export interface StandardCheckResult {
@@ -80,6 +80,7 @@ interface SemanticInventory {
 interface BaselineContext {
   submitDisabledAtBaseline: boolean
   baselineErrors: string[]
+  formAlive: boolean
 }
 
 const FILL_TIMEOUT_MS = 1500
@@ -124,7 +125,9 @@ async function safeSelectIndex(page: Page, selector: string, index: number): Pro
       await loc.evaluate((el, idx) => {
         const sel = el as HTMLSelectElement
         if (sel && sel.options && idx >= 0 && idx < sel.options.length) {
-          sel.selectedIndex = idx
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
+          if (setter) setter.call(sel, sel.options[idx].value)
+          else sel.selectedIndex = idx
           sel.dispatchEvent(new Event('input', { bubbles: true }))
           sel.dispatchEvent(new Event('change', { bubbles: true }))
         }
@@ -143,7 +146,9 @@ async function safeSetChecked(page: Page, selector: string, checked: boolean): P
       await loc.evaluate((el, val) => {
         const inp = el as HTMLInputElement
         if (inp.checked !== val) {
-          inp.checked = val
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set
+          if (setter) setter.call(inp, val)
+          else inp.checked = val
           inp.dispatchEvent(new Event('input', { bubbles: true }))
           inp.dispatchEvent(new Event('change', { bubbles: true }))
         }
@@ -198,6 +203,8 @@ export async function readVisiblePageErrors(page: Page): Promise<string[]> {
         '[id$="-error"]',
         '[class*="toast"]',
       ]
+      const semanticAlertSel =
+        '[role="alert"], [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .alert-danger, .alert-error, [class*="toast"]'
       const seen = new Set<string>()
       const candidates: string[] = []
       for (const sel of selectors) {
@@ -205,11 +212,19 @@ export async function readVisiblePageErrors(page: Page): Promise<string[]> {
         for (const node of nodes) {
           const el = node as HTMLElement
           if (el.closest('button, a')) continue
-          if (el.children.length > 2) continue
+          const isSemanticAlert = el.matches(semanticAlertSel)
+          if (!isSemanticAlert && el.children.length > 2) continue
           const rect = el.getBoundingClientRect()
           const style = window.getComputedStyle(el)
           if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) continue
-          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+          let txt: string
+          if (isSemanticAlert) {
+            const clone = el.cloneNode(true) as HTMLElement
+            clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
+            txt = (clone.textContent || '').replace(/\s+/g, ' ').trim()
+          } else {
+            txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+          }
           if (/^[*\s]+$/.test(txt)) continue
           if (txt.length >= 4 && txt.length <= 240 && !seen.has(txt)) {
             seen.add(txt)
@@ -890,6 +905,36 @@ async function restampStdControls(
     .catch(() => {})
 }
 
+async function ensureFormAlive(
+  page: Page,
+  fields: FormField[],
+  restampList: Array<{ stdId: string; fallbackSelector: string }>
+): Promise<boolean> {
+  if (fields.length === 0) return true
+  if (await visibleLocator(page, fields[0].selector).isVisible({ timeout: 250 }).catch(() => false)) {
+    return true
+  }
+  await restampStdControls(page, restampList)
+  if (await visibleLocator(page, fields[0].selector).isVisible({ timeout: 250 }).catch(() => false)) {
+    return true
+  }
+  if (fields.length <= 1) return false
+  return page
+    .evaluate((sels) => {
+      for (const sel of sels) {
+        const el = document.querySelector(sel)
+        if (!el) continue
+        const s = window.getComputedStyle(el)
+        const r = el.getBoundingClientRect()
+        if (s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+          return true
+        }
+      }
+      return false
+    }, fields.slice(1).map((f) => f.selector))
+    .catch(() => false)
+}
+
 async function dismissAlertPopup(page: Page): Promise<void> {
   await page
     .locator(
@@ -911,6 +956,8 @@ async function checkSubmissionBlocked(
     baseline?: BaselineContext
     waitMs?: number
     startedInModal?: boolean
+    baselineDialogCount?: number
+    consumeInterceptedSubmit?: () => { method: string; url: string } | null
   } = {}
 ): Promise<{
   ok: boolean
@@ -920,119 +967,225 @@ async function checkSubmissionBlocked(
   reloaded?: boolean
 }> {
   const waitMs = opts.waitMs ?? 260
+  const maxPollMs = Math.max(waitMs, 700)
+  const baseDialogs = opts.baselineDialogCount ?? (opts.startedInModal ? 1 : 0)
   const isSubmitDisabled = await isSubmitControlDisabled(page, submitSelector)
 
+  opts.consumeInterceptedSubmit?.()
   if (!isSubmitDisabled) {
     await visibleLocator(page, submitSelector).click({ timeout: 2000 }).catch(() => {})
   } else {
     await safeBlur(page, targetSelector)
   }
-  await page.waitForTimeout(waitMs)
 
-  const [fieldState, pageErrors] = await Promise.all([
-    page.evaluate(
-      ({ sel, startedInModal }) => {
-        const el = document.querySelector(sel) as HTMLInputElement | HTMLSelectElement | null
-        const nativeInvalid = el?.validity ? !el.validity.valid : false
-        const nativeMsg = el?.validationMessage || ''
-        const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
-        const elStillVisible = Boolean(
-          el &&
-            window.getComputedStyle(el).display !== 'none' &&
-            window.getComputedStyle(el).visibility !== 'hidden' &&
-            el.getBoundingClientRect().height > 0
-        )
+  const normalizePath = (rawUrl: string) => {
+    try {
+      return new URL(rawUrl).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+    } catch {
+      return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
+    }
+  }
+  const baselineErrSet = new Set(opts.baseline?.baselineErrors ?? [])
+  const startPathNorm = normalizePath(startUrl)
 
-        let fieldError = ''
-        if (el) {
-          const describedBy = el.getAttribute('aria-describedby')
-          if (describedBy) {
-            for (const id of describedBy.split(/\s+/)) {
-              const node = document.getElementById(id)
-              if (node) {
-                const s = window.getComputedStyle(node)
-                if (s.display !== 'none' && s.visibility !== 'hidden') {
-                  const t = (node.textContent || '').replace(/\s+/g, ' ').trim()
-                  if (t.length >= 4) {
+  type FieldStateSnap = {
+    url: string
+    nativeInvalid: boolean
+    nativeMsg: string
+    ariaInvalid: boolean
+    fieldError: string
+    elStillVisible: boolean
+    validationDialogText: string
+    confirmModalOpen: boolean
+  }
+
+  const readFieldStateSnap = (): Promise<FieldStateSnap | null> =>
+    page
+      .evaluate(
+        ({ sel, startedInModal, baseDialogCount }) => {
+          const el = document.querySelector(sel) as HTMLInputElement | HTMLSelectElement | null
+          const nativeInvalid = el?.validity ? !el.validity.valid : false
+          const nativeMsg = el?.validationMessage || ''
+          const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
+          const elStillVisible = Boolean(
+            el &&
+              window.getComputedStyle(el).display !== 'none' &&
+              window.getComputedStyle(el).visibility !== 'hidden' &&
+              el.getBoundingClientRect().height > 0
+          )
+
+          let fieldError = ''
+          if (el) {
+            const describedBy = el.getAttribute('aria-describedby')
+            if (describedBy) {
+              for (const id of describedBy.split(/\s+/)) {
+                const node = document.getElementById(id)
+                if (node) {
+                  const s = window.getComputedStyle(node)
+                  if (s.display !== 'none' && s.visibility !== 'hidden') {
+                    const t = (node.textContent || '').replace(/\s+/g, ' ').trim()
+                    if (t.length >= 4) {
+                      fieldError = t.slice(0, 160)
+                      break
+                    }
+                  }
+                }
+              }
+            }
+            if (!fieldError) {
+              const group = el.closest('.form-group, .field, .mb-3, .col, td, fieldset') || el.parentElement
+              const errNode = group?.querySelector(
+                '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"], [role="alert"]'
+              )
+              if (errNode && !errNode.closest('button, a')) {
+                const s = window.getComputedStyle(errNode)
+                const r = errNode.getBoundingClientRect()
+                if (s.display !== 'none' && s.visibility !== 'hidden' && r.height > 0) {
+                  const t = (errNode.textContent || '').replace(/\s+/g, ' ').trim()
+                  if (t.length >= 4 && !/^[*\s]+$/.test(t)) {
                     fieldError = t.slice(0, 160)
-                    break
                   }
                 }
               }
             }
           }
-          if (!fieldError) {
-            const group = el.closest('.form-group, .field, .mb-3, .col, td, fieldset') || el.parentElement
-            const errNode = group?.querySelector(
-              '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"], [role="alert"]'
+
+          const visibleDialogs = Array.from(
+            document.querySelectorAll(
+              '[role="dialog"], [role="alertdialog"], .modal.show, .jconfirm.jconfirm-open, .swal2-container'
             )
-            if (errNode && !errNode.closest('button, a')) {
-              const s = window.getComputedStyle(errNode)
-              const r = errNode.getBoundingClientRect()
-              if (s.display !== 'none' && s.visibility !== 'hidden' && r.height > 0) {
-                const t = (errNode.textContent || '').replace(/\s+/g, ' ').trim()
-                if (t.length >= 4 && !/^[*\s]+$/.test(t)) {
-                  fieldError = t.slice(0, 160)
-                }
-              }
+          ).filter((m) => {
+            const s = window.getComputedStyle(m)
+            return s.display !== 'none' && s.visibility !== 'hidden' && m.getBoundingClientRect().height > 60
+          })
+          const topDialogs = visibleDialogs.filter(
+            (m) => !visibleDialogs.some((other) => other !== m && other.contains(m))
+          )
+
+          const alertDialogs = visibleDialogs.filter((m) =>
+            m.matches('.swal2-container, .jconfirm.jconfirm-open, [role="alertdialog"]')
+          )
+          const errorDialogTextRe =
+            /\b(required|invalid|error|please\s+enter|please\s+fill|please\s+select|must\s+be|cannot\s+be\s+empty|valid\s+email|mismatch|too\s+short|field\s+is\s+required)\b/i
+          const successDialogTextRe = /\b(success|submitted|thank\s+you|confirm\s+submit|proceed\s+to\s+next)\b/i
+
+          let validationDialogText = ''
+          for (const dlg of alertDialogs) {
+            const txt = (dlg.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 180)
+            const hasErrorIconOrClass = Boolean(
+              dlg.querySelector('.swal2-icon-error, .swal2-icon-warning, .alert-danger') ||
+                dlg.matches('.jconfirm-type-red, .jconfirm-type-orange')
+            )
+            if (
+              (hasErrorIconOrClass || errorDialogTextRe.test(txt)) &&
+              !successDialogTextRe.test(txt)
+            ) {
+              validationDialogText = txt || 'Validation alert dialog displayed'
+              break
             }
           }
-        }
 
-        const visibleDialogs = Array.from(
-          document.querySelectorAll(
-            '[role="dialog"], [role="alertdialog"], .modal.show, .jconfirm.jconfirm-open, .swal2-container'
-          )
-        ).filter((m) => {
-          const s = window.getComputedStyle(m)
-          return s.display !== 'none' && s.visibility !== 'hidden' && m.getBoundingClientRect().height > 60
-        })
-        const topDialogs = visibleDialogs.filter(
-          (m) => !visibleDialogs.some((other) => other !== m && other.contains(m))
-        )
+          const confirmModalOpen =
+            !validationDialogText &&
+            (startedInModal
+              ? alertDialogs.length > 0 || topDialogs.length > Math.max(1, baseDialogCount)
+              : topDialogs.length > baseDialogCount)
 
-        const alertDialogs = visibleDialogs.filter((m) =>
-          m.matches('.swal2-container, .jconfirm.jconfirm-open, [role="alertdialog"]')
-        )
-        const errorDialogTextRe =
-          /\b(required|invalid|error|please\s+enter|please\s+fill|please\s+select|must\s+be|cannot\s+be\s+empty|valid\s+email|mismatch|too\s+short|field\s+is\s+required)\b/i
-        const successDialogTextRe = /\b(success|submitted|thank\s+you|confirm\s+submit|proceed\s+to\s+next)\b/i
-
-        let validationDialogText = ''
-        for (const dlg of alertDialogs) {
-          const txt = (dlg.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 180)
-          const hasErrorIconOrClass = Boolean(
-            dlg.querySelector('.swal2-icon-error, .swal2-icon-warning, .alert-danger') ||
-              dlg.matches('.jconfirm-type-red, .jconfirm-type-orange')
-          )
-          if (
-            (hasErrorIconOrClass || errorDialogTextRe.test(txt)) &&
-            !successDialogTextRe.test(txt)
-          ) {
-            validationDialogText = txt || 'Validation alert dialog displayed'
-            break
+          return {
+            url: window.location.href,
+            nativeInvalid,
+            nativeMsg,
+            ariaInvalid,
+            fieldError,
+            elStillVisible,
+            validationDialogText,
+            confirmModalOpen,
           }
+        },
+        {
+          sel: targetSelector,
+          startedInModal: Boolean(opts.startedInModal),
+          baseDialogCount: baseDialogs,
         }
+      )
+      .catch(() => null)
 
-        const confirmModalOpen =
-          !validationDialogText &&
-          (startedInModal ? alertDialogs.length > 0 || topDialogs.length > 1 : topDialogs.length > 0)
+  let interceptedHit: { method: string; url: string } | null = null
+  let fieldState: FieldStateSnap | null = null
+  let pageErrors: string[] = []
+  let submitNowDisabled = isSubmitDisabled
+  const pollDeadline = Date.now() + maxPollMs
 
-        return {
-          url: window.location.href,
-          nativeInvalid,
-          nativeMsg,
-          ariaInvalid,
-          fieldError,
-          elStillVisible,
-          validationDialogText,
-          confirmModalOpen,
-        }
-      },
-      { sel: targetSelector, startedInModal: Boolean(opts.startedInModal) }
-    ),
-    readVisiblePageErrors(page),
-  ])
+  while (true) {
+    interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
+    if (interceptedHit) break
+
+    const [fs, errs, nowDisabled] = await Promise.all([
+      readFieldStateSnap(),
+      readVisiblePageErrors(page),
+      isSubmitControlDisabled(page, submitSelector),
+    ])
+    fieldState = fs
+    pageErrors = errs
+    submitNowDisabled = nowDisabled
+
+    interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
+    if (interceptedHit) break
+
+    if (!fieldState) {
+      await page.waitForLoadState('domcontentloaded', { timeout: 1200 }).catch(() => {})
+      interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
+      if (interceptedHit) break
+      if (normalizePath(page.url()) !== startPathNorm) break
+    } else {
+      const hasNewPageError = pageErrors.some((e) => !baselineErrSet.has(e))
+      const newlyDisabled = Boolean(
+        opts.baseline && !opts.baseline.submitDisabledAtBaseline && submitNowDisabled
+      )
+      if (
+        normalizePath(fieldState.url) !== startPathNorm ||
+        Boolean(fieldState.validationDialogText) ||
+        fieldState.confirmModalOpen ||
+        !fieldState.elStillVisible ||
+        fieldState.nativeInvalid ||
+        fieldState.ariaInvalid ||
+        Boolean(fieldState.fieldError) ||
+        hasNewPageError ||
+        newlyDisabled
+      ) {
+        break
+      }
+    }
+
+    if (Date.now() >= pollDeadline) break
+    await page.waitForTimeout(90).catch(() => {})
+  }
+
+  if (interceptedHit) {
+    return {
+      ok: false,
+      reason: `Form attempted live ${interceptedHit.method} submission to ${interceptedHit.url} despite invalid/empty input (intercepted safely)`,
+      pageError: null,
+      advancedOrModal: false,
+      reloaded: false,
+    }
+  }
+
+  if (!fieldState) {
+    fieldState = (await readFieldStateSnap()) ?? {
+      url: page.url(),
+      nativeInvalid: false,
+      nativeMsg: '',
+      ariaInvalid: false,
+      fieldError: '',
+      elStillVisible: false,
+      validationDialogText: '',
+      confirmModalOpen: false,
+    }
+    if (pageErrors.length === 0) {
+      pageErrors = await readVisiblePageErrors(page)
+    }
+  }
 
   if (fieldState.validationDialogText) {
     await dismissAlertPopup(page)
@@ -1043,15 +1196,7 @@ async function checkSubmissionBlocked(
     }
   }
 
-  const normalizePath = (rawUrl: string) => {
-    try {
-      return new URL(rawUrl).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
-    } catch {
-      return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
-    }
-  }
-
-  if (normalizePath(fieldState.url) !== normalizePath(startUrl)) {
+  if (normalizePath(fieldState.url) !== startPathNorm) {
     await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
     return {
       ok: false,
@@ -1083,7 +1228,6 @@ async function checkSubmissionBlocked(
     }
   }
 
-  const baselineErrSet = new Set(opts.baseline?.baselineErrors ?? [])
   const newPageError = pageErrors.find((e) => !baselineErrSet.has(e)) || null
   const topPageError = newPageError || pageErrors[0] || null
 
@@ -1096,8 +1240,9 @@ async function checkSubmissionBlocked(
     return { ok: true, reason: signal, pageError: topPageError }
   }
 
+  const effectiveDisabled = submitNowDisabled || isSubmitDisabled
   const newlyDisabledByMutation = Boolean(
-    opts.baseline && !opts.baseline.submitDisabledAtBaseline && isSubmitDisabled
+    opts.baseline && !opts.baseline.submitDisabledAtBaseline && effectiveDisabled
   )
   if (newlyDisabledByMutation) {
     return {
@@ -1107,7 +1252,7 @@ async function checkSubmissionBlocked(
     }
   }
 
-  if (opts.allowAlreadyDisabledSubmit && isSubmitDisabled) {
+  if (opts.allowAlreadyDisabledSubmit && effectiveDisabled) {
     return {
       ok: true,
       reason: topPageError || 'Submit control is disabled while required fields are empty',
@@ -1115,11 +1260,11 @@ async function checkSubmissionBlocked(
     }
   }
 
-  if (!opts.baseline && !isSubmitDisabled && topPageError) {
+  if (!opts.baseline && !effectiveDisabled && topPageError) {
     return { ok: true, reason: topPageError, pageError: topPageError }
   }
 
-  const reason = isSubmitDisabled
+  const reason = effectiveDisabled
     ? 'Submit stayed disabled (likely due to another unmet control) and no field-level validation message appeared'
     : 'No validation error message displayed on the website'
   return { ok: false, reason, pageError: topPageError }
@@ -1184,8 +1329,14 @@ async function fillValidBaseline(
   touchedCheckboxes: Set<string>,
   submitSelector: string
 ): Promise<BaselineContext> {
+  let filledCount = 0
   for (const f of fields) {
-    await safeFill(page, f.selector, dummyForField(f))
+    if (await safeFill(page, f.selector, dummyForField(f))) {
+      filledCount++
+    }
+  }
+  if (fields.length > 0 && filledCount === 0) {
+    return { submitDisabledAtBaseline: false, baselineErrors: [], formAlive: false }
   }
   for (const s of selects) {
     if (s.isCurrentlyPlaceholder && s.validOptionIndex >= 0) {
@@ -1204,7 +1355,7 @@ async function fillValidBaseline(
     isSubmitControlDisabled(page, submitSelector),
     readVisiblePageErrors(page),
   ])
-  return { submitDisabledAtBaseline, baselineErrors }
+  return { submitDisabledAtBaseline, baselineErrors, formAlive: true }
 }
 
 export async function runFormStandardChecks(
@@ -1213,6 +1364,8 @@ export async function runFormStandardChecks(
   formAgentId?: string,
   resetByReload = false
 ): Promise<StandardCheckResult[]> {
+  let routeHandler: ((route: Route) => Promise<void>) | null = null
+  let guardMutations = false
   try {
     const {
       pageName,
@@ -1240,7 +1393,59 @@ export async function runFormStandardChecks(
     ]
 
     const results: StandardCheckResult[] = []
+    const runnerDeadline = Date.now() + 30_000
+    const baselineDialogCount = await page
+      .evaluate(() => {
+        const visibleDialogs = Array.from(
+          document.querySelectorAll(
+            '[role="dialog"], [role="alertdialog"], .modal.show, .jconfirm.jconfirm-open, .swal2-container'
+          )
+        ).filter((m) => {
+          const s = window.getComputedStyle(m)
+          return s.display !== 'none' && s.visibility !== 'hidden' && m.getBoundingClientRect().height > 60
+        })
+        return visibleDialogs.filter(
+          (m) => !visibleDialogs.some((other) => other !== m && other.contains(m))
+        ).length
+      })
+      .catch(() => (inModal ? 1 : 0))
     const startUrl = page.url()
+    let startOrigin = ''
+    try {
+      startOrigin = new URL(startUrl).origin
+    } catch {
+      startOrigin = ''
+    }
+    let interceptedSubmitReq: { method: string; url: string } | null = null
+    routeHandler = async (route: Route) => {
+      if (!guardMutations) return route.fallback()
+      const req = route.request()
+      const method = req.method().toUpperCase()
+      if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+        return route.fallback()
+      }
+      let reqUrl: URL
+      try {
+        reqUrl = new URL(req.url())
+      } catch {
+        return route.fallback()
+      }
+      if (
+        (startOrigin && reqUrl.origin !== startOrigin) ||
+        /\b(validate|check|verify|lookup|search|autocomplete)\b/i.test(reqUrl.pathname)
+      ) {
+        return route.fallback()
+      }
+      interceptedSubmitReq = { method, url: req.url().slice(0, 160) }
+      return route.abort('aborted')
+    }
+    await page.route('**/*', routeHandler)
+    const consumeInterceptedSubmit = () => {
+      const hit = interceptedSubmitReq
+      interceptedSubmitReq = null
+      return hit
+    }
+
     const checkBlocked = async (
       targetSel: string,
       _startUrl: string,
@@ -1248,6 +1453,8 @@ export async function runFormStandardChecks(
     ) => {
       const res = await checkSubmissionBlocked(page, submitSelector, targetSel, startUrl, {
         startedInModal: inModal,
+        baselineDialogCount,
+        consumeInterceptedSubmit,
         ...checkOpts,
       })
       if (res.reloaded) {
@@ -1286,625 +1493,874 @@ export async function runFormStandardChecks(
     const hadPreFilledData =
       fields.filter((f) => f.initialValue.trim().length > 0).length >= (inModal ? 1 : 2)
 
-    // 1. Empty & Per-Field Required Validation
-    {
-      const t0 = Date.now()
-      for (const f of fields) await safeFill(page, f.selector, '')
-      const firstTarget = fields[0]?.selector || selects[0]?.selector || submitSelector
-      const emptyAll = await checkBlocked(firstTarget, startUrl, {
-        allowAlreadyDisabledSubmit: true,
-        waitMs: 260,
-      })
+    guardMutations = true
 
-      const testedNames: string[] = []
-      const failedEmpty: string[] = []
-      if (!emptyAll.ok) failedEmpty.push(`All empty (${emptyAll.reason})`)
-
-      const baseline = await fillValidBaseline(
-        page,
-        fields,
-        selects,
-        checkboxes,
-        touchedSelects,
-        touchedCheckboxes,
-        submitSelector
-      )
-
-      const perFieldTargets = (
-        requiredInputs.length > 0 ? requiredInputs : fields.filter((f) => !/\(optional\)/i.test(f.labelName))
-      ).slice(0, 10)
-      for (const rf of perFieldTargets) {
-        testedNames.push(rf.labelName)
-        await safeFill(page, rf.selector, '')
-        await safeBlur(page, rf.selector)
-        const res = await checkBlocked(rf.selector, startUrl, {
-          baseline,
-          waitMs: 220,
-        })
-        if (!res.ok) failedEmpty.push(`${rf.labelName} (${res.reason})`)
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeFill(page, rf.selector, dummyForField(rf))
-        }
+    stdChecks: {
+      // 1. Empty & Per-Field Required Validation
+      if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+        break stdChecks
       }
-
-      const testableSelects = selects
-        .filter((s) => s.required && s.isCurrentlyPlaceholder && s.placeholderIndex >= 0 && s.validOptionIndex >= 0)
-        .slice(0, 4)
-      for (const sel of testableSelects) {
-        testedNames.push(sel.labelName)
-        await safeSelectIndex(page, sel.selector, sel.placeholderIndex)
-        await safeBlur(page, sel.selector)
-        const res = await checkBlocked(sel.selector, startUrl, {
-          baseline,
-          waitMs: 220,
-        })
-        if (!res.ok) failedEmpty.push(`${sel.labelName} unselected (${res.reason})`)
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeSelectIndex(page, sel.selector, sel.validOptionIndex)
-        }
-      }
-
-      const testableCheckboxes = checkboxes.filter((c) => c.required).slice(0, 3)
-      for (const cb of testableCheckboxes) {
-        testedNames.push(cb.labelName)
-        await safeSetChecked(page, cb.selector, false)
-        await safeBlur(page, cb.selector)
-        const res = await checkBlocked(cb.selector, startUrl, {
-          baseline,
-          waitMs: 220,
-        })
-        if (!res.ok) failedEmpty.push(`${cb.labelName} unchecked (${res.reason})`)
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeSetChecked(page, cb.selector, true)
-        }
-      }
-
-      const ok = failedEmpty.length === 0
-      await emit({
-        ruleId: 'STD-EMPTY',
-        ruleName: 'Empty / Required field validation',
-        category: 'Empty Fields',
-        status: ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: testedNames.join(', ') || 'All Required Fields',
-        testedFields: testedNames.length ? testedNames : fields.map((f) => f.labelName),
-        verifiedSummary: ok
-          ? `Verified required/empty validation across ${testedNames.length || fields.length} control(s)`
-          : undefined,
-        error: ok ? undefined : `Required validation failed on: ${failedEmpty.slice(0, 4).join('; ')}`,
-      })
-    }
-
-    // 2. Password masking
-    if (passwordFields.length > 0) {
-      const t0 = Date.now()
-      const testedNames: string[] = []
-      const failedMask: string[] = []
-      for (const pf of passwordFields) {
-        testedNames.push(pf.labelName)
-        const inputType = await visibleLocator(page, pf.selector)
-          .getAttribute('type', { timeout: BLUR_TIMEOUT_MS })
-          .catch(() => null)
-        if ((inputType || '').toLowerCase() !== 'password') {
-          failedMask.push(`${pf.labelName} (type="${inputType}")`)
-        }
-      }
-      const ok = failedMask.length === 0
-      await emit({
-        ruleId: 'STD-PWD-MASK',
-        ruleName: 'Password input masking',
-        category: 'Password Masking',
-        status: ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: testedNames.join(', '),
-        testedFields: testedNames,
-        verifiedSummary: ok ? `Verified type="password" on ${testedNames.join(', ')}` : undefined,
-        error: ok ? undefined : `Unmasked password input(s): ${failedMask.join(', ')}`,
-      })
-    }
-
-    // 3. Lowercase & Uppercase validation
-    if (fields.length > 0) {
-      const t0 = Date.now()
-      const testedNames: string[] = []
-      const caseFailures: string[] = []
-      const baseline = await fillValidBaseline(
-        page,
-        fields,
-        selects,
-        checkboxes,
-        touchedSelects,
-        touchedCheckboxes,
-        submitSelector
-      )
-
-      if (passwordFields.length >= 2) {
-        await safeFill(page, passwordFields[0].selector, 'QaPass@123')
-        await safeFill(page, passwordFields[1].selector, 'qapass@123')
-        await safeBlur(page, passwordFields[1].selector)
-        const mismatchRes = await checkBlocked(passwordFields[1].selector, startUrl, {
-          baseline,
-          waitMs: 240,
-        })
-        testedNames.push(passwordFields[0].labelName, passwordFields[1].labelName)
-        if (!mismatchRes.ok) {
-          caseFailures.push(`Case mismatch allowed between ${passwordFields[0].labelName} & ${passwordFields[1].labelName}`)
-        }
-        if (mismatchRes.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeFill(page, passwordFields[1].selector, 'QaPass@123')
-        }
-      }
-
-      const caseTextTargets = [...fields.filter((f) => f.kind === 'text').slice(0, 2), ...emailFields.slice(0, 1)]
-      for (const tf of caseTextTargets) {
-        if (!testedNames.includes(tf.labelName)) testedNames.push(tf.labelName)
-        await safeFill(page, tf.selector, tf.kind === 'email' ? 'qatest@example.com' : 'qatestuser')
-        await safeBlur(page, tf.selector)
-        await safeFill(page, tf.selector, tf.kind === 'email' ? 'QATEST@EXAMPLE.COM' : 'QATESTUSER')
-        await safeBlur(page, tf.selector)
-        await safeFill(page, tf.selector, dummyForField(tf))
-      }
-
-      const ok = caseFailures.length === 0
-      await emit({
-        ruleId: 'STD-CASE-POLICY',
-        ruleName: 'Lowercase & uppercase input validation',
-        category: 'Case Validation',
-        status: ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: testedNames.join(', ') || 'Text & Password Fields',
-        testedFields: testedNames,
-        verifiedSummary: ok ? `Tested lowercase/uppercase handling across ${testedNames.length} field(s)` : undefined,
-        error: ok ? undefined : caseFailures.join('; '),
-      })
-    }
-
-    // 4. Min & Max Length
-    if (fields.length > 0) {
-      const t0 = Date.now()
-      const testedNames: string[] = []
-      const lenFailures: string[] = []
-      const baseline = await fillValidBaseline(
-        page,
-        fields,
-        selects,
-        checkboxes,
-        touchedSelects,
-        touchedCheckboxes,
-        submitSelector
-      )
-
-      for (const pf of passwordFields) {
-        testedNames.push(pf.minLength ? `${pf.labelName} (min ${pf.minLength})` : pf.labelName)
-        await safeFill(page, pf.selector, 'a')
-        await safeBlur(page, pf.selector)
-        const res = await checkBlocked(pf.selector, startUrl, {
-          baseline,
-          waitMs: 240,
-        })
-        if (!res.ok) lenFailures.push(`${pf.labelName} accepted 1-char password`)
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeFill(page, pf.selector, dummyForField(pf))
-        }
-      }
-
-      const minLenOthers = fields
-        .filter((f) => f.kind !== 'password' && ((f.minLength && f.minLength > 1) || f.kind === 'phone'))
-        .slice(0, 4)
-      for (const mf of minLenOthers) {
-        const tagLabel = mf.minLength ? `${mf.labelName} (min ${mf.minLength})` : mf.labelName
-        if (!testedNames.includes(tagLabel)) testedNames.push(tagLabel)
-        await safeFill(page, mf.selector, mf.kind === 'phone' ? '12' : 'a')
-        await safeBlur(page, mf.selector)
-        const res = await checkBlocked(mf.selector, startUrl, {
-          baseline,
-          waitMs: 200,
-        })
-        if ((mf.minLength || mf.required) && !res.ok) {
-          lenFailures.push(`${mf.labelName} accepted too-short input`)
-        }
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeFill(page, mf.selector, dummyForField(mf))
-        }
-      }
-
-      const maxTargets = fields.filter((f) => f.kind !== 'date' && (f.kind !== 'number' || f.maxLength)).slice(0, 8)
-      for (const xf of maxTargets) {
-        const maxLim = xf.maxLength || 255
-        if (!testedNames.some((n) => n.startsWith(xf.labelName))) {
-          testedNames.push(xf.maxLength ? `${xf.labelName} (max ${maxLim})` : xf.labelName)
-        }
-        await safeFill(page, xf.selector, 'a'.repeat(maxLim + 20))
-        const actualVal = await safeInputValue(page, xf.selector)
-        if (actualVal.length > maxLim && xf.maxLength) {
-          await safeBlur(page, xf.selector)
-          const res = await checkBlocked(xf.selector, startUrl, {
-            baseline,
-            waitMs: 200,
-          })
-          if (!res.ok) lenFailures.push(`${xf.labelName} exceeded maxlength=${maxLim}`)
-          if (res.advancedOrModal) {
-            await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-            continue
+      {
+        const t0 = Date.now()
+        let formGone = false
+        for (const f of fields) {
+          if (!(await safeFill(page, f.selector, ''))) {
+            if (!(await ensureFormAlive(page, fields, restampList))) {
+              formGone = true
+              break
+            }
           }
         }
-        await safeFill(page, xf.selector, dummyForField(xf))
-      }
+        if (formGone) break stdChecks
 
-      const ok = lenFailures.length === 0
-      await emit({
-        ruleId: 'STD-MIN-MAX',
-        ruleName: 'Min & max length validation',
-        category: 'Min & Max Length',
-        status: ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: testedNames.join(', '),
-        testedFields: testedNames,
-        verifiedSummary: ok ? `Verified min/max length boundaries across ${testedNames.length} field(s)` : undefined,
-        error: ok ? undefined : lenFailures.slice(0, 4).join('; '),
-      })
-    }
-
-    // 5. Email, Contact & URL Format Validation
-    if (emailFields.length > 0 || phoneFields.length > 0 || urlFields.length > 0) {
-      const t0 = Date.now()
-      const testedNames: string[] = []
-      const fmtFailures: string[] = []
-      const baseline = await fillValidBaseline(
-        page,
-        fields,
-        selects,
-        checkboxes,
-        touchedSelects,
-        touchedCheckboxes,
-        submitSelector
-      )
-
-      for (const ef of emailFields) {
-        testedNames.push(ef.labelName)
-        await safeFill(page, ef.selector, 'invalid-email')
-        await safeBlur(page, ef.selector)
-        const res = await checkBlocked(ef.selector, startUrl, {
-          baseline,
-          waitMs: 240,
+        const firstTarget = fields[0]?.selector || selects[0]?.selector || submitSelector
+        const emptyAll = await checkBlocked(firstTarget, startUrl, {
+          allowAlreadyDisabledSubmit: true,
+          waitMs: 260,
         })
-        if (!res.ok) fmtFailures.push(`${ef.labelName} accepted invalid email ("invalid-email")`)
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeFill(page, ef.selector, dummyForField(ef))
-        }
-      }
 
-      for (const ph of phoneFields) {
-        testedNames.push(ph.labelName)
-        await safeFill(page, ph.selector, 'abcd-invalid')
-        const actual = await safeInputValue(page, ph.selector)
-        if (actual === 'abcd-invalid') {
-          await safeBlur(page, ph.selector)
-          const res = await checkBlocked(ph.selector, startUrl, {
+        const testedNames: string[] = []
+        const failedEmpty: string[] = []
+        if (!emptyAll.ok) failedEmpty.push(`All empty (${emptyAll.reason})`)
+
+        const perFieldTargets = (
+          requiredInputs.length > 0
+            ? requiredInputs
+            : fields.filter((f) => /\*|\brequired\b/i.test(f.labelName))
+        ).slice(0, 10)
+        const testableSelects = selects
+          .filter((s) => s.required && s.isCurrentlyPlaceholder && s.placeholderIndex >= 0 && s.validOptionIndex >= 0)
+          .slice(0, 4)
+        const testableCheckboxes = checkboxes.filter((c) => c.required).slice(0, 3)
+
+        const baseline =
+          perFieldTargets.length > 0 || testableSelects.length > 0 || testableCheckboxes.length > 0
+            ? await fillValidBaseline(
+                page,
+                fields,
+                selects,
+                checkboxes,
+                touchedSelects,
+                touchedCheckboxes,
+                submitSelector
+              )
+            : undefined
+        if (baseline && !baseline.formAlive) break stdChecks
+
+        for (const rf of perFieldTargets) {
+          if (Date.now() >= runnerDeadline) break
+          if (!(await safeFill(page, rf.selector, ''))) {
+            if (!(await ensureFormAlive(page, fields, restampList))) {
+              formGone = true
+              break
+            }
+            continue
+          }
+          testedNames.push(rf.labelName)
+          await safeBlur(page, rf.selector)
+          const res = await checkBlocked(rf.selector, startUrl, {
             baseline,
             waitMs: 220,
           })
-          if (!res.ok && ph.required) fmtFailures.push(`${ph.labelName} accepted non-numeric letters`)
+          if (!res.ok) failedEmpty.push(`${rf.labelName} (${res.reason})`)
           if (res.advancedOrModal) {
-            await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-            continue
+            const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+            if (!b.formAlive) {
+              formGone = true
+              break
+            }
+          } else {
+            await safeFill(page, rf.selector, dummyForField(rf))
           }
         }
-        await safeFill(page, ph.selector, dummyForField(ph))
-      }
 
-      for (const uf of urlFields) {
-        testedNames.push(uf.labelName)
-        await safeFill(page, uf.selector, 'not-a-valid-url')
-        await safeBlur(page, uf.selector)
-        const res = await checkBlocked(uf.selector, startUrl, {
-          baseline,
-          waitMs: 220,
-        })
-        if (!res.ok && uf.required) fmtFailures.push(`${uf.labelName} accepted invalid URL ("not-a-valid-url")`)
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeFill(page, uf.selector, dummyForField(uf))
-        }
-      }
-
-      const ok = fmtFailures.length === 0
-      await emit({
-        ruleId: 'STD-EMAIL',
-        ruleName: 'Email, contact & URL format validation',
-        category: 'Format Validation',
-        status: ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: testedNames.join(', '),
-        testedFields: testedNames,
-        verifiedSummary: ok ? `Verified format validation across ${testedNames.join(', ')}` : undefined,
-        error: ok ? undefined : fmtFailures.join('; '),
-      })
-    }
-
-    // 6. Number & Date Range Validation
-    if (numberFields.length > 0 || dateFields.length > 0) {
-      const t0 = Date.now()
-      const testedNames: string[] = []
-      const rangeFailures: string[] = []
-      const baseline = await fillValidBaseline(
-        page,
-        fields,
-        selects,
-        checkboxes,
-        touchedSelects,
-        touchedCheckboxes,
-        submitSelector
-      )
-
-      for (const nf of numberFields.slice(0, 4)) {
-        const minNum = nf.minAttr !== null && !Number.isNaN(Number(nf.minAttr)) ? Number(nf.minAttr) : null
-        const maxNum = nf.maxAttr !== null && !Number.isNaN(Number(nf.maxAttr)) ? Number(nf.maxAttr) : null
-        const shouldRejectNegative =
-          (minNum !== null && minNum >= 0) ||
-          /\b(pin|zip|postal|age|experience|qty|quantity|count|price|salary|amount)\b/i.test(nf.labelName)
-
-        if (minNum !== null || shouldRejectNegative) {
-          testedNames.push(nf.labelName)
-          const badVal = minNum !== null ? String(minNum - 1) : '-5'
-          await safeFill(page, nf.selector, badVal)
-          const actual = await safeInputValue(page, nf.selector)
-          if (actual === badVal) {
-            await safeBlur(page, nf.selector)
-            const res = await checkBlocked(nf.selector, startUrl, {
+        if (!formGone) {
+          for (const sel of testableSelects) {
+            if (Date.now() >= runnerDeadline) break
+            testedNames.push(sel.labelName)
+            await safeSelectIndex(page, sel.selector, sel.placeholderIndex)
+            await safeBlur(page, sel.selector)
+            const res = await checkBlocked(sel.selector, startUrl, {
               baseline,
-              waitMs: 200,
+              waitMs: 220,
             })
-            if (!res.ok && (nf.required || minNum !== null)) {
-              rangeFailures.push(`${nf.labelName} accepted out-of-range value "${badVal}"`)
+            if (!res.ok) failedEmpty.push(`${sel.labelName} unselected (${res.reason})`)
+            if (res.advancedOrModal) {
+              const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+              if (!b.formAlive) {
+                formGone = true
+                break
+              }
+            } else {
+              await safeSelectIndex(page, sel.selector, sel.validOptionIndex)
             }
           }
-          await safeFill(page, nf.selector, dummyForField(nf))
         }
 
-        if (maxNum !== null) {
-          if (!testedNames.includes(nf.labelName)) testedNames.push(nf.labelName)
-          const overVal = String(maxNum + 10)
-          await safeFill(page, nf.selector, overVal)
-          const actual = await safeInputValue(page, nf.selector)
-          if (actual === overVal) {
-            await safeBlur(page, nf.selector)
-            const res = await checkBlocked(nf.selector, startUrl, {
+        if (!formGone) {
+          for (const cb of testableCheckboxes) {
+            if (Date.now() >= runnerDeadline) break
+            testedNames.push(cb.labelName)
+            await safeSetChecked(page, cb.selector, false)
+            await safeBlur(page, cb.selector)
+            const res = await checkBlocked(cb.selector, startUrl, {
+              baseline,
+              waitMs: 220,
+            })
+            if (!res.ok) failedEmpty.push(`${cb.labelName} unchecked (${res.reason})`)
+            if (res.advancedOrModal) {
+              const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+              if (!b.formAlive) {
+                formGone = true
+                break
+              }
+            } else {
+              await safeSetChecked(page, cb.selector, true)
+            }
+          }
+        }
+
+        const ok = failedEmpty.length === 0
+        await emit({
+          ruleId: 'STD-EMPTY',
+          ruleName: 'Empty / Required field validation',
+          category: 'Empty Fields',
+          status: ok ? 'passed' : 'failed',
+          ms: Date.now() - t0,
+          inputName: testedNames.join(', ') || 'All Required Fields',
+          testedFields: testedNames.length ? testedNames : fields.map((f) => f.labelName),
+          verifiedSummary: ok
+            ? `Verified required/empty validation across ${testedNames.length || fields.length} control(s)`
+            : undefined,
+          error: ok ? undefined : `Required validation failed on: ${failedEmpty.slice(0, 4).join('; ')}`,
+        })
+        if (formGone) break stdChecks
+      }
+
+      // 2. Password masking
+      if (passwordFields.length > 0) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        const testedNames: string[] = []
+        const failedMask: string[] = []
+        for (const pf of passwordFields) {
+          testedNames.push(pf.labelName)
+          const inputType = await visibleLocator(page, pf.selector)
+            .getAttribute('type', { timeout: BLUR_TIMEOUT_MS })
+            .catch(() => null)
+          if ((inputType || '').toLowerCase() !== 'password') {
+            failedMask.push(`${pf.labelName} (type="${inputType}")`)
+          }
+        }
+        const ok = failedMask.length === 0
+        await emit({
+          ruleId: 'STD-PWD-MASK',
+          ruleName: 'Password input masking',
+          category: 'Password Masking',
+          status: ok ? 'passed' : 'failed',
+          ms: Date.now() - t0,
+          inputName: testedNames.join(', '),
+          testedFields: testedNames,
+          verifiedSummary: ok ? `Verified type="password" on ${testedNames.join(', ')}` : undefined,
+          error: ok ? undefined : `Unmasked password input(s): ${failedMask.join(', ')}`,
+        })
+      }
+
+      // 3. Lowercase & Uppercase validation
+      if (fields.length > 0) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        const testedNames: string[] = []
+        const caseFailures: string[] = []
+        let touchedCount = 0
+        let formGone = false
+        const baseline = await fillValidBaseline(
+          page,
+          fields,
+          selects,
+          checkboxes,
+          touchedSelects,
+          touchedCheckboxes,
+          submitSelector
+        )
+        if (!baseline.formAlive) break stdChecks
+
+        if (passwordFields.length >= 2) {
+          const p0Ok = await safeFill(page, passwordFields[0].selector, 'QaPass@123')
+          if (p0Ok) touchedCount++
+          const p1Ok = await safeFill(page, passwordFields[1].selector, 'qapass@123')
+          if (p1Ok) touchedCount++
+          if (!p0Ok || !p1Ok) {
+            if (!(await ensureFormAlive(page, fields, restampList))) {
+              formGone = true
+            }
+          }
+          if (!formGone && p0Ok && p1Ok) {
+            await safeBlur(page, passwordFields[1].selector)
+            const mismatchRes = await checkBlocked(passwordFields[1].selector, startUrl, {
+              baseline,
+              waitMs: 240,
+            })
+            testedNames.push(passwordFields[0].labelName, passwordFields[1].labelName)
+            if (!mismatchRes.ok) {
+              caseFailures.push(`Case mismatch allowed between ${passwordFields[0].labelName} & ${passwordFields[1].labelName}`)
+            }
+            if (mismatchRes.advancedOrModal) {
+              const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+              if (!b.formAlive) formGone = true
+            } else {
+              await safeFill(page, passwordFields[1].selector, 'QaPass@123')
+            }
+          }
+        }
+
+        if (!formGone) {
+          const caseTextTargets = [...fields.filter((f) => f.kind === 'text').slice(0, 2), ...emailFields.slice(0, 1)]
+          for (const tf of caseTextTargets) {
+            if (Date.now() >= runnerDeadline) break
+            const lowerOk = await safeFill(
+              page,
+              tf.selector,
+              tf.kind === 'email' ? 'qatest@example.com' : 'qatestuser'
+            )
+            if (!lowerOk) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            touchedCount++
+            if (!testedNames.includes(tf.labelName)) testedNames.push(tf.labelName)
+            await safeBlur(page, tf.selector)
+            const upperOk = await safeFill(
+              page,
+              tf.selector,
+              tf.kind === 'email' ? 'QATEST@EXAMPLE.COM' : 'QATESTUSER'
+            )
+            if (!upperOk) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            touchedCount++
+            await safeBlur(page, tf.selector)
+            await safeFill(page, tf.selector, dummyForField(tf))
+          }
+        }
+
+        if (touchedCount === 0) {
+          break stdChecks
+        }
+
+        const ok = caseFailures.length === 0
+        await emit({
+          ruleId: 'STD-CASE-POLICY',
+          ruleName: 'Lowercase & uppercase input validation',
+          category: 'Case Validation',
+          status: ok ? 'passed' : 'failed',
+          ms: Date.now() - t0,
+          inputName: testedNames.join(', ') || 'Text & Password Fields',
+          testedFields: testedNames,
+          verifiedSummary: ok ? `Tested lowercase/uppercase handling across ${testedNames.length} field(s)` : undefined,
+          error: ok ? undefined : caseFailures.join('; '),
+        })
+        if (formGone) break stdChecks
+      }
+
+      // 4. Min & Max Length
+      if (fields.length > 0) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        const testedNames: string[] = []
+        const lenFailures: string[] = []
+        let formGone = false
+        const baseline = await fillValidBaseline(
+          page,
+          fields,
+          selects,
+          checkboxes,
+          touchedSelects,
+          touchedCheckboxes,
+          submitSelector
+        )
+        if (!baseline.formAlive) break stdChecks
+
+        for (const pf of passwordFields) {
+          if (Date.now() >= runnerDeadline) break
+          if (!(await safeFill(page, pf.selector, 'a'))) {
+            if (!(await ensureFormAlive(page, fields, restampList))) {
+              formGone = true
+              break
+            }
+            continue
+          }
+          testedNames.push(pf.minLength ? `${pf.labelName} (min ${pf.minLength})` : pf.labelName)
+          await safeBlur(page, pf.selector)
+          const res = await checkBlocked(pf.selector, startUrl, {
+            baseline,
+            waitMs: 240,
+          })
+          if (!res.ok) lenFailures.push(`${pf.labelName} accepted 1-char password`)
+          if (res.advancedOrModal) {
+            const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+            if (!b.formAlive) {
+              formGone = true
+              break
+            }
+          } else {
+            await safeFill(page, pf.selector, dummyForField(pf))
+          }
+        }
+
+        if (!formGone) {
+          const minLenOthers = fields
+            .filter((f) => f.kind !== 'password' && ((f.minLength && f.minLength > 1) || f.kind === 'phone'))
+            .slice(0, 4)
+          for (const mf of minLenOthers) {
+            if (Date.now() >= runnerDeadline) break
+            if (!(await safeFill(page, mf.selector, mf.kind === 'phone' ? '12' : 'a'))) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            const tagLabel = mf.minLength ? `${mf.labelName} (min ${mf.minLength})` : mf.labelName
+            if (!testedNames.includes(tagLabel)) testedNames.push(tagLabel)
+            await safeBlur(page, mf.selector)
+            const res = await checkBlocked(mf.selector, startUrl, {
               baseline,
               waitMs: 200,
             })
-            if (!res.ok) rangeFailures.push(`${nf.labelName} exceeded max=${maxNum}`)
+            if ((mf.minLength || mf.required) && !res.ok) {
+              lenFailures.push(`${mf.labelName} accepted too-short input`)
+            }
+            if (res.advancedOrModal) {
+              const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+              if (!b.formAlive) {
+                formGone = true
+                break
+              }
+            } else {
+              await safeFill(page, mf.selector, dummyForField(mf))
+            }
           }
-          await safeFill(page, nf.selector, dummyForField(nf))
         }
+
+        if (!formGone) {
+          const maxTargets = fields.filter((f) => f.kind !== 'date' && (f.kind !== 'number' || f.maxLength)).slice(0, 8)
+          for (const xf of maxTargets) {
+            if (Date.now() >= runnerDeadline) break
+            const maxLim = xf.maxLength || 255
+            if (!(await safeFill(page, xf.selector, 'a'.repeat(maxLim + 20)))) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            if (!testedNames.some((n) => n.startsWith(xf.labelName))) {
+              testedNames.push(xf.maxLength ? `${xf.labelName} (max ${maxLim})` : xf.labelName)
+            }
+            const actualVal = await safeInputValue(page, xf.selector)
+            if (actualVal.length > maxLim && xf.maxLength) {
+              await safeBlur(page, xf.selector)
+              const res = await checkBlocked(xf.selector, startUrl, {
+                baseline,
+                waitMs: 200,
+              })
+              if (!res.ok) lenFailures.push(`${xf.labelName} exceeded maxlength=${maxLim}`)
+              if (res.advancedOrModal) {
+                const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+                if (!b.formAlive) {
+                  formGone = true
+                  break
+                }
+                continue
+              }
+            }
+            await safeFill(page, xf.selector, dummyForField(xf))
+          }
+        }
+
+        if (testedNames.length > 0 || lenFailures.length > 0) {
+          const ok = lenFailures.length === 0
+          await emit({
+            ruleId: 'STD-MIN-MAX',
+            ruleName: 'Min & max length validation',
+            category: 'Min & Max Length',
+            status: ok ? 'passed' : 'failed',
+            ms: Date.now() - t0,
+            inputName: testedNames.join(', '),
+            testedFields: testedNames,
+            verifiedSummary: ok ? `Verified min/max length boundaries across ${testedNames.length} field(s)` : undefined,
+            error: ok ? undefined : lenFailures.slice(0, 4).join('; '),
+          })
+        }
+        if (formGone) break stdChecks
       }
 
-      for (const df of dateFields.slice(0, 3)) {
-        if (df.minAttr || df.maxAttr) {
-          testedNames.push(df.labelName)
-          const badDate = df.minAttr ? '1900-01-01' : '2099-12-31'
-          await safeFill(page, df.selector, badDate)
-          await safeBlur(page, df.selector)
-          const res = await checkBlocked(df.selector, startUrl, {
+      // 5. Email, Contact & URL Format Validation
+      if (emailFields.length > 0 || phoneFields.length > 0 || urlFields.length > 0) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        const testedNames: string[] = []
+        const fmtFailures: string[] = []
+        let formGone = false
+        const baseline = await fillValidBaseline(
+          page,
+          fields,
+          selects,
+          checkboxes,
+          touchedSelects,
+          touchedCheckboxes,
+          submitSelector
+        )
+        if (!baseline.formAlive) break stdChecks
+
+        for (const ef of emailFields) {
+          if (Date.now() >= runnerDeadline) break
+          if (!(await safeFill(page, ef.selector, 'invalid-email'))) {
+            if (!(await ensureFormAlive(page, fields, restampList))) {
+              formGone = true
+              break
+            }
+            continue
+          }
+          testedNames.push(ef.labelName)
+          await safeBlur(page, ef.selector)
+          const res = await checkBlocked(ef.selector, startUrl, {
+            baseline,
+            waitMs: 240,
+          })
+          if (!res.ok) fmtFailures.push(`${ef.labelName} accepted invalid email ("invalid-email")`)
+          if (res.advancedOrModal) {
+            const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+            if (!b.formAlive) {
+              formGone = true
+              break
+            }
+          } else {
+            await safeFill(page, ef.selector, dummyForField(ef))
+          }
+        }
+
+        if (!formGone) {
+          for (const ph of phoneFields) {
+            if (Date.now() >= runnerDeadline) break
+            if (!(await safeFill(page, ph.selector, 'abcd-invalid'))) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            testedNames.push(ph.labelName)
+            const actual = await safeInputValue(page, ph.selector)
+            if (actual === 'abcd-invalid') {
+              await safeBlur(page, ph.selector)
+              const res = await checkBlocked(ph.selector, startUrl, {
+                baseline,
+                waitMs: 220,
+              })
+              if (!res.ok && ph.required) fmtFailures.push(`${ph.labelName} accepted non-numeric letters`)
+              if (res.advancedOrModal) {
+                const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+                if (!b.formAlive) {
+                  formGone = true
+                  break
+                }
+                continue
+              }
+            }
+            await safeFill(page, ph.selector, dummyForField(ph))
+          }
+        }
+
+        if (!formGone) {
+          for (const uf of urlFields) {
+            if (Date.now() >= runnerDeadline) break
+            if (!(await safeFill(page, uf.selector, 'not-a-valid-url'))) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            testedNames.push(uf.labelName)
+            await safeBlur(page, uf.selector)
+            const res = await checkBlocked(uf.selector, startUrl, {
+              baseline,
+              waitMs: 220,
+            })
+            if (!res.ok && uf.required) fmtFailures.push(`${uf.labelName} accepted invalid URL ("not-a-valid-url")`)
+            if (res.advancedOrModal) {
+              const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+              if (!b.formAlive) {
+                formGone = true
+                break
+              }
+            } else {
+              await safeFill(page, uf.selector, dummyForField(uf))
+            }
+          }
+        }
+
+        if (testedNames.length > 0 || fmtFailures.length > 0) {
+          const ok = fmtFailures.length === 0
+          await emit({
+            ruleId: 'STD-EMAIL',
+            ruleName: 'Email, contact & URL format validation',
+            category: 'Format Validation',
+            status: ok ? 'passed' : 'failed',
+            ms: Date.now() - t0,
+            inputName: testedNames.join(', '),
+            testedFields: testedNames,
+            verifiedSummary: ok ? `Verified format validation across ${testedNames.join(', ')}` : undefined,
+            error: ok ? undefined : fmtFailures.join('; '),
+          })
+        }
+        if (formGone) break stdChecks
+      }
+
+      // 6. Number & Date Range Validation
+      if (numberFields.length > 0 || dateFields.length > 0) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        const testedNames: string[] = []
+        const rangeFailures: string[] = []
+        let formGone = false
+        const baseline = await fillValidBaseline(
+          page,
+          fields,
+          selects,
+          checkboxes,
+          touchedSelects,
+          touchedCheckboxes,
+          submitSelector
+        )
+        if (!baseline.formAlive) break stdChecks
+
+        for (const nf of numberFields.slice(0, 4)) {
+          if (Date.now() >= runnerDeadline || formGone) break
+          const minNum = nf.minAttr !== null && !Number.isNaN(Number(nf.minAttr)) ? Number(nf.minAttr) : null
+          const maxNum = nf.maxAttr !== null && !Number.isNaN(Number(nf.maxAttr)) ? Number(nf.maxAttr) : null
+          const shouldRejectNegative =
+            (minNum !== null && minNum >= 0) ||
+            /\b(pin|zip|postal|age|experience|qty|quantity|count|price|salary|amount)\b/i.test(nf.labelName)
+
+          if (minNum !== null || shouldRejectNegative) {
+            const badVal = minNum !== null ? String(minNum - 1) : '-5'
+            if (!(await safeFill(page, nf.selector, badVal))) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            testedNames.push(nf.labelName)
+            const actual = await safeInputValue(page, nf.selector)
+            if (actual === badVal) {
+              await safeBlur(page, nf.selector)
+              const res = await checkBlocked(nf.selector, startUrl, {
+                baseline,
+                waitMs: 200,
+              })
+              if (!res.ok && (nf.required || minNum !== null)) {
+                rangeFailures.push(`${nf.labelName} accepted out-of-range value "${badVal}"`)
+              }
+            }
+            await safeFill(page, nf.selector, dummyForField(nf))
+          }
+
+          if (maxNum !== null && !formGone) {
+            const overVal = String(maxNum + 10)
+            if (!(await safeFill(page, nf.selector, overVal))) {
+              if (!(await ensureFormAlive(page, fields, restampList))) {
+                formGone = true
+                break
+              }
+              continue
+            }
+            if (!testedNames.includes(nf.labelName)) testedNames.push(nf.labelName)
+            const actual = await safeInputValue(page, nf.selector)
+            if (actual === overVal) {
+              await safeBlur(page, nf.selector)
+              const res = await checkBlocked(nf.selector, startUrl, {
+                baseline,
+                waitMs: 200,
+              })
+              if (!res.ok) rangeFailures.push(`${nf.labelName} exceeded max=${maxNum}`)
+            }
+            await safeFill(page, nf.selector, dummyForField(nf))
+          }
+        }
+
+        if (!formGone) {
+          for (const df of dateFields.slice(0, 3)) {
+            if (Date.now() >= runnerDeadline) break
+            if (df.minAttr || df.maxAttr) {
+              const badDate = df.minAttr ? '1900-01-01' : '2099-12-31'
+              if (!(await safeFill(page, df.selector, badDate))) {
+                if (!(await ensureFormAlive(page, fields, restampList))) {
+                  formGone = true
+                  break
+                }
+                continue
+              }
+              testedNames.push(df.labelName)
+              await safeBlur(page, df.selector)
+              const res = await checkBlocked(df.selector, startUrl, {
+                baseline,
+                waitMs: 200,
+              })
+              if (!res.ok) rangeFailures.push(`${df.labelName} accepted out-of-bounds date "${badDate}"`)
+              await safeFill(page, df.selector, dummyForField(df))
+            }
+          }
+        }
+
+        if (testedNames.length > 0) {
+          const ok = rangeFailures.length === 0
+          await emit({
+            ruleId: 'STD-NUMBER-DATE',
+            ruleName: 'Number & date boundary validation',
+            category: 'Range Validation',
+            status: ok ? 'passed' : 'failed',
+            ms: Date.now() - t0,
+            inputName: testedNames.join(', '),
+            testedFields: testedNames,
+            verifiedSummary: ok ? `Verified numeric/date range checks on ${testedNames.join(', ')}` : undefined,
+            error: ok ? undefined : rangeFailures.slice(0, 4).join('; '),
+          })
+        }
+        if (formGone) break stdChecks
+      }
+
+      // 7. Whitespace-only rejection
+      if (textOrEmailFields.length > 0) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        const spaceTargets = (
+          requiredInputs.length > 0 ? textOrEmailFields.filter((f) => f.required) : textOrEmailFields
+        ).slice(0, 6)
+        const testedNames: string[] = []
+        const spaceFailures: string[] = []
+        let formGone = false
+        const baseline = await fillValidBaseline(
+          page,
+          fields,
+          selects,
+          checkboxes,
+          touchedSelects,
+          touchedCheckboxes,
+          submitSelector
+        )
+        if (!baseline.formAlive) break stdChecks
+
+        for (const sf of spaceTargets) {
+          if (Date.now() >= runnerDeadline) break
+          if (!(await safeFill(page, sf.selector, '   '))) {
+            if (!(await ensureFormAlive(page, fields, restampList))) {
+              formGone = true
+              break
+            }
+            continue
+          }
+          testedNames.push(sf.labelName)
+          await safeBlur(page, sf.selector)
+          const res = await checkBlocked(sf.selector, startUrl, {
             baseline,
             waitMs: 200,
           })
-          if (!res.ok) rangeFailures.push(`${df.labelName} accepted out-of-bounds date "${badDate}"`)
-          await safeFill(page, df.selector, dummyForField(df))
-        }
-      }
-
-      if (testedNames.length > 0) {
-        const ok = rangeFailures.length === 0
-        await emit({
-          ruleId: 'STD-NUMBER-DATE',
-          ruleName: 'Number & date boundary validation',
-          category: 'Range Validation',
-          status: ok ? 'passed' : 'failed',
-          ms: Date.now() - t0,
-          inputName: testedNames.join(', '),
-          testedFields: testedNames,
-          verifiedSummary: ok ? `Verified numeric/date range checks on ${testedNames.join(', ')}` : undefined,
-          error: ok ? undefined : rangeFailures.slice(0, 4).join('; '),
-        })
-      }
-    }
-
-    // 7. Whitespace-only rejection
-    if (textOrEmailFields.length > 0) {
-      const t0 = Date.now()
-      const spaceTargets = (
-        requiredInputs.length > 0 ? textOrEmailFields.filter((f) => f.required) : textOrEmailFields
-      ).slice(0, 6)
-      const testedNames: string[] = []
-      const spaceFailures: string[] = []
-      const baseline = await fillValidBaseline(
-        page,
-        fields,
-        selects,
-        checkboxes,
-        touchedSelects,
-        touchedCheckboxes,
-        submitSelector
-      )
-
-      for (const sf of spaceTargets) {
-        testedNames.push(sf.labelName)
-        await safeFill(page, sf.selector, '   ')
-        await safeBlur(page, sf.selector)
-        const res = await checkBlocked(sf.selector, startUrl, {
-          baseline,
-          waitMs: 200,
-        })
-        if (!res.ok) spaceFailures.push(`${sf.labelName} accepted spaces-only`)
-        if (res.advancedOrModal) {
-          await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        } else {
-          await safeFill(page, sf.selector, dummyForField(sf))
-        }
-      }
-
-      const ok = spaceFailures.length === 0
-      await emit({
-        ruleId: 'STD-SPACES',
-        ruleName: 'Whitespace-only input rejected',
-        category: 'Whitespace',
-        status: ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: testedNames.join(', '),
-        testedFields: testedNames,
-        verifiedSummary: ok ? `Verified whitespace-only rejection on ${testedNames.length} field(s)` : undefined,
-        error: ok ? undefined : spaceFailures.slice(0, 4).join('; '),
-      })
-    }
-
-    // 8. File Input Type Validation (only visible-step file inputs; snapshot existing files first)
-    if (files.length > 0) {
-      const t0 = Date.now()
-      const testedNames: string[] = []
-      const fileFailures: string[] = []
-      const preFileErrors = await readVisiblePageErrors(page)
-
-      for (const fl of files.slice(0, 2)) {
-        testedNames.push(fl.labelName)
-        const expectsImageOrPdf =
-          /image|png|jpe?g|webp|pdf/i.test(fl.accept) ||
-          /\b(image|photo|avatar|logo|picture|resume|cv|pdf)\b/i.test(fl.labelName)
-        if (!expectsImageOrPdf) continue
-
-        if (!fl.accept) {
-          fileFailures.push(`${fl.labelName} is missing an "accept" file-type filter attribute`)
+          if (!res.ok) spaceFailures.push(`${sf.labelName} accepted spaces-only`)
+          if (res.advancedOrModal) {
+            const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
+            if (!b.formAlive) {
+              formGone = true
+              break
+            }
+          } else {
+            await safeFill(page, sf.selector, dummyForField(sf))
+          }
         }
 
-        const loc = page.locator(fl.selector).first()
-        const exists = (await loc.count().catch(() => 0)) > 0
-        if (exists) {
-          if (fl.hadFiles) {
-            const snap = await loc
-              .evaluate(async (el) => {
-                const inp = el as HTMLInputElement
-                const out: Array<{ name: string; mimeType: string; base64: string }> = []
-                for (const file of Array.from(inp.files || [])) {
-                  if (file.size > 2 * 1024 * 1024) continue
-                  const buf = await file.arrayBuffer()
-                  const bytes = new Uint8Array(buf)
-                  let bin = ''
-                  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
-                  out.push({
-                    name: file.name,
-                    mimeType: file.type || 'application/octet-stream',
-                    base64: btoa(bin),
-                  })
-                }
-                return out
-              })
-              .catch(() => [] as Array<{ name: string; mimeType: string; base64: string }>)
-            if (snap.length > 0) {
-              fileSnapshots.set(
-                fl.selector,
-                snap.map((s) => ({ name: s.name, mimeType: s.mimeType, buffer: Buffer.from(s.base64, 'base64') }))
+        if (testedNames.length > 0 || spaceFailures.length > 0) {
+          const ok = spaceFailures.length === 0
+          await emit({
+            ruleId: 'STD-SPACES',
+            ruleName: 'Whitespace-only input rejected',
+            category: 'Whitespace',
+            status: ok ? 'passed' : 'failed',
+            ms: Date.now() - t0,
+            inputName: testedNames.join(', '),
+            testedFields: testedNames,
+            verifiedSummary: ok ? `Verified whitespace-only rejection on ${testedNames.length} field(s)` : undefined,
+            error: ok ? undefined : spaceFailures.slice(0, 4).join('; '),
+          })
+        }
+        if (formGone) break stdChecks
+      }
+
+      guardMutations = false
+
+      // 8. File Input Type Validation (only visible-step file inputs; snapshot existing files first)
+      if (files.length > 0) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        const testedNames: string[] = []
+        const fileFailures: string[] = []
+        const preFileErrors = await readVisiblePageErrors(page)
+
+        for (const fl of files.slice(0, 2)) {
+          testedNames.push(fl.labelName)
+          const expectsImageOrPdf =
+            /image|png|jpe?g|webp|pdf/i.test(fl.accept) ||
+            /\b(image|photo|avatar|logo|picture|resume|cv|pdf)\b/i.test(fl.labelName)
+          if (!expectsImageOrPdf) continue
+
+          if (!fl.accept) {
+            fileFailures.push(`${fl.labelName} is missing an "accept" file-type filter attribute`)
+          }
+
+          const loc = page.locator(fl.selector).first()
+          const exists = (await loc.count().catch(() => 0)) > 0
+          if (exists) {
+            if (fl.hadFiles) {
+              const snap = await loc
+                .evaluate(async (el) => {
+                  const inp = el as HTMLInputElement
+                  const out: Array<{ name: string; mimeType: string; base64: string }> = []
+                  for (const file of Array.from(inp.files || [])) {
+                    if (file.size > 2 * 1024 * 1024) continue
+                    const buf = await file.arrayBuffer()
+                    const bytes = new Uint8Array(buf)
+                    let bin = ''
+                    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+                    out.push({
+                      name: file.name,
+                      mimeType: file.type || 'application/octet-stream',
+                      base64: btoa(bin),
+                    })
+                  }
+                  return out
+                })
+                .catch(() => [] as Array<{ name: string; mimeType: string; base64: string }>)
+              if (snap.length > 0) {
+                fileSnapshots.set(
+                  fl.selector,
+                  snap.map((s) => ({ name: s.name, mimeType: s.mimeType, buffer: Buffer.from(s.base64, 'base64') }))
+                )
+              }
+            }
+
+            try {
+              await loc.setInputFiles(
+                { name: 'invalid-test.txt', mimeType: 'text/plain', buffer: Buffer.from('not an image') },
+                { timeout: 1500 }
               )
+              touchedFiles.add(fl.selector)
+              await page.waitForTimeout(350)
+
+              const postErrors = await readVisiblePageErrors(page)
+              const newErr = postErrors.find((e) => !preFileErrors.includes(e))
+              const fileRejectedByJs = await loc
+                .evaluate((el) => ((el as HTMLInputElement).files?.length ?? 0) === 0)
+                .catch(() => false)
+
+              if (!newErr && !fileRejectedByJs) {
+                fileFailures.push(`${fl.labelName} accepted invalid .txt file without showing an error`)
+              }
+              await page.keyboard.press('Escape').catch(() => {})
+              await loc
+                .evaluate((el) => {
+                  ;(el as HTMLInputElement).value = ''
+                })
+                .catch(() => {})
+            } catch {
+              // Ignore non-writable hidden inputs
             }
           }
+        }
 
-          try {
-            await loc.setInputFiles(
-              { name: 'invalid-test.txt', mimeType: 'text/plain', buffer: Buffer.from('not an image') },
-              { timeout: 1500 }
-            )
-            touchedFiles.add(fl.selector)
-            await page.waitForTimeout(350)
-
-            const postErrors = await readVisiblePageErrors(page)
-            const newErr = postErrors.find((e) => !preFileErrors.includes(e))
-            const fileRejectedByJs = await loc
-              .evaluate((el) => ((el as HTMLInputElement).files?.length ?? 0) === 0)
-              .catch(() => false)
-
-            if (!newErr && !fileRejectedByJs) {
-              fileFailures.push(`${fl.labelName} accepted invalid .txt file without showing an error`)
-            }
-            await page.keyboard.press('Escape').catch(() => {})
-            await loc
-              .evaluate((el) => {
-                ;(el as HTMLInputElement).value = ''
-              })
-              .catch(() => {})
-          } catch {
-            // Ignore non-writable hidden inputs
-          }
+        if (testedNames.length > 0) {
+          const ok = fileFailures.length === 0
+          await emit({
+            ruleId: 'STD-FILE-TYPE',
+            ruleName: 'File upload type restriction check',
+            category: 'File Validation',
+            status: ok ? 'passed' : 'failed',
+            ms: Date.now() - t0,
+            inputName: testedNames.join(', '),
+            testedFields: testedNames,
+            verifiedSummary: ok ? `Verified file type restrictions on ${testedNames.join(', ')}` : undefined,
+            error: ok ? undefined : fileFailures.slice(0, 3).join('; '),
+          })
         }
       }
 
-      if (testedNames.length > 0) {
-        const ok = fileFailures.length === 0
+      // 9. Semantic Form Controls & Accessibility
+      if (Date.now() >= runnerDeadline) break stdChecks
+      {
+        const t0 = Date.now()
+        const unlabeledCount = fields.filter((f) => !f.hasLabel).length
+        const ok = unlabeledCount === 0
         await emit({
-          ruleId: 'STD-FILE-TYPE',
-          ruleName: 'File upload type restriction check',
-          category: 'File Validation',
+          ruleId: 'STD-SEMANTIC',
+          ruleName: 'Semantic form controls & accessibility',
+          category: 'Semantic Controls',
           status: ok ? 'passed' : 'failed',
           ms: Date.now() - t0,
-          inputName: testedNames.join(', '),
-          testedFields: testedNames,
-          verifiedSummary: ok ? `Verified file type restrictions on ${testedNames.join(', ')}` : undefined,
-          error: ok ? undefined : fileFailures.slice(0, 3).join('; '),
+          inputName: inventory.summary,
+          testedFields: [inventory.summary],
+          verifiedSummary: ok ? inventory.summary : undefined,
+          error: ok ? undefined : `${unlabeledCount} form input(s) missing accessible label/placeholder`,
+        })
+      }
+
+      // 10. Wrong credentials rejected (compact login forms)
+      if (textOrEmail && passwordFields.length === 1 && fields.length <= 4) {
+        if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
+          break stdChecks
+        }
+        const t0 = Date.now()
+        await safeFill(page, textOrEmail.selector, 'wrong.user@example.com')
+        await safeFill(page, passwordFields[0].selector, 'WrongPass@999')
+        const res = await checkBlocked(passwordFields[0].selector, startUrl, {
+          waitMs: 1000,
+        })
+        await emit({
+          ruleId: 'STD-WRONG-CREDS',
+          ruleName: 'Invalid credentials rejected',
+          category: 'Auth Validation',
+          status: res.ok ? 'passed' : 'failed',
+          ms: Date.now() - t0,
+          inputName: `${textOrEmail.labelName}, ${passwordFields[0].labelName}`,
+          testedFields: [textOrEmail.labelName, passwordFields[0].labelName],
+          verifiedSummary: res.ok ? `Verified invalid credentials blocked (${res.reason})` : undefined,
+          error: res.ok ? undefined : res.reason,
         })
       }
     }
 
-    // 9. Semantic Form Controls & Accessibility
-    {
-      const t0 = Date.now()
-      const unlabeledCount = fields.filter((f) => !f.hasLabel).length
-      const ok = unlabeledCount === 0
-      await emit({
-        ruleId: 'STD-SEMANTIC',
-        ruleName: 'Semantic form controls & accessibility',
-        category: 'Semantic Controls',
-        status: ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: inventory.summary,
-        testedFields: [inventory.summary],
-        verifiedSummary: ok ? inventory.summary : undefined,
-        error: ok ? undefined : `${unlabeledCount} form input(s) missing accessible label/placeholder`,
-      })
-    }
-
-    // 10. Wrong credentials rejected (compact login forms)
-    if (textOrEmail && passwordFields.length === 1 && fields.length <= 4) {
-      const t0 = Date.now()
-      await safeFill(page, textOrEmail.selector, 'wrong.user@example.com')
-      await safeFill(page, passwordFields[0].selector, 'WrongPass@999')
-      const res = await checkBlocked(passwordFields[0].selector, startUrl, {
-        waitMs: 400,
-      })
-      await emit({
-        ruleId: 'STD-WRONG-CREDS',
-        ruleName: 'Invalid credentials rejected',
-        category: 'Auth Validation',
-        status: res.ok ? 'passed' : 'failed',
-        ms: Date.now() - t0,
-        inputName: `${textOrEmail.labelName}, ${passwordFields[0].labelName}`,
-        testedFields: [textOrEmail.labelName, passwordFields[0].labelName],
-        verifiedSummary: res.ok ? `Verified invalid credentials blocked (${res.reason})` : undefined,
-        error: res.ok ? undefined : res.reason,
-      })
-    }
+    guardMutations = false
 
     // Safe cleanup: preserve pre-filled progressive form values when applicable
     const firstFieldStillVisible = fields[0]
@@ -1924,6 +2380,9 @@ export async function runFormStandardChecks(
     const urlChanged = page.url().split('#')[0] !== startUrl.split('#')[0]
 
     const restoreOrResetControls = async () => {
+      if (fields.length > 0 && !(await ensureFormAlive(page, fields, restampList))) {
+        return
+      }
       for (const f of fields) {
         await safeFill(page, f.selector, hadPreFilledData ? f.initialValue : '')
       }
@@ -2017,6 +2476,10 @@ export async function runFormStandardChecks(
 
     return results
   } finally {
+    guardMutations = false
+    if (routeHandler) {
+      await page.unroute('**/*', routeHandler).catch(() => {})
+    }
     await page
       .evaluate(() => {
         for (const node of Array.from(document.querySelectorAll('[data-std-id]'))) {

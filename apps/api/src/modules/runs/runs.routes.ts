@@ -61,9 +61,20 @@ runsRouter.post('/tasks/:id/autonomous-runs', async (req, res, next) => {
 runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
   try {
     const prev = await runsService.getById(req.params.id)
+    const prevTaskCfg = ((prev.task as any)?.autonomousConfig as Record<string, any> | null) || {}
+    const prevBudget = (prev.budgetState as Record<string, any> | null) || {}
+    const rerunOverrides = {
+      goal: prev.goal ?? undefined,
+      ...(prevTaskCfg.startPath ? { startUrl: prevTaskCfg.startPath } : {}),
+      ...(typeof prevBudget.maxSteps === 'number' ? { maxSteps: prevBudget.maxSteps } : {}),
+      ...(typeof prevBudget.maxWallMs === 'number' ? { maxWallMs: prevBudget.maxWallMs } : {}),
+      ...(prevTaskCfg.vision ? { vision: prevTaskCfg.vision } : {}),
+      ...(prevTaskCfg.recordVideo !== undefined ? { recordVideo: Boolean(prevTaskCfg.recordVideo) } : {}),
+      ...(prevTaskCfg.viewport ? { viewport: prevTaskCfg.viewport } : {}),
+    }
     const run = await runsService.triggerAutonomousRun(
       prev.taskId,
-      { goal: prev.goal ?? undefined },
+      rerunOverrides as any,
       undefined,
       req.user!,
       'rerun'

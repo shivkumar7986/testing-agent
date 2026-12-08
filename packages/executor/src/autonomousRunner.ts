@@ -116,16 +116,17 @@ export interface AutonomousRunResult {
 async function safeObserve(
   page: Page,
   telemetry: ReturnType<typeof attachTelemetry>,
-  vault?: SecretVault
+  vault?: SecretVault,
+  opts?: { detectEmptySections?: boolean; skipSettle?: boolean }
 ): Promise<Observation> {
   try {
-    return await observe(page, telemetry, vault)
+    return await observe(page, telemetry, vault, opts)
   } catch (err: any) {
     const msg = String(err?.message || '')
     if (/execution context was destroyed|cannot find context/i.test(msg)) {
       await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {})
       await page.waitForTimeout(300)
-      return await observe(page, telemetry, vault)
+      return await observe(page, telemetry, vault, opts)
     }
     throw err
   }
@@ -157,7 +158,21 @@ async function maybeAutoLogin(page: Page, autoAuth?: RunOptions['autoAuth']): Pr
     .catch(() => 0)
   if (!isExplicitLoginPath && hasLoginSubmit === 0) return false
 
+  const preUrl = page.url()
   await submitLoginForm(page, autoAuth).catch(() => {})
+  await page
+    .waitForFunction(
+      (startUrl) =>
+        window.location.href !== startUrl ||
+        Array.from(document.querySelectorAll('input[type="password"]')).filter((el) => {
+          const s = window.getComputedStyle(el)
+          const r = el.getBoundingClientRect()
+          return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0
+        }).length === 0,
+      preUrl,
+      { timeout: 3500 }
+    )
+    .catch(() => {})
   return true
 }
 
@@ -191,9 +206,30 @@ function isLoginPromptVisible(obs: Observation): boolean {
       : 0
   const scopeEls = dialogPwdCount > 0 ? obs.elements.filter((e) => e.inDialog) : obs.elements
   const passwordCount = scopeEls.filter(isPasswordInputElement).length
+  const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
+  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(obs.pathname || '')
+
+  if (passwordCount === 0) {
+    if (isRegRoute && !hasLoginModal) return false
+    const onAuthRouteOrModal =
+      /(login|sign[-_]?in|auth)/i.test(obs.pathname || '') || hasLoginModal
+    if (!onAuthRouteOrModal) return false
+    const hasIdentifierInput = scopeEls.some(
+      (e) =>
+        e.widget === 'email' ||
+        (e.role === 'textbox' && /\b(email|user\s*name|phone|login|account)\b/i.test(e.name || ''))
+    )
+    const hasStepOneBtn = scopeEls.some(
+      (e) =>
+        (e.role === 'button' || e.role === 'submit') &&
+        /\b(continue|next|sign\s*in|log\s*in)\b/i.test(e.name || '') &&
+        !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+    )
+    return hasIdentifierInput && hasStepOneBtn
+  }
+
   if (passwordCount !== 1) return false
 
-  const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
   const hasLoginSubmit =
     obs.forms.some((f) => /\b(log\s*in|sign\s*in)\b/i.test(f.nextBtn?.name || '')) ||
     scopeEls.some(
@@ -202,7 +238,6 @@ function isLoginPromptVisible(obs: Observation): boolean {
         /\b(log\s*in|sign\s*in)\b/i.test(e.name || '') &&
         !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
     )
-  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(obs.pathname || '')
   if (isRegRoute && !hasLoginModal) return false
 
   return obs.pageType === 'auth' || hasLoginModal || hasLoginSubmit
@@ -213,6 +248,11 @@ function inferRegistrationRoleName(goal: string, url: string, title: string): st
   if (/\b(employer|recruiter)\b/i.test(blob)) return 'Employer'
   if (/\b(admin|administrator)\b/i.test(blob)) return 'Admin'
   return 'User'
+}
+
+function normOrigin(raw: string): string {
+  const u = new URL(raw)
+  return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
 }
 
 export async function openSessionForScope(
@@ -226,6 +266,7 @@ export async function openSessionForScope(
     stepTimeoutMs?: number
     shotDir?: string
     recordVideo?: boolean
+    viewport?: 'desktop' | 'tablet' | 'mobile'
     onFrame?: RunOptions['onFrame']
   } = {}
 ): Promise<{
@@ -242,6 +283,7 @@ export async function openSessionForScope(
     stepTimeoutMs: opts.stepTimeoutMs,
     shotDir: opts.shotDir,
     recordVideo: opts.recordVideo ?? false,
+    viewport: opts.viewport,
   })
   try {
     const telemetry = attachTelemetry(session.page)
@@ -274,6 +316,7 @@ export async function observeForScope(
     autoAuth?: RunOptions['autoAuth']
     vault?: SecretVault
     stepTimeoutMs?: number
+    viewport?: 'desktop' | 'tablet' | 'mobile'
   } = {}
 ): Promise<{ url: string; observationText: string; observation: Observation }> {
   const prepared = await openSessionForScope(policy, startUrl, {
@@ -304,6 +347,7 @@ export async function runAutonomous(
         stepTimeoutMs: opts.stepTimeoutMs,
         shotDir: opts.shotDir,
         recordVideo: opts.config.recordVideo !== false,
+        viewport: opts.config.viewport,
       })
 
   const origin = new URL(opts.policy.baseUrl).origin
@@ -317,32 +361,79 @@ export async function runAutonomous(
   let reason: TerminationReason = 'budget_steps'
   let llmError: string | undefined
   let videoPath: string | undefined
+  let activePage: Page = session.page
+  let activeTelemetry: ReturnType<typeof attachTelemetry>
+  const normBaseOrigin = normOrigin(origin)
+  const allowedOriginHosts = new Set(
+    opts.policy.allowedHosts.map((h) =>
+      h.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()
+    )
+  )
+  const onNewPage = async (newPage: Page) => {
+    try {
+      await newPage.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {})
+      if (newPage.url() === 'about:blank') {
+        await newPage.waitForTimeout(600).catch(() => {})
+      }
+      const rawUrl = newPage.url()
+      let allowed = false
+      if (rawUrl && rawUrl !== 'about:blank') {
+        try {
+          const parsed = new URL(rawUrl)
+          const normNewOrigin = normOrigin(rawUrl)
+          const normHost = parsed.host
+            .replace(/^www\./i, '')
+            .replace(/^127\.0\.0\.1/, 'localhost')
+            .toLowerCase()
+          allowed = normNewOrigin === normBaseOrigin || allowedOriginHosts.has(normHost)
+        } catch {
+          allowed = false
+        }
+      }
+      if (allowed) {
+        newPage.setDefaultTimeout(session.stepTimeout)
+        activePage = newPage
+        activeTelemetry = attachTelemetry(newPage)
+      } else {
+        await newPage.close().catch(() => {})
+      }
+    } catch {
+      // ignore transient popup closing errors
+    }
+  }
+  session.context.on('page', onNewPage)
+
+  const isCompleteProfileGoal =
+    /\b(complete|better|improve|fill\s+out\s+(?:the\s+)?profile|all\s+sections)\b/i.test(
+      opts.config.goal
+    )
 
   try {
-    let telemetry: ReturnType<typeof attachTelemetry>
     let obs: Observation
 
     if (opts.preparedSession) {
-      telemetry = opts.preparedSession.telemetry
+      activeTelemetry = opts.preparedSession.telemetry
       obs = opts.preparedSession.initialObservation
     } else {
-      telemetry = attachTelemetry(session.page)
+      activeTelemetry = attachTelemetry(activePage)
       const target = resolveTargetUrl(opts.startUrl, opts.policy.baseUrl)
-      await gotoWithFallback(session.page, target, 30_000)
-      await session.page.waitForTimeout(400)
+      await gotoWithFallback(activePage, target, 30_000)
+      await activePage.waitForTimeout(400)
 
-      if (await maybeAutoLogin(session.page, opts.autoAuth)) {
-        await gotoWithFallback(session.page, target, 30_000).catch(() => {})
-        await session.page.waitForTimeout(400)
+      if (await maybeAutoLogin(activePage, opts.autoAuth)) {
+        await gotoWithFallback(activePage, target, 30_000).catch(() => {})
+        await activePage.waitForTimeout(400)
       }
-      obs = await observe(session.page, telemetry, opts.vault)
+      obs = await observe(activePage, activeTelemetry, opts.vault, {
+        detectEmptySections: isCompleteProfileGoal,
+      })
     }
 
     await hooks.onChecklist?.(memory.scope)
     await hooks.onBudget?.(budget.snapshot())
 
     if (opts.onFrame) {
-      const buf = await session.page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+      const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
       if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
     }
     const seenFindingKeys = new Set<string>()
@@ -379,10 +470,6 @@ export async function runAutonomous(
       s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
     const makeUploadKey = (pathname: string, sig?: string, label?: string) =>
       `${pathname}|${(sig || label || 'upload').toLowerCase()}`
-    const isCompleteProfileGoal =
-      /\b(complete|better|improve|fill\s+out\s+(?:the\s+)?profile|all\s+sections)\b/i.test(
-        opts.config.goal
-      )
     const attemptedSectionTriggers = new Set<string>()
     let activeEmptySectionKey = ''
     let emptySectionFinishNudges = 0
@@ -398,6 +485,8 @@ export async function runAutonomous(
     let loginCredState: 'unresolved' | 'ready' | 'cancelled' = 'unresolved'
     let activeLoginLabel = ''
     let loginCredRetries = 0
+    let liveAutoReloginCount = 0
+    let hasCompletedLiveLogin = false
     let lastLoginFailureReason = ''
     const isPureSignupGoal =
       /\b(new\s+user|sign\s*up|register|registration)\b/i.test(opts.config.goal) &&
@@ -414,10 +503,13 @@ export async function runAutonomous(
         return
       }
       regCapture.saved = true
+      const capturedUsername = regCapture.email || regCapture.username
+      opts.vault.set('active.username', capturedUsername)
+      opts.vault.set('active.password', regCapture.password)
       const roleName = inferRegistrationRoleName(opts.config.goal, sourceUrl, pageTitle)
       try {
         await hooks.onRegistrationCredentialsCaptured?.({
-          username: regCapture.email || regCapture.username,
+          username: capturedUsername,
           password: regCapture.password,
           roleName,
           sourceUrl,
@@ -439,11 +531,31 @@ export async function runAutonomous(
         break
       }
 
-      if (await maybeAutoLogin(session.page, opts.autoAuth)) {
-        obs = await safeObserve(session.page, telemetry, opts.vault)
-        if (await session.page.locator('input[type="password"]:visible').count().catch(() => 0)) {
+      if (activePage.isClosed()) {
+        const openPages = session.context.pages().filter((p) => !p.isClosed())
+        activePage = openPages[openPages.length - 1] || session.page
+        if (!activePage.isClosed()) {
+          activeTelemetry = attachTelemetry(activePage)
+        }
+      }
+
+      if (await maybeAutoLogin(activePage, opts.autoAuth)) {
+        obs = await safeObserve(activePage, activeTelemetry, opts.vault, {
+          detectEmptySections: isCompleteProfileGoal,
+        })
+        if (await activePage.locator('input[type="password"]:visible').count().catch(() => 0)) {
           reason = 'auth_lost'
           break
+        }
+      } else if (!opts.autoAuth && loginCredState === 'ready' && isLoginPromptVisible(obs)) {
+        if (loginCredRetries >= 2) {
+          reason = 'auth_lost'
+          break
+        }
+        if (hasCompletedLiveLogin && liveAutoReloginCount < 1) {
+          pendingNotes.push(
+            `Session expired mid-run. Re-authenticate using existing LOGIN CREDENTIALS READY (account: ${activeLoginLabel}) with valueRef "secret:active.username" and "secret:active.password".`
+          )
         }
       }
 
@@ -479,7 +591,7 @@ export async function runAutonomous(
         isLoginPromptVisible(obs)
       ) {
         if (opts.onFrame) {
-          const buf = await session.page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+          const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
           if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
         }
         const savedCreds = opts.availableCredentials ?? []
@@ -542,7 +654,7 @@ export async function runAutonomous(
         lastVerdict,
         { stepIndex, prevObs }
       )
-      const screenshotBase64 = useVision ? await captureMaskedVisionJpeg(session.page) : undefined
+      const screenshotBase64 = useVision ? await captureMaskedVisionJpeg(activePage) : undefined
 
       let llmRes: Awaited<ReturnType<typeof decideStep>>
       try {
@@ -596,6 +708,7 @@ export async function runAutonomous(
       const decision: AgentDecision = {
         ...llmRes.data,
         itemUpdates: llmRes.data.itemUpdates ?? [],
+        reportedIssues: llmRes.data.reportedIssues ?? [],
       }
 
       const finishAction = decision.actions.find((a) => a.type === 'finish')
@@ -625,76 +738,16 @@ export async function runAutonomous(
             )
             await hooks.onChecklist?.(memory.scope)
             await hooks.onBudget?.(budget.snapshot())
+            stepIndex--
             continue
           }
         }
 
-        const screenConfirmationBlob = [
-          obs.bodyTextSample || '',
-          obs.alerts.join(' '),
-          obs.dialogs.map((d) => d.title).join(' '),
-          obs.headings.join(' '),
-          obs.elements.map((e) => e.name).join(' '),
-        ].join(' ')
         const alreadyAppliedVisible =
           !attemptedSubmitClick &&
           !memory.hasSubmittedForm &&
-          /\b(already\s+applied|applied)\b/i.test(screenConfirmationBlob)
-
-        if (!memory.hasSubmittedForm && attemptedSubmitClick) {
-          const confirmRe =
-            /\b(submitted\s+successfully|successfully\s+submitted|thank\s+you|applied|already\s+applied|application\s+(?:received|submitted|sent)|registration\s+(?:complete|successful))\b/i
-          const expectText = decision.expect.text ? decision.expect.text.trim() : ''
-          const matchesExpectOnScreen =
-            Boolean(expectText) &&
-            /\b(success|thank|submitted|confirmed|registered|applied)\b/i.test(expectText) &&
-            screenConfirmationBlob.toLowerCase().includes(expectText.toLowerCase())
-          if (confirmRe.test(screenConfirmationBlob) || matchesExpectOnScreen) {
-            memory.hasSubmittedForm = true
-            memory.markStepPassed(stepId)
-            await maybeEmitCapturedRegistration(obs.url, obs.title)
-            const finalSubmitItemRe =
-              /\b(submit|submission|register|registration|confirm|success\s+message|confirmation)\b/i
-            const validationItemRe =
-              /\bvalidat|\berror|\binvalid\s*format|\bempty\s*submit|\brequired\s*field/i
-            const pureValidationTitleRe =
-              /\b(empty|invalid|error|required\s*field|negative\s+validat|form\s+validat)\b/i
-            for (const item of memory.scope.items) {
-              const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
-              const isPureVal =
-                validationItemRe.test(itemBlob) &&
-                (!finalSubmitItemRe.test(itemBlob) ||
-                  (pureValidationTitleRe.test(item.title) && !finalSubmitItemRe.test(item.title)))
-              if (
-                (item.status === 'pending' || item.status === 'in_progress') &&
-                !isPureVal &&
-                finalSubmitItemRe.test(itemBlob)
-              ) {
-                if (!item.evidenceStepIds.includes(stepId)) {
-                  item.evidenceStepIds.push(stepId)
-                }
-              }
-            }
-          }
-        }
-
-        if (loginCredState === 'ready' && !isLoginPromptVisible(obs)) {
-          const authItemRe = /\b(log\s*in|sign\s*in|authenticat)\b/i
-          const authValTitleRe = /\bvalidat|\berror|\binvalid|\bempty\b/i
-          for (const item of memory.scope.items) {
-            const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
-            if (
-              (item.status === 'pending' || item.status === 'in_progress') &&
-              authItemRe.test(itemBlob) &&
-              !authValTitleRe.test(item.title)
-            ) {
-              memory.markStepPassed(stepId)
-              if (!item.evidenceStepIds.includes(stepId)) {
-                item.evidenceStepIds.push(stepId)
-              }
-            }
-          }
-        }
+          (obs.elements.some((e) => /^(already\s+applied|applied)$/i.test((e.name || '').trim())) ||
+            obs.alerts.some((a) => /\balready\s+applied\b/i.test(a)))
 
         const updateRejections: string[] = []
         memory.applyItemUpdates(decision.itemUpdates, updateRejections)
@@ -711,6 +764,7 @@ export async function runAutonomous(
           // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
           await hooks.onChecklist?.(memory.scope)
           await hooks.onBudget?.(budget.snapshot())
+          stepIndex--
           continue
         }
         const lastFailureNote =
@@ -732,13 +786,33 @@ export async function runAutonomous(
                 ? 'not attempted before finish'
                 : lastFailureNote
         }
-        const post = await safeObserve(session.page, telemetry, opts.vault)
+        const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
+          detectEmptySections: isCompleteProfileGoal,
+        })
+        const finishSummary = opts.vault.scrub(
+          finishAction.type === 'finish' ? finishAction.summary : 'Finished'
+        )
         const verify: VerifyOutcome = {
           verdict: 'met',
-          detail: finishAction.type === 'finish' ? finishAction.summary : 'Completed',
+          detail: opts.vault.scrub(
+            finishAction.type === 'finish' ? finishAction.summary : 'Completed'
+          ),
           findings: [],
         }
-        const finishSummary = finishAction.type === 'finish' ? finishAction.summary : 'Finished'
+        const finishModelFindings: Finding[] = (decision.reportedIssues || []).map((iss) => ({
+          id: crypto.randomUUID(),
+          category: iss.category,
+          severity: iss.severity,
+          title: opts.vault.scrub(iss.title).slice(0, 160),
+          detail: opts.vault.scrub(iss.detail).slice(0, 1000),
+          source: 'model',
+          stepId,
+          checklistItemId: decision.checklistItemId,
+          url: post.url,
+          fingerprint: post.fingerprint,
+          evidence: {},
+        }))
+        await emitUniqueFindings(finishModelFindings)
         memory.record(
           obs.fingerprint,
           [finishAction],
@@ -789,6 +863,7 @@ export async function runAutonomous(
         locator?: RecordedLocator
         framePath?: string[]
         url: string
+        isPassword?: boolean
       }> = []
       const actionSummaries: string[] = []
       const blockedReasons: string[] = []
@@ -804,6 +879,7 @@ export async function runAutonomous(
       let uploadedTargetKeyInTurn = ''
       let clickedCropConfirmInTurn = false
       let attemptedLoginClickInTurn = false
+      let lastActionSettled = false
 
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath = currentObs.pathname.split('?')[0].replace(/\/+$/, '').toLowerCase()
@@ -931,6 +1007,21 @@ export async function runAutonomous(
           continue
         }
 
+        if (
+          !mutatedInTurn &&
+          !memory.alreadyTried(currentObs.fingerprint, action, targetSig) &&
+          memory.getZeroChangeAttempts(currentObs.fingerprint, action, targetSig) === 1
+        ) {
+          const label =
+            targetEl?.name?.trim() ||
+            targetEl?.actionHint?.trim() ||
+            (action.type === 'navigate' ? action.path : '') ||
+            action.type
+          pendingNotes.push(
+            `Warning: repeating ${action.type} on "${label}" which produced no UI change previously — if it fails again, switch controls.`
+          )
+        }
+
         const verdict = actionPolicy.check(action, currentObs, memory.item(decision.checklistItemId))
         if (verdict.kind === 'block') {
           blockedReasons.push(verdict.reason)
@@ -958,13 +1049,14 @@ export async function runAutonomous(
         }
 
         const res = await act(
-          session.page,
+          activePage,
           action,
           currentObs,
           opts.policy.baseUrl,
           opts.vault,
           hooks.onStandardCheck
         )
+        lastActionSettled = Boolean(res.alreadySettled)
 
         actionSummaries.push(res.summary)
 
@@ -1003,18 +1095,38 @@ export async function runAutonomous(
         }
 
         if (res.error) {
-          if (/DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(res.error)) {
-            memory.triedActionKeys.add(memory.actionKey(currentObs.fingerprint, action, targetSig))
+          const scrubbedErr = opts.vault.scrub(res.error)
+          if (/DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)) {
+            memory.markHardBlocked(currentObs.fingerprint, action, targetSig)
           }
-          pendingNotes.push(`Action error: ${res.error}. Try another element, value, or mark item blocked/failed.`)
+          pendingNotes.push(`Action error: ${scrubbedErr}. Try another element, value, or mark item blocked/failed.`)
+          if (actionIdx < decision.actions.length - 1) {
+            batchTruncated = true
+            const skipped = decision.actions
+              .slice(actionIdx + 1)
+              .map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`)
+              .join(', ')
+            pendingNotes.push(
+              `Stopped batch after error on ${action.type}; skipped remaining action(s): ${skipped}.`
+            )
+          }
+          break
         } else {
           if (targetEl?.inDialog) actedInsideDialog = true
           if (action.type === 'fill' || action.type === 'select' || action.type === 'check' || action.type === 'upload') {
             mutatedInTurn = true
+            const isSearchOrFilterControl =
+              targetEl?.widget === 'search' ||
+              /\b(search|filter|query|find)\b/i.test(targetEl?.name || '')
             if (!isLoginPromptVisible(currentObs)) {
               memory.hasMutatedNonAuthForm = true
-              memory.hasSubmittedForm = false
-              attemptedSubmitClick = false
+              if (
+                !isSearchOrFilterControl &&
+                (currentObs.forms.length > 0 || currentObs.dialogs.length > 0)
+              ) {
+                memory.hasSubmittedForm = false
+                attemptedSubmitClick = false
+              }
             }
             if (targetEl?.inDialog || currentObs.dialogs.length > 0) {
               filledFieldInDialog = true
@@ -1125,6 +1237,7 @@ export async function runAutonomous(
             locator: res.locator,
             framePath: res.framePath,
             url: currentObs.url,
+            isPassword: Boolean(targetEl && isPasswordInputElement(targetEl)),
           })
           // Allow batching consecutive `fill` actions unless a progressive fill revealed new fields
           if (action.type !== 'fill' || res.revealedNewFields) {
@@ -1147,7 +1260,10 @@ export async function runAutonomous(
         pendingNotes.push(`DO NOT pick any of these already-skipped controls again: [${skippedLabels.join(', ')}].`)
       }
 
-      const post = await safeObserve(session.page, telemetry, opts.vault)
+      const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
+        detectEmptySections: isCompleteProfileGoal,
+        skipSettle: lastActionSettled,
+      })
       if (post.dialogs.length < obs.dialogs.length && activeEmptySectionKey) {
         attemptedSectionTriggers.add(activeEmptySectionKey)
         activeEmptySectionKey = ''
@@ -1201,7 +1317,7 @@ export async function runAutonomous(
           ? { kind: 'state_toggles' as const }
           : decision.expect
 
-      const verify = await verifyExpectation(session.page, effectiveExpect, obs, post, stepId, submissionCtx)
+      const verify = await verifyExpectation(activePage, effectiveExpect, obs, post, stepId, submissionCtx)
 
       // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
       if (verify.verdict === 'met' && executedActions.some((a) => a.type === 'navigate')) {
@@ -1259,27 +1375,34 @@ export async function runAutonomous(
         lastUploadTargetKey = ''
       }
 
-      if (
-        attemptedLoginClickInTurn &&
-        loginCredState === 'ready' &&
-        isLoginPromptVisible(post) &&
-        loginCredRetries < 2
-      ) {
-        const authErrRe =
-          /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|unverified|activate|failed|denied)\b/i
-        const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
-        const matchedInlineErr = post.elements
-          .map((e) => e.inlineError || e.constraints?.validationMessage || '')
-          .find((m) => Boolean(m && authErrRe.test(m)))
-        const matchedVerifyErr = authErrRe.test(verify.detail || '') ? verify.detail : ''
-        const failureMsg = (matchedAlert || matchedInlineErr || matchedVerifyErr || '').trim()
-        if (failureMsg) {
-          loginCredRetries++
-          loginCredState = 'unresolved'
-          lastLoginFailureReason = failureMsg.slice(0, 140)
-          pendingNotes.push(
-            `Login failed (${lastLoginFailureReason}). Re-prompting the user for valid login credentials on the next turn.`
-          )
+      if (attemptedLoginClickInTurn && loginCredState === 'ready') {
+        if (!isLoginPromptVisible(post)) {
+          hasCompletedLiveLogin = true
+        } else {
+          if (hasCompletedLiveLogin) {
+            liveAutoReloginCount++
+          }
+          const authErrRe =
+            /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|unverified|activate|failed|denied)\b/i
+          const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
+          const matchedInlineErr = post.elements
+            .map((e) => e.inlineError || e.constraints?.validationMessage || '')
+            .find((m) => Boolean(m && authErrRe.test(m)))
+          const matchedVerifyErr = authErrRe.test(verify.detail || '') ? verify.detail : ''
+          const failureMsg = (matchedAlert || matchedInlineErr || matchedVerifyErr || '').trim()
+          if (failureMsg) {
+            loginCredRetries++
+            lastLoginFailureReason = failureMsg.slice(0, 140)
+            if (loginCredRetries < 2) {
+              loginCredState = 'unresolved'
+              pendingNotes.push(
+                `Login failed (${lastLoginFailureReason}). Re-prompting the user for valid login credentials on the next turn.`
+              )
+            } else {
+              reason = 'auth_lost'
+              break
+            }
+          }
         }
       }
 
@@ -1320,11 +1443,18 @@ export async function runAutonomous(
       lastVerdict = verify.verdict
 
       for (const cap of stepCaptures) {
+        const safeAction: AgentAction =
+          cap.action.type === 'fill' && cap.action.value !== undefined
+            ? {
+                ...cap.action,
+                value: cap.isPassword ? '[secret]' : opts.vault.scrub(cap.action.value),
+              }
+            : cap.action
         recordedSteps.push({
           stepId,
           url: cap.url,
           framePath: cap.framePath ?? [],
-          action: cap.action,
+          action: safeAction,
           locator: cap.locator,
           expect: effectiveExpect,
           verdict: verify.verdict,
@@ -1337,15 +1467,38 @@ export async function runAutonomous(
         })
       }
 
+      const scrubbedActionSummaries = actionSummaries.map((s) => opts.vault.scrub(s))
+      const scrubbedBlockedReasons = blockedReasons.map((s) => opts.vault.scrub(s))
+      verify.detail = opts.vault.scrub(verify.detail)
+
       // Capture step screenshot for every step so UI always has visual evidence
       let screenshotPath: string | undefined
       const shotFile = path.join(session.shotDir, `${stepId}.png`)
-      await session.page.screenshot({ path: shotFile, fullPage: false }).catch(() => {})
+      await activePage
+        .screenshot({
+          path: shotFile,
+          fullPage: false,
+          mask: [activePage.locator('input[type="password"], [data-secret-masked="true"]')],
+        })
+        .catch(() => {})
       if (fs.existsSync(shotFile)) {
         screenshotPath = shotFile
       }
 
-      await emitUniqueFindings([...stdFindings, ...verify.findings])
+      const modelFindings: Finding[] = (decision.reportedIssues || []).map((iss) => ({
+        id: crypto.randomUUID(),
+        category: iss.category,
+        severity: iss.severity,
+        title: opts.vault.scrub(iss.title).slice(0, 160),
+        detail: opts.vault.scrub(iss.detail).slice(0, 1000),
+        source: 'model',
+        stepId,
+        checklistItemId: decision.checklistItemId,
+        url: post.url,
+        fingerprint: post.fingerprint,
+        evidence: {},
+      }))
+      await emitUniqueFindings([...stdFindings, ...verify.findings, ...modelFindings])
 
       const isMultiStepFormRun =
         isCompleteProfileGoal ||
@@ -1353,19 +1506,21 @@ export async function runAutonomous(
         obs.pageType === 'form_progressive' ||
         /regist|sign[-_]?up|onboard|wizard/i.test(`${opts.config.goal} ${obs.pathname}`)
 
+      const loggedDecision: AgentDecision = { ...decision, expect: effectiveExpect }
+
       memory.record(
         obs.fingerprint,
         executedActions,
         post.fingerprint,
         verify.verdict,
-        decision,
+        loggedDecision,
         stepId,
         post.url,
         opts.config.budget.maxStepsPerItem,
         {
           rejectionNotes: pendingNotes,
           diff: verify.diffSummary,
-          actionSummaries,
+          actionSummaries: scrubbedActionSummaries,
           detail: verify.detail,
           ...(isMultiStepFormRun
             ? {
@@ -1379,16 +1534,16 @@ export async function runAutonomous(
             'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
         }
       )
-      if (executedActions.length === 0 && blockedReasons.length > 0) {
-        memory.note(blockedReasons.join('; '))
+      if (executedActions.length === 0 && scrubbedBlockedReasons.length > 0) {
+        memory.note(scrubbedBlockedReasons.join('; '))
       }
 
       await hooks.onStep?.({
         stepId,
         index: stepIndex,
-        decision,
-        actionSummaries,
-        blockedReasons,
+        decision: loggedDecision,
+        actionSummaries: scrubbedActionSummaries,
+        blockedReasons: scrubbedBlockedReasons,
         verify,
         preUrl: obs.url,
         postUrl: post.url,
@@ -1412,6 +1567,7 @@ export async function runAutonomous(
       }
     }
   } finally {
+    session.context.off('page', onNewPage)
     videoPath = await session.close({
       saveStorageState: reason !== 'cancelled',
       onSaveStorageState: opts.onSaveStorageState,

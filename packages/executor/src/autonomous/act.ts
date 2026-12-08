@@ -1,5 +1,5 @@
 import { deflateSync } from 'node:zlib'
-import type { FrameLocator, Locator, Page } from 'playwright'
+import type { FrameLocator, Locator, Page, Request } from 'playwright'
 import type { AgentAction, RecordedLocator } from '@testing-agent/shared'
 import { resolveTargetUrl, type SecretVault } from '../index'
 import { runFormStandardChecks, type StandardCheckResult } from '../standardsRunner'
@@ -119,6 +119,7 @@ export interface ActResult {
   stillLoading?: boolean
   waitedMs?: number
   revealedNewFields?: boolean
+  alreadySettled?: boolean
   summary: string
 }
 
@@ -398,58 +399,67 @@ async function hasVisibleLoader(page: Page): Promise<boolean> {
 
 async function waitForPostSubmitSettled(
   page: Page,
-  watch?: { navPromise?: Promise<void>; hasNavigated: () => boolean }
+  watch?: {
+    navPromise?: Promise<void>
+    hasNavigated: () => boolean
+    getInFlightCount?: () => number
+    sawMutatingRequest?: () => boolean
+  }
 ): Promise<{ sawLoader: boolean; stillLoading: boolean; waitedMs: number }> {
   const startedAt = Date.now()
-  await page.waitForTimeout(550).catch(() => {})
+  await page.waitForTimeout(350).catch(() => {})
   let sawLoader = await hasVisibleLoader(page)
 
   if (!sawLoader && !watch?.hasNavigated()) {
-    const capDeadline = Date.now() + 12_000
-    let stopPoll = false
-    let loaderAppeared = false
-
-    const waitLoaderAppear = (async () => {
-      while (!stopPoll && Date.now() < capDeadline && !watch?.hasNavigated()) {
-        if (await hasVisibleLoader(page)) {
-          loaderAppeared = true
-          return 'loader'
+    if (!watch?.sawMutatingRequest?.()) {
+      const startPollDeadline = Date.now() + 250
+      while (Date.now() < startPollDeadline) {
+        if (
+          watch?.sawMutatingRequest?.() ||
+          watch?.hasNavigated() ||
+          (await hasVisibleLoader(page))
+        ) {
+          break
         }
-        await page.waitForTimeout(300).catch(() => {})
+        await page.waitForTimeout(75).catch(() => {})
       }
-      return 'timeout'
-    })()
-
-    const waitNetIdle = page
-      .waitForLoadState('networkidle', { timeout: 8_000 })
-      .then(() => 'networkidle')
-      .catch(() => 'networkidle_timeout')
-
-    const races: Array<Promise<string>> = [waitLoaderAppear, waitNetIdle]
-    if (watch?.navPromise) {
-      races.push(watch.navPromise.then(() => 'nav'))
+      if (await hasVisibleLoader(page)) {
+        sawLoader = true
+      }
     }
-    await Promise.race(races)
-    stopPoll = true
 
-    if (loaderAppeared || (await hasVisibleLoader(page))) {
-      sawLoader = true
+    if (!sawLoader && !watch?.hasNavigated()) {
+      if (watch?.sawMutatingRequest?.()) {
+        const reqDeadline = Date.now() + 10_000
+        while (Date.now() < reqDeadline && (watch.getInFlightCount?.() ?? 0) > 0) {
+          if (await hasVisibleLoader(page)) sawLoader = true
+          await page.waitForTimeout(150).catch(() => {})
+        }
+        if (await hasVisibleLoader(page)) sawLoader = true
+        if (!sawLoader) {
+          await page.waitForTimeout(250).catch(() => {})
+          await waitForAnimationsSettled(page, 600)
+        }
+      } else {
+        await waitForActionSettled(page, 600)
+      }
     }
   }
 
   if (sawLoader) {
-    const loaderDeadline = Date.now() + 15_000
+    const loaderDeadline = Date.now() + 12_000
     while (Date.now() < loaderDeadline) {
       const busy = await hasVisibleLoader(page)
       if (!busy) break
-      await page.waitForTimeout(350).catch(() => {})
+      await page.waitForTimeout(300).catch(() => {})
     }
-    await page.waitForTimeout(500).catch(() => {})
-    await page.waitForLoadState('domcontentloaded', { timeout: 4_000 }).catch(() => {})
-    await page.waitForLoadState('networkidle', { timeout: 2_500 }).catch(() => {})
+    await page.waitForTimeout(350).catch(() => {})
+    await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => {})
+    await waitForAnimationsSettled(page, 600)
   } else if (watch?.hasNavigated()) {
-    await page.waitForLoadState('domcontentloaded', { timeout: 4_000 }).catch(() => {})
-    await page.waitForTimeout(500).catch(() => {})
+    await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => {})
+    await page.waitForTimeout(350).catch(() => {})
+    await waitForAnimationsSettled(page, 600)
   }
 
   const stillLoading = await hasVisibleLoader(page)
@@ -480,7 +490,8 @@ export async function act(
   try {
     return await executeAction(page, action, obs, baseUrl, vault, onStandardCheck)
   } catch (err: any) {
-    const msg = String(err?.message || err).split('\n')[0].slice(0, 220)
+    const rawMsg = String(err?.message || err).split('\n')[0]
+    const msg = vault.scrub(rawMsg).slice(0, 220)
     return {
       stale: false,
       error: msg,
@@ -504,13 +515,13 @@ async function executeAction(
     case 'goBack':
       await page.goBack({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {})
       await waitForActionSettled(page)
-      return { stale: false, summary: 'Navigated back' }
+      return { stale: false, alreadySettled: true, summary: 'Navigated back' }
 
     case 'navigate': {
       const targetUrl = resolveTargetUrl(action.path, baseUrl)
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
       await waitForActionSettled(page)
-      return { stale: false, summary: `Opened ${action.path}` }
+      return { stale: false, alreadySettled: true, summary: `Opened ${action.path}` }
     }
 
     case 'scroll': {
@@ -591,10 +602,48 @@ async function executeAction(
           const preY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
           await page.mouse.wheel(0, dy).catch(() => {})
           await page.waitForTimeout(250)
-          const postY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
+          let postY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
           if (postY === preY) {
             await page
               .evaluate((y) => window.scrollBy({ top: y, behavior: 'instant' as ScrollBehavior }), dy)
+              .catch(() => {})
+            postY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
+          }
+          if (postY === preY) {
+            await page
+              .evaluate((y) => {
+                const isVis = (el: Element) => {
+                  const s = window.getComputedStyle(el)
+                  const r = el.getBoundingClientRect()
+                  return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+                }
+                const roots = Array.from(
+                  document.querySelectorAll('main, [role="main"], #root, #__next, body > div')
+                )
+                const scrollables: Element[] = []
+                const seenScroll = new Set<Element>()
+                for (const rt of roots) {
+                  for (const cand of [rt, ...Array.from(rt.querySelectorAll('*'))]) {
+                    if (seenScroll.has(cand)) continue
+                    seenScroll.add(cand)
+                    if (!isVis(cand)) continue
+                    const s = window.getComputedStyle(cand)
+                    if (
+                      (s.overflowY === 'auto' || s.overflowY === 'scroll') &&
+                      cand.scrollHeight > cand.clientHeight + 20 &&
+                      cand.clientHeight >= 100
+                    ) {
+                      scrollables.push(cand)
+                    }
+                  }
+                }
+                scrollables.sort((a, b) => b.scrollHeight - a.scrollHeight)
+                for (const target of scrollables) {
+                  const before = target.scrollTop
+                  target.scrollBy(0, y)
+                  if (target.scrollTop !== before) break
+                }
+              }, dy)
               .catch(() => {})
           }
         }
@@ -620,6 +669,7 @@ async function executeAction(
           stale: false,
           locator: captured,
           framePath: elInfo?.framePath,
+          alreadySettled: true,
           summary: `Pressed ${action.key}`,
         }
       }
@@ -638,7 +688,7 @@ async function executeAction(
         }
       }
       await waitForActionSettled(page)
-      return { stale: false, summary: `Pressed ${action.key}` }
+      return { stale: false, alreadySettled: true, summary: `Pressed ${action.key}` }
     }
 
     case 'click':
@@ -744,9 +794,41 @@ async function executeAction(
           sawNavEvent = true
           resolveNav?.()
         }
+        let clickOrigin = ''
+        try {
+          clickOrigin = new URL(obs.url || baseUrl).origin
+        } catch {
+          clickOrigin = ''
+        }
+        const inFlightReqs = new Set<Request>()
+        let sawMutatingReq = false
+        const isTrackedReq = (req: Request): boolean => {
+          const rType = req.resourceType()
+          const method = req.method().toUpperCase()
+          const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)
+          if (!isMutating && rType !== 'xhr' && rType !== 'fetch') return false
+          if (!clickOrigin) return true
+          try {
+            return new URL(req.url()).origin === clickOrigin
+          } catch {
+            return false
+          }
+        }
+        const onRequest = (req: Request) => {
+          if (isTrackedReq(req)) {
+            inFlightReqs.add(req)
+            sawMutatingReq = true
+          }
+        }
+        const onRequestDone = (req: Request) => {
+          inFlightReqs.delete(req)
+        }
         if (isSubmission) {
           page.on('domcontentloaded', onNavEvent)
           page.on('load', onNavEvent)
+          page.on('request', onRequest)
+          page.on('requestfinished', onRequestDone)
+          page.on('requestfailed', onRequestDone)
         }
 
         let clicked = false
@@ -982,6 +1064,8 @@ async function executeAction(
             const settled = await waitForPostSubmitSettled(page, {
               navPromise,
               hasNavigated: () => sawNavEvent,
+              getInFlightCount: () => inFlightReqs.size,
+              sawMutatingRequest: () => sawMutatingReq,
             })
             return {
               stale: false,
@@ -991,6 +1075,7 @@ async function executeAction(
               sawLoader: settled.sawLoader,
               stillLoading: settled.stillLoading,
               waitedMs: settled.waitedMs,
+              alreadySettled: true,
               summary: settled.stillLoading
                 ? `Clicked "${label}" (loading screen still active after waiting)`
                 : settled.sawLoader
@@ -998,11 +1083,20 @@ async function executeAction(
                   : `Clicked "${label}"`,
             }
           }
-          return { stale: false, locator: captured, framePath: elInfo?.framePath, summary: `Clicked "${label}"` }
+          return {
+            stale: false,
+            locator: captured,
+            framePath: elInfo?.framePath,
+            alreadySettled: true,
+            summary: `Clicked "${label}"`,
+          }
         } finally {
           if (isSubmission) {
             page.off('domcontentloaded', onNavEvent)
             page.off('load', onNavEvent)
+            page.off('request', onRequest)
+            page.off('requestfinished', onRequestDone)
+            page.off('requestfailed', onRequestDone)
           }
         }
       }
@@ -1186,6 +1280,7 @@ async function executeAction(
                 stale: false,
                 locator: captured,
                 framePath: elInfo?.framePath,
+                alreadySettled: true,
                 summary: `Opened upload dialog via "${label}"`,
               }
             }
@@ -1356,10 +1451,43 @@ async function executeAction(
                       stale: false,
                       locator: captured,
                       framePath: elInfo?.framePath,
+                      alreadySettled: true,
                       summary: `Opened upload dialog via "${label}"`,
                     }
                   }
                 }
+              }
+            }
+
+            if (!uploadedViaFallback) {
+              const droppedViaZone = await loc
+                .evaluate((el, fileSpec) => {
+                  const sel = '[class*="dropzone" i], [data-dropzone], [ondrop]'
+                  const target = el.matches(sel) ? el : el.closest(sel)
+                  if (!target) return false
+                  try {
+                    const bin = atob(fileSpec.b64)
+                    const bytes = new Uint8Array(bin.length)
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+                    const file = new File([bytes], fileSpec.name, { type: fileSpec.mimeType })
+                    const dt = new DataTransfer()
+                    dt.items.add(file)
+                    for (const evType of ['dragenter', 'dragover', 'drop'] as const) {
+                      const ev = new DragEvent(evType, {
+                        bubbles: true,
+                        cancelable: true,
+                        dataTransfer: dt,
+                      })
+                      target.dispatchEvent(ev)
+                    }
+                    return true
+                  } catch {
+                    return false
+                  }
+                }, { name: payload.name, mimeType: payload.mimeType, b64: payload.buffer.toString('base64') })
+                .catch(() => false)
+              if (droppedViaZone) {
+                uploadedViaFallback = true
               }
             }
 
@@ -1378,6 +1506,7 @@ async function executeAction(
           stale: false,
           locator: captured,
           framePath: elInfo?.framePath,
+          alreadySettled: true,
           summary: `Uploaded ${payload.name} to "${label}"`,
         }
       }
@@ -1410,6 +1539,7 @@ async function executeAction(
           stale: false,
           locator: captured,
           framePath: elInfo?.framePath,
+          alreadySettled: true,
           summary: `${action.checked ? 'Checked' : 'Unchecked'} "${label}"`,
         }
       }
@@ -1475,13 +1605,17 @@ async function executeAction(
             .catch(() => false)
 
           const optionSelectors =
-            '[role="option"]:visible, [role="menuitem"]:visible, .select2-results__option:visible, .ant-select-item-option:visible, [data-radix-collection-item]:visible, .MuiMenuItem-root:visible, li[data-value]:visible'
+            '[role="option"]:visible, [role="menuitem"]:visible, .select2-results__option:visible, .ant-select-item-option:visible, [data-radix-collection-item]:visible, .MuiMenuItem-root:visible, li[data-value]:visible, [cmdk-item]:visible, [data-option-index]:visible, .rc-virtual-list-holder [role="option"]:visible'
 
           let optLoc = page.locator(optionSelectors).filter({ hasText: opt }).first()
           if ((await optLoc.count().catch(() => 0)) === 0 && focusedIsInput) {
             await page.keyboard.type(opt, { delay: 25 }).catch(() => {})
-            await page.waitForTimeout(300)
-            optLoc = page.locator(optionSelectors).filter({ hasText: opt }).first()
+            const pollDeadline = Date.now() + 1500
+            while (Date.now() < pollDeadline) {
+              await page.waitForTimeout(150).catch(() => {})
+              optLoc = page.locator(optionSelectors).filter({ hasText: opt }).first()
+              if ((await optLoc.count().catch(() => 0)) > 0) break
+            }
           }
           if ((await optLoc.count().catch(() => 0)) > 0) {
             await optLoc.click({ timeout: 4000 })
@@ -1519,6 +1653,7 @@ async function executeAction(
           stale: false,
           locator: captured,
           framePath: elInfo?.framePath,
+          alreadySettled: true,
           summary: `Selected "${opt}" in "${label}"`,
         }
       }
@@ -1529,9 +1664,66 @@ async function executeAction(
         .evaluate((el) => ({
           readOnly: Boolean((el as HTMLInputElement).readOnly),
           inputType: ((el as HTMLInputElement).type || '').toLowerCase(),
-          isContentEditable: el.getAttribute('contenteditable') === 'true',
+          isContentEditable: Boolean((el as HTMLElement).isContentEditable),
         }))
         .catch(() => ({ readOnly: false, inputType: '', isContentEditable: false }))
+
+      if (elInfo?.widget === 'otp_group') {
+        const otpChars = rawVal.trim().split('')
+        const filledOtp = await loc
+          .evaluate((firstEl, chars) => {
+            const isVis = (n: Element) => {
+              const s = window.getComputedStyle(n)
+              const r = n.getBoundingClientRect()
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+            }
+            const isOtpBox = (n: Element) => {
+              if (n.tagName.toLowerCase() !== 'input' || !isVis(n)) return false
+              const t = (n.getAttribute('type') || 'text').toLowerCase()
+              return ['text', 'tel', 'number', 'password', ''].includes(t) && n.getAttribute('maxlength') === '1'
+            }
+            const containers = [firstEl.parentElement, firstEl.parentElement?.parentElement].filter(
+              (c): c is HTMLElement => Boolean(c && c !== document.body && c !== document.documentElement)
+            )
+            let boxes: HTMLInputElement[] = []
+            for (const c of containers) {
+              const allVisInputs = Array.from(c.querySelectorAll('input:not([type="hidden"])')).filter(isVis)
+              const idxInCont = allVisInputs.indexOf(firstEl)
+              if (idxInCont === -1) continue
+              let start = idxInCont
+              while (start > 0 && isOtpBox(allVisInputs[start - 1])) start--
+              let end = idxInCont
+              while (end + 1 < allVisInputs.length && isOtpBox(allVisInputs[end + 1])) end++
+              const run = allVisInputs.slice(start, end + 1) as HTMLInputElement[]
+              if (run.length >= 4 && run.length <= 8) {
+                boxes = run
+                break
+              }
+            }
+            if (boxes.length === 0) return false
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+            for (let i = 0; i < boxes.length && i < chars.length; i++) {
+              const box = boxes[i]
+              box.click()
+              box.focus()
+              if (setter) setter.call(box, chars[i])
+              else box.value = chars[i]
+              box.dispatchEvent(new Event('input', { bubbles: true }))
+              box.dispatchEvent(new Event('change', { bubbles: true }))
+            }
+            return true
+          }, otpChars)
+          .catch(() => false)
+        if (filledOtp) {
+          await page.waitForTimeout(150).catch(() => {})
+          return {
+            stale: false,
+            locator: captured,
+            framePath: elInfo?.framePath,
+            summary: `Filled OTP "${label}"`,
+          }
+        }
+      }
 
       if (inputMeta.inputType === 'number' && !/^-?\d+(\.\d+)?$/.test(rawVal.trim())) {
         const digits = rawVal.replace(/[^0-9.-]/g, '')
@@ -1558,6 +1750,10 @@ async function executeAction(
         }, rawVal)
         await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
       } else {
+        const shouldCheckProgressiveReveal =
+          obs.pageType === 'form_progressive' ||
+          obs.forms.every((f) => !f.submitId) ||
+          (obs.dialogs.length > 0 && obs.elements.filter((e) => e.role === 'textbox').length <= 3)
         const countVisibleControls = () =>
           page
             .evaluate(() =>
@@ -1574,7 +1770,7 @@ async function executeAction(
               ).length
             )
             .catch(() => 0)
-        const preVisCount = await countVisibleControls()
+        const preVisCount = shouldCheckProgressiveReveal ? await countVisibleControls() : 0
         await loc.click({ timeout: 3000 }).catch(() => {})
         await loc.focus().catch(() => {})
         await loc.fill(rawVal, { timeout: 6000 })
@@ -1586,20 +1782,28 @@ async function executeAction(
             el.dispatchEvent(new Event('change', { bubbles: true }))
           })
           .catch(() => {})
-        await page.waitForTimeout(180)
-        await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
-        const postVisCount = await countVisibleControls()
-        if (postVisCount > preVisCount) {
-          revealedNewFields = true
-          await waitForAnimationsSettled(page, 600)
+        if (shouldCheckProgressiveReveal) {
+          await page.waitForTimeout(180)
+          await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
+          const postVisCount = await countVisibleControls()
+          if (postVisCount > preVisCount) {
+            revealedNewFields = true
+            await waitForAnimationsSettled(page, 600)
+          }
+        } else {
+          await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
         }
       }
-      const displayVal = action.valueRef ? '[secret]' : rawVal.slice(0, 60)
+      const isSensitiveField =
+        Boolean(action.valueRef) ||
+        elInfo?.widget === 'password' ||
+        inputMeta.inputType === 'password'
+      const displayVal = isSensitiveField ? '[secret]' : vault.scrub(rawVal).slice(0, 60)
       return {
         stale: false,
         locator: captured,
         framePath: elInfo?.framePath,
-        ...(revealedNewFields ? { revealedNewFields: true } : {}),
+        ...(revealedNewFields ? { revealedNewFields: true, alreadySettled: true } : {}),
         summary: `Filled "${label}" ("${displayVal}")`,
       }
     }

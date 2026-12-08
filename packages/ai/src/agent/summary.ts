@@ -196,6 +196,13 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   if (isPassed) {
     const site = input.websiteName ? ` on ${input.websiteName}` : ''
     const verifiedCount = passedItems.length || input.steps.length
+    const criticalCount = dedupeActionableFindings(input.findings).filter(
+      (f) => f.severity === 'critical'
+    ).length
+    const criticalSuffix =
+      criticalCount > 0
+        ? ` (${criticalCount} critical background error${criticalCount > 1 ? 's' : ''} also logged in Bugs.)`
+        : ''
     return {
       verdict: 'passed',
       goalAchieved: true,
@@ -205,11 +212,14 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
           passedItems.length > 0
             ? `All ${passedItems.length} planned test check(s) passed.`
             : 'Every executed step met its expected outcome.'
-        }`,
+        }${criticalSuffix}`,
         480
       ),
       achieved: achieved.length ? achieved : ['Completed the requested flow successfully.'],
-      nextStep: 'All test checks passed — you can review the step trace or re-run anytime.',
+      nextStep:
+        criticalCount > 0
+          ? 'All test checks passed — review the Bugs tab for critical background errors logged during the run.'
+          : 'All test checks passed — you can review the step trace or re-run anytime.',
       generatedBy: 'fallback',
     }
   }
@@ -461,13 +471,26 @@ export async function summarizeRun(
     })
 
     if (passedRun) {
+      const criticalCount = dedupeActionableFindings(input.findings).filter(
+        (f) => f.severity === 'critical'
+      ).length
+      const criticalSuffix =
+        criticalCount > 0 && !/critical background error/i.test(res.data.plainSummary || '')
+          ? ` (${criticalCount} critical background error${criticalCount > 1 ? 's' : ''} also logged in Bugs.)`
+          : ''
       return {
         ...res.data,
         verdict: 'passed',
         goalAchieved: true,
+        plainSummary: criticalSuffix
+          ? cleanText(`${res.data.plainSummary}${criticalSuffix}`, 480)
+          : res.data.plainSummary,
         issue: undefined,
         achieved: res.data.achieved?.length ? res.data.achieved : fallback.achieved,
-        nextStep: res.data.nextStep || fallback.nextStep,
+        nextStep:
+          criticalCount > 0
+            ? 'All test checks passed — check the Bugs tab to review the critical background error(s) logged during the run.'
+            : res.data.nextStep || fallback.nextStep,
         generatedBy: 'ai',
       }
     }

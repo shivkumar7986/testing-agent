@@ -39,6 +39,7 @@ export class RunMemory {
   private readonly passedStepIds = new Set<string>()
   private readonly failedStepIds = new Set<string>()
   private readonly unclearStepIds = new Set<string>()
+  private readonly zeroChangeAttempts = new Map<string, number>()
   private consecutiveStalls = 0
   private consecutiveNoOpSteps = 0
   private consecutiveScrolls = 0
@@ -88,6 +89,14 @@ export class RunMemory {
     return this.triedActionKeys.has(this.actionKey(fingerprint, a, elementSig))
   }
 
+  markHardBlocked(fingerprint: string, a: AgentAction, elementSig?: string): void {
+    this.triedActionKeys.add(this.actionKey(fingerprint, a, elementSig))
+  }
+
+  getZeroChangeAttempts(fingerprint: string, a: AgentAction, elementSig?: string): number {
+    return this.zeroChangeAttempts.get(this.actionKey(fingerprint, a, elementSig)) ?? 0
+  }
+
   note(msg: string) {
     if (this.recentSteps.length > 0) {
       this.recentSteps[this.recentSteps.length - 1].actions.push(`[note: ${msg}]`)
@@ -131,13 +140,23 @@ export class RunMemory {
       this.consecutiveNoOpSteps = 0
     }
 
-    // Only lock an action on preFingerprint if it failed, produced zero UI state change, or was standardChecks.
-    // Successful state-changing actions stay reusable if the agent legitimately revisits a screen/step.
+    // Only lock an action on preFingerprint if it was standardChecks, or after 2 zero-change/failed attempts.
+    // On attempt 1 of a zero-change/failed action, record a count so the caller can issue a soft warning before hard-blocking on attempt 2.
     const stateChanged = postFingerprint !== preFingerprint
     const actionsToTrack = verdict !== 'met' && actions.length > 1 ? [actions[0]] : actions
     for (const a of actionsToTrack) {
-      if (a.type === 'standardChecks' || !stateChanged || verdict !== 'met') {
-        this.triedActionKeys.add(this.actionKey(preFingerprint, a, opts?.sigLookup?.(a)))
+      const key = this.actionKey(preFingerprint, a, opts?.sigLookup?.(a))
+      if (a.type === 'standardChecks') {
+        this.triedActionKeys.add(key)
+      } else if (!stateChanged || verdict !== 'met') {
+        const nextCount = (this.zeroChangeAttempts.get(key) ?? 0) + 1
+        this.zeroChangeAttempts.set(key, nextCount)
+        if (nextCount >= 2) {
+          this.triedActionKeys.add(key)
+        }
+      } else {
+        this.zeroChangeAttempts.delete(key)
+        this.triedActionKeys.delete(key)
       }
     }
 
@@ -172,10 +191,13 @@ export class RunMemory {
       if (item && !item.evidenceStepIds.includes(stepId)) {
         item.evidenceStepIds.push(stepId)
       }
+      const baseLimit = maxStepsPerItem
       const limit =
         item?.area === 'forms'
-          ? Math.max(maxStepsPerItem, opts?.maxFormSteps ?? 20)
-          : maxStepsPerItem
+          ? Math.max(baseLimit, opts?.maxFormSteps ?? 20)
+          : verdict === 'met' && stateChanged && this.consecutiveStalls === 0
+            ? Math.max(baseLimit * 2, 16)
+            : baseLimit
       if (
         item &&
         item.status === 'in_progress' &&
@@ -222,10 +244,8 @@ export class RunMemory {
       const item = this.item(u.itemId)
       if (!item) continue
       const lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
-      const isConfirmedFinalSubmit = isFinalSubmitItem(item) && this.hasSubmittedForm
       if (
         u.status === 'passed' &&
-        !isConfirmedFinalSubmit &&
         (!lastStepId || this.failedStepIds.has(lastStepId) || this.unclearStepIds.has(lastStepId))
       ) {
         if (item.status === 'pending') item.status = 'in_progress'

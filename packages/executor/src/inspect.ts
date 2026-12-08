@@ -472,7 +472,16 @@ export async function submitLoginForm(
 
   await userLoc.waitFor({ state: 'visible', timeout: 3000 })
   await userLoc.fill(opts.username)
-  await passLoc.waitFor({ state: 'visible', timeout: 3000 })
+  const passVisible = await passLoc.isVisible().catch(() => false)
+  if (!passVisible) {
+    const nextBtn = page
+      .locator('button:has-text("Continue"), button:has-text("Next"), button[type="submit"], input[type="submit"]')
+      .first()
+    await nextBtn.click({ timeout: 4000 }).catch(() => {})
+    await passLoc.waitFor({ state: 'visible', timeout: 4000 })
+  } else {
+    await passLoc.waitFor({ state: 'visible', timeout: 3000 })
+  }
   await passLoc.fill(opts.password)
 
   const submitBtn = opts.submitLabel

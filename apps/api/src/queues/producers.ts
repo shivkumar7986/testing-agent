@@ -254,6 +254,7 @@ async function executeAutonomousRun(params: {
         : taskCfg.recordVideo !== undefined
           ? Boolean(taskCfg.recordVideo)
           : false,
+    viewport: (runOverrides as any)?.viewport || taskCfg.viewport || 'desktop',
     routing: taskCfg.routing,
   })
 
@@ -286,6 +287,7 @@ async function executeAutonomousRun(params: {
     stepTimeoutMs: env.STEP_TIMEOUT_MS,
     shotDir,
     recordVideo: config.recordVideo !== false,
+    viewport: config.viewport,
     onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
   })
 
@@ -321,6 +323,7 @@ async function executeAutonomousRun(params: {
   const AUTO_CASE_ID = '00000000-0000-4000-8000-000000000002'
   let totalSteps = 0
   let passedSteps = 0
+  let activeRoleSlug = runRoleSlug
 
   const result = await runAutonomous(
     {
@@ -346,7 +349,7 @@ async function executeAutonomousRun(params: {
         telemetry: prepared.telemetry,
         initialObservation: prepared.observation,
       },
-      onSaveStorageState: (st) => saveSessionState(run.task.websiteId, runRoleSlug, st),
+      onSaveStorageState: (st) => saveSessionState(run.task.websiteId, activeRoleSlug, st),
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
     },
     {
@@ -388,12 +391,14 @@ async function executeAutonomousRun(params: {
           // Fall back to preloaded credentials
         }
 
+        const hasFailureReason = Boolean(prompt.reason && /previous login failed|failed/i.test(prompt.reason))
         const livePrompt: CredentialPrompt = {
           ...prompt,
           savedCredentials: liveSavedCredentials,
           mode: liveSavedCredentials.length > 0 ? 'select' : 'input',
-          reason:
-            liveSavedCredentials.length > 0
+          reason: hasFailureReason
+            ? prompt.reason
+            : liveSavedCredentials.length > 0
               ? 'Select or confirm which saved credentials to use for login.'
               : 'No saved credentials found for this website. Enter login credentials to continue.',
         }
@@ -435,6 +440,7 @@ async function executeAutonomousRun(params: {
             vault.set('active.password', p)
             vault.set('user.username', u)
             vault.set('user.password', p)
+            activeRoleSlug = secretKey(row.role?.name || 'user')
             chosenUsername = u
             ok = true
           }
@@ -449,6 +455,7 @@ async function executeAutonomousRun(params: {
           vault.set('active.password', p)
           vault.set('user.username', u)
           vault.set('user.password', p)
+          activeRoleSlug = secretKey(response.roleName || 'user')
           chosenUsername = u
           ok = true
 
@@ -723,7 +730,10 @@ async function executeAutonomousRun(params: {
       finishedAt,
       durationMs: finishedAt.getTime() - startedAt.getTime(),
     },
-    include: { stepLogs: true, findings: true },
+    include: {
+      stepLogs: { orderBy: { startedAt: 'asc' } },
+      findings: { orderBy: { createdAt: 'asc' } },
+    },
   })
 
   await prisma.task.update({
@@ -1070,7 +1080,10 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         finishedAt,
         durationMs: finishedAt.getTime() - startedAt.getTime(),
       },
-      include: { stepLogs: true, findings: true },
+      include: {
+        stepLogs: { orderBy: { startedAt: 'asc' } },
+        findings: { orderBy: { createdAt: 'asc' } },
+      },
     })
     await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
     emitRunEvent(runId, 'run.finished', {

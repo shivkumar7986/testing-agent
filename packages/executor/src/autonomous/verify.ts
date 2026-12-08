@@ -141,7 +141,14 @@ export async function verifyExpectation(
       }
       case 'text_disappears': {
         const needle = (expect.text || '').toLowerCase()
-        const haystack = [post.title, ...post.headings, ...post.alerts, ...post.elements.map((e) => e.name)]
+        const haystack = [
+          post.title,
+          ...post.headings,
+          ...post.alerts,
+          ...post.elements.map((e) => e.name),
+          ...post.tables.flatMap((t) => t.sampleRows.flat()),
+          post.bodyTextSample || '',
+        ]
           .join(' ')
           .toLowerCase()
         met = needle ? !haystack.includes(needle) : post.fingerprint !== pre.fingerprint
@@ -223,8 +230,19 @@ export async function verifyExpectation(
         !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) &&
         (r.status === 0 || r.status >= 400)
     )
+    const nonDialogSig = (o: Observation) =>
+      o.elements
+        .filter((e) => !e.inDialog && (e.region === 'header' || e.region === 'main'))
+        .map((e) => `${e.region}|${e.role}|${e.name}`)
+        .join(';')
+    const hadLoginPasswordInDialog = pre.elements.some((e) => e.inDialog && e.widget === 'password')
+    const hasPasswordAfterClose = post.elements.some((e) => e.widget === 'password')
+    const pageChromeChanged = nonDialogSig(pre) !== nonDialogSig(post)
     if (
       pre.dialogs.length > post.dialogs.length &&
+      hadLoginPasswordInDialog &&
+      !hasPasswordAfterClose &&
+      pageChromeChanged &&
       !hasNewErrorAlert &&
       !pageError &&
       nonStaticFailedReqs.length === 0
@@ -256,6 +274,7 @@ export async function verifyExpectation(
   if (ctx?.isSubmission) {
     const label = ctx.submitLabel || 'Submit'
     const urlChanged = post.pathname !== pre.pathname || post.url !== pre.url
+    const modalClosed = post.dialogs.length < pre.dialogs.length
     const uiChanged = post.fingerprint !== pre.fingerprint || post.dialogs.length !== pre.dialogs.length
     const failedApiRequests = post.telemetry.failedRequests.filter(
       (r) => !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) && (r.status === 0 || r.status >= 400)
@@ -339,12 +358,18 @@ export async function verifyExpectation(
         evidence: {},
       })
     } else if (!met && (urlChanged || uiChanged || hasPositiveDialog || ctx.sawLoader)) {
-      met = true
-      const submitDetail =
-        diffSummary && diffSummary !== 'no visible UI change'
-          ? diffSummary
-          : 'loader completed and page refreshed cleanly'
-      detail = `Submitted "${label}" (${submitDetail})`
+      const expectedText = expect.kind === 'text_appears' ? (expect.text || '').trim() : ''
+      if (expectedText && !urlChanged && !modalClosed && !hasPositiveDialog) {
+        met = false
+        detail = `Clicked "${label}" — UI updated (${diffSummary}) but expected confirmation "${expectedText}" did not appear`
+      } else {
+        met = true
+        const submitDetail =
+          diffSummary && diffSummary !== 'no visible UI change'
+            ? diffSummary
+            : 'loader completed and page refreshed cleanly'
+        detail = `Submitted "${label}" (${submitDetail})`
+      }
     }
   }
 

@@ -1,6 +1,7 @@
 import type http from 'node:http'
 import { Server } from 'socket.io'
 import jwt from 'jsonwebtoken'
+import { prisma } from '@testing-agent/db'
 import { env } from '../config/env'
 import { isAllowedWebOrigin } from '../config/cors'
 import { getLatestRunFrame } from './eventBridge'
@@ -28,7 +29,14 @@ export function initSocket(server: http.Server) {
   })
 
   io.on('connection', (socket) => {
-    socket.on('join:run', (runId: string) => {
+    socket.on('join:run', async (runId: string) => {
+      if (typeof runId !== 'string' || !runId || runId.length > 64 || !socket.data.user) {
+        return
+      }
+      const exists = await prisma.run
+        .findUnique({ where: { id: runId }, select: { id: true } })
+        .catch(() => null)
+      if (!exists) return
       socket.join(`run:${runId}`)
       const frame = getLatestRunFrame(runId)
       if (frame) {

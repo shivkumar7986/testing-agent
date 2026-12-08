@@ -144,6 +144,9 @@ export function useRunSocket(runId: string) {
         return
       }
 
+      let socketConnected = false
+      let lastPollAt = 0
+
       socket = io(getWsUrl(), {
         auth: { token: accessToken },
         reconnectionAttempts: 5,
@@ -151,8 +154,18 @@ export function useRunSocket(runId: string) {
         reconnectionDelayMax: 5000,
       })
 
-      socket.on('connect', () => socket?.emit('join:run', runId))
+      socket.on('connect', () => {
+        socketConnected = true
+        socket?.emit('join:run', runId)
+      })
+      socket.on('disconnect', () => {
+        socketConnected = false
+      })
+      socket.on('connect_error', () => {
+        socketConnected = false
+      })
       socket.io.on('reconnect_failed', () => {
+        socketConnected = false
         console.warn('Run live updates could not connect; continuing with HTTP polling.')
       })
       socket.on('run.started', () => {
@@ -259,6 +272,8 @@ export function useRunSocket(runId: string) {
       })
 
       poll = setInterval(() => {
+        if (socketConnected && Date.now() - lastPollAt < 12_000) return
+        lastPollAt = Date.now()
         apiClient
           .getRunById(runId)
           .then((r) => {

@@ -55,6 +55,7 @@ export type ElementWidget =
   | 'custom_select'
   | 'date'
   | 'richtext'
+  | 'otp_group'
   | 'checkbox'
   | 'radio'
   | 'switch'
@@ -66,6 +67,13 @@ export type ElementWidget =
   | 'search'
   | 'textarea'
   | 'text'
+
+export type LayoutIssue = {
+  kind: 'horizontal_overflow' | 'text_clipping' | 'element_overlap' | 'zero_size_svg'
+  severity: 'major' | 'minor'
+  title: string
+  detail: string
+}
 
 export interface ObservedElement {
   id: string
@@ -137,6 +145,8 @@ export interface Observation {
   alerts: string[]
   forms: ObservedFormSummary[]
   emptySections?: EmptySectionGap[]
+  layoutIssues?: LayoutIssue[]
+  sectionSummaries?: Array<{ heading: string; snippet: string }>
   tables: Array<{ id: string; name: string; columns: string[]; rowCount: number; sampleRows: string[][] }>
   brokenImages: Array<{ src: string; alt: string }>
   elements: ObservedElement[]
@@ -210,7 +220,7 @@ export async function waitForAnimationsSettled(page: Page, maxMs = 1400): Promis
       },
       { limitMs: maxMs, modalSel: EXPLICIT_MODAL_SELECTOR }
     )
-    .catch(() => {})
+    .catch(() => { })
 }
 
 async function computeFramePath(frame: Frame): Promise<string[]> {
@@ -232,7 +242,7 @@ async function computeFramePath(frame: Frame): Promise<string[]> {
         return 'iframe'
       })
       pathParts.unshift(sel)
-      await elHandle.dispose().catch(() => {})
+      await elHandle.dispose().catch(() => { })
     } catch {
       pathParts.unshift('iframe')
     }
@@ -245,16 +255,29 @@ async function observeFrameElements(
   frame: Frame,
   startIdx: number,
   framePath: string[],
-  includeSummary: boolean
+  includeSummary: boolean,
+  detectEmptySections = false
 ) {
   return frame.evaluate(
     ({
       startIdx: initIdx,
       framePath: fPath,
       includeSummary: withSummary,
+      detectEmptySections: scanEmptySections,
       explicitSel,
       fallbackSel,
     }) => {
+      const sentinelDom = (window as any).__sentinelDom
+      const queryDeep = (root: Document | Element | ShadowRoot, sel: string): Element[] => {
+        if (sentinelDom?.queryDeep) return sentinelDom.queryDeep(root, sel)
+        return Array.from(root.querySelectorAll(sel))
+      }
+      const isEditableRoot = (el: Element): boolean =>
+        Boolean(
+          sentinelDom?.isEditableRoot?.(el) ??
+            ((el as HTMLElement).isContentEditable &&
+              !(el.parentElement as HTMLElement | null)?.isContentEditable)
+        )
       const norm = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim()
       const firstNonEmpty = (...vals: Array<unknown>): string => {
         for (const v of vals) {
@@ -381,8 +404,9 @@ async function observeFrameElements(
 
       const visiblePopups = Array.from(document.querySelectorAll(floatingPopupSelector)).filter(isVis)
 
-      for (const prev of Array.from(
-        document.querySelectorAll('[data-agent-id], [data-agent-file-id], [data-agent-file-ref]')
+      for (const prev of queryDeep(
+        document,
+        '[data-agent-id], [data-agent-file-id], [data-agent-file-ref]'
       )) {
         prev.removeAttribute('data-agent-id')
         prev.removeAttribute('data-agent-file-id')
@@ -400,7 +424,6 @@ async function observeFrameElements(
         'input',
         'select',
         'textarea',
-        '[contenteditable="true"]',
         '[role="button"]',
         '[role="link"]',
         '[role="tab"]',
@@ -423,6 +446,10 @@ async function observeFrameElements(
 
       const collect = (root: Element | ShadowRoot | null, fromPopup: boolean) => {
         if (!root) return
+        if (root instanceof Element && !seen.has(root) && isVis(root) && isEditableRoot(root)) {
+          seen.add(root)
+          candidates.push({ el: root, fromPopup })
+        }
         for (const el of Array.from(root.querySelectorAll('*'))) {
           if (el.shadowRoot) collect(el.shadowRoot, fromPopup)
           if (seen.has(el)) continue
@@ -431,9 +458,10 @@ async function observeFrameElements(
           const hasVisibleNestedControl = Array.from(
             el.querySelectorAll('a, button, select, textarea, input:not([type="hidden"])')
           ).some(isVis)
+          const editableRoot = isEditableRoot(el)
           const matchesInteractive =
-            el.matches(interactiveSelector) &&
-            !(['DIV', 'SPAN', 'SECTION', 'FORM'].includes(el.tagName) && hasVisibleNestedControl)
+            (editableRoot || el.matches(interactiveSelector)) &&
+            !(!editableRoot && ['DIV', 'SPAN', 'SECTION', 'FORM'].includes(el.tagName) && hasVisibleNestedControl)
           const shortPointerText = norm(el.textContent || '')
           const hasBtnClass = typeof el.className === 'string' && /\bbtn\b/i.test(el.className)
           const maxPointerChildren = shortPointerText.length > 0 && shortPointerText.length <= 40 ? 5 : 3
@@ -634,6 +662,24 @@ async function observeFrameElements(
         buckets[detectRegion(el, fromPopup)].push(el)
       }
 
+      // Cap repetitive checkboxes/radios inside the same table/grid so 100-row tables never push CTA/pagination buttons past the 100-element main limit
+      const tableChoiceCounts = new Map<Element, number>()
+      buckets.main = buckets.main.filter((el) => {
+        const tag = el.tagName.toLowerCase()
+        const type = (el.getAttribute('type') || '').toLowerCase()
+        const role = el.getAttribute('role') || ''
+        const isChoice =
+          (tag === 'input' && (type === 'checkbox' || type === 'radio')) ||
+          role === 'checkbox' ||
+          role === 'radio'
+        if (!isChoice) return true
+        const tableHost = el.closest('table, [role="grid"]')
+        if (!tableHost) return true
+        const next = (tableChoiceCounts.get(tableHost) || 0) + 1
+        tableChoiceCounts.set(tableHost, next)
+        return next <= 10
+      })
+
       const isPriorityFormControl = (el: Element): boolean => {
         const tag = el.tagName.toLowerCase()
         if (tag === 'select' || tag === 'textarea') return true
@@ -652,10 +698,10 @@ async function observeFrameElements(
         if (!inNavChrome) {
           const txt = norm(
             (el as HTMLInputElement).value ||
-              el.getAttribute('aria-label') ||
-              el.getAttribute('title') ||
-              el.textContent ||
-              ''
+            el.getAttribute('aria-label') ||
+            el.getAttribute('title') ||
+            el.textContent ||
+            ''
           )
           if (
             isButtonOrBtnLink &&
@@ -817,12 +863,48 @@ async function observeFrameElements(
         return undefined
       }
 
+      const otpGroupFirstLen = new Map<Element, number>()
+      const otpGroupSkip = new Set<Element>()
+      const isOtpBoxInput = (node: Element): boolean => {
+        if (node.tagName.toLowerCase() !== 'input' || !isVis(node)) return false
+        const t = (node.getAttribute('type') || 'text').toLowerCase()
+        if (!['text', 'tel', 'number', 'password', ''].includes(t)) return false
+        return node.getAttribute('maxlength') === '1'
+      }
+      for (const { el } of orderedWithRegion) {
+        if (!isOtpBoxInput(el) || otpGroupFirstLen.has(el) || otpGroupSkip.has(el)) continue
+        const containers = [el.parentElement, el.parentElement?.parentElement].filter(
+          (c): c is HTMLElement =>
+            Boolean(c && c !== document.body && c !== document.documentElement)
+        )
+        for (const container of containers) {
+          const allVisInputs = Array.from(
+            container.querySelectorAll('input:not([type="hidden"])')
+          ).filter(isVis)
+          const idxInCont = allVisInputs.indexOf(el)
+          if (idxInCont === -1) continue
+          let start = idxInCont
+          while (start > 0 && isOtpBoxInput(allVisInputs[start - 1])) start--
+          let end = idxInCont
+          while (end + 1 < allVisInputs.length && isOtpBoxInput(allVisInputs[end + 1])) end++
+          const run = allVisInputs.slice(start, end + 1)
+          if (run.length >= 4 && run.length <= 8) {
+            otpGroupFirstLen.set(run[0], run.length)
+            for (let k = 1; k < run.length; k++) otpGroupSkip.add(run[k])
+            break
+          }
+        }
+      }
+
       const elements: ObservedElement[] = []
+      const agentElMap = new Map<string, Element>()
       const sigCounts = new Map<string, number>()
       let idx = initIdx
 
       for (const { el, region } of orderedWithRegion) {
         if (elements.length >= 150) break
+        if (otpGroupSkip.has(el)) continue
+        const otpLen = otpGroupFirstLen.get(el)
         const tag = el.tagName.toLowerCase()
         const typeAttr = (el.getAttribute('type') || '').toLowerCase()
         const isFileTrigger = fileTriggerMap.has(el)
@@ -846,39 +928,42 @@ async function observeFrameElements(
         if (inView && !el.matches('select.select2-hidden-accessible') && !(tag === 'input' && typeAttr === 'file')) {
           const cx = Math.min(window.innerWidth - 1, Math.max(0, rect.left + rect.width / 2))
           const cy = Math.min(window.innerHeight - 1, Math.max(0, rect.top + rect.height / 2))
-          const topEl = document.elementFromPoint(cx, cy)
+          const topEl = sentinelDom?.deepElementFromPoint
+            ? sentinelDom.deepElementFromPoint(cx, cy)
+            : document.elementFromPoint(cx, cy)
           occluded = Boolean(topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el))
         }
 
         const roleAttr = el.getAttribute('role') || ''
-        const isContentEditable = el.getAttribute('contenteditable') === 'true'
+        const isContentEditable = isEditableRoot(el)
         const isInputButton = tag === 'input' && ['submit', 'button', 'reset'].includes(typeAttr)
 
         const role = isFileTrigger
           ? 'file'
           : roleAttr ||
-            (isContentEditable
-              ? 'textbox'
-              : tag === 'a'
-                ? 'link'
-                : tag === 'button' || isInputButton
-                  ? 'button'
-                  : tag === 'select'
-                    ? 'combobox'
-                    : tag === 'textarea'
-                      ? 'textbox'
-                      : tag === 'input' && typeAttr === 'checkbox'
-                        ? 'checkbox'
-                        : tag === 'input' && typeAttr === 'radio'
-                          ? 'radio'
-                          : tag === 'input' && typeAttr === 'file'
-                            ? 'file'
-                            : tag === 'input'
-                              ? 'textbox'
-                              : tag)
+          (isContentEditable
+            ? 'textbox'
+            : tag === 'a'
+              ? 'link'
+              : tag === 'button' || isInputButton
+                ? 'button'
+                : tag === 'select'
+                  ? 'combobox'
+                  : tag === 'textarea'
+                    ? 'textbox'
+                    : tag === 'input' && typeAttr === 'checkbox'
+                      ? 'checkbox'
+                      : tag === 'input' && typeAttr === 'radio'
+                        ? 'radio'
+                        : tag === 'input' && typeAttr === 'file'
+                          ? 'file'
+                          : tag === 'input'
+                            ? 'textbox'
+                            : tag)
 
         let widget: ElementWidget | undefined
         if (isFileTrigger) widget = 'file_trigger'
+        else if (otpLen) widget = 'otp_group'
         else if (isContentEditable) widget = 'richtext'
         else if (tag === 'select') widget = 'native_select'
         else if (roleAttr === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') widget = 'custom_select'
@@ -913,17 +998,17 @@ async function observeFrameElements(
         const siblingOrWrapperLabel =
           !forLabel && !parentLabel && tag === 'input' && (typeAttr === 'checkbox' || typeAttr === 'radio')
             ? firstNonEmpty(
-                el.nextElementSibling?.tagName === 'LABEL' && !isErrorLabelNode(el.nextElementSibling)
-                  ? el.nextElementSibling.textContent
-                  : '',
-                el.parentElement &&
-                  el.parentElement.querySelectorAll('input, select, textarea').length === 1
-                  ? firstNonEmpty(
-                      el.parentElement.querySelector('label:not(.error)')?.textContent,
-                      el.parentElement.textContent
-                    )
-                  : ''
-              )
+              el.nextElementSibling?.tagName === 'LABEL' && !isErrorLabelNode(el.nextElementSibling)
+                ? el.nextElementSibling.textContent
+                : '',
+              el.parentElement &&
+                el.parentElement.querySelectorAll('input, select, textarea').length === 1
+                ? firstNonEmpty(
+                  el.parentElement.querySelector('label:not(.error)')?.textContent,
+                  el.parentElement.textContent
+                )
+                : ''
+            )
             : ''
 
         let containerLabel = ''
@@ -964,8 +1049,8 @@ async function observeFrameElements(
               if (['h1', 'h2', 'h3'].includes(nTag)) {
                 const parentInputs = node.parentElement
                   ? Array.from(
-                      node.parentElement.querySelectorAll('input:not([type="hidden"]), select, textarea')
-                    ).filter(isVis).length
+                    node.parentElement.querySelectorAll('input:not([type="hidden"]), select, textarea')
+                  ).filter(isVis).length
                   : 0
                 if (parentInputs > 1) return ''
               }
@@ -1153,7 +1238,8 @@ async function observeFrameElements(
             const minLen = (el as HTMLInputElement | HTMLTextAreaElement).minLength
             if (typeof minLen === 'number' && minLen > 0) c.minLength = minLen
             const maxLen = (el as HTMLInputElement | HTMLTextAreaElement).maxLength
-            if (typeof maxLen === 'number' && maxLen > 0 && maxLen < 100000) c.maxLength = maxLen
+            if (otpLen) c.maxLength = otpLen
+            else if (typeof maxLen === 'number' && maxLen > 0 && maxLen < 100000) c.maxLength = maxLen
           }
           const minAttr = (el.getAttribute('min') || '').trim()
           if (minAttr) c.min = minAttr
@@ -1187,8 +1273,8 @@ async function observeFrameElements(
         const linkedFileRef = el.getAttribute('data-agent-file-ref') || ''
         const linkedFileInput = linkedFileRef
           ? (document.querySelector(
-              `input[type="file"][data-agent-file-id="${CSS.escape(linkedFileRef)}"]`
-            ) as HTMLInputElement | null)
+            `input[type="file"][data-agent-file-id="${CSS.escape(linkedFileRef)}"]`
+          ) as HTMLInputElement | null)
           : null
         if (linkedFileInput) {
           const linkedAccept = (linkedFileInput.getAttribute('accept') || '').trim()
@@ -1205,27 +1291,27 @@ async function observeFrameElements(
         const isFileControl = isFileTrigger || role === 'file' || (tag === 'input' && typeAttr === 'file')
         const uploadScope = isFileControl
           ? el.closest(
-              '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .card, .panel, .box, [class*="upload" i], [class*="resume" i], .col, [class*="col-"], .row, section'
-            ) || el.parentElement
+            '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .card, .panel, .box, [class*="upload" i], [class*="resume" i], .col, [class*="col-"], .row, section'
+          ) || el.parentElement
           : null
         const uploadFormScope = isFileControl ? el.closest('form') || uploadScope : null
         const placeholderImgRe = /default|placeholder|avatar-empty|no-image/i
         const uploadScopeHasError = Boolean(
           uploadScope &&
-            Array.from(
-              uploadScope.querySelectorAll(
-                '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .help-block, [role="alert"], small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"]'
+          Array.from(
+            uploadScope.querySelectorAll(
+              '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .help-block, [role="alert"], small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"]'
+            )
+          ).some((errNode) => {
+            if (!isVis(errNode) || errNode.closest('button, a')) return false
+            const errTxt = norm(errNode.textContent || '')
+            return (
+              errTxt.length >= 3 &&
+              /\b(required|invalid|error|please\s+upload|unsupported|must\s+be|only\s+pdf|only\s+image|file|resume|image)\b/i.test(
+                errTxt
               )
-            ).some((errNode) => {
-              if (!isVis(errNode) || errNode.closest('button, a')) return false
-              const errTxt = norm(errNode.textContent || '')
-              return (
-                errTxt.length >= 3 &&
-                /\b(required|invalid|error|please\s+upload|unsupported|must\s+be|only\s+pdf|only\s+image|file|resume|image)\b/i.test(
-                  errTxt
-                )
-              )
-            })
+            )
+          })
         )
         const scopeFileInputs: HTMLInputElement[] = []
         if (linkedFileInput) scopeFileInputs.push(linkedFileInput)
@@ -1238,21 +1324,21 @@ async function observeFrameElements(
         }
         const hasUploadedFilenameText = Boolean(
           uploadScope &&
-            Array.from(uploadScope.querySelectorAll('a, span, p, div, small, strong, li')).some(
-              (node) => {
-                if (!isVis(node) || node.children.length > 2) return false
-                const txt = norm(node.textContent || '')
-                if (!txt || txt.length > 140) return false
-                if (
-                  /\b(allowed|supported|accepted|only|format|formats|upload\s+your|max\s+size)\b/i.test(
-                    txt
-                  )
-                ) {
-                  return false
-                }
-                return /[a-z0-9_-]+\.(pdf|docx?|png|jpe?g|webp)\b/i.test(txt)
+          Array.from(uploadScope.querySelectorAll('a, span, p, div, small, strong, li')).some(
+            (node) => {
+              if (!isVis(node) || node.children.length > 2) return false
+              const txt = norm(node.textContent || '')
+              if (!txt || txt.length > 140) return false
+              if (
+                /\b(allowed|supported|accepted|only|format|formats|upload\s+your|max\s+size)\b/i.test(
+                  txt
+                )
+              ) {
+                return false
               }
-            )
+              return /[a-z0-9_-]+\.(pdf|docx?|png|jpe?g|webp)\b/i.test(txt)
+            }
+          )
         )
         const hasUploadedFile =
           isFileControl &&
@@ -1261,44 +1347,45 @@ async function observeFrameElements(
             (tag === 'input' &&
               typeAttr === 'file' &&
               (((inp as HTMLInputElement).files?.length ?? 0) > 0 || Boolean(inp.value))) ||
-              scopeFileInputs.some(
-                (fi) => (fi.files?.length ?? 0) > 0 || Boolean((fi.value || '').trim())
-              ) ||
-              hasUploadedFilenameText ||
-              (uploadScope &&
-                Array.from(uploadScope.querySelectorAll('img')).some((img) => {
-                  if (!isVis(img)) return false
-                  const src = img.getAttribute('src') || ''
-                  if (!src || placeholderImgRe.test(src)) return false
-                  return (
-                    src.startsWith('data:image') ||
-                    src.startsWith('blob:') ||
-                    /\/(uploads|temp)\//i.test(src)
-                  )
-                })) ||
-              (uploadScope &&
-                Array.from(
-                  uploadScope.querySelectorAll(
-                    '[id*="preview" i], [class*="preview" i], .avatar-preview, .profile-pic'
-                  )
-                ).some((node) => {
-                  if (!isVis(node)) return false
-                  const bg = window.getComputedStyle(node).backgroundImage || ''
-                  return bg.startsWith('url(') && !/none|default|placeholder|no-image/i.test(bg)
-                })) ||
-              (uploadFormScope &&
-                Array.from(uploadFormScope.querySelectorAll('input[type="hidden"]')).some((hid) => {
-                  const h = hid as HTMLInputElement
-                  const key = `${h.name || ''} ${h.id || ''}`
-                  const valTrim = (h.value || '').trim()
-                  return (
-                    (/image|avatar|photo|pic|crop/i.test(key) && valTrim.length > 10) ||
-                    (/resume|cv|document|file/i.test(key) && valTrim.length >= 3)
-                  )
-                }))
+            scopeFileInputs.some(
+              (fi) => (fi.files?.length ?? 0) > 0 || Boolean((fi.value || '').trim())
+            ) ||
+            hasUploadedFilenameText ||
+            (uploadScope &&
+              Array.from(uploadScope.querySelectorAll('img')).some((img) => {
+                if (!isVis(img)) return false
+                const src = img.getAttribute('src') || ''
+                if (!src || placeholderImgRe.test(src)) return false
+                return (
+                  src.startsWith('data:image') ||
+                  src.startsWith('blob:') ||
+                  /\/(uploads|temp)\//i.test(src)
+                )
+              })) ||
+            (uploadScope &&
+              Array.from(
+                uploadScope.querySelectorAll(
+                  '[id*="preview" i], [class*="preview" i], .avatar-preview, .profile-pic'
+                )
+              ).some((node) => {
+                if (!isVis(node)) return false
+                const bg = window.getComputedStyle(node).backgroundImage || ''
+                return bg.startsWith('url(') && !/none|default|placeholder|no-image/i.test(bg)
+              })) ||
+            (uploadFormScope &&
+              Array.from(uploadFormScope.querySelectorAll('input[type="hidden"]')).some((hid) => {
+                const h = hid as HTMLInputElement
+                const key = `${h.name || ''} ${h.id || ''}`
+                const valTrim = (h.value || '').trim()
+                return (
+                  (/image|avatar|photo|pic|crop/i.test(key) && valTrim.length > 10) ||
+                  (/resume|cv|document|file/i.test(key) && valTrim.length >= 3)
+                )
+              }))
           )
         const hintParts = [
           hasUploadedFile ? 'uploaded=true' : '',
+          otpLen ? `otpLen=${otpLen}` : '',
           idAttr ? `#${idAttr}` : '',
           typeof el.className === 'string' ? norm(el.className).slice(0, 50) : '',
           el.getAttribute('href') || '',
@@ -1317,6 +1404,7 @@ async function observeFrameElements(
 
         const agentId = `e${idx++}`
         el.setAttribute('data-agent-id', agentId)
+        agentElMap.set(agentId, el)
 
         const baseSig = `${region}|${role}|${name}${rowContext ? `|${rowContext}` : ''}`
         const occ = (sigCounts.get(baseSig) || 0) + 1
@@ -1341,8 +1429,8 @@ async function observeFrameElements(
         const allSelectOpts =
           tag === 'select'
             ? Array.from((el as HTMLSelectElement).options)
-                .map((o) => norm(o.text || o.value).slice(0, 40))
-                .filter((t) => t && !/^(select|choose|--)/i.test(t))
+              .map((o) => norm(o.text || o.value).slice(0, 40))
+              .filter((t) => t && !/^(select|choose|--)/i.test(t))
             : []
         const options = allSelectOpts.length ? allSelectOpts.slice(0, 25) : undefined
         const optionsCount = tag === 'select' ? allSelectOpts.length : undefined
@@ -1352,7 +1440,7 @@ async function observeFrameElements(
         const linkedInput = (
           tag === 'label'
             ? (forId ? document.getElementById(forId) : null) ||
-              el.querySelector('input[type="checkbox"], input[type="radio"]')
+            el.querySelector('input[type="checkbox"], input[type="radio"]')
             : null
         ) as HTMLInputElement | null
         const clsStr = typeof el.className === 'string' ? norm(el.className) : ''
@@ -1383,18 +1471,18 @@ async function observeFrameElements(
 
         const toggleCls =
           tag === 'label' ||
-          ['checkbox', 'radio', 'option', 'tab', 'switch'].includes(role) ||
-          el.hasAttribute('aria-pressed') ||
-          el.hasAttribute('aria-checked')
+            ['checkbox', 'radio', 'option', 'tab', 'switch'].includes(role) ||
+            el.hasAttribute('aria-pressed') ||
+            el.hasAttribute('aria-checked')
             ? [
-                clsStr,
-                el.getAttribute('aria-pressed') || '',
-                el.getAttribute('aria-checked') || '',
-                el.getAttribute('aria-selected') || '',
-                el.getAttribute('data-state') || '',
-              ]
-                .filter(Boolean)
-                .join('|')
+              clsStr,
+              el.getAttribute('aria-pressed') || '',
+              el.getAttribute('aria-checked') || '',
+              el.getAttribute('aria-selected') || '',
+              el.getAttribute('data-state') || '',
+            ]
+              .filter(Boolean)
+              .join('|')
             : undefined
 
         let hrefPath: string | undefined
@@ -1492,6 +1580,8 @@ async function observeFrameElements(
           alerts: [] as string[],
           forms: [] as ObservedFormSummary[],
           emptySections: [] as EmptySectionGap[],
+          layoutIssues: [] as LayoutIssue[],
+          sectionSummaries: [] as Array<{ heading: string; snippet: string }>,
           tables: [] as Array<{
             id: string
             name: string
@@ -1520,13 +1610,27 @@ async function observeFrameElements(
         '[role="alert"], [role="status"], .alert, .toast, .toast-message, .swal2-html-container, .invalid-feedback, .help-block, label.error, .error-message, .form-error, small.text-danger, p.text-danger, div.text-danger, [class*="text-red-"]'
       const floatingToastSelector =
         '[data-sonner-toast], .Toastify__toast, .toast, .toast-message, .swal2-html-container, .ant-message-notice'
+      const semanticAlertSel =
+        '[role="alert"], [role="status"], .alert, .toast, .toast-message, [data-sonner-toast], .Toastify__toast, .swal2-html-container, .ant-message-notice'
       const alertSet = new Set<string>()
       const collectAlertsFrom = (nodes: Element[]) => {
         for (const node of nodes) {
-          if (!isVis(node) || node.children.length > 2) continue
+          if (!isVis(node)) continue
           if (node.closest('button, a')) continue
-          const txt = norm(node.textContent || '')
-          if (txt.length >= 4 && txt.length <= 140 && !/^[*\s]+$/.test(txt)) {
+          const isSemanticAlert = node.matches(semanticAlertSel)
+          if (!isSemanticAlert && node.children.length > 2) continue
+          let txt: string
+          let maxLen: number
+          if (isSemanticAlert) {
+            const clone = node.cloneNode(true) as HTMLElement
+            clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
+            txt = norm(clone.textContent || '')
+            maxLen = 180
+          } else {
+            txt = norm(node.textContent || '')
+            maxLen = 140
+          }
+          if (txt.length >= 4 && txt.length <= maxLen && !/^[*\s]+$/.test(txt)) {
             alertSet.add(txt)
           }
           if (alertSet.size >= 12) break
@@ -1545,7 +1649,7 @@ async function observeFrameElements(
       const OAUTH_RE = /\b(google|facebook|apple|github|microsoft|linkedin)\b/i
 
       const isActionLinkWithoutHref = (agentId: string): boolean => {
-        const node = document.querySelector(`[data-agent-id="${agentId}"]`)
+        const node = agentElMap.get(agentId) || document.querySelector(`[data-agent-id="${agentId}"]`)
         if (!node || node.tagName.toLowerCase() !== 'a') return true
         const rawHref = (node.getAttribute('href') || '').trim()
         return !rawHref || rawHref === '#' || /^javascript:/i.test(rawHref)
@@ -1584,20 +1688,20 @@ async function observeFrameElements(
           .slice(0, 10)
 
       const detectPasswordMismatch = (rootEl: Element | Document): boolean => {
-        const pwds = Array.from(rootEl.querySelectorAll('input[type="password"]')).filter(
-          isVis
-        ) as HTMLInputElement[]
+        const pwds = queryDeep(rootEl, 'input[type="password"]').filter(isVis) as HTMLInputElement[]
         return pwds.length >= 2 && Boolean(pwds[0].value) && Boolean(pwds[1].value) && pwds[0].value !== pwds[1].value
       }
 
-      const forms: ObservedFormSummary[] = Array.from(queryRoot.querySelectorAll('form'))
+      const forms: ObservedFormSummary[] = queryDeep(queryRoot, 'form')
         .filter(isVis)
         .slice(0, 5)
         .map((f, fIdx) => {
-          const taggedInForm = elements.filter((e) => {
-            const domNode = document.querySelector(`[data-agent-id="${e.id}"]`)
-            return Boolean(domNode && f.contains(domNode))
-          })
+          const formTaggedIds = new Set(
+            queryDeep(f, '[data-agent-id]')
+              .map((n) => n.getAttribute('data-agent-id') || '')
+              .filter(Boolean)
+          )
+          const taggedInForm = elements.filter((e) => formTaggedIds.has(e.id))
           const formInputEls = taggedInForm.filter((e) =>
             ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
           )
@@ -1622,7 +1726,9 @@ async function observeFrameElements(
           )
           const primaryBtn =
             btnCandidates.find((b) =>
-              document.querySelector(`[data-agent-id="${b.id}"]`)?.matches('button[type="submit"], input[type="submit"]')
+              (agentElMap.get(b.id) || document.querySelector(`[data-agent-id="${b.id}"]`))?.matches(
+                'button[type="submit"], input[type="submit"]'
+              )
             ) || btnCandidates[btnCandidates.length - 1]
 
           return {
@@ -1704,6 +1810,43 @@ async function observeFrameElements(
           }
         })
 
+      if (tables.length < 4) {
+        const ariaGridRoots = Array.from(queryRoot.querySelectorAll('[role="grid"], [role="table"]')).filter(
+          (g) => isVis(g) && !g.closest('table')
+        )
+        const topAriaGrids = ariaGridRoots.filter(
+          (g) => !ariaGridRoots.some((other) => other !== g && other.contains(g))
+        )
+        for (const g of topAriaGrids) {
+          if (tables.length >= 4) break
+          const tIdx = tables.length
+          const cols = Array.from(g.querySelectorAll('[role="columnheader"]'))
+            .filter(isVis)
+            .map((ch) => norm(ch.textContent || '').slice(0, 40))
+            .filter(Boolean)
+          const bodyRows = Array.from(g.querySelectorAll('[role="row"]')).filter(
+            (r) =>
+              isVis(r) &&
+              !(
+                r.querySelector('[role="columnheader"]') &&
+                !r.querySelector('[role="gridcell"], [role="cell"]')
+              )
+          )
+          const sampleRows = bodyRows.slice(0, 3).map((r) =>
+            Array.from(r.querySelectorAll('[role="gridcell"], [role="cell"]'))
+              .slice(0, 6)
+              .map((cell) => norm(cell.textContent || '').slice(0, 40))
+          )
+          tables.push({
+            id: g.id || `t${tIdx + 1}`,
+            name: g.getAttribute('aria-label') || `Table ${tIdx + 1}`,
+            columns: cols,
+            rowCount: bodyRows.length,
+            sampleRows,
+          })
+        }
+      }
+
       const brokenImages = Array.from(queryRoot.querySelectorAll('img'))
         .filter((img) => isVis(img) && (!img.complete || img.naturalWidth === 0))
         .slice(0, 10)
@@ -1750,36 +1893,36 @@ async function observeFrameElements(
 
       const closeEl = activeDialog
         ? Array.from(activeDialog.querySelectorAll('button, [role="button"], a, span, div')).find((b) => {
-            if (!isVis(b) || !b.getAttribute('data-agent-id')) return false
-            if (b.classList.contains('ui-dialog-titlebar-close')) return false
-            const label = norm(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''} ${b.id || ''}`)
-            return /^(\s*(×|✕|x|close|cancel|dismiss)\s*)$/i.test(label) || /closebutton/i.test(b.id || '')
-          })
+          if (!isVis(b) || !b.getAttribute('data-agent-id')) return false
+          if (b.classList.contains('ui-dialog-titlebar-close')) return false
+          const label = norm(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''} ${b.id || ''}`)
+          return /^(\s*(×|✕|x|close|cancel|dismiss)\s*)$/i.test(label) || /closebutton/i.test(b.id || '')
+        })
         : null
 
       const confirmEl = activeDialog
         ? Array.from(
-            activeDialog.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a.btn')
-          ).find((b) => {
-            if (!isVis(b) || !b.getAttribute('data-agent-id') || b === closeEl) return false
-            const label = norm(`${(b as HTMLInputElement).value || ''} ${b.textContent || ''}`)
-            return /\b(add\s*image|crop|save|apply|upload|confirm|done|ok|submit|login|continue)\b/i.test(label)
-          })
+          activeDialog.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a.btn')
+        ).find((b) => {
+          if (!isVis(b) || !b.getAttribute('data-agent-id') || b === closeEl) return false
+          const label = norm(`${(b as HTMLInputElement).value || ''} ${b.textContent || ''}`)
+          return /\b(add\s*image|crop|save|apply|upload|confirm|done|ok|submit|login|continue)\b/i.test(label)
+        })
         : null
 
       const dialogs = activeDialog
         ? [
-            {
-              title: norm(
-                activeDialog.querySelector('h1,h2,h3,h4,.modal-title,.jconfirm-title')?.textContent || 'Dialog'
-              ).slice(0, 80),
-              closeId: closeEl?.getAttribute('data-agent-id') || undefined,
-              confirmId: confirmEl?.getAttribute('data-agent-id') || undefined,
-              confirmLabel: confirmEl
-                ? norm((confirmEl as HTMLInputElement).value || confirmEl.textContent || '').slice(0, 40)
-                : undefined,
-            },
-          ]
+          {
+            title: norm(
+              activeDialog.querySelector('h1,h2,h3,h4,.modal-title,.jconfirm-title')?.textContent || 'Dialog'
+            ).slice(0, 80),
+            closeId: closeEl?.getAttribute('data-agent-id') || undefined,
+            confirmId: confirmEl?.getAttribute('data-agent-id') || undefined,
+            confirmLabel: confirmEl
+              ? norm((confirmEl as HTMLInputElement).value || confirmEl.textContent || '').slice(0, 40)
+              : undefined,
+          },
+        ]
         : []
 
       const hasCanvasOrSvgChart = Boolean(
@@ -1894,8 +2037,34 @@ async function observeFrameElements(
         const atBottom = maxScrollY <= 20 || scrollY >= maxScrollY - 24
         scroll = { scrollY, maxScrollY, pct, atBottom, hasFooter: false, footerInView: false }
       } else {
-        const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0)
-        const maxScrollY = Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - window.innerHeight))
+        let scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0)
+        let maxScrollY = Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - window.innerHeight))
+        if (maxScrollY <= 20) {
+          const innerRoots = Array.from(document.querySelectorAll('main, [role="main"], #root, #__next'))
+          const scrollCandidates: Element[] = []
+          const seenScroll = new Set<Element>()
+          for (const rt of innerRoots) {
+            for (const cand of [rt, ...Array.from(rt.querySelectorAll('*'))]) {
+              if (seenScroll.has(cand)) continue
+              seenScroll.add(cand)
+              if (!isVis(cand)) continue
+              const s = window.getComputedStyle(cand)
+              if (
+                (s.overflowY === 'auto' || s.overflowY === 'scroll') &&
+                cand.scrollHeight > cand.clientHeight + 20 &&
+                cand.clientHeight >= 100
+              ) {
+                scrollCandidates.push(cand)
+              }
+            }
+          }
+          scrollCandidates.sort((a, b) => b.scrollHeight - a.scrollHeight)
+          const innerSc = scrollCandidates[0]
+          if (innerSc) {
+            scrollY = Math.round(innerSc.scrollTop)
+            maxScrollY = Math.max(0, Math.round(innerSc.scrollHeight - innerSc.clientHeight))
+          }
+        }
         const pct = maxScrollY > 0 ? Math.min(100, Math.round((scrollY / maxScrollY) * 100)) : 100
         const atBottom = maxScrollY <= 20 || scrollY >= maxScrollY - 30
         const footerEl = document.querySelector('footer, [role="contentinfo"], #footer, .footer')
@@ -1903,15 +2072,15 @@ async function observeFrameElements(
         const footerRect = footerEl ? footerEl.getBoundingClientRect() : null
         const footerInView = Boolean(
           footerRect &&
-            footerRect.height > 10 &&
-            footerRect.top < window.innerHeight &&
-            footerRect.bottom > 0
+          footerRect.height > 10 &&
+          footerRect.top < window.innerHeight &&
+          footerRect.bottom > 0
         )
         scroll = { scrollY, maxScrollY, pct, atBottom, hasFooter, footerInView }
       }
 
       const emptySections: EmptySectionGap[] = []
-      if (dialogs.length === 0) {
+      if (scanEmptySections && dialogs.length === 0) {
         const seenSectionKeys = new Set<string>()
         const seenTriggerIds = new Set<string>()
         const CHROME_EX_SEL =
@@ -2137,6 +2306,208 @@ async function observeFrameElements(
         }
       }
 
+      const sectionSummaries: Array<{ heading: string; snippet: string }> = []
+      if (!activeDialog) {
+        const secSel = document.querySelector('main, [role="main"]')
+          ? 'header, main section, main article, main > div, [role="main"] section, [role="main"] article, [role="main"] > div, footer'
+          : 'header, section, article, footer'
+        const readCleanSectionText = (node: Element): string => {
+          const inner = norm((node as HTMLElement).innerText || '')
+          if (inner) return inner
+          const clone = node.cloneNode(true) as HTMLElement
+          clone.querySelectorAll('script, style, noscript').forEach((n) => n.remove())
+          return norm(clone.textContent || '')
+        }
+        const rawSecCands = Array.from(document.querySelectorAll(secSel)).filter((el) => {
+          if (!isVis(el)) return false
+          return readCleanSectionText(el).length >= 20
+        })
+        const leafSecs = rawSecCands.filter(
+          (el) => !rawSecCands.some((other) => other !== el && el.contains(other))
+        )
+        for (const el of leafSecs) {
+          if (sectionSummaries.length >= 8) break
+          const hNode = Array.from(el.querySelectorAll('h1, h2, h3, h4')).find(isVis)
+          const heading = firstNonEmpty(
+            hNode ? norm(hNode.textContent || '').slice(0, 70) : '',
+            el.getAttribute('aria-label'),
+            el.getAttribute('role'),
+            el.tagName.toLowerCase()
+          ).slice(0, 70)
+          const cleanCopy = readCleanSectionText(el).slice(0, 140)
+          if (cleanCopy.length >= 20) {
+            sectionSummaries.push({ heading, snippet: cleanCopy })
+          }
+        }
+      }
+
+      const layoutIssues: LayoutIssue[] = []
+      const pushLayoutIssue = (issue: LayoutIssue) => {
+        if (layoutIssues.length < 8) layoutIssues.push(issue)
+      }
+
+      // 1. Horizontal overflow (only when !activeDialog)
+      if (!activeDialog) {
+        const overflowPx = Math.round(document.documentElement.scrollWidth - window.innerWidth)
+        if (overflowPx > 8) {
+          let offender: Element | null = null
+          let bestRight = window.innerWidth + 8
+          let bestWidth = Infinity
+          for (const el of Array.from(document.body?.querySelectorAll('*') || [])) {
+            const t = el.tagName.toLowerCase()
+            if (['script', 'style', 'svg', 'path', 'option'].includes(t) || !isVis(el)) continue
+            const r = el.getBoundingClientRect()
+            if (r.right > window.innerWidth + 8) {
+              if (r.right > bestRight + 2 || (Math.abs(r.right - bestRight) <= 2 && r.width < bestWidth)) {
+                bestRight = r.right
+                bestWidth = r.width
+                offender = el
+              }
+            }
+          }
+          const offDesc = offender
+            ? `<${offender.tagName.toLowerCase()}>${
+                typeof offender.className === 'string' && offender.className.trim()
+                  ? `.${offender.className.trim().split(/\s+/).slice(0, 2).join('.')}`
+                  : ''
+              }${norm(offender.textContent || '') ? ` ("${norm(offender.textContent || '').slice(0, 40)}")` : ''}`
+            : 'document'
+          pushLayoutIssue({
+            kind: 'horizontal_overflow',
+            severity: overflowPx > 40 ? 'major' : 'minor',
+            title: `Horizontal page overflow (${overflowPx}px past viewport)`,
+            detail: `Page content overflows horizontally by ${overflowPx}px (scrollWidth=${document.documentElement.scrollWidth} > innerWidth=${window.innerWidth}); widest element: ${offDesc}.`,
+          })
+        }
+      }
+
+      // 2. Text clipping (max 3)
+      let clippingCount = 0
+      for (const el of Array.from(queryRoot.querySelectorAll('h1, h2, h3, button, a.btn, [role="button"]'))) {
+        if (clippingCount >= 3 || layoutIssues.length >= 8) break
+        if (!isVis(el)) continue
+        const s = window.getComputedStyle(el)
+        if (
+          s.overflowX === 'hidden' &&
+          s.textOverflow !== 'ellipsis' &&
+          el.clientWidth > 20 &&
+          el.scrollWidth > el.clientWidth + 8
+        ) {
+          const txt = norm(el.textContent || '')
+          if (txt.length >= 4) {
+            clippingCount++
+            pushLayoutIssue({
+              kind: 'text_clipping',
+              severity: 'minor',
+              title: `Clipped text in <${el.tagName.toLowerCase()}> "${txt.slice(0, 36)}"`,
+              detail: `Text overflows horizontally with overflow-x:hidden and no ellipsis (scrollWidth=${el.scrollWidth}px > clientWidth=${el.clientWidth}px).`,
+            })
+          }
+        }
+      }
+
+      // 3. Element overlap (max 3)
+      const overlapRoot: Element | null =
+        activeDialog || document.querySelector('main, [role="main"]') || document.body
+      if (overlapRoot) {
+        const stopWalkAt = activeDialog || document.body
+        const isExcludedOverlayControl = (node: Element): boolean => {
+          let cur: Element | null = node
+          while (cur && cur !== stopWalkAt && cur !== document.documentElement) {
+            const st = window.getComputedStyle(cur)
+            if (st.position === 'fixed' || st.position === 'sticky') return true
+            if (cur.matches('[role="tooltip"], [role="alert"], .toast, [data-sonner-toast], .Toastify__toast')) {
+              return true
+            }
+            if (!activeDialog && cur.matches('header, nav, footer')) return true
+            cur = cur.parentElement
+          }
+          return false
+        }
+        const rawCtrls = Array.from(
+          overlapRoot.querySelectorAll('button, a.btn, input:not([type="hidden"]), select')
+        )
+        const overlapCtrls: Array<{ el: Element; r: DOMRect; label: string }> = []
+        for (const el of rawCtrls) {
+          if (overlapCtrls.length >= 50) break
+          if (el.matches('select.select2-hidden-accessible') || !isVis(el) || isExcludedOverlayControl(el)) {
+            continue
+          }
+          const r = el.getBoundingClientRect()
+          if (
+            r.width >= 10 &&
+            r.height >= 10 &&
+            r.bottom > 0 &&
+            r.top < window.innerHeight &&
+            r.right > 0 &&
+            r.left < window.innerWidth
+          ) {
+            const lbl = firstNonEmpty(
+              el.getAttribute('aria-label'),
+              (el as HTMLInputElement).value,
+              el.getAttribute('placeholder'),
+              el.getAttribute('name'),
+              el.textContent,
+              el.tagName.toLowerCase()
+            ).slice(0, 35)
+            overlapCtrls.push({ el, r, label: lbl })
+          }
+        }
+        let overlapCount = 0
+        for (let i = 0; i < overlapCtrls.length && overlapCount < 3 && layoutIssues.length < 8; i++) {
+          for (let j = i + 1; j < overlapCtrls.length && overlapCount < 3 && layoutIssues.length < 8; j++) {
+            const A = overlapCtrls[i]
+            const B = overlapCtrls[j]
+            if (A.el.contains(B.el) || B.el.contains(A.el)) continue
+            const lblA = A.el.closest('label')
+            if (lblA && lblA === B.el.closest('label')) continue
+            const overlapX = Math.min(A.r.right, B.r.right) - Math.max(A.r.left, B.r.left)
+            const overlapY = Math.min(A.r.bottom, B.r.bottom) - Math.max(A.r.top, B.r.top)
+            if (overlapX > 12 && overlapY > 12) {
+              const interArea = overlapX * overlapY
+              const minArea = Math.min(A.r.width * A.r.height, B.r.width * B.r.height)
+              if (minArea > 0 && interArea > 0.2 * minArea) {
+                overlapCount++
+                pushLayoutIssue({
+                  kind: 'element_overlap',
+                  severity: 'major',
+                  title: `Overlapping controls: "${A.label}" and "${B.label}"`,
+                  detail: `Interactive controls "${A.label}" (<${A.el.tagName.toLowerCase()}>) and "${B.label}" (<${B.el.tagName.toLowerCase()}>) overlap by ${Math.round(overlapX)}x${Math.round(overlapY)}px.`,
+                })
+              }
+            }
+          }
+        }
+      }
+
+      // 4. Zero-size SVG icon buttons (max 3)
+      let zeroSvgCount = 0
+      for (const el of Array.from(queryRoot.querySelectorAll('button, a[href], [role="button"]'))) {
+        if (zeroSvgCount >= 3 || layoutIssues.length >= 8) break
+        if (!isVis(el)) continue
+        if (norm(el.textContent || '') !== '') continue
+        if (el.querySelectorAll('img, canvas, video, i').length > 0) continue
+        const svgs = Array.from(el.querySelectorAll('svg'))
+        if (svgs.length === 1) {
+          const sr = svgs[0].getBoundingClientRect()
+          if (sr.width <= 1 || sr.height <= 1) {
+            zeroSvgCount++
+            const lbl = firstNonEmpty(
+              el.getAttribute('aria-label'),
+              el.getAttribute('title'),
+              el.id,
+              el.tagName.toLowerCase()
+            ).slice(0, 40)
+            pushLayoutIssue({
+              kind: 'zero_size_svg',
+              severity: 'minor',
+              title: `Zero-size SVG icon in "${lbl}"`,
+              detail: `Icon-only ${el.tagName.toLowerCase()} "${lbl}" renders an SVG with ${Math.round(sr.width)}x${Math.round(sr.height)}px dimensions.`,
+            })
+          }
+        }
+      }
+
       const fullBodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
       const bodyTextSample =
         fullBodyText.length <= 24000
@@ -2159,6 +2530,8 @@ async function observeFrameElements(
         alerts,
         forms,
         emptySections,
+        layoutIssues,
+        sectionSummaries,
         tables,
         brokenImages,
         uploadedPreviewSig,
@@ -2174,6 +2547,7 @@ async function observeFrameElements(
       startIdx,
       framePath,
       includeSummary,
+      detectEmptySections,
       explicitSel: EXPLICIT_MODAL_SELECTOR,
       fallbackSel: FALLBACK_MODAL_SELECTOR,
     }
@@ -2183,11 +2557,14 @@ async function observeFrameElements(
 export async function observe(
   page: Page,
   telemetry: TelemetryCollector,
-  vault?: SecretVault
+  vault?: SecretVault,
+  opts?: { detectEmptySections?: boolean; skipSettle?: boolean }
 ): Promise<Observation> {
-  await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
-  await page.waitForSelector('body', { timeout: 5000 }).catch(() => {})
-  await waitForAnimationsSettled(page, 1000)
+  await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => { })
+  await page.waitForSelector('body', { timeout: 5000 }).catch(() => { })
+  if (!opts?.skipSettle) {
+    await waitForAnimationsSettled(page, 1000)
+  }
 
   const mainFrame = page.mainFrame()
   let mainOrigin = ''
@@ -2197,31 +2574,42 @@ export async function observe(
     mainOrigin = ''
   }
 
-  const mainRaw = await observeFrameElements(mainFrame, 1, [], true)
+  const mainRaw = await observeFrameElements(
+    mainFrame,
+    1,
+    [],
+    true,
+    Boolean(opts?.detectEmptySections)
+  )
   const allElements: ObservedElement[] = [...mainRaw.elements]
   const crossOriginFrames: string[] = []
   let nextIdx = mainRaw.nextIdx
 
   for (const frame of page.frames()) {
     if (frame === mainFrame || frame.isDetached()) continue
+    const frameUrl = frame.url()
+    const isBlankOrSrcdoc = frameUrl === 'about:blank' || frameUrl === 'about:srcdoc'
     let origin = ''
-    try {
-      origin = new URL(frame.url()).origin
-    } catch {
-      continue
+    if (!isBlankOrSrcdoc) {
+      try {
+        origin = new URL(frameUrl).origin
+      } catch {
+        continue
+      }
     }
-    if (origin !== mainOrigin) {
-      if (!crossOriginFrames.includes(origin)) crossOriginFrames.push(origin)
+    const sameOriginLike = isBlankOrSrcdoc || origin === 'null' || origin === mainOrigin
+    if (!sameOriginLike) {
+      if (origin && !crossOriginFrames.includes(origin)) crossOriginFrames.push(origin)
       continue
     }
     if (allElements.length >= 150) break
     try {
       const fPath = await computeFramePath(frame)
-      const sub = await observeFrameElements(frame, nextIdx, fPath, false)
+      const sub = await observeFrameElements(frame, nextIdx, fPath, false, false)
       allElements.push(...sub.elements.slice(0, 150 - allElements.length))
       nextIdx = sub.nextIdx
     } catch {
-      // ignore transient detached child frame
+      // ignore transient detached or sandboxed child frame
     }
   }
 
@@ -2256,6 +2644,12 @@ export async function observe(
   const fingerprint = crypto.createHash('sha1').update(fpSource).digest('hex').slice(0, 12)
 
   const bodyTextSample = vault ? vault.scrub(mainRaw.bodyTextSample || '') : (mainRaw.bodyTextSample || '')
+  const sectionSummaries = mainRaw.sectionSummaries?.length
+    ? mainRaw.sectionSummaries.map((s) => ({
+        heading: vault ? vault.scrub(s.heading) : s.heading,
+        snippet: vault ? vault.scrub(s.snippet) : s.snippet,
+      }))
+    : undefined
 
   return {
     url: mainRaw.url,
@@ -2273,6 +2667,8 @@ export async function observe(
     alerts: mergedAlerts,
     forms: mainRaw.forms,
     ...(mainRaw.emptySections?.length ? { emptySections: mainRaw.emptySections } : {}),
+    ...(mainRaw.layoutIssues?.length ? { layoutIssues: mainRaw.layoutIssues } : {}),
+    ...(sectionSummaries?.length ? { sectionSummaries } : {}),
     tables: mainRaw.tables,
     brokenImages: mainRaw.brokenImages,
     elements: allElements.slice(0, 150),
@@ -2288,6 +2684,10 @@ export async function observe(
 
 function formatElementLine(e: ObservedElement, lockedClickIds?: Set<string>): string {
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const otpMatch = e.actionHint?.match(/\botpLen=(\d+)/)
+  const valTrim = (e.state.value || '').trim()
+  const showSelectOpts =
+    e.widget !== 'native_select' || !valTrim || /^(select|choose|--)/i.test(valTrim)
   const flags = [
     e.widget ? `[${e.widget}]` : '',
     e.required ? 'REQUIRED' : '',
@@ -2314,8 +2714,9 @@ function formatElementLine(e: ObservedElement, lockedClickIds?: Set<string>): st
     e.iconName ? `icon=${e.iconName}` : '',
     e.role === 'link' && e.hrefPath ? `href="${esc(e.hrefPath)}"` : '',
     e.actionHint?.includes('uploaded=true') ? 'uploaded' : '',
+    otpMatch ? `otpLen=${otpMatch[1]}` : '',
     e.optionsCount !== undefined ? `optsCount=${e.optionsCount}` : '',
-    e.options && e.options.length
+    showSelectOpts && e.options && e.options.length
       ? `opts=[${e.options.map(esc).join(', ')}]${e.optionsCount && e.optionsCount > e.options.length ? ` (+${e.optionsCount - e.options.length} more)` : ''}`
       : '',
     e.framePath && e.framePath.length ? `frame=${e.framePath.join('>')}` : '',
@@ -2337,21 +2738,21 @@ export function serializeObservation(
   const fileElIds =
     opts?.confirmedUploadSigs && opts.confirmedUploadSigs.size > 0
       ? new Set(
-          obs.elements
-            .filter(
-              (e) =>
-                (e.role === 'file' || e.widget === 'file_trigger') &&
-                (opts.confirmedUploadSigs!.has(e.sig.toLowerCase()) ||
-                  opts.confirmedUploadSigs!.has((e.name || '').toLowerCase()))
-            )
-            .map((e) => e.id)
-        )
+        obs.elements
+          .filter(
+            (e) =>
+              (e.role === 'file' || e.widget === 'file_trigger') &&
+              (opts.confirmedUploadSigs!.has(e.sig.toLowerCase()) ||
+                opts.confirmedUploadSigs!.has((e.name || '').toLowerCase()))
+          )
+          .map((e) => e.id)
+      )
       : opts?.uploadedDone
         ? new Set(
-            obs.elements
-              .filter((e) => e.role === 'file' || e.widget === 'file_trigger')
-              .map((e) => e.id)
-          )
+          obs.elements
+            .filter((e) => e.role === 'file' || e.widget === 'file_trigger')
+            .map((e) => e.id)
+        )
         : null
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const metaBits = [
@@ -2368,30 +2769,34 @@ export function serializeObservation(
   const lines: string[] = [
     metaBits,
     `HEADINGS: ${obs.headings.map(esc).join(' | ') || 'none'}${obs.breadcrumbs.length ? ` · BREADCRUMBS: ${obs.breadcrumbs.map(esc).join(' > ')}` : ''}`,
+    ...(obs.sectionSummaries?.length && obs.dialogs.length === 0
+      ? [
+          'PAGE_SECTIONS:',
+          ...obs.sectionSummaries.slice(0, 6).map((s) => `  - [${esc(s.heading)}]: ${esc(s.snippet)}`),
+        ]
+      : []),
     ...(obs.pageType === 'form_progressive'
       ? [
-          'PROGRESSIVE_GATE: Submit button is not visible yet. Fields reveal step-by-step as you click/fill/select the currently visible controls. Fill the visible empty input(s) first — do NOT run standardChecks or scroll to page footer forms until the Submit button appears.',
-        ]
+        'PROGRESSIVE_GATE: Submit button is not visible yet. Fields reveal step-by-step as you click/fill/select the currently visible controls. Fill the visible empty input(s) first — do NOT run standardChecks or scroll to page footer forms until the Submit button appears.',
+      ]
       : []),
     ...(obs.scroll
       ? [
-          `SCROLL y=${obs.scroll.scrollY}/${obs.scroll.maxScrollY} (${obs.scroll.pct}%)${
-            obs.scroll.atBottom ? ' [at_bottom]' : ''
-          }${obs.scroll.footerInView ? ' [footer_in_view]' : obs.scroll.hasFooter ? ' [footer_below]' : ''}`,
-        ]
+        `SCROLL y=${obs.scroll.scrollY}/${obs.scroll.maxScrollY} (${obs.scroll.pct}%)${obs.scroll.atBottom ? ' [at_bottom]' : ''
+        }${obs.scroll.footerInView ? ' [footer_in_view]' : obs.scroll.hasFooter ? ' [footer_below]' : ''}`,
+      ]
       : []),
-    `OVERLAY: ${
-      obs.dialogs.length
-        ? obs.dialogs
-            .map((d) => {
-              const bits = [
-                d.confirmId ? `confirm=${d.confirmId}${d.confirmLabel ? ` "${esc(d.confirmLabel)}"` : ''}` : '',
-                d.closeId ? `close=${d.closeId}` : '',
-              ].filter(Boolean)
-              return `"${esc(d.title)}"${bits.length ? ` (${bits.join(', ')})` : ''}`
-            })
-            .join(', ')
-        : 'none'
+    `OVERLAY: ${obs.dialogs.length
+      ? obs.dialogs
+        .map((d) => {
+          const bits = [
+            d.confirmId ? `confirm=${d.confirmId}${d.confirmLabel ? ` "${esc(d.confirmLabel)}"` : ''}` : '',
+            d.closeId ? `close=${d.closeId}` : '',
+          ].filter(Boolean)
+          return `"${esc(d.title)}"${bits.length ? ` (${bits.join(', ')})` : ''}`
+        })
+        .join(', ')
+      : 'none'
     }${obs.hasFloatingPopup ? ' · OPEN_POPUP=yes' : ''} · ALERTS: ${obs.alerts.map(esc).join(' | ') || 'none'}`,
   ]
 
@@ -2400,8 +2805,7 @@ export function serializeObservation(
   }
   for (const t of obs.tables) {
     lines.push(
-      `TABLE ${t.id} "${esc(t.name)}" cols=[${t.columns.map(esc).join(', ')}] rows=${t.rowCount}${
-        t.sampleRows.length ? ` sample=[${t.sampleRows[0].map(esc).join('|')}]` : ''
+      `TABLE ${t.id} "${esc(t.name)}" cols=[${t.columns.map(esc).join(', ')}] rows=${t.rowCount}${t.sampleRows.length ? ` sample=[${t.sampleRows[0].map(esc).join('|')}]` : ''
       }`
     )
   }
@@ -2490,7 +2894,6 @@ export function wantsVision(
 
 export async function captureMaskedVisionJpeg(page: Page): Promise<string | undefined> {
   try {
-    await waitForAnimationsSettled(page, 800)
     await page
       .evaluate(() => {
         const existing = document.getElementById('__agent_som_layer')
@@ -2524,7 +2927,7 @@ export async function captureMaskedVisionJpeg(page: Page): Promise<string | unde
         }
         document.documentElement.appendChild(layer)
       })
-      .catch(() => {})
+      .catch(() => { })
 
     const passwordInputs = page.locator('input[type="password"], [data-secret-masked="true"]')
     const buf = await page.screenshot({
@@ -2541,6 +2944,6 @@ export async function captureMaskedVisionJpeg(page: Page): Promise<string | unde
       .evaluate(() => {
         document.getElementById('__agent_som_layer')?.remove()
       })
-      .catch(() => {})
+      .catch(() => { })
   }
 }

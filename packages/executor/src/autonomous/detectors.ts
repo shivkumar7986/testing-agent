@@ -111,6 +111,21 @@ export function runDetectors(obs: Observation, stepId?: string): Finding[] {
     })
   }
 
+  for (const issue of obs.layoutIssues ?? []) {
+    findings.push({
+      id: crypto.randomUUID(),
+      category: 'ui_accessibility',
+      severity: issue.severity,
+      title: issue.title.slice(0, 160),
+      detail: issue.detail.slice(0, 500),
+      source: 'detector',
+      stepId,
+      url: obs.url,
+      fingerprint: makeFp('layout-' + issue.kind, obs.url, issue.title),
+      evidence: {},
+    })
+  }
+
   return findings
 }
 

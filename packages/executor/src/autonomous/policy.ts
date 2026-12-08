@@ -73,6 +73,22 @@ export class ActionPolicy {
         }
       }
       if (el && a.type === 'click') {
+        if (el.role === 'link') {
+          const urlMatch = (el.actionHint || '').match(/https?:\/\/[^\s"'<>]+/i)
+          if (urlMatch) {
+            try {
+              const targetUrl = new URL(urlMatch[0])
+              if (normOrigin(targetUrl.origin) !== normOrigin(this.origin)) {
+                return {
+                  kind: 'block',
+                  reason: `Off-origin external link click blocked (${targetUrl.origin})`,
+                }
+              }
+            } catch {
+              // ignore malformed URL inside hint
+            }
+          }
+        }
         const isDestructiveLabel =
           isDestructiveText(el.name) || isDestructiveText(el.actionHint || '')
         const inDestructiveDialog =

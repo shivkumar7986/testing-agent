@@ -484,7 +484,7 @@ function buildBugCardData(
 
   if (f.title.startsWith('Page error after action:')) {
     const actual = f.detail || f.title.replace(/^Page error after action:\s*/i, '')
-    const actionTried = cleanStepTitle(matchedLog?.action)
+    const actionTried = matchedLog ? getStepTitle(matchedLog) : ''
     return {
       key: f.id,
       code,
@@ -1290,6 +1290,14 @@ export function RunExecutionView({
                         {chkFailed}
                       </div>
                     </div>
+                    {chkSkipped > 0 && (
+                      <div>
+                        <div className="text-[var(--text-muted)] text-[11px]">Skipped</div>
+                        <div className="font-semibold text-[15px] text-amber-600 dark:text-amber-400 tabular-nums">
+                          {chkSkipped}
+                        </div>
+                      </div>
+                    )}
                     <div>
                       <div className="text-[var(--text-muted)] text-[11px]">Steps</div>
                       <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
