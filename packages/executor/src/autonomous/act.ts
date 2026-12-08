@@ -1720,7 +1720,7 @@ async function executeAction(
             stale: false,
             locator: captured,
             framePath: elInfo?.framePath,
-            summary: `Filled OTP "${label}"`,
+            summary: `Filled OTP "${label}" (${action.valueRef ? '[secret]' : `${rawVal.trim().length} digits`})`,
           }
         }
       }
@@ -1734,12 +1734,21 @@ async function executeAction(
       }
 
       let revealedNewFields = false
+      const waitForBlurLoader = async () => {
+        if (await hasVisibleLoader(page)) {
+          const deadline = Date.now() + 6_000
+          while (Date.now() < deadline && (await hasVisibleLoader(page))) {
+            await page.waitForTimeout(250).catch(() => {})
+          }
+        }
+      }
       if (inputMeta.isContentEditable) {
         await loc.click({ timeout: 4000 })
         await page.keyboard.press('ControlOrMeta+A').catch(() => {})
         await page.keyboard.press('Backspace').catch(() => {})
         await page.keyboard.type(rawVal, { delay: 10 })
         await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
+        await waitForBlurLoader()
       } else if (inputMeta.readOnly) {
         await loc.evaluate((el, v) => {
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
@@ -1749,6 +1758,7 @@ async function executeAction(
           el.dispatchEvent(new Event('change', { bubbles: true }))
         }, rawVal)
         await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
+        await waitForBlurLoader()
       } else {
         const shouldCheckProgressiveReveal =
           obs.pageType === 'form_progressive' ||
@@ -1785,6 +1795,7 @@ async function executeAction(
         if (shouldCheckProgressiveReveal) {
           await page.waitForTimeout(180)
           await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
+          await waitForBlurLoader()
           const postVisCount = await countVisibleControls()
           if (postVisCount > preVisCount) {
             revealedNewFields = true
@@ -1792,10 +1803,13 @@ async function executeAction(
           }
         } else {
           await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => {})
+          await waitForBlurLoader()
         }
       }
       const isSensitiveField =
         Boolean(action.valueRef) ||
+        action.valueRef === 'secret:otp.code' ||
+        action.valueRef === 'secret:reg.password' ||
         elInfo?.widget === 'password' ||
         inputMeta.inputType === 'password'
       const displayVal = isSensitiveField ? '[secret]' : vault.scrub(rawVal).slice(0, 60)

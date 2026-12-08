@@ -5,7 +5,11 @@ import { prisma } from '@testing-agent/db'
 import { env } from '../config/env'
 import { isAllowedWebOrigin } from '../config/cors'
 import { getLatestRunFrame } from './eventBridge'
-import { getPendingApprovalPrompt, getPendingCredentialPrompt } from '../queues/producers'
+import {
+  getPendingApprovalPrompt,
+  getPendingCredentialPrompt,
+  getPendingOtpPrompt,
+} from '../queues/producers'
 import type { AuthPayload } from '../middleware/auth'
 
 export function initSocket(server: http.Server) {
@@ -29,6 +33,10 @@ export function initSocket(server: http.Server) {
   })
 
   io.on('connection', (socket) => {
+    socket.join('alerts:global')
+    if (socket.data.user?.sub) {
+      socket.join(`user:${socket.data.user.sub}`)
+    }
     socket.on('join:run', async (runId: string) => {
       if (typeof runId !== 'string' || !runId || runId.length > 64 || !socket.data.user) {
         return
@@ -49,6 +57,10 @@ export function initSocket(server: http.Server) {
       const pendingCredential = getPendingCredentialPrompt(runId)
       if (pendingCredential) {
         socket.emit('run.credential_required', pendingCredential)
+      }
+      const pendingOtp = getPendingOtpPrompt(runId)
+      if (pendingOtp) {
+        socket.emit('run.otp_required', pendingOtp)
       }
     })
     socket.on('leave:run', (runId: string) => {

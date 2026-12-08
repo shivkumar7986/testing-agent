@@ -72,6 +72,9 @@ export interface InspectOptions {
   ignoreHTTPSErrors?: boolean
 }
 
+const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
 let sharedBrowser: Browser | null = null
 async function getSharedBrowser(): Promise<Browser> {
   if (sharedBrowser && sharedBrowser.isConnected()) return sharedBrowser
@@ -119,6 +122,7 @@ export async function inspectPage(targetUrl: string, opts: InspectOptions = {}):
       serviceWorkers: 'block',
       acceptDownloads: false,
       viewport: { width: 1280, height: 800 },
+      userAgent: process.env.PLAYWRIGHT_USER_AGENT || DEFAULT_USER_AGENT,
       locale: 'en-US',
       timezoneId: 'UTC',
       ignoreHTTPSErrors: opts.ignoreHTTPSErrors ?? false,
@@ -531,6 +535,7 @@ export async function inspectAuthenticatedSite(
       serviceWorkers: 'block',
       acceptDownloads: false,
       viewport: { width: 1280, height: 800 },
+      userAgent: process.env.PLAYWRIGHT_USER_AGENT || DEFAULT_USER_AGENT,
       locale: 'en-US',
       timezoneId: 'UTC',
       ignoreHTTPSErrors: opts.ignoreHTTPSErrors ?? false,

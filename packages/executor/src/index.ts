@@ -126,6 +126,9 @@ export async function installGuard(context: BrowserContext, p: Policy, blocked: 
 
 const safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_')
 
+const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
 function resolveViewport(preset?: 'desktop' | 'tablet' | 'mobile'): { width: number; height: number } {
   switch (preset) {
     case 'tablet':
@@ -160,11 +163,14 @@ export async function launchSession(
       serviceWorkers: 'block',
       acceptDownloads: true,
       viewport,
+      userAgent: process.env.PLAYWRIGHT_USER_AGENT || DEFAULT_USER_AGENT,
+      locale: 'en-US',
       ...(opts.recordVideo !== false ? { recordVideo: { dir: shotDir, size: viewport } } : {}),
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
     })
     // Guard against esbuild/tsx keepNames helper (__name) inside browser evaluate() calls
     await context.addInitScript('window.__name = window.__name || function(t){ return t; };')
+    await context.addInitScript("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
     await context.addInitScript(DOM_HELPERS_INIT_SCRIPT)
     await installGuard(context, policy, blocked)
     const page = await context.newPage()
@@ -181,7 +187,7 @@ export async function launchSession(
         cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
           await cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => { })
           const now = Date.now()
-          if (now - lastFrameSentAt < 200 || data === lastFrameData) return
+          if (now - lastFrameSentAt < 100 || data === lastFrameData) return
           lastFrameSentAt = now
           lastFrameData = data
           opts.onFrame?.(`data:image/jpeg;base64,${data}`)
@@ -191,7 +197,7 @@ export async function launchSession(
           quality: 62,
           maxWidth: viewport.width,
           maxHeight: viewport.height,
-          everyNthFrame: 3,
+          everyNthFrame: 2,
         })
       } catch {
         cdp = undefined
@@ -210,7 +216,7 @@ export async function launchSession(
         } finally {
           capturingFallback = false
         }
-      }, 1400)
+      }, 2200)
     }
 
     // Only the main frame's document counts; iframes must not overwrite the status.

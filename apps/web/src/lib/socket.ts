@@ -7,7 +7,7 @@ import type { Run, StepLog } from '@/mocks/data/runs.mock'
 import { apiClient } from '@/lib/apiClient'
 import { getWsUrl } from '@/lib/apiBase'
 import { useAuthStore } from '@/stores/auth.store'
-import type { CredentialPrompt, RunOverviewSummary } from '@testing-agent/shared'
+import type { CredentialPrompt, OtpPrompt, RunOverviewSummary } from '@testing-agent/shared'
 
 const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
 const isActiveRun = (status: string) => status === 'running' || status === 'queued'
@@ -27,6 +27,7 @@ export function useRunSocket(runId: string) {
     expiresAt: string
   } | null>(null)
   const [pendingCredentialPrompt, setPendingCredentialPrompt] = useState<CredentialPrompt | null>(null)
+  const [pendingOtpPrompt, setPendingOtpPrompt] = useState<OtpPrompt | null>(null)
   const [savedCredentialNotice, setSavedCredentialNotice] = useState<{
     websiteId: string
     roleName: string
@@ -67,11 +68,13 @@ export function useRunSocket(runId: string) {
           expiresAt: string
         } | null
         pendingCredentialPrompt?: CredentialPrompt | null
+        pendingOtpPrompt?: OtpPrompt | null
       }
     ) => {
       if (!isActiveRun(r.status)) {
         setPendingApproval(null)
         setPendingCredentialPrompt(null)
+        setPendingOtpPrompt(null)
         return
       }
       if ('pendingApproval' in r) {
@@ -84,6 +87,12 @@ export function useRunSocket(runId: string) {
         const nextCred = r.pendingCredentialPrompt ?? null
         setPendingCredentialPrompt((prev) =>
           prev && nextCred && prev.requestId === nextCred.requestId ? prev : nextCred
+        )
+      }
+      if ('pendingOtpPrompt' in r) {
+        const nextOtp = r.pendingOtpPrompt ?? null
+        setPendingOtpPrompt((prev) =>
+          prev && nextOtp && prev.requestId === nextOtp.requestId ? prev : nextOtp
         )
       }
     }
@@ -116,6 +125,14 @@ export function useRunSocket(runId: string) {
             setPendingCredentialPrompt((prev) =>
               prev && (!p?.requestId || prev.requestId === p.requestId) ? null : prev
             )
+          } else if (event === 'run.otp_required') {
+            const p = payload as OtpPrompt
+            if (p?.runId === runId || p?.requestId) setPendingOtpPrompt(p)
+          } else if (event === 'run.otp_resolved') {
+            const p = payload as { requestId?: string }
+            setPendingOtpPrompt((prev) =>
+              prev && (!p?.requestId || prev.requestId === p.requestId) ? null : prev
+            )
           } else if (event === 'run.credential_saved') {
             const p = payload as { websiteId?: string; roleName?: string; username?: string }
             if (p?.username) {
@@ -130,12 +147,14 @@ export function useRunSocket(runId: string) {
             setIsLive(false)
             setPendingApproval(null)
             setPendingCredentialPrompt(null)
+            setPendingOtpPrompt(null)
             setRun({ ...(payload as RunFinishedPayload) })
             stopRealtime()
           } else if (event === 'run.cancelled') {
             setIsLive(false)
             setPendingApproval(null)
             setPendingCredentialPrompt(null)
+            setPendingOtpPrompt(null)
             setRun((prev) => (prev ? { ...prev, status: 'cancelled' } : prev))
             hydrateFinishedRun()
             stopRealtime()
@@ -216,6 +235,18 @@ export function useRunSocket(runId: string) {
           )
         }
       })
+      socket.on('run.otp_required', (payload: OtpPrompt) => {
+        if (mounted && (payload?.runId === runId || payload?.requestId)) {
+          setPendingOtpPrompt(payload)
+        }
+      })
+      socket.on('run.otp_resolved', (payload: { requestId?: string }) => {
+        if (mounted) {
+          setPendingOtpPrompt((prev) =>
+            prev && (!payload?.requestId || prev.requestId === payload.requestId) ? null : prev
+          )
+        }
+      })
       socket.on(
         'run.credential_saved',
         (payload: { websiteId?: string; roleName?: string; username?: string }) => {
@@ -255,6 +286,7 @@ export function useRunSocket(runId: string) {
           setLiveFrame(null)
           setPendingApproval(null)
           setPendingCredentialPrompt(null)
+          setPendingOtpPrompt(null)
           setRun((prev) => ({ ...(prev || {}), ...payload }))
           stopRealtime()
         }
@@ -265,6 +297,7 @@ export function useRunSocket(runId: string) {
           setLiveFrame(null)
           setPendingApproval(null)
           setPendingCredentialPrompt(null)
+          setPendingOtpPrompt(null)
           setRun((prev) => (prev ? { ...prev, status: 'cancelled' } : prev))
           hydrateFinishedRun()
           stopRealtime()
@@ -290,6 +323,7 @@ export function useRunSocket(runId: string) {
               setLiveFrame(null)
               setPendingApproval(null)
               setPendingCredentialPrompt(null)
+              setPendingOtpPrompt(null)
               stopRealtime()
             }
           })
@@ -338,6 +372,8 @@ export function useRunSocket(runId: string) {
     setPendingApproval,
     pendingCredentialPrompt,
     setPendingCredentialPrompt,
+    pendingOtpPrompt,
+    setPendingOtpPrompt,
     savedCredentialNotice,
     setSavedCredentialNotice,
   }

@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { CredentialResponse } from '@testing-agent/shared'
+import { CredentialResponse, OtpResponse } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
 import { requireRole } from '../../middleware/requireRole'
 import { validateBody } from '../../middleware/validate'
@@ -109,6 +109,24 @@ runsRouter.post(
     try {
       res.json({
         data: await runsService.respondToCredentialRequest(
+          String(req.params.id),
+          String(req.params.requestId),
+          req.body
+        ),
+      })
+    } catch (err) {
+      next(err)
+    }
+  }
+)
+
+runsRouter.post(
+  '/runs/:id/otp/:requestId',
+  validateBody(OtpResponse),
+  async (req, res, next) => {
+    try {
+      res.json({
+        data: await runsService.respondToOtpRequest(
           String(req.params.id),
           String(req.params.requestId),
           req.body

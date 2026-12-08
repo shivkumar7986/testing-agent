@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation'
 import { PanelLeft } from 'lucide-react'
 import { useUIStore } from '@/stores/ui.store'
 import { UserRoleMenu } from '@/components/layout/UserRoleMenu'
+import { NotificationBellToggle } from '@/components/domain/RunNotificationBridge'
 import { apiClient } from "@/lib/apiClient"
 
 function getRunTaskId(runId: string): string | null {
@@ -258,8 +259,9 @@ export function Topbar() {
         </nav>
       </div>
 
-      {/* Right: User Account */}
-      <div className="flex items-center shrink-0">
+      {/* Right: Alerts & User Account */}
+      <div className="flex items-center gap-2 shrink-0">
+        <NotificationBellToggle />
         <UserRoleMenu />
       </div>
     </header>

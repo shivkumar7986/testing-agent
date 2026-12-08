@@ -2,14 +2,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { prisma } from '@testing-agent/db'
 import { buildFallbackRunOverview } from '@testing-agent/ai'
-import type { CredentialResponse, ModelRoutingConfig } from '@testing-agent/shared'
+import type { CredentialResponse, ModelRoutingConfig, OtpResponse } from '@testing-agent/shared'
 import {
   buildWebsiteExecutionContext,
   getPendingApprovalPrompt,
   getPendingCredentialPrompt,
+  getPendingOtpPrompt,
   markRunCancelled,
   resolveRunApproval,
   resolveRunCredentialRequest,
+  resolveRunOtpRequest,
   runQueue,
 } from '../../queues/producers'
 import { emitRunEvent, getLatestRunFrame } from '../../realtime/eventBridge'
@@ -223,6 +225,7 @@ export const runsService = {
       latestFrame: isRunActive ? getLatestRunFrame(run.id) ?? null : null,
       pendingApproval: isRunActive ? getPendingApprovalPrompt(run.id) : null,
       pendingCredentialPrompt: isRunActive ? getPendingCredentialPrompt(run.id) : null,
+      pendingOtpPrompt: isRunActive ? getPendingOtpPrompt(run.id) : null,
       stepLogs: run.stepLogs,
     }
   },
@@ -327,6 +330,18 @@ export const runsService = {
         404,
         'CREDENTIAL_REQUEST_NOT_FOUND',
         'Credential request expired or was already handled'
+      )
+    }
+    return { runId, requestId, action: payload.action }
+  },
+
+  async respondToOtpRequest(runId: string, requestId: string, payload: OtpResponse) {
+    const ok = resolveRunOtpRequest(runId, requestId, payload)
+    if (!ok) {
+      throw new AppError(
+        404,
+        'OTP_REQUEST_NOT_FOUND',
+        'OTP request expired or was already handled'
       )
     }
     return { runId, requestId, action: payload.action }

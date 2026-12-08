@@ -10,6 +10,7 @@ import type {
   CapturedRegistrationCredential,
   CredentialPrompt,
   Finding,
+  OtpPrompt,
   RecordedLocator,
   RecordedStep,
   SavedCredentialOption,
@@ -69,6 +70,13 @@ export interface AutonomousHooks {
   onCredentialNeeded?: (prompt: CredentialPrompt) => Promise<{
     ok: boolean
     username?: string
+    password?: string
+    useDummy?: boolean
+    cancelled?: boolean
+  }>
+  onOtpNeeded?: (prompt: OtpPrompt) => Promise<{
+    ok: boolean
+    code?: string
     cancelled?: boolean
   }>
   onRegistrationCredentialsCaptured?: (cred: CapturedRegistrationCredential) => Promise<void> | void
@@ -79,6 +87,8 @@ export type LaunchedSession = Awaited<ReturnType<typeof launchSession>>
 
 export interface AutonomousRunOptions {
   runId: string
+  runNumber?: number
+  taskTitle?: string
   websiteId?: string
   websiteName?: string
   availableCredentials?: SavedCredentialOption[]
@@ -241,6 +251,114 @@ function isLoginPromptVisible(obs: Observation): boolean {
   if (isRegRoute && !hasLoginModal) return false
 
   return obs.pageType === 'auth' || hasLoginModal || hasLoginSubmit
+}
+
+function isRegistrationPromptVisible(obs: Observation): boolean {
+  const scopeEls =
+    obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : obs.elements
+  const contextText = [
+    obs.pathname || '',
+    ...obs.dialogs.map((d) => d.title || ''),
+    ...obs.headings,
+  ].join(' ')
+  const matchesRegContext =
+    /\b(regist|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join\s+us)\b/i.test(
+      contextText
+    )
+  if (!matchesRegContext) return false
+
+  const hasRegInput = scopeEls.some(
+    (e) =>
+      e.widget === 'email' ||
+      e.widget === 'password' ||
+      (e.role === 'textbox' && /\b(email|name|user\s*name|phone)\b/i.test(e.name || ''))
+  )
+  if (!hasRegInput) return false
+
+  const passwordCount = scopeEls.filter(isPasswordInputElement).length
+  const hasExplicitRegHeading =
+    /\b(sign[\s-]*up|regist|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join\s+us)\b/i.test(
+      [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].join(' ')
+    )
+  const hasLoginBtnOnly = scopeEls.some(
+    (e) =>
+      (e.role === 'button' || e.role === 'submit') &&
+      /\b(log\s*in|sign\s*in)\b/i.test(e.name || '') &&
+      !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+  )
+  if (passwordCount === 1 && hasLoginBtnOnly && !hasExplicitRegHeading) {
+    return false
+  }
+  return true
+}
+
+function isOtpPromptVisible(obs: Observation): { visible: boolean; length?: number; hint?: string } {
+  const scopeEls =
+    obs.dialogs.length > 0
+      ? obs.elements.filter((e) => e.inDialog)
+      : obs.elements.filter((e) => e.region === 'main' || e.region === 'modal')
+
+  const otpGroupEl = scopeEls.find((e) => e.widget === 'otp_group')
+  if (otpGroupEl) {
+    const lenMatch = otpGroupEl.actionHint?.match(/\botpLen=(\d+)/)
+    const parsedLen = lenMatch ? Number(lenMatch[1]) : undefined
+    const safeLen =
+      parsedLen !== undefined && parsedLen >= 4 && parsedLen <= 10 ? parsedLen : undefined
+    const hint = (obs.dialogs[0]?.title || obs.headings[0] || otpGroupEl.name || '').trim().slice(0, 160)
+    return {
+      visible: true,
+      ...(safeLen ? { length: safeLen } : {}),
+      ...(hint ? { hint } : {}),
+    }
+  }
+
+  const contextBlob = [
+    ...obs.dialogs.map((d) => d.title || ''),
+    ...obs.headings,
+    ...obs.alerts,
+    (obs.bodyTextSample || '').slice(0, 1500),
+  ].join(' ')
+  const otpRe =
+    /\b(otp|one[- ]time\s+(?:password|code|pin)|verification\s+code|verify\s+(?:your\s+)?(?:email|phone|mobile|number|account)|enter\s+(?:the\s+)?(?:\d[- ]?digit\s+)?code|resend\s+(?:otp|code))\b/i
+  const nonOtpRe =
+    /\b(captcha|security\s+code|re-?captcha|human|zip|postal|pin\s*code|cvv|cvc)\b/i
+  const explicitOtpPhraseRe = /\b(one[- ]time|otp|verification\s+code)\b/i
+  const excludedFieldRe =
+    /\b(email|password|name|phone|mobile|address|city|zip|postal|captcha|security\s+code|cvv|cvc)\b/i
+  const headingBlob = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].join(' ')
+  const contextMatchesOtp = otpRe.test(contextBlob)
+
+  for (const el of scopeEls) {
+    if (
+      el.role !== 'textbox' ||
+      el.widget === 'password' ||
+      el.widget === 'email' ||
+      el.widget === 'search'
+    ) {
+      continue
+    }
+    const elName = el.name || ''
+    if (excludedFieldRe.test(elName)) continue
+    const elMatchesOtp = otpRe.test(elName)
+    if (!elMatchesOtp && !contextMatchesOtp) continue
+
+    const blockedByNonOtp =
+      (nonOtpRe.test(elName) || nonOtpRe.test(headingBlob)) &&
+      !explicitOtpPhraseRe.test(`${elName} ${headingBlob}`)
+    if (blockedByNonOtp) continue
+
+    const maxLen = el.constraints?.maxLength
+    const safeLen =
+      typeof maxLen === 'number' && maxLen >= 4 && maxLen <= 10 ? maxLen : undefined
+    const hint = (obs.dialogs[0]?.title || obs.headings[0] || elName || '').trim().slice(0, 160)
+    return {
+      visible: true,
+      ...(safeLen ? { length: safeLen } : {}),
+      ...(hint ? { hint } : {}),
+    }
+  }
+
+  return { visible: false }
 }
 
 function inferRegistrationRoleName(goal: string, url: string, title: string): string {
@@ -488,9 +606,17 @@ export async function runAutonomous(
     let liveAutoReloginCount = 0
     let hasCompletedLiveLogin = false
     let lastLoginFailureReason = ''
-    const isPureSignupGoal =
-      /\b(new\s+user|sign\s*up|register|registration)\b/i.test(opts.config.goal) &&
-      !/\b(log\s*in|sign\s*in|saved\s+credentials)\b/i.test(opts.config.goal)
+    const hasRegistrationGoal =
+      /\b(new\s+user|fresh\s+user|sign\s*up|register|registration|create\s+account)\b/i.test(
+        opts.config.goal
+      )
+    let regCredState: 'unresolved' | 'provided' | 'dummy' = 'unresolved'
+    let activeRegEmail = ''
+    let regCompletedInRun = false
+    let otpState: 'idle' | 'ready' | 'cancelled' = 'idle'
+    let otpPromptKey = ''
+    let otpRetries = 0
+    let lastOtpFailureReason = ''
 
     const maybeEmitCapturedRegistration = async (sourceUrl: string, pageTitle: string) => {
       if (
@@ -503,6 +629,7 @@ export async function runAutonomous(
         return
       }
       regCapture.saved = true
+      regCompletedInRun = true
       const capturedUsername = regCapture.email || regCapture.username
       opts.vault.set('active.username', capturedUsername)
       opts.vault.set('active.password', regCapture.password)
@@ -585,8 +712,59 @@ export async function runAutonomous(
       }
 
       if (
+        hasRegistrationGoal &&
+        regCredState === 'unresolved' &&
+        hooks.onCredentialNeeded &&
+        isRegistrationPromptVisible(obs)
+      ) {
+        if (opts.onFrame) {
+          const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+          if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
+        }
+        const credRes = await hooks.onCredentialNeeded({
+          requestId: crypto.randomUUID(),
+          runId: opts.runId,
+          runNumber: opts.runNumber,
+          taskTitle: opts.taskTitle,
+          websiteId: opts.websiteId || '',
+          websiteName: opts.websiteName || 'Target Website',
+          purpose: 'registration',
+          mode: 'input',
+          allowSkipToDummy: true,
+          savedCredentials: [],
+          reason:
+            'Enter email and password to register with your own account (saved after signup succeeds), or skip to use dummy details.',
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        })
+        if (await hooks.shouldCancel?.()) {
+          reason = 'cancelled'
+          break
+        }
+        if (credRes?.ok) {
+          regCredState = 'provided'
+          activeRegEmail = credRes.username || ''
+          regCapture.email = activeRegEmail
+          regCapture.password = credRes.password || ''
+          regCapture.sawRegRoute = true
+          pendingNotes.push(
+            `REGISTRATION CREDENTIALS READY (email: ${activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+          )
+        } else {
+          regCredState = 'dummy'
+          pendingNotes.push(
+            'User skipped custom registration credentials. Proceed with a unique dummy email (e.g. qa_user4821@example.com) and strong password (e.g. QaPass123!).'
+          )
+        }
+      } else if (regCredState === 'provided' && isRegistrationPromptVisible(obs)) {
+        pendingNotes.push(
+          `REGISTRATION CREDENTIALS READY (email: ${activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+        )
+      }
+
+      const waitingForRegistrationFirst = hasRegistrationGoal && !regCompletedInRun
+      if (
         loginCredState === 'unresolved' &&
-        !isPureSignupGoal &&
+        !waitingForRegistrationFirst &&
         hooks.onCredentialNeeded &&
         isLoginPromptVisible(obs)
       ) {
@@ -598,9 +776,13 @@ export async function runAutonomous(
         const credRes = await hooks.onCredentialNeeded({
           requestId: crypto.randomUUID(),
           runId: opts.runId,
+          runNumber: opts.runNumber,
+          taskTitle: opts.taskTitle,
           websiteId: opts.websiteId || '',
           websiteName: opts.websiteName || 'Target Website',
+          purpose: 'login',
           mode: savedCreds.length > 0 ? 'select' : 'input',
+          allowSkipToDummy: false,
           savedCredentials: savedCreds,
           reason: lastLoginFailureReason
             ? `Previous login failed (${lastLoginFailureReason}). Select a different account or enter valid credentials.`
@@ -629,6 +811,57 @@ export async function runAutonomous(
       } else if (loginCredState === 'ready' && isLoginPromptVisible(obs)) {
         pendingNotes.push(
           `LOGIN CREDENTIALS READY (account: ${activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+        )
+      }
+
+      const currentOtpKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}`
+      if (otpPromptKey && currentOtpKey !== otpPromptKey && otpState !== 'idle') {
+        otpState = 'idle'
+        otpPromptKey = ''
+        otpRetries = 0
+        lastOtpFailureReason = ''
+      }
+      const otpCheck = isOtpPromptVisible(obs)
+      if (otpState === 'idle' && hooks.onOtpNeeded && otpCheck.visible) {
+        if (opts.onFrame) {
+          const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+          if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
+        }
+        const otpRes = await hooks.onOtpNeeded({
+          requestId: crypto.randomUUID(),
+          runId: opts.runId,
+          websiteId: opts.websiteId || '',
+          websiteName: opts.websiteName || 'Target Website',
+          runNumber: opts.runNumber,
+          taskTitle: opts.taskTitle,
+          length: otpCheck.length,
+          hint: otpCheck.hint,
+          reason: lastOtpFailureReason
+            ? `Previous OTP failed (${lastOtpFailureReason}). Enter a fresh verification code.`
+            : 'This page requires a verification code (OTP) to continue.',
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        })
+        if (await hooks.shouldCancel?.()) {
+          reason = 'cancelled'
+          break
+        }
+        if (otpRes?.ok) {
+          otpState = 'ready'
+          otpPromptKey = currentOtpKey
+          lastOtpFailureReason = ''
+          pendingNotes.push(
+            'OTP CODE READY. Fill the verification code / OTP input using valueRef "secret:otp.code" and click Verify / Continue / Submit.'
+          )
+        } else {
+          otpState = 'cancelled'
+          otpPromptKey = currentOtpKey
+          pendingNotes.push(
+            'User skipped/cancelled or timed out providing the OTP. Do not guess an OTP; mark OTP-dependent checklist items as blocked.'
+          )
+        }
+      } else if (otpState === 'ready' && otpCheck.visible) {
+        pendingNotes.push(
+          'OTP CODE READY. Fill the verification code / OTP input using valueRef "secret:otp.code" and click Verify / Continue / Submit.'
         )
       }
 
@@ -879,6 +1112,7 @@ export async function runAutonomous(
       let uploadedTargetKeyInTurn = ''
       let clickedCropConfirmInTurn = false
       let attemptedLoginClickInTurn = false
+      let attemptedOtpSubmitInTurn = false
       let lastActionSettled = false
 
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
@@ -914,6 +1148,43 @@ export async function runAutonomous(
               action.value.trim().toLowerCase() !== activeLoginLabel.trim().toLowerCase())
           ) {
             action = { type: 'fill', agentId: action.agentId, valueRef: 'secret:active.username' }
+          }
+        }
+
+        // Safety guard: enforce user-provided registration credentials via SecretVault
+        if (
+          regCredState === 'provided' &&
+          isRegistrationPromptVisible(currentObs) &&
+          action.type === 'fill' &&
+          action.value !== undefined &&
+          !action.valueRef &&
+          targetEl
+        ) {
+          const fieldName = targetEl.name || ''
+          if (isPasswordInputElement(targetEl)) {
+            action = { type: 'fill', agentId: action.agentId, valueRef: 'secret:reg.password' }
+          } else if (targetEl.widget === 'email' || /\b(e-?mail)\b/i.test(fieldName)) {
+            action = { type: 'fill', agentId: action.agentId, valueRef: 'secret:reg.username' }
+          }
+        }
+
+        // Safety guard: enforce user-provided OTP code via SecretVault
+        if (
+          otpState === 'ready' &&
+          isOtpPromptVisible(currentObs).visible &&
+          action.type === 'fill' &&
+          action.value !== undefined &&
+          !action.valueRef &&
+          targetEl
+        ) {
+          const isOtpTarget =
+            targetEl.widget === 'otp_group' ||
+            /\b(otp|code|pin|verif)/i.test(targetEl.name || '') ||
+            (targetEl.role === 'textbox' &&
+              targetEl.widget !== 'email' &&
+              targetEl.widget !== 'password')
+          if (isOtpTarget) {
+            action = { type: 'fill', agentId: action.agentId, valueRef: 'secret:otp.code' }
           }
         }
 
@@ -1199,6 +1470,14 @@ export async function runAutonomous(
           if (action.type === 'click' && isLoginActionClick) {
             attemptedLoginClickInTurn = true
           }
+          if (
+            action.type === 'click' &&
+            otpState === 'ready' &&
+            isOtpPromptVisible(currentObs).visible &&
+            /\b(verify|submit|confirm|continue|next|validate)\b/i.test(clickedLabel)
+          ) {
+            attemptedOtpSubmitInTurn = true
+          }
           const isNonSubmitDialogBtn =
             /\b(close|cancel|dismiss|back|previous|reset|clear|add\s*image|crop|upload|apply\s*(?:now|filter|crop))\b|×|✕/i.test(
               clickedLabel
@@ -1403,6 +1682,28 @@ export async function runAutonomous(
               break
             }
           }
+        }
+      }
+
+      if (
+        attemptedOtpSubmitInTurn &&
+        otpState === 'ready' &&
+        isOtpPromptVisible(post).visible &&
+        otpRetries < 2
+      ) {
+        const otpErrRe = /\b(invalid|incorrect|expired|wrong|mismatch|failed)\b/i
+        const matchedOtpAlert = post.alerts.find((a) => otpErrRe.test(a))
+        const matchedOtpInline = post.elements
+          .map((e) => e.inlineError || e.constraints?.validationMessage || '')
+          .find((m) => Boolean(m && otpErrRe.test(m)))
+        const otpErrMsg = (matchedOtpAlert || matchedOtpInline || '').trim()
+        if (otpErrMsg) {
+          otpRetries++
+          otpState = 'idle'
+          lastOtpFailureReason = otpErrMsg.slice(0, 140)
+          pendingNotes.push(
+            `OTP verification failed (${lastOtpFailureReason}). Re-prompting the user for a fresh verification code on the next turn.`
+          )
         }
       }
 

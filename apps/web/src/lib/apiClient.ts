@@ -6,7 +6,7 @@ import type { Task } from '@/mocks/data/tasks.mock'
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Member } from '@/mocks/data/users.mock'
 import type { AuditItem } from '@/mocks/data/audit.mock'
-import type { CredentialResponse } from '@testing-agent/shared'
+import type { CredentialResponse, OtpResponse } from '@testing-agent/shared'
 
 import { getApiBaseUrl } from '@/lib/apiBase'
 
@@ -240,6 +240,11 @@ const realClient = {
       `/runs/${encodeURIComponent(runId)}/credentials/${encodeURIComponent(requestId)}`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
+  respondToRunOtp: (runId: string, requestId: string, payload: OtpResponse) =>
+    request<{ runId: string; requestId: string; action: OtpResponse['action'] }>(
+      `/runs/${encodeURIComponent(runId)}/otp/${encodeURIComponent(requestId)}`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
   addQaNoteToStepLog: (_runId: string, logId: string, note: string) =>
     request<any>(`/step-logs/${logId}/notes`, { method: 'POST', body: JSON.stringify({ note }) }),
 
@@ -288,4 +293,17 @@ const realClient = {
   revokeToken: (id: string) => request<any>(`/tokens/${id}`, { method: 'DELETE' }),
 }
 
-export const apiClient = (USE_MOCKS ? mockClient : realClient) as typeof mockClient
+const mockFallbackClient = {
+  ...mockClient,
+  respondToRunOtp: async (
+    runId: string,
+    requestId: string,
+    payload: OtpResponse
+  ): Promise<{ runId: string; requestId: string; action: OtpResponse['action'] }> => ({
+    runId,
+    requestId,
+    action: payload.action,
+  }),
+}
+
+export const apiClient = (USE_MOCKS ? mockFallbackClient : realClient) as typeof mockFallbackClient

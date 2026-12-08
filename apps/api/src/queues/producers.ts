@@ -23,6 +23,8 @@ import {
   type ApprovalPrompt,
   type CredentialPrompt,
   type CredentialResponse,
+  type OtpPrompt,
+  type OtpResponse,
   type SavedCredentialOption,
 } from '@testing-agent/shared'
 import { env } from '../config/env'
@@ -328,6 +330,8 @@ async function executeAutonomousRun(params: {
   const result = await runAutonomous(
     {
       runId,
+      runNumber: run.runNumber,
+      taskTitle: run.task.title,
       websiteId: run.task.websiteId,
       websiteName: run.task.website.name,
       availableCredentials,
@@ -376,6 +380,64 @@ async function executeAutonomousRun(params: {
       onCredentialNeeded: async (prompt: CredentialPrompt) => {
         if (signal.aborted) return { ok: false, cancelled: true }
 
+        if (prompt.purpose === 'registration') {
+          const livePrompt: CredentialPrompt = {
+            ...prompt,
+            purpose: 'registration',
+            mode: 'input',
+            allowSkipToDummy: true,
+            savedCredentials: [],
+            runNumber: run.runNumber,
+            taskTitle: run.task.title,
+          }
+          emitRunEvent(runId, 'run.credential_required', livePrompt)
+          const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
+          const response = await new Promise<CredentialResponse | null>((resolve) => {
+            let settled = false
+            const done = (val: CredentialResponse | null) => {
+              if (settled) return
+              settled = true
+              pendingCredentialRequests.delete(livePrompt.requestId)
+              clearTimeout(timer)
+              signal.removeEventListener('abort', onAbort)
+              resolve(val)
+            }
+            const onAbort = () => done(null)
+            const timer = setTimeout(() => done(null), timeoutMs)
+            signal.addEventListener('abort', onAbort, { once: true })
+            pendingCredentialRequests.set(livePrompt.requestId, {
+              runId,
+              prompt: livePrompt,
+              resolve: done,
+            })
+          })
+
+          if (response?.action === 'use_custom' && response.username?.trim() && response.password) {
+            const u = response.username.trim()
+            const p = response.password
+            vault.set('reg.username', u)
+            vault.set('reg.password', p)
+            vault.set('active.username', u)
+            vault.set('active.password', p)
+            emitRunEvent(runId, 'run.credential_resolved', {
+              requestId: livePrompt.requestId,
+              runId,
+              status: 'provided',
+              purpose: 'registration',
+              username: u,
+            })
+            return { ok: true, username: u, password: p }
+          }
+
+          emitRunEvent(runId, 'run.credential_resolved', {
+            requestId: livePrompt.requestId,
+            runId,
+            status: 'skipped_dummy',
+            purpose: 'registration',
+          })
+          return { ok: false, useDummy: true, cancelled: false }
+        }
+
         let liveSavedCredentials = prompt.savedCredentials
         try {
           const freshCreds = await prisma.credential.findMany({
@@ -394,6 +456,10 @@ async function executeAutonomousRun(params: {
         const hasFailureReason = Boolean(prompt.reason && /previous login failed|failed/i.test(prompt.reason))
         const livePrompt: CredentialPrompt = {
           ...prompt,
+          purpose: 'login',
+          allowSkipToDummy: false,
+          runNumber: run.runNumber,
+          taskTitle: run.task.title,
           savedCredentials: liveSavedCredentials,
           mode: liveSavedCredentials.length > 0 ? 'select' : 'input',
           reason: hasFailureReason
@@ -493,16 +559,68 @@ async function executeAutonomousRun(params: {
           cancelled: !ok,
         }
       },
+      onOtpNeeded: async (prompt: OtpPrompt) => {
+        if (signal.aborted) return { ok: false, cancelled: true }
+        const livePrompt: OtpPrompt = {
+          ...prompt,
+          runNumber: run.runNumber,
+          taskTitle: run.task.title,
+        }
+        emitRunEvent(runId, 'run.otp_required', livePrompt)
+        const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
+        const response = await new Promise<OtpResponse | null>((resolve) => {
+          let settled = false
+          const done = (val: OtpResponse | null) => {
+            if (settled) return
+            settled = true
+            pendingOtpRequests.delete(livePrompt.requestId)
+            clearTimeout(timer)
+            signal.removeEventListener('abort', onAbort)
+            resolve(val)
+          }
+          const onAbort = () => done(null)
+          const timer = setTimeout(() => done(null), timeoutMs)
+          signal.addEventListener('abort', onAbort, { once: true })
+          pendingOtpRequests.set(livePrompt.requestId, {
+            runId,
+            prompt: livePrompt,
+            resolve: done,
+          })
+        })
+
+        const code = response?.action === 'submit' ? response.code?.trim() : undefined
+        if (code) {
+          vault.set('otp.code', code)
+          emitRunEvent(runId, 'run.otp_resolved', {
+            requestId: livePrompt.requestId,
+            runId,
+            status: 'provided',
+          })
+          return { ok: true, code }
+        }
+        emitRunEvent(runId, 'run.otp_resolved', {
+          requestId: livePrompt.requestId,
+          runId,
+          status: 'cancelled',
+        })
+        return { ok: false, cancelled: true }
+      },
       onApprovalNeeded: async (prompt: ApprovalPrompt) => {
         if (signal.aborted) return false
-        emitRunEvent(runId, 'run.approval_required', prompt)
-        const timeoutMs = Math.max(5_000, new Date(prompt.expiresAt).getTime() - Date.now())
+        const enrichedPrompt: ApprovalPrompt = {
+          ...prompt,
+          runNumber: run.runNumber,
+          taskTitle: run.task.title,
+          websiteName: run.task.website.name,
+        }
+        emitRunEvent(runId, 'run.approval_required', enrichedPrompt)
+        const timeoutMs = Math.max(5_000, new Date(enrichedPrompt.expiresAt).getTime() - Date.now())
         const approved = await new Promise<boolean>((resolve) => {
           let settled = false
           const done = (val: boolean) => {
             if (settled) return
             settled = true
-            pendingApprovals.delete(prompt.approvalId)
+            pendingApprovals.delete(enrichedPrompt.approvalId)
             clearTimeout(timer)
             signal.removeEventListener('abort', onAbort)
             resolve(val)
@@ -510,10 +628,14 @@ async function executeAutonomousRun(params: {
           const onAbort = () => done(false)
           const timer = setTimeout(() => done(false), timeoutMs)
           signal.addEventListener('abort', onAbort, { once: true })
-          pendingApprovals.set(prompt.approvalId, { runId, prompt, resolve: done })
+          pendingApprovals.set(enrichedPrompt.approvalId, {
+            runId,
+            prompt: enrichedPrompt,
+            resolve: done,
+          })
         })
         emitRunEvent(runId, 'run.approval_resolved', {
-          approvalId: prompt.approvalId,
+          approvalId: enrichedPrompt.approvalId,
           runId,
           approved,
         })
@@ -1166,6 +1288,33 @@ export function resolveRunCredentialRequest(
   const entry = pendingCredentialRequests.get(requestId)
   if (!entry || entry.runId !== runId) return false
   pendingCredentialRequests.delete(requestId)
+  entry.resolve(response)
+  return true
+}
+
+const pendingOtpRequests = new Map<
+  string,
+  { runId: string; prompt: OtpPrompt; resolve: (res: OtpResponse | null) => void }
+>()
+
+export function getPendingOtpPrompt(runId: string): OtpPrompt | null {
+  const now = Date.now()
+  for (const entry of pendingOtpRequests.values()) {
+    if (entry.runId === runId && new Date(entry.prompt.expiresAt).getTime() > now) {
+      return entry.prompt
+    }
+  }
+  return null
+}
+
+export function resolveRunOtpRequest(
+  runId: string,
+  requestId: string,
+  response: OtpResponse
+): boolean {
+  const entry = pendingOtpRequests.get(requestId)
+  if (!entry || entry.runId !== runId) return false
+  pendingOtpRequests.delete(requestId)
   entry.resolve(response)
   return true
 }

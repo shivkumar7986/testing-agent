@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import type { CredentialResponse } from '@testing-agent/shared'
+import type { CredentialResponse, OtpResponse } from '@testing-agent/shared'
 import { RunExecutionView } from '@/components/domain/RunExecutionView'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useRunSocket } from '@/lib/socket'
@@ -20,11 +20,14 @@ export default function RunPage({ params }: { params: { id: string } }) {
     setPendingApproval,
     pendingCredentialPrompt,
     setPendingCredentialPrompt,
+    pendingOtpPrompt,
+    setPendingOtpPrompt,
     savedCredentialNotice,
     setSavedCredentialNotice,
   } = useRunSocket(params.id)
   const [approvalBusy, setApprovalBusy] = useState(false)
   const [credentialBusy, setCredentialBusy] = useState(false)
+  const [otpBusy, setOtpBusy] = useState(false)
 
   useEffect(() => {
     if (!savedCredentialNotice) return
@@ -112,7 +115,9 @@ export default function RunPage({ params }: { params: { id: string } }) {
     try {
       await apiClient.respondToRunCredential(run.id, pendingCredentialPrompt.requestId, payload)
       setPendingCredentialPrompt(null)
-      if (payload.action === 'cancel') {
+      if (payload.action === 'use_dummy') {
+        toast.info('Skipped — continuing with dummy registration details')
+      } else if (payload.action === 'cancel') {
         toast.info('Login credential prompt skipped')
       }
     } catch (err: any) {
@@ -120,6 +125,23 @@ export default function RunPage({ params }: { params: { id: string } }) {
       setPendingCredentialPrompt(null)
     } finally {
       setCredentialBusy(false)
+    }
+  }
+
+  async function handleOtpSubmit(payload: OtpResponse) {
+    if (!run || !pendingOtpPrompt || otpBusy) return
+    setOtpBusy(true)
+    try {
+      await apiClient.respondToRunOtp(run.id, pendingOtpPrompt.requestId, payload)
+      setPendingOtpPrompt(null)
+      if (payload.action === 'cancel') {
+        toast.info('OTP verification skipped')
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'OTP request expired or could not be submitted')
+      setPendingOtpPrompt(null)
+    } finally {
+      setOtpBusy(false)
     }
   }
 
@@ -161,6 +183,9 @@ export default function RunPage({ params }: { params: { id: string } }) {
       pendingCredentialPrompt={pendingCredentialPrompt}
       credentialBusy={credentialBusy}
       onCredentialSubmit={handleCredentialSubmit}
+      pendingOtpPrompt={pendingOtpPrompt}
+      otpBusy={otpBusy}
+      onOtpSubmit={handleOtpSubmit}
       savedCredentialNotice={savedCredentialNotice}
       onDismissSavedCredential={() => setSavedCredentialNotice(null)}
       onCancel={handleCancel}

@@ -220,6 +220,9 @@ export type RecordedStep = z.infer<typeof RecordedStep>
 export const ApprovalPrompt = z.object({
   approvalId: z.string(),
   runId: z.string(),
+  runNumber: z.number().int().optional(),
+  taskTitle: z.string().optional(),
+  websiteName: z.string().optional(),
   action: AgentAction,
   elementLabel: z.string(),
   reason: z.string(),
@@ -237,8 +240,12 @@ export type SavedCredentialOption = z.infer<typeof SavedCredentialOption>
 export const CredentialPrompt = z.object({
   requestId: z.string(),
   runId: z.string(),
+  runNumber: z.number().int().optional(),
+  taskTitle: z.string().optional(),
   websiteId: z.string(),
   websiteName: z.string(),
+  purpose: z.enum(['login', 'registration']).default('login'),
+  allowSkipToDummy: z.boolean().default(false),
   mode: z.enum(['select', 'input']),
   savedCredentials: z.array(SavedCredentialOption).default([]),
   reason: z.string(),
@@ -247,7 +254,7 @@ export const CredentialPrompt = z.object({
 export type CredentialPrompt = z.infer<typeof CredentialPrompt>
 
 export const CredentialResponse = z.object({
-  action: z.enum(['use_saved', 'use_custom', 'cancel']),
+  action: z.enum(['use_saved', 'use_custom', 'use_dummy', 'cancel']),
   credentialId: z.string().optional(),
   username: z.string().max(200).optional(),
   password: z.string().max(200).optional(),
@@ -255,6 +262,26 @@ export const CredentialResponse = z.object({
   saveToWebsite: z.boolean().default(true),
 })
 export type CredentialResponse = z.infer<typeof CredentialResponse>
+
+export const OtpPrompt = z.object({
+  requestId: z.string(),
+  runId: z.string(),
+  websiteId: z.string(),
+  websiteName: z.string(),
+  runNumber: z.number().int().optional(),
+  taskTitle: z.string().optional(),
+  length: z.number().int().min(4).max(10).optional(),
+  hint: z.string().max(160).optional(),
+  reason: z.string(),
+  expiresAt: z.string(),
+})
+export type OtpPrompt = z.infer<typeof OtpPrompt>
+
+export const OtpResponse = z.object({
+  action: z.enum(['submit', 'cancel']),
+  code: z.string().trim().min(1).max(16).optional(),
+})
+export type OtpResponse = z.infer<typeof OtpResponse>
 
 export interface CapturedRegistrationCredential {
   username: string
