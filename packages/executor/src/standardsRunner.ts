@@ -327,7 +327,43 @@ async function detectForm(
         }
       }
 
+      const NAV_HEADER_CHROME_SEL =
+        'header, nav, [role="banner"], [role="navigation"], [role="search"], .navbar, .header, .site-header, .top-header, .main-header'
+      const PAGE_CHROME_EXCLUDE_SEL =
+        'header, nav, footer, [role="banner"], [role="navigation"], [role="search"], .navbar, .header, .site-header, .top-header, .main-header'
+
+      const isSearchOrNavForm = (formEl: Element): boolean => {
+        if (formEl.closest(NAV_HEADER_CHROME_SEL)) return true
+        if (formEl.getAttribute('role') === 'search') return true
+        const visInputs = Array.from(formEl.querySelectorAll('input, textarea, select')).filter((el) => {
+          if (!isVisibleEl(el)) return false
+          const t = (el.getAttribute('type') || 'text').toLowerCase()
+          return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+        })
+        if (visInputs.length === 1) {
+          const inp = visInputs[0]
+          const t = (inp.getAttribute('type') || 'text').toLowerCase()
+          if (t === 'search') return true
+          const metaTxt = [
+            inp.getAttribute('placeholder') || '',
+            inp.getAttribute('name') || '',
+            inp.getAttribute('aria-label') || '',
+          ].join(' ')
+          if (/\b(search|find|query|lookup)\b/i.test(metaTxt)) return true
+        }
+        return false
+      }
+
+      const countNonChromeInputs = (root: Element) =>
+        Array.from(root.querySelectorAll('input, textarea, select')).filter((el) => {
+          if (!isVisibleEl(el)) return false
+          if (el.closest(PAGE_CHROME_EXCLUDE_SEL)) return false
+          const t = (el.getAttribute('type') || 'text').toLowerCase()
+          return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+        }).length
+
       let targetForm: Element | null = null
+      let excludeChromeControls = false
       if (activeModal) {
         const modalForms = Array.from(activeModal.querySelectorAll('form')).filter(isVisibleEl)
         if (hintForm && activeModal.contains(hintForm) && isVisibleEl(hintForm)) {
@@ -339,12 +375,24 @@ async function detectForm(
         }
       } else {
         const visibleForms = Array.from(document.querySelectorAll('form')).filter(isVisibleEl)
-        if (hintForm && isVisibleEl(hintForm)) {
+        const nonNavForms = visibleForms.filter((f) => !isSearchOrNavForm(f))
+        const nonNavFormsWithInputs = nonNavForms.filter((f) => countVisibleInputs(f) > 0)
+        const hintInNonChrome = Boolean(hintEl && !hintEl.closest(PAGE_CHROME_EXCLUDE_SEL))
+        const fallbackRoot = document.querySelector('main, [role="main"]') || document.body
+
+        if (hintForm && isVisibleEl(hintForm) && !isSearchOrNavForm(hintForm)) {
           targetForm = hintForm
-        } else if (visibleForms.length > 0) {
-          targetForm = visibleForms.slice().sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
-        } else if (countVisibleInputs(document.body) >= 2 || hintEl) {
-          targetForm = document.body
+        } else if (nonNavFormsWithInputs.length > 0) {
+          targetForm = nonNavFormsWithInputs
+            .slice()
+            .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
+        } else if (hintInNonChrome || countNonChromeInputs(fallbackRoot) >= 2) {
+          targetForm = fallbackRoot
+          excludeChromeControls = true
+        } else if (nonNavForms.length > 0) {
+          targetForm = nonNavForms
+            .slice()
+            .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
         }
       }
 
@@ -513,9 +561,12 @@ async function detectForm(
         }
       }
 
+      const isAllowedInTarget = (el: Element) =>
+        !excludeChromeControls || !el.closest(PAGE_CHROME_EXCLUDE_SEL)
+
       const inputs = Array.from(targetForm.querySelectorAll('input, textarea')).filter((el) => {
         const html = el as HTMLInputElement
-        if (!isVisibleEl(html) || html.disabled || html.readOnly) return false
+        if (!isVisibleEl(html) || html.disabled || html.readOnly || !isAllowedInTarget(html)) return false
         const t = (el.getAttribute('type') || 'text').toLowerCase()
         return !['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio', 'file'].includes(t)
       })
@@ -568,7 +619,7 @@ async function detectForm(
       }
 
       const visibleSelects = Array.from(targetForm.querySelectorAll('select')).filter(
-        (s) => isVisibleEl(s) && !(s as HTMLSelectElement).disabled
+        (s) => isVisibleEl(s) && !(s as HTMLSelectElement).disabled && isAllowedInTarget(s)
       )
       const selects: SelectControl[] = []
       const selectNames: string[] = []
@@ -605,7 +656,7 @@ async function detectForm(
       })
 
       const visibleCheckboxes = Array.from(targetForm.querySelectorAll('input[type="checkbox"]')).filter(
-        (c) => isVisibleEl(c) && !(c as HTMLInputElement).disabled
+        (c) => isVisibleEl(c) && !(c as HTMLInputElement).disabled && isAllowedInTarget(c)
       )
       const checkboxes: CheckboxControl[] = []
       const checkboxGroupSet = new Set<string>()
@@ -631,7 +682,9 @@ async function detectForm(
         })
       })
 
-      const visibleRadios = Array.from(targetForm.querySelectorAll('input[type="radio"]')).filter(isVisibleEl)
+      const visibleRadios = Array.from(targetForm.querySelectorAll('input[type="radio"]')).filter(
+        (r) => isVisibleEl(r) && isAllowedInTarget(r)
+      )
       const radioGroupSet = new Set<string>()
       visibleRadios.forEach((rb, i) => {
         radioGroupSet.add(humanize(cleanText(rb.getAttribute('name') || `Radio ${i + 1}`)))
@@ -641,6 +694,7 @@ async function detectForm(
 
       // Only include file inputs whose ancestor chain up to targetForm is actually visible (skip hidden wizard steps)
       const allFiles = Array.from(targetForm.querySelectorAll('input[type="file"]')).filter((fl) => {
+        if (!isAllowedInTarget(fl)) return false
         let cur: Element | null = fl.parentElement
         while (cur && cur !== targetForm.parentElement) {
           const style = window.getComputedStyle(cur)
@@ -734,6 +788,7 @@ async function detectForm(
         hintEl &&
         (!activeModal || activeModal.contains(hintEl)) &&
         isVisibleEl(hintEl) &&
+        isAllowedInTarget(hintEl) &&
         !isDisallowedAuthAnchor(hintEl) &&
         (hintEl.tagName.toLowerCase() === 'button' ||
           (hintEl.tagName.toLowerCase() === 'a' && !isLoginFormOrModal) ||
@@ -745,12 +800,16 @@ async function detectForm(
           : null
 
       const nativeSubmitBtn =
-        Array.from(targetForm.querySelectorAll('button[type="submit"], input[type="submit"]')).find(isVisibleEl) ||
-        null
+        Array.from(targetForm.querySelectorAll('button[type="submit"], input[type="submit"]')).find(
+          (b) => isVisibleEl(b) && isAllowedInTarget(b)
+        ) || null
 
       const loginSubmitBtn = isLoginFormOrModal
         ? Array.from(targetForm.querySelectorAll('button, input[type="button"], [role="button"]')).find(
-            (b) => isVisibleEl(b) && /\b(login|log\s*in|sign\s*in|submit)\b/i.test(getSubmitControlText(b))
+            (b) =>
+              isVisibleEl(b) &&
+              isAllowedInTarget(b) &&
+              /\b(login|log\s*in|sign\s*in|submit)\b/i.test(getSubmitControlText(b))
           ) || null
         : null
 
@@ -760,8 +819,10 @@ async function detectForm(
         loginSubmitBtn ||
         Array.from(
           targetForm.querySelectorAll('button, input[type="button"], [role="button"], a.btn, a[class*="btn"]')
-        ).find((b) => isVisibleEl(b) && isSubmitText(b)) ||
-        Array.from(targetForm.querySelectorAll('a')).find((b) => isVisibleEl(b) && isSubmitText(b)) ||
+        ).find((b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)) ||
+        Array.from(targetForm.querySelectorAll('a')).find(
+          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)
+        ) ||
         null
 
       if (activeModal && !submitEl) {
@@ -1779,7 +1840,11 @@ export async function runFormStandardChecks(
               fileFailures.push(`${fl.labelName} accepted invalid .txt file without showing an error`)
             }
             await page.keyboard.press('Escape').catch(() => {})
-            await loc.setInputFiles([]).catch(() => {})
+            await loc
+              .evaluate((el) => {
+                ;(el as HTMLInputElement).value = ''
+              })
+              .catch(() => {})
           } catch {
             // Ignore non-writable hidden inputs
           }
@@ -1877,7 +1942,13 @@ export async function runFormStandardChecks(
         if (snap && snap.length > 0) {
           await page.locator(sel).first().setInputFiles(snap).catch(() => {})
         } else {
-          await page.locator(sel).first().setInputFiles([]).catch(() => {})
+          await page
+            .locator(sel)
+            .first()
+            .evaluate((el) => {
+              ;(el as HTMLInputElement).value = ''
+            })
+            .catch(() => {})
         }
       }
       if (fields[0]) await safeBlur(page, fields[0].selector)

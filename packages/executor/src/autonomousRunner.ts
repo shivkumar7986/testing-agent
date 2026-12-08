@@ -7,9 +7,12 @@ import type {
   AgentDecision,
   ApprovalPrompt,
   AutonomousConfig,
+  CapturedRegistrationCredential,
+  CredentialPrompt,
   Finding,
   RecordedLocator,
   RecordedStep,
+  SavedCredentialOption,
   TerminationReason,
   TestScope,
 } from '@testing-agent/shared'
@@ -63,6 +66,12 @@ export interface AutonomousHooks {
   onBudget?: (snapshot: BudgetSnapshot) => Promise<void> | void
   onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void
   onApprovalNeeded?: (prompt: ApprovalPrompt) => Promise<boolean>
+  onCredentialNeeded?: (prompt: CredentialPrompt) => Promise<{
+    ok: boolean
+    username?: string
+    cancelled?: boolean
+  }>
+  onRegistrationCredentialsCaptured?: (cred: CapturedRegistrationCredential) => Promise<void> | void
   shouldCancel?: () => Promise<boolean> | boolean
 }
 
@@ -70,6 +79,9 @@ export type LaunchedSession = Awaited<ReturnType<typeof launchSession>>
 
 export interface AutonomousRunOptions {
   runId: string
+  websiteId?: string
+  websiteName?: string
+  availableCredentials?: SavedCredentialOption[]
   config: AutonomousConfig
   scope: TestScope
   policy: Policy
@@ -166,6 +178,41 @@ function clearClickLocks(keys: Set<string>, fingerprints: string[], clearAllClic
       keys.delete(key)
     }
   }
+}
+
+function isPasswordInputElement(e: Observation['elements'][number]): boolean {
+  return e.widget === 'password' || (e.role === 'textbox' && /\bpassword\b/i.test(e.name || ''))
+}
+
+function isLoginPromptVisible(obs: Observation): boolean {
+  const dialogPwdCount =
+    obs.dialogs.length > 0
+      ? obs.elements.filter((e) => e.inDialog && isPasswordInputElement(e)).length
+      : 0
+  const scopeEls = dialogPwdCount > 0 ? obs.elements.filter((e) => e.inDialog) : obs.elements
+  const passwordCount = scopeEls.filter(isPasswordInputElement).length
+  if (passwordCount !== 1) return false
+
+  const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
+  const hasLoginSubmit =
+    obs.forms.some((f) => /\b(log\s*in|sign\s*in)\b/i.test(f.nextBtn?.name || '')) ||
+    scopeEls.some(
+      (e) =>
+        (e.role === 'button' || e.role === 'submit') &&
+        /\b(log\s*in|sign\s*in)\b/i.test(e.name || '') &&
+        !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+    )
+  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(obs.pathname || '')
+  if (isRegRoute && !hasLoginModal) return false
+
+  return obs.pageType === 'auth' || hasLoginModal || hasLoginSubmit
+}
+
+function inferRegistrationRoleName(goal: string, url: string, title: string): string {
+  const blob = `${goal} ${url} ${title}`
+  if (/\b(employer|recruiter)\b/i.test(blob)) return 'Employer'
+  if (/\b(admin|administrator)\b/i.test(blob)) return 'Admin'
+  return 'User'
 }
 
 export async function openSessionForScope(
@@ -324,8 +371,61 @@ export async function runAutonomous(
     let lastVerdict: 'met' | 'not_met' | 'unclear' | undefined
     let nudgedValidationFormKey = ''
     let attemptedSubmitClick = false
-    let confirmedImageUploadOnPath = ''
+    let filledFieldInDialog = false
+    const confirmedUploadKeys = new Set<string>()
+    let lastUploadTargetKey = ''
     const navTransitionCounts = new Map<string, number>()
+    const normalizeSectionKey = (s: string) =>
+      s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    const makeUploadKey = (pathname: string, sig?: string, label?: string) =>
+      `${pathname}|${(sig || label || 'upload').toLowerCase()}`
+    const isCompleteProfileGoal =
+      /\b(complete|better|improve|fill\s+out\s+(?:the\s+)?profile|all\s+sections)\b/i.test(
+        opts.config.goal
+      )
+    const attemptedSectionTriggers = new Set<string>()
+    let activeEmptySectionKey = ''
+    let emptySectionFinishNudges = 0
+
+    const regCapture = {
+      email: '',
+      username: '',
+      password: '',
+      sawConfirmPassword: false,
+      sawRegRoute: false,
+      saved: false,
+    }
+    let loginCredState: 'unresolved' | 'ready' | 'cancelled' = 'unresolved'
+    let activeLoginLabel = ''
+    let loginCredRetries = 0
+    let lastLoginFailureReason = ''
+    const isPureSignupGoal =
+      /\b(new\s+user|sign\s*up|register|registration)\b/i.test(opts.config.goal) &&
+      !/\b(log\s*in|sign\s*in|saved\s+credentials)\b/i.test(opts.config.goal)
+
+    const maybeEmitCapturedRegistration = async (sourceUrl: string, pageTitle: string) => {
+      if (
+        !memory.hasSubmittedForm ||
+        regCapture.saved ||
+        !(regCapture.sawRegRoute || regCapture.sawConfirmPassword) ||
+        !regCapture.password ||
+        !(regCapture.email || regCapture.username)
+      ) {
+        return
+      }
+      regCapture.saved = true
+      const roleName = inferRegistrationRoleName(opts.config.goal, sourceUrl, pageTitle)
+      try {
+        await hooks.onRegistrationCredentialsCaptured?.({
+          username: regCapture.email || regCapture.username,
+          password: regCapture.password,
+          roleName,
+          sourceUrl,
+        })
+      } catch {
+        // Keep autonomous run resilient if credential persistence fails
+      }
+    }
 
     while (true) {
       if (await hooks.shouldCancel?.()) {
@@ -372,8 +472,68 @@ export async function runAutonomous(
         }
       }
 
-      const uploadedDone = confirmedImageUploadOnPath === obs.pathname
-      const observationText = serializeObservation(obs, { uploadedDone })
+      if (
+        loginCredState === 'unresolved' &&
+        !isPureSignupGoal &&
+        hooks.onCredentialNeeded &&
+        isLoginPromptVisible(obs)
+      ) {
+        if (opts.onFrame) {
+          const buf = await session.page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+          if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
+        }
+        const savedCreds = opts.availableCredentials ?? []
+        const credRes = await hooks.onCredentialNeeded({
+          requestId: crypto.randomUUID(),
+          runId: opts.runId,
+          websiteId: opts.websiteId || '',
+          websiteName: opts.websiteName || 'Target Website',
+          mode: savedCreds.length > 0 ? 'select' : 'input',
+          savedCredentials: savedCreds,
+          reason: lastLoginFailureReason
+            ? `Previous login failed (${lastLoginFailureReason}). Select a different account or enter valid credentials.`
+            : savedCreds.length > 0
+              ? 'Select or confirm which saved credentials to use for login.'
+              : 'No saved credentials found for this website. Enter login credentials to continue.',
+          expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        })
+        if (await hooks.shouldCancel?.()) {
+          reason = 'cancelled'
+          break
+        }
+        if (credRes?.ok) {
+          loginCredState = 'ready'
+          activeLoginLabel = credRes.username || ''
+          lastLoginFailureReason = ''
+          pendingNotes.push(
+            `LOGIN CREDENTIALS READY (account: ${activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+          )
+        } else {
+          loginCredState = 'cancelled'
+          pendingNotes.push(
+            'User skipped/cancelled or timed out providing login credentials. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
+          )
+        }
+      } else if (loginCredState === 'ready' && isLoginPromptVisible(obs)) {
+        pendingNotes.push(
+          `LOGIN CREDENTIALS READY (account: ${activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+        )
+      }
+
+      const lockedClickIds = new Set<string>()
+      for (const el of obs.elements) {
+        if (memory.alreadyTried(obs.fingerprint, { type: 'click', agentId: el.id }, el.sig)) {
+          lockedClickIds.add(el.id)
+        }
+      }
+      const uploadPathPrefix = `${obs.pathname}|`
+      const confirmedUploadSigs = new Set<string>()
+      for (const key of confirmedUploadKeys) {
+        if (key.startsWith(uploadPathPrefix)) {
+          confirmedUploadSigs.add(key.slice(uploadPathPrefix.length))
+        }
+      }
+      const observationText = serializeObservation(obs, { confirmedUploadSigs, lockedClickIds })
 
       const useVision = wantsVision(
         opts.config.vision,
@@ -440,39 +600,97 @@ export async function runAutonomous(
 
       const finishAction = decision.actions.find((a) => a.type === 'finish')
       if (finishAction) {
+        if (
+          isCompleteProfileGoal &&
+          obs.dialogs.length === 0 &&
+          budget.stepsLeft() >= 6 &&
+          emptySectionFinishNudges < 3
+        ) {
+          const remainingGaps = (obs.emptySections || []).filter(
+            (g) =>
+              !attemptedSectionTriggers.has(normalizeSectionKey(g.section)) &&
+              (!g.triggerId || !lockedClickIds.has(g.triggerId))
+          )
+          if (remainingGaps.length >= 2) {
+            emptySectionFinishNudges++
+            const gapList = remainingGaps
+              .slice(0, 6)
+              .map(
+                (g) =>
+                  `${g.section}${g.triggerId ? ` (${g.triggerId} "${(g.triggerLabel || '').replace(/"/g, '')}")` : ''}`
+              )
+              .join(', ')
+            pendingNotes.push(
+              `Profile is still incomplete — ${remainingGaps.length} empty section(s) remain untouched: [${gapList}]. Open and fill/upload them one by one (click the trigger, complete the modal/inline fields, and click Add/Save) before calling finish.`
+            )
+            await hooks.onChecklist?.(memory.scope)
+            await hooks.onBudget?.(budget.snapshot())
+            continue
+          }
+        }
+
+        const screenConfirmationBlob = [
+          obs.bodyTextSample || '',
+          obs.alerts.join(' '),
+          obs.dialogs.map((d) => d.title).join(' '),
+          obs.headings.join(' '),
+          obs.elements.map((e) => e.name).join(' '),
+        ].join(' ')
+        const alreadyAppliedVisible =
+          !attemptedSubmitClick &&
+          !memory.hasSubmittedForm &&
+          /\b(already\s+applied|applied)\b/i.test(screenConfirmationBlob)
+
         if (!memory.hasSubmittedForm && attemptedSubmitClick) {
-          const screenConfirmationBlob = [
-            obs.bodyTextSample || '',
-            obs.alerts.join(' '),
-            obs.dialogs.map((d) => d.title).join(' '),
-            obs.headings.join(' '),
-          ].join(' ')
           const confirmRe =
-            /\b(submitted\s+successfully|successfully\s+submitted|thank\s+you|application\s+(?:received|submitted)|registration\s+(?:complete|successful))\b/i
-          const expectText =
-            decision.expect.kind === 'text_appears' && decision.expect.text
-              ? decision.expect.text.trim()
-              : ''
+            /\b(submitted\s+successfully|successfully\s+submitted|thank\s+you|applied|already\s+applied|application\s+(?:received|submitted|sent)|registration\s+(?:complete|successful))\b/i
+          const expectText = decision.expect.text ? decision.expect.text.trim() : ''
           const matchesExpectOnScreen =
             Boolean(expectText) &&
-            /\b(success|thank|submitted|confirmed|registered)\b/i.test(expectText) &&
+            /\b(success|thank|submitted|confirmed|registered|applied)\b/i.test(expectText) &&
             screenConfirmationBlob.toLowerCase().includes(expectText.toLowerCase())
           if (confirmRe.test(screenConfirmationBlob) || matchesExpectOnScreen) {
             memory.hasSubmittedForm = true
+            memory.markStepPassed(stepId)
+            await maybeEmitCapturedRegistration(obs.url, obs.title)
             const finalSubmitItemRe =
-              /\b(submit|register|registration|confirm|success\s+message|confirmation)\b/i
+              /\b(submit|submission|register|registration|confirm|success\s+message|confirmation)\b/i
             const validationItemRe =
               /\bvalidat|\berror|\binvalid\s*format|\bempty\s*submit|\brequired\s*field/i
+            const pureValidationTitleRe =
+              /\b(empty|invalid|error|required\s*field|negative\s+validat|form\s+validat)\b/i
             for (const item of memory.scope.items) {
               const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
+              const isPureVal =
+                validationItemRe.test(itemBlob) &&
+                (!finalSubmitItemRe.test(itemBlob) ||
+                  (pureValidationTitleRe.test(item.title) && !finalSubmitItemRe.test(item.title)))
               if (
                 (item.status === 'pending' || item.status === 'in_progress') &&
-                !validationItemRe.test(itemBlob) &&
+                !isPureVal &&
                 finalSubmitItemRe.test(itemBlob)
               ) {
                 if (!item.evidenceStepIds.includes(stepId)) {
                   item.evidenceStepIds.push(stepId)
                 }
+              }
+            }
+          }
+        }
+
+        if (loginCredState === 'ready' && !isLoginPromptVisible(obs)) {
+          const authItemRe = /\b(log\s*in|sign\s*in|authenticat)\b/i
+          const authValTitleRe = /\bvalidat|\berror|\binvalid|\bempty\b/i
+          for (const item of memory.scope.items) {
+            const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
+            if (
+              (item.status === 'pending' || item.status === 'in_progress') &&
+              authItemRe.test(itemBlob) &&
+              !authValTitleRe.test(item.title)
+            ) {
+              memory.markStepPassed(stepId)
+              if (!item.evidenceStepIds.includes(stepId)) {
+                item.evidenceStepIds.push(stepId)
               }
             }
           }
@@ -501,12 +719,18 @@ export async function runAutonomous(
             .reverse()
             .find((s) => s.verdict !== 'met')?.diff ||
           'Submission or verification could not be confirmed before finish.'
+        const finalSubmitOpenRe =
+          /\b(submit|submission|register|registration|confirm|success\s+message|confirmation|apply|application)\b/i
         for (const i of open) {
           i.status = 'blocked'
+          const isMutatingSubmission =
+            i.risk === 'mutating' && finalSubmitOpenRe.test(`${i.title} ${i.scenarios.join(' ')}`)
           i.note =
-            !i.evidenceStepIds || i.evidenceStepIds.length === 0
-              ? 'not attempted before finish'
-              : lastFailureNote
+            alreadyAppliedVisible && isMutatingSubmission
+              ? 'Already applied/completed for this account before submission (status already showed "Applied" after login), so the application form did not open in this run.'
+              : !i.evidenceStepIds || i.evidenceStepIds.length === 0
+                ? 'not attempted before finish'
+                : lastFailureNote
         }
         const post = await safeObserve(session.page, telemetry, opts.vault)
         const verify: VerifyOutcome = {
@@ -577,16 +801,45 @@ export async function runAutonomous(
       let actedInsideDialog = false
       let batchTruncated = false
       let uploadedDirectlyInTurn = false
+      let uploadedTargetKeyInTurn = ''
       let clickedCropConfirmInTurn = false
+      let attemptedLoginClickInTurn = false
 
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath = currentObs.pathname.split('?')[0].replace(/\/+$/, '').toLowerCase()
 
       for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
-        const action = decision.actions[actionIdx]
+        let action = decision.actions[actionIdx]
         const targetId = 'agentId' in action && action.agentId ? action.agentId : ''
         const targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
         const targetSig = targetEl?.sig
+
+        // Safety guard: enforce secret vault references on active login forms once live credentials are ready
+        if (
+          loginCredState === 'ready' &&
+          isLoginPromptVisible(currentObs) &&
+          action.type === 'fill' &&
+          action.value !== undefined &&
+          !action.valueRef &&
+          targetEl
+        ) {
+          const fieldName = targetEl.name || ''
+          const isPwdField = isPasswordInputElement(targetEl)
+          const isUserField =
+            !isPwdField &&
+            (targetEl.widget === 'email' ||
+              (targetEl.role === 'textbox' &&
+                /\b(email|e-mail|user\s*name|login|account|phone)\b/i.test(fieldName)))
+          if (isPwdField) {
+            action = { type: 'fill', agentId: action.agentId, valueRef: 'secret:active.password' }
+          } else if (
+            isUserField &&
+            (!activeLoginLabel ||
+              action.value.trim().toLowerCase() !== activeLoginLabel.trim().toLowerCase())
+          ) {
+            action = { type: 'fill', agentId: action.agentId, valueRef: 'secret:active.username' }
+          }
+        }
 
         // Mid-form reload guardrail: prevent clicking a link that reloads the current form route (regardless of region)
         if (
@@ -611,7 +864,7 @@ export async function runAutonomous(
           }
         }
 
-        // Prevent infinite re-upload loops once an image is already uploaded & confirmed on this route
+        // Prevent infinite re-upload loops for a specific control once that control's upload is confirmed on this route
         const isFileTriggerClick =
           action.type === 'click' &&
           currentObs.dialogs.length === 0 &&
@@ -623,20 +876,21 @@ export async function runAutonomous(
                   targetEl.name || ''
                 ))
           )
+        const currentUploadKey = makeUploadKey(currentObs.pathname, targetSig, targetEl?.name)
+        const uploadErrRe = /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required/i
         if (
-          confirmedImageUploadOnPath === currentObs.pathname &&
-          (action.type === 'upload' || isFileTriggerClick)
+          (action.type === 'upload' || isFileTriggerClick) &&
+          confirmedUploadKeys.has(currentUploadKey)
         ) {
-          const uploadErrRe = /image|photo|avatar|picture|file.*required/i
           const hasUploadError =
             currentObs.alerts.some((a) => uploadErrRe.test(a)) ||
             currentObs.elements.some((e) => Boolean(e.inlineError && uploadErrRe.test(e.inlineError)))
           if (!hasUploadError) {
             const targetLabel = targetEl?.name?.trim() || targetId || 'upload'
             skippedLabels.push(`${targetId || action.type} "${targetLabel}"`)
-            blockedReasons.push(`Skipped duplicate image upload on "${targetLabel}" — already confirmed`)
+            blockedReasons.push(`Skipped duplicate upload on "${targetLabel}" — already confirmed`)
             pendingNotes.push(
-              'Profile image is ALREADY uploaded and confirmed on this page — do NOT open the upload modal again. Check OTHER fields that may be keeping Preview/Submit disabled: verify Password and Confirm Password match, check "Set Profile URL" or any remaining empty inputs, and fix any inline validation errors.'
+              `Upload on "${targetLabel}" is ALREADY confirmed on this page — do NOT re-upload the same control again. Move on to other fields or upload controls.`
             )
             continue
           }
@@ -757,11 +1011,67 @@ export async function runAutonomous(
           if (targetEl?.inDialog) actedInsideDialog = true
           if (action.type === 'fill' || action.type === 'select' || action.type === 'check' || action.type === 'upload') {
             mutatedInTurn = true
+            if (!isLoginPromptVisible(currentObs)) {
+              memory.hasMutatedNonAuthForm = true
+              memory.hasSubmittedForm = false
+              attemptedSubmitClick = false
+            }
+            if (targetEl?.inDialog || currentObs.dialogs.length > 0) {
+              filledFieldInDialog = true
+            }
+          }
+          if (
+            action.type === 'fill' &&
+            typeof action.value === 'string' &&
+            action.value.trim() &&
+            !isLoginPromptVisible(currentObs)
+          ) {
+            const visiblePwdInputs = currentObs.elements.filter(isPasswordInputElement).length
+            const isRegRouteNow = /regist|sign[-_]?up|join|create[-_]?account/i.test(
+              currentObs.pathname || ''
+            )
+            const isRegDialogNow = currentObs.dialogs.some((d) =>
+              /regist|sign[-_]?up|join|create\s*account/i.test(d.title || '')
+            )
+            const elName = targetEl?.name || ''
+            const isConfirmPwdField = /confirm\s*password/i.test(elName)
+            if (isRegRouteNow || isRegDialogNow || visiblePwdInputs >= 2 || isConfirmPwdField) {
+              if (isRegRouteNow || isRegDialogNow) regCapture.sawRegRoute = true
+              if (targetEl?.widget === 'email' || /email/i.test(elName)) {
+                regCapture.email = action.value.trim()
+              } else if (/user\s*name/i.test(elName)) {
+                regCapture.username = action.value.trim()
+              }
+              if (targetEl?.widget === 'password' || /password/i.test(elName)) {
+                regCapture.password = action.value
+                if (/confirm/i.test(elName)) {
+                  regCapture.sawConfirmPassword = true
+                }
+              }
+            }
+          }
+          if (action.type === 'click' || action.type === 'upload') {
+            const matchedGap = (currentObs.emptySections || []).find(
+              (g) =>
+                (g.triggerId && g.triggerId === targetId) ||
+                (g.triggerLabel &&
+                  targetEl?.name &&
+                  g.triggerLabel.toLowerCase() === targetEl.name.toLowerCase())
+            )
+            if (matchedGap) {
+              const secKey = normalizeSectionKey(matchedGap.section)
+              attemptedSectionTriggers.add(secKey)
+              activeEmptySectionKey = secKey
+            }
+          }
+          if (action.type === 'upload' || isFileTriggerClick) {
+            lastUploadTargetKey = currentUploadKey
           }
           if (action.type === 'upload') {
             memory.hasUploadedImage = true
             if (!/^Opened upload dialog/i.test(res.summary || '')) {
               uploadedDirectlyInTurn = true
+              uploadedTargetKeyInTurn = currentUploadKey
             }
           }
           if (
@@ -771,12 +1081,33 @@ export async function runAutonomous(
           ) {
             clickedCropConfirmInTurn = true
           }
-          if (
-            res.isSubmission ||
-            (action.type === 'click' &&
-              (currentObs.forms.length > 0 || currentObs.dialogs.length > 0 || Boolean(targetEl?.inDialog)) &&
-              /\b(submit|register|processing)\b/i.test(targetEl?.name || ''))
-          ) {
+          const clickedLabel = targetEl?.name || ''
+          const isLoginActionClick =
+            isLoginPromptVisible(currentObs) || /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel)
+          if (action.type === 'click' && isLoginActionClick) {
+            attemptedLoginClickInTurn = true
+          }
+          const isNonSubmitDialogBtn =
+            /\b(close|cancel|dismiss|back|previous|reset|clear|add\s*image|crop|upload|apply\s*(?:now|filter|crop))\b|×|✕/i.test(
+              clickedLabel
+            )
+          const isNamedSubmitClick =
+            action.type === 'click' &&
+            !isLoginActionClick &&
+            !isNonSubmitDialogBtn &&
+            (currentObs.forms.length > 0 || currentObs.dialogs.length > 0 || Boolean(targetEl?.inDialog)) &&
+            /\b(submit|register|processing|apply\s+(?:temporary|details|for\s+this\s+job)|confirm\s+application)\b/i.test(
+              clickedLabel
+            )
+          const isDialogFormActionClick =
+            action.type === 'click' &&
+            !isLoginActionClick &&
+            !isNonSubmitDialogBtn &&
+            currentObs.dialogs.length > 0 &&
+            currentObs.forms.length > 0 &&
+            (filledFieldInDialog || filledFormCount >= 1) &&
+            (targetEl?.role === 'button' || targetEl?.role === 'submit')
+          if (!isLoginActionClick && (res.isSubmission || isNamedSubmitClick || isDialogFormActionClick)) {
             attemptedSubmitClick = true
           }
           if (res.isSubmission) {
@@ -817,6 +1148,13 @@ export async function runAutonomous(
       }
 
       const post = await safeObserve(session.page, telemetry, opts.vault)
+      if (post.dialogs.length < obs.dialogs.length && activeEmptySectionKey) {
+        attemptedSectionTriggers.add(activeEmptySectionKey)
+        activeEmptySectionKey = ''
+      }
+      if (post.dialogs.length === 0 || post.pathname !== obs.pathname) {
+        filledFieldInDialog = false
+      }
       if (post.pathname !== obs.pathname) {
         if (executedActions.length === 1 && executedActions[0].type === 'click') {
           const clickAct = executedActions[0]
@@ -825,7 +1163,11 @@ export async function runAutonomous(
           navTransitionCounts.set(navKey, (navTransitionCounts.get(navKey) || 0) + 1)
         }
         memory.hasUploadedImage = false
-        confirmedImageUploadOnPath = ''
+        const oldPathPrefix = `${obs.pathname}|`
+        for (const key of Array.from(confirmedUploadKeys)) {
+          if (key.startsWith(oldPathPrefix)) confirmedUploadKeys.delete(key)
+        }
+        lastUploadTargetKey = ''
         nudgedValidationFormKey = ''
       }
 
@@ -861,20 +1203,95 @@ export async function runAutonomous(
 
       const verify = await verifyExpectation(session.page, effectiveExpect, obs, post, stepId, submissionCtx)
 
+      // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
+      if (verify.verdict === 'met' && executedActions.some((a) => a.type === 'navigate')) {
+        const cleanPostPath = post.pathname.split('?')[0].toLowerCase()
+        const pathSegments = cleanPostPath
+          .split(/[^a-z0-9]+/)
+          .filter(
+            (seg) =>
+              seg.length >= 3 &&
+              !['api', 'app', 'user', 'view', 'page', 'index', 'home'].includes(seg)
+          )
+        for (const item of memory.scope.items) {
+          if (item.status !== 'blocked') continue
+          const itemBlob = `${item.title} ${item.scenarios.join(' ')}`.toLowerCase()
+          const isNavItem =
+            /\b(navigat|open|go\s+to|visit|access|profile|dashboard|settings|account)\b/i.test(
+              itemBlob
+            )
+          const matchesPath =
+            (cleanPostPath.length > 1 && itemBlob.includes(cleanPostPath)) ||
+            pathSegments.some((seg) => itemBlob.includes(seg))
+          if (isNavItem && matchesPath) {
+            item.status = 'in_progress'
+            item.note = undefined
+            item.evidenceStepIds = [stepId]
+            memory.markStepPassed(stepId)
+          }
+        }
+      }
+
+      const postUploadErrRe = /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required/i
+      const postHasUploadError =
+        post.alerts.some((a) => postUploadErrRe.test(a)) ||
+        post.elements.some((e) =>
+          Boolean(
+            (e.inlineError && postUploadErrRe.test(e.inlineError)) ||
+              (e.constraints?.validationMessage &&
+                postUploadErrRe.test(e.constraints.validationMessage))
+          )
+        )
       if (
-        (uploadedDirectlyInTurn && verify.verdict === 'met') ||
-        (clickedCropConfirmInTurn && post.dialogs.length < obs.dialogs.length)
+        !postHasUploadError &&
+        uploadedDirectlyInTurn &&
+        verify.verdict === 'met' &&
+        uploadedTargetKeyInTurn
       ) {
-        confirmedImageUploadOnPath = post.pathname
+        confirmedUploadKeys.add(uploadedTargetKeyInTurn)
+      } else if (
+        !postHasUploadError &&
+        clickedCropConfirmInTurn &&
+        post.dialogs.length < obs.dialogs.length &&
+        lastUploadTargetKey
+      ) {
+        confirmedUploadKeys.add(lastUploadTargetKey)
+        lastUploadTargetKey = ''
+      }
+
+      if (
+        attemptedLoginClickInTurn &&
+        loginCredState === 'ready' &&
+        isLoginPromptVisible(post) &&
+        loginCredRetries < 2
+      ) {
+        const authErrRe =
+          /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|unverified|activate|failed|denied)\b/i
+        const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
+        const matchedInlineErr = post.elements
+          .map((e) => e.inlineError || e.constraints?.validationMessage || '')
+          .find((m) => Boolean(m && authErrRe.test(m)))
+        const matchedVerifyErr = authErrRe.test(verify.detail || '') ? verify.detail : ''
+        const failureMsg = (matchedAlert || matchedInlineErr || matchedVerifyErr || '').trim()
+        if (failureMsg) {
+          loginCredRetries++
+          loginCredState = 'unresolved'
+          lastLoginFailureReason = failureMsg.slice(0, 140)
+          pendingNotes.push(
+            `Login failed (${lastLoginFailureReason}). Re-prompting the user for valid login credentials on the next turn.`
+          )
+        }
       }
 
       if (
         (submissionCtx?.isSubmission ||
-          (effectiveExpect.kind === 'text_appears' &&
-            /\b(success|thank|submitted|confirmed|registered)\b/i.test(effectiveExpect.text || ''))) &&
+          (attemptedSubmitClick &&
+            effectiveExpect.kind === 'text_appears' &&
+            /\b(success|thank|submitted|confirmed|registered|applied)\b/i.test(effectiveExpect.text || ''))) &&
         verify.verdict === 'met'
       ) {
         memory.hasSubmittedForm = true
+        await maybeEmitCapturedRegistration(obs.url, obs.title)
       }
 
       if (
@@ -930,6 +1347,12 @@ export async function runAutonomous(
 
       await emitUniqueFindings([...stdFindings, ...verify.findings])
 
+      const isMultiStepFormRun =
+        isCompleteProfileGoal ||
+        obs.pageType === 'form_wizard' ||
+        obs.pageType === 'form_progressive' ||
+        /regist|sign[-_]?up|onboard|wizard/i.test(`${opts.config.goal} ${obs.pathname}`)
+
       memory.record(
         obs.fingerprint,
         executedActions,
@@ -944,6 +1367,14 @@ export async function runAutonomous(
           diff: verify.diffSummary,
           actionSummaries,
           detail: verify.detail,
+          ...(isMultiStepFormRun
+            ? {
+                maxFormSteps: Math.max(
+                  opts.config.budget.maxStepsPerItem,
+                  Math.min(opts.config.budget.maxSteps - 4, isCompleteProfileGoal ? 45 : 38)
+                ),
+              }
+            : {}),
           sigLookup: (a) =>
             'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
         }

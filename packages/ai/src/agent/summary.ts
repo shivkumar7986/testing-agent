@@ -20,6 +20,7 @@ export interface SummarizeRunStepInput {
 }
 
 export interface SummarizeRunFindingInput {
+  stepId?: string | null
   category: string
   severity: string
   title: string
@@ -60,10 +61,11 @@ Return ONE JSON object matching the RunOverviewSummary schema:
 
 Rules:
 1. Use simple, everyday English. NEVER mention internal IDs like e12, chk-2, DOM fingerprints, Zod, or Playwright internals.
-2. If the run PASSED (goalAchieved=true): omit "issue" (leave undefined), and list 2-4 concrete things the test verified in "achieved".
-3. If the run FAILED / BLOCKED / PARTIAL / ERROR (goalAchieved=false): ALWAYS include "issue" with clear "why", "where", and "how". Still include any steps that succeeded in "achieved".
-4. Distinguish clearly between a real website bug (e.g. broken button, 500 error, missing validation, login failure) vs a blocked/skipped flow (e.g. validation skipped, account/auth required, budget reached).
-5. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending.`
+2. Base verdict and goalAchieved STRICTLY on the Test Checks (<checklist>) and executed step outcomes — NEVER flip a run where all Test Checks passed to failed because of passive/audit Bugs-tab findings or init console errors.
+3. If the run PASSED (goalAchieved=true): omit "issue" (leave undefined), write a concise positive headline and plainSummary focused purely on the user's goal and the actions that succeeded, list 2-4 concrete things verified in "achieved", and keep "nextStep" focused on the task outcome (never tell the user to fix an unrelated init console error as if the goal failed).
+4. If the run FAILED / BLOCKED / PARTIAL / ERROR (goalAchieved=false): ALWAYS include "issue" with clear "why", "where", and "how" grounded strictly in the actual failed/blocked checklist item(s) and their failing step error(s). Do NOT blame unrelated init console errors or passive Bugs-tab findings unless that error directly caused the failing step. Still include any steps that succeeded in "achieved".
+5. Distinguish clearly between a real website bug (e.g. broken button, 500 error on submit, missing validation, login failure) vs a blocked/skipped flow (e.g. already applied/completed earlier, account/auth required, budget reached).
+6. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending.`
 
 function shortPath(rawUrl?: string): string {
   if (!rawUrl) return 'the target page'
@@ -153,12 +155,17 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   const failedItems = items.filter((i) => i.status === 'failed')
   const blockedItems = items.filter((i) => i.status === 'blocked' || i.status === 'pending' || i.status === 'in_progress')
   const skippedItems = items.filter((i) => i.status === 'skipped')
-  const actionableBugs = dedupeActionableFindings(input.findings)
-  const realBugs = actionableBugs.filter((f) => f.severity === 'critical' || f.severity === 'major')
 
-  const isPassed = input.finalStatus === 'passed' && skippedItems.length === 0
   const isCancelled = input.finalStatus === 'cancelled' || input.terminationReason === 'cancelled'
   const isError = input.finalStatus === 'error' || input.terminationReason === 'fatal_error'
+  const allChecksPassed =
+    items.length > 0
+      ? failedItems.length === 0 &&
+        blockedItems.length === 0 &&
+        skippedItems.length === 0 &&
+        passedItems.length > 0
+      : input.finalStatus === 'passed'
+  const isPassed = !isCancelled && !isError && allChecksPassed
 
   const verdict: RunOverviewSummary['verdict'] = isPassed
     ? 'passed'
@@ -166,11 +173,13 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       ? 'cancelled'
       : isError
         ? 'error'
-        : failedItems.length > 0 || realBugs.length > 0
+        : failedItems.length > 0
           ? 'failed'
           : passedItems.length > 0 && (blockedItems.length > 0 || skippedItems.length > 0)
             ? 'partial'
-            : 'blocked'
+            : blockedItems.length > 0 || skippedItems.length > 0
+              ? 'blocked'
+              : 'failed'
 
   const achieved: string[] = []
   for (const it of passedItems.slice(0, 4)) {
@@ -192,36 +201,55 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       goalAchieved: true,
       headline: cleanText(`Goal completed — all ${verifiedCount} check(s) passed${site}.`, 160),
       plainSummary: cleanText(
-        `The test ran end-to-end for "${cleanText(input.goal, 140)}" with no blocking errors. ${
+        `The test ran end-to-end for "${cleanText(input.goal, 140)}" and completed successfully. ${
           passedItems.length > 0
-            ? `All ${passedItems.length} planned test check(s) were verified successfully.`
+            ? `All ${passedItems.length} planned test check(s) passed.`
             : 'Every executed step met its expected outcome.'
         }`,
         480
       ),
-      achieved: achieved.length ? achieved : ['Completed the requested flow without critical errors.'],
-      nextStep: 'No action needed — you can export this run as a reusable regression test plan.',
+      achieved: achieved.length ? achieved : ['Completed the requested flow successfully.'],
+      nextStep: 'All test checks passed — you can review the step trace or re-run anytime.',
       generatedBy: 'fallback',
     }
   }
 
   const firstProblemItem = failedItems[0] || blockedItems[0] || skippedItems[0]
-  let lastFailedIdx = -1
-  for (let i = input.steps.length - 1; i >= 0; i--) {
-    if (input.steps[i].status === 'failed') {
-      lastFailedIdx = i
-      break
+  const problemEvidenceIds = new Set(firstProblemItem?.evidenceStepIds ?? [])
+  let problemStepIdx = -1
+  if (problemEvidenceIds.size > 0) {
+    for (let i = input.steps.length - 1; i >= 0; i--) {
+      const sid = input.steps[i].stepId
+      if (sid && problemEvidenceIds.has(sid) && input.steps[i].status === 'failed') {
+        problemStepIdx = i
+        break
+      }
     }
   }
+  if (problemStepIdx < 0) {
+    for (let i = input.steps.length - 1; i >= 0; i--) {
+      if (input.steps[i].status === 'failed') {
+        problemStepIdx = i
+        break
+      }
+    }
+  }
+  const lastFailedIdx = problemStepIdx
   const lastFailedStep = lastFailedIdx >= 0 ? input.steps[lastFailedIdx] : undefined
   const lastStep = input.steps[input.steps.length - 1]
-  const rankedBugs = [...actionableBugs].sort((a, b) => {
+  const nonPassiveFindings = dedupeActionableFindings(input.findings).filter(
+    (f) =>
+      f.stepId !== 'init' &&
+      f.category !== 'console_network' &&
+      f.category !== 'ui_accessibility'
+  )
+  const rankedStepFindings = [...nonPassiveFindings].sort((a, b) => {
     const ca = CAT_PRIORITY[a.category] ?? 2
     const cb = CAT_PRIORITY[b.category] ?? 2
     if (ca !== cb) return ca - cb
     return (SEV_PRIORITY[a.severity] ?? 9) - (SEV_PRIORITY[b.severity] ?? 9)
   })
-  const topBug = rankedBugs[0]
+  const topDirectFinding = rankedStepFindings[0]
 
   const whereUrl = lastFailedStep?.postUrl || lastFailedStep?.preUrl || lastStep?.postUrl || input.startUrl
   const whereParts = [
@@ -254,8 +282,8 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
         : undefined) ||
       lastFailedStep?.blockedReasons?.[0] ||
       lastFailedStep?.errorMessage ||
-      topBug?.title ||
       lastFailedStep?.detail ||
+      topDirectFinding?.title ||
       reasonToPlainText(input.terminationReason),
     300
   )
@@ -276,6 +304,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   const how = recentBeforeFail.length
     ? cleanText(
         `The test performed: ${recentBeforeFail.join(' -> ')}. Then it could not finish cleanly because: ${
+          usableItemNote ||
           lastFailedStep?.blockedReasons?.[0] ||
           lastFailedStep?.errorMessage ||
           lastFailedStep?.detail ||
@@ -308,23 +337,13 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       passedItems.length > 0
         ? `${passedItems.length} of ${items.length} check(s) passed, but not every required check was verified.`
         : 'The test could not complete the requested goal.'
-    } ${why}${actionableBugs.length > 0 ? ` (${actionableBugs.length} bug${actionableBugs.length > 1 ? 's' : ''} also detected.)` : ''}`,
+    } ${why}`,
     480
   )
 
-  const problemIsFailedOrBlocked =
-    firstProblemItem?.status === 'failed' || firstProblemItem?.status === 'blocked'
   const nextStep = isCancelled
     ? 'Re-run the test when ready to get a complete result.'
-    : problemIsFailedOrBlocked && (!topBug || topBug.category === 'console_network')
-      ? `Inspect "${cleanText(firstProblemItem.title, 70)}" on ${shortPath(whereUrl)} under Test Cases${
-          actionableBugs.length > 0
-            ? ` (and review ${actionableBugs.length} reported bug${actionableBugs.length > 1 ? 's' : ''} in the Bugs tab)`
-            : ''
-        }, then re-run.`
-      : topBug
-        ? `Review the reported bug (${cleanText(topBug.title, 90)}) in the Bugs tab, fix it, and re-run.`
-        : `Inspect "${cleanText(firstProblemItem?.title || 'the incomplete check', 70)}" on ${shortPath(whereUrl)} under Test Cases and re-run.`
+    : `Inspect "${cleanText(firstProblemItem?.title || 'the incomplete check', 70)}" on ${shortPath(whereUrl)} under Test Cases, resolve the issue, and re-run.`
 
   return {
     verdict,
@@ -345,28 +364,82 @@ export async function summarizeRun(
   const fallback = buildFallbackRunOverview(input)
 
   try {
-    const checklistLines = (input.scope?.items ?? []).map(
+    const scopeItems = input.scope?.items ?? []
+    const passedCount = scopeItems.filter((i) => i.status === 'passed').length
+    const failedCount = scopeItems.filter((i) => i.status === 'failed').length
+    const blockedCount = scopeItems.filter((i) => i.status === 'blocked').length
+    const skippedCount = scopeItems.filter((i) => i.status === 'skipped').length
+    const unresolvedCount = scopeItems.filter(
+      (i) => i.status === 'pending' || i.status === 'in_progress'
+    ).length
+    const isCancelled = input.finalStatus === 'cancelled' || input.terminationReason === 'cancelled'
+    const isError = input.finalStatus === 'error' || input.terminationReason === 'fatal_error'
+    const passedRun =
+      !isCancelled &&
+      !isError &&
+      (scopeItems.length > 0
+        ? failedCount === 0 &&
+          blockedCount === 0 &&
+          skippedCount === 0 &&
+          unresolvedCount === 0 &&
+          passedCount > 0
+        : input.finalStatus === 'passed')
+
+    const checklistLines = scopeItems.map(
       (i) => `- [${i.status}] ${i.title}${i.note ? ` — ${i.note}` : ''}`
     )
-    const stepLines = input.steps.slice(0, 20).map((s, idx) => {
+    const problemCheckLines = scopeItems
+      .filter((i) => i.status !== 'passed')
+      .map((i) => `- [${i.status}] ${i.title}${i.note ? ` — ${i.note}` : ''}`)
+    const formatStepLine = (s: SummarizeRunStepInput, num: number) => {
       const act = s.actions?.length
         ? s.actions.join('; ')
         : s.blockedReasons?.[0] || s.checkPerformed || s.thought || ''
       const res = s.detail || s.errorMessage || s.status
-      return `${idx + 1}. [${s.status}] ${cleanText(act, 120)} => ${cleanText(res, 140)} (${shortPath(s.postUrl || s.preUrl)})`
-    })
-    const findingLines = dedupeActionableFindings(input.findings)
-      .slice(0, 8)
-      .map((f) => `- [${f.severity}/${f.category}] ${f.title}: ${cleanText(f.detail, 140)}`)
+      return `${num}. [${s.status}] ${cleanText(act, 120)} => ${cleanText(res, 140)} (${shortPath(s.postUrl || s.preUrl)})`
+    }
+    const stepLines =
+      input.steps.length <= 24
+        ? input.steps.map((s, idx) => formatStepLine(s, idx + 1))
+        : [
+            ...input.steps.slice(0, 6).map((s, idx) => formatStepLine(s, idx + 1)),
+            `... (${input.steps.length - 24} middle step(s) omitted) ...`,
+            ...input.steps
+              .slice(-18)
+              .map((s, idx) => formatStepLine(s, input.steps.length - 18 + idx + 1)),
+          ]
+
+    // Only pass direct step-related findings on failed/blocked runs (never on passed runs, and never passive init/a11y noise)
+    const relevantFailureFindings = passedRun
+      ? []
+      : dedupeActionableFindings(input.findings)
+          .filter(
+            (f) =>
+              f.stepId !== 'init' &&
+              f.category !== 'ui_accessibility' &&
+              f.category !== 'console_network'
+          )
+          .slice(0, 5)
+          .map((f) => `- [${f.severity}/${f.category}] ${f.title}: ${cleanText(f.detail, 140)}`)
+
+    const lockedDirective = passedRun
+      ? `<locked_outcome verdict="passed" goalAchieved="true">All ${passedCount || input.steps.length} planned Test Checks passed. Write a positive headline, plainSummary, and achieved list about what succeeded for the goal. Omit "issue" completely and do NOT mention passive console or audit bugs.</locked_outcome>`
+      : `<locked_outcome verdict="${fallback.verdict}" goalAchieved="false">Base "issue" strictly on the failed/blocked checklist item(s) and failing step error(s) below. Do NOT blame unrelated page-load console errors or passive audit bugs.</locked_outcome>`
 
     const userContent = [
       `<goal>${input.goal}</goal>`,
       input.websiteName ? `<website>${input.websiteName}</website>` : '',
-      `<run_outcome status="${input.finalStatus}" terminationReason="${input.terminationReason || ''}" />`,
+      `<run_outcome status="${passedRun ? 'passed' : input.finalStatus}" terminationReason="${input.terminationReason || ''}" />`,
+      lockedDirective,
       input.terminationDetail ? `<termination_detail>${input.terminationDetail}</termination_detail>` : '',
       checklistLines.length ? `<checklist>\n${checklistLines.join('\n')}\n</checklist>` : '',
+      problemCheckLines.length
+        ? `<failed_or_blocked_checks>\n${problemCheckLines.join('\n')}\n</failed_or_blocked_checks>`
+        : '',
       stepLines.length ? `<steps>\n${stepLines.join('\n')}\n</steps>` : '',
-      findingLines.length ? `<bugs>\n${findingLines.join('\n')}\n</bugs>` : '',
+      relevantFailureFindings.length
+        ? `<step_findings>\n${relevantFailureFindings.join('\n')}\n</step_findings>`
+        : '',
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -387,15 +460,24 @@ export async function summarizeRun(
       temperature: 0.1,
     })
 
-    const hasIncompleteItems = (input.scope?.items ?? []).some((i) => i.status !== 'passed')
-    const passedRun = input.finalStatus === 'passed' && !hasIncompleteItems
+    if (passedRun) {
+      return {
+        ...res.data,
+        verdict: 'passed',
+        goalAchieved: true,
+        issue: undefined,
+        achieved: res.data.achieved?.length ? res.data.achieved : fallback.achieved,
+        nextStep: res.data.nextStep || fallback.nextStep,
+        generatedBy: 'ai',
+      }
+    }
 
     return {
       ...res.data,
-      verdict: passedRun ? res.data.verdict : res.data.verdict === 'passed' ? fallback.verdict : res.data.verdict,
+      verdict: res.data.verdict === 'passed' ? fallback.verdict : res.data.verdict,
       achieved: res.data.achieved ?? [],
-      goalAchieved: passedRun ? res.data.goalAchieved : false,
-      ...(!passedRun && !res.data.issue && fallback.issue ? { issue: fallback.issue } : {}),
+      goalAchieved: false,
+      issue: res.data.issue || fallback.issue,
       generatedBy: 'ai',
     }
   } catch {

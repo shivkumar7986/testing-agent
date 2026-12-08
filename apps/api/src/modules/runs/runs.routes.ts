@@ -1,6 +1,8 @@
 import { Router } from 'express'
+import { CredentialResponse } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
 import { requireRole } from '../../middleware/requireRole'
+import { validateBody } from '../../middleware/validate'
 import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { runsService } from './runs.service'
 
@@ -88,6 +90,24 @@ runsRouter.post('/runs/:id/approvals/:approvalId', async (req, res, next) => {
     next(err)
   }
 })
+
+runsRouter.post(
+  '/runs/:id/credentials/:requestId',
+  validateBody(CredentialResponse),
+  async (req, res, next) => {
+    try {
+      res.json({
+        data: await runsService.respondToCredentialRequest(
+          String(req.params.id),
+          String(req.params.requestId),
+          req.body
+        ),
+      })
+    } catch (err) {
+      next(err)
+    }
+  }
+)
 
 runsRouter.post('/step-logs/:id/notes', async (req, res, next) => {
   try {

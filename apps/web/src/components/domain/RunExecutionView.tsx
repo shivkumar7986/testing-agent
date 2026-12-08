@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   ArrowLeft,
@@ -18,6 +18,10 @@ import {
   CheckCircle2,
   Loader2,
   Clock,
+  KeyRound,
+  Eye,
+  EyeOff,
+  X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -27,7 +31,11 @@ import {
 } from '@/components/domain/ValidationCoverageCard'
 import { MinorSuggestionsCard } from '@/components/domain/MinorSuggestionsCard'
 import type { Run, StepLog } from '@/mocks/data/runs.mock'
-import type { RunOverviewSummary } from '@testing-agent/shared'
+import type {
+  CredentialPrompt,
+  CredentialResponse,
+  RunOverviewSummary,
+} from '@testing-agent/shared'
 import { getApiBaseUrl } from '@/lib/apiBase'
 import { formatDuration } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -530,6 +538,302 @@ function buildBugCardData(
   }
 }
 
+interface SavedCredentialNotice {
+  websiteId: string
+  roleName: string
+  username: string
+  receivedAt: number
+}
+
+function CredentialPromptCard({
+  prompt,
+  busy,
+  onSubmit,
+}: {
+  prompt: CredentialPrompt
+  busy: boolean
+  onSubmit: (payload: CredentialResponse) => void
+}) {
+  const savedCredentials = prompt.savedCredentials || []
+  const hasSaved = savedCredentials.length > 0
+  const [customMode, setCustomMode] = useState<boolean>(
+    () => prompt.mode === 'input' || !hasSaved
+  )
+  const [selectedCredId, setSelectedCredId] = useState<string>(
+    () => savedCredentials[0]?.id || ''
+  )
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [roleName, setRoleName] = useState('')
+  const [saveToWebsite, setSaveToWebsite] = useState(true)
+  const [showPassword, setShowPassword] = useState(false)
+  const [remainingSec, setRemainingSec] = useState<number>(() =>
+    Math.max(0, Math.ceil((new Date(prompt.expiresAt).getTime() - Date.now()) / 1000))
+  )
+
+  const latestPromptRef = useRef(prompt)
+  latestPromptRef.current = prompt
+
+  useEffect(() => {
+    const p = latestPromptRef.current
+    setCustomMode(p.mode === 'input' || (p.savedCredentials?.length ?? 0) === 0)
+    setSelectedCredId(p.savedCredentials?.[0]?.id || '')
+    setUsername('')
+    setPassword('')
+    setRoleName('')
+    setSaveToWebsite(true)
+    setShowPassword(false)
+  }, [prompt.requestId])
+
+  useEffect(() => {
+    const compute = () =>
+      Math.max(0, Math.ceil((new Date(prompt.expiresAt).getTime() - Date.now()) / 1000))
+    setRemainingSec(compute())
+    const timer = setInterval(() => setRemainingSec(compute()), 1000)
+    return () => clearInterval(timer)
+  }, [prompt.expiresAt])
+
+  useEffect(() => {
+    return () => {
+      setPassword('')
+    }
+  }, [])
+
+  function handleConfirmSaved() {
+    if (!selectedCredId || busy) return
+    setPassword('')
+    onSubmit({
+      action: 'use_saved',
+      credentialId: selectedCredId,
+      saveToWebsite: true,
+    })
+  }
+
+  function handleCustomSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    const trimmedUser = username.trim()
+    const rawPass = password
+    const trimmedRole = roleName.trim()
+    if (!trimmedUser || !rawPass || busy) return
+    setPassword('')
+    setShowPassword(false)
+    onSubmit({
+      action: 'use_custom',
+      username: trimmedUser,
+      password: rawPass,
+      ...(trimmedRole ? { roleName: trimmedRole } : {}),
+      saveToWebsite,
+    })
+  }
+
+  function handleCancel() {
+    if (busy) return
+    setPassword('')
+    setShowPassword(false)
+    onSubmit({
+      action: 'cancel',
+      saveToWebsite: false,
+    })
+  }
+
+  function handleSwitchToSaved() {
+    setPassword('')
+    setShowPassword(false)
+    setCustomMode(false)
+  }
+
+  const showCustomForm = !hasSaved || customMode
+
+  return (
+    <div className="rounded-xl border border-indigo-500/40 bg-indigo-500/[0.06] p-4 sm:p-5 space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-[11px] font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
+            <KeyRound className="h-3 w-3" />
+            Login Credentials Required
+          </span>
+          <span className="text-[13px] font-semibold text-[var(--text)]">
+            {prompt.websiteName}
+          </span>
+        </div>
+        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium mono-data text-[var(--text-muted)] shrink-0">
+          <Clock className="h-3.5 w-3.5 text-indigo-500" />
+          {remainingSec > 0 ? `${remainingSec}s remaining` : 'Expiring...'}
+        </span>
+      </div>
+
+      <p className="text-[12.5px] text-[var(--text-muted)]">{prompt.reason}</p>
+
+      {!showCustomForm ? (
+        <div className="space-y-3">
+          <div role="radiogroup" aria-label="Saved credentials" className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {savedCredentials.map((cred) => {
+              const selected = cred.id === selectedCredId
+              return (
+                <button
+                  key={cred.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={busy}
+                  onClick={() => setSelectedCredId(cred.id)}
+                  className={cn(
+                    'text-left rounded-lg border px-3.5 py-2.5 transition-all flex items-start gap-2.5 cursor-pointer',
+                    selected
+                      ? 'border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/30'
+                      : 'border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-hover)]'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'mt-0.5 h-4 w-4 rounded-full border flex items-center justify-center shrink-0',
+                      selected ? 'border-indigo-500' : 'border-[var(--border-hover)]'
+                    )}
+                  >
+                    {selected && <span className="h-2 w-2 rounded-full bg-indigo-500" />}
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--surface-elevated)] border border-[var(--border)] text-[10.5px] font-semibold text-[var(--text)]">
+                        {cred.roleName}
+                      </span>
+                    </div>
+                    <div className="text-[12.5px] font-medium text-[var(--text)] truncate mono-data">
+                      {cred.username}
+                    </div>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busy}
+              disabled={!selectedCredId || busy}
+              onClick={handleConfirmSaved}
+            >
+              Confirm &amp; Continue Login
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy}
+              onClick={() => setCustomMode(true)}
+            >
+              Use different credentials
+            </Button>
+            <Button variant="ghost" size="sm" disabled={busy} onClick={handleCancel}>
+              Skip / Cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <form onSubmit={handleCustomSubmit} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1">
+              <label className="block text-[11.5px] font-medium text-[var(--text)]">
+                Email / Username <span className="text-rose-500">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                autoComplete="off"
+                disabled={busy}
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="user@example.com"
+                className="w-full h-9 px-3 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11.5px] font-medium text-[var(--text)]">
+                Password <span className="text-rose-500">*</span>
+              </label>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="new-password"
+                  disabled={busy}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full h-9 pl-3 pr-9 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11.5px] font-medium text-[var(--text)]">
+                Role Name
+              </label>
+              <input
+                type="text"
+                autoComplete="off"
+                disabled={busy}
+                value={roleName}
+                onChange={(e) => setRoleName(e.target.value)}
+                placeholder="User"
+                className="w-full h-9 px-3 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+              />
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-[12px] text-[var(--text)] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={saveToWebsite}
+              disabled={busy}
+              onChange={(e) => setSaveToWebsite(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-[var(--border)] accent-indigo-600"
+            />
+            Save to Website Config for future runs
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              loading={busy}
+              disabled={!username.trim() || !password || busy}
+            >
+              Continue with Credentials
+            </Button>
+            {hasSaved && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={busy}
+                onClick={handleSwitchToSaved}
+              >
+                Back to Saved
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={handleCancel}>
+              Skip / Cancel
+            </Button>
+          </div>
+        </form>
+      )}
+    </div>
+  )
+}
+
 interface RunExecutionViewProps {
   variant: 'run' | 'report'
   run: Run
@@ -542,6 +846,11 @@ interface RunExecutionViewProps {
   } | null
   approvalBusy?: boolean
   onApprovalDecision?: (approved: boolean) => void
+  pendingCredentialPrompt?: CredentialPrompt | null
+  credentialBusy?: boolean
+  onCredentialSubmit?: (payload: CredentialResponse) => void
+  savedCredentialNotice?: SavedCredentialNotice | null
+  onDismissSavedCredential?: () => void
   onCancel?: () => void
   onRerun?: () => void
 }
@@ -553,6 +862,11 @@ export function RunExecutionView({
   pendingApproval,
   approvalBusy = false,
   onApprovalDecision,
+  pendingCredentialPrompt,
+  credentialBusy = false,
+  onCredentialSubmit,
+  savedCredentialNotice,
+  onDismissSavedCredential,
   onCancel,
   onRerun,
 }: RunExecutionViewProps) {
@@ -1055,6 +1369,39 @@ export function RunExecutionView({
         </div>
       </div>
 
+      {/* Auto-saved Credential Confirmation Banner */}
+      {savedCredentialNotice && (
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-[12.5px] text-emerald-800 dark:text-emerald-200 min-w-0">
+            <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="truncate">
+              Auto-saved credentials for{' '}
+              <span className="font-semibold mono-data">{savedCredentialNotice.username}</span> (
+              {savedCredentialNotice.roleName}) to Website Config
+            </span>
+          </div>
+          {onDismissSavedCredential && (
+            <button
+              type="button"
+              aria-label="Dismiss credential saved notice"
+              onClick={onDismissSavedCredential}
+              className="text-emerald-700/70 hover:text-emerald-900 dark:text-emerald-300/70 dark:hover:text-emerald-100 shrink-0 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Interactive Login Credential Selector / Input Prompt */}
+      {pendingCredentialPrompt && onCredentialSubmit && (
+        <CredentialPromptCard
+          prompt={pendingCredentialPrompt}
+          busy={credentialBusy}
+          onSubmit={onCredentialSubmit}
+        />
+      )}
+
       {/* Live Stream + What is being checked (Above Tabs while Running) */}
       {isLive && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
@@ -1304,7 +1651,7 @@ export function RunExecutionView({
                 {isLive
                   ? run.status === 'queued' ? 'Waiting to start' : 'Run in progress'
                   : overview?.goalAchieved
-                    ? 'Goal Achieved'
+                    ? 'Goal Completed'
                     : overview?.verdict === 'cancelled'
                       ? 'Stopped Early'
                       : 'Goal Not Completed'}
@@ -1371,7 +1718,7 @@ export function RunExecutionView({
             </section>
           )}
 
-          {!isLive && overview?.issue && (
+          {!isLive && overview?.goalAchieved === false && overview?.issue && (
             <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
               <h3 className="text-sm font-semibold text-[var(--text)]">What went wrong</h3>
               <dl className="mt-4 grid gap-4 sm:grid-cols-3">

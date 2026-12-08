@@ -1,7 +1,8 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import type { CredentialResponse } from '@testing-agent/shared'
 import { RunExecutionView } from '@/components/domain/RunExecutionView'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useRunSocket } from '@/lib/socket'
@@ -11,8 +12,26 @@ import { toast } from 'sonner'
 
 export default function RunPage({ params }: { params: { id: string } }) {
   const router = useRouter()
-  const { run, setRun, liveFrame, pendingApproval, setPendingApproval } = useRunSocket(params.id)
+  const {
+    run,
+    setRun,
+    liveFrame,
+    pendingApproval,
+    setPendingApproval,
+    pendingCredentialPrompt,
+    setPendingCredentialPrompt,
+    savedCredentialNotice,
+    setSavedCredentialNotice,
+  } = useRunSocket(params.id)
   const [approvalBusy, setApprovalBusy] = useState(false)
+  const [credentialBusy, setCredentialBusy] = useState(false)
+
+  useEffect(() => {
+    if (!savedCredentialNotice) return
+    toast.success(
+      `Auto-saved credentials for ${savedCredentialNotice.username} (${savedCredentialNotice.roleName}) to Website Config`
+    )
+  }, [savedCredentialNotice])
 
   if (!run) {
     return (
@@ -87,6 +106,23 @@ export default function RunPage({ params }: { params: { id: string } }) {
     }
   }
 
+  async function handleCredentialSubmit(payload: CredentialResponse) {
+    if (!run || !pendingCredentialPrompt || credentialBusy) return
+    setCredentialBusy(true)
+    try {
+      await apiClient.respondToRunCredential(run.id, pendingCredentialPrompt.requestId, payload)
+      setPendingCredentialPrompt(null)
+      if (payload.action === 'cancel') {
+        toast.info('Login credential prompt skipped')
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Credential request expired or could not be submitted')
+      setPendingCredentialPrompt(null)
+    } finally {
+      setCredentialBusy(false)
+    }
+  }
+
   async function handleRerun() {
     if (!run) return
     try {
@@ -100,7 +136,7 @@ export default function RunPage({ params }: { params: { id: string } }) {
 
   async function handleCancel() {
     if (!run) return
-    if (process.env.NEXT_PUBLIC_USE_MOCKS === 'false') {
+    if (process.env.NEXT_PUBLIC_USE_MOCKS !== 'true') {
       try {
         const updated = await (apiClient as any).cancelRun(run.id)
         setRun((prev) => (prev ? { ...prev, ...updated, status: 'cancelled' } : prev))
@@ -122,6 +158,11 @@ export default function RunPage({ params }: { params: { id: string } }) {
       pendingApproval={pendingApproval}
       approvalBusy={approvalBusy}
       onApprovalDecision={handleApprovalDecision}
+      pendingCredentialPrompt={pendingCredentialPrompt}
+      credentialBusy={credentialBusy}
+      onCredentialSubmit={handleCredentialSubmit}
+      savedCredentialNotice={savedCredentialNotice}
+      onDismissSavedCredential={() => setSavedCredentialNotice(null)}
       onCancel={handleCancel}
       onRerun={handleRerun}
     />

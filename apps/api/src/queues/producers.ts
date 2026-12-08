@@ -21,9 +21,12 @@ import {
   AutonomousConfig,
   secretKey,
   type ApprovalPrompt,
+  type CredentialPrompt,
+  type CredentialResponse,
+  type SavedCredentialOption,
 } from '@testing-agent/shared'
 import { env } from '../config/env'
-import { decryptSecret } from '../utils/crypto'
+import { decryptSecret, encryptSecret } from '../utils/crypto'
 import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
 import { emitRunEvent } from '../realtime/eventBridge'
@@ -202,8 +205,19 @@ async function executeAutonomousRun(params: {
   savedStorageState: any
   primaryCred?: { loginUrl: string; username: string; password: string }
   runRoleSlug: string
+  availableCredentials: SavedCredentialOption[]
 }) {
-  const { run, startedAt, signal, policy, vault, savedStorageState, primaryCred, runRoleSlug } = params
+  const {
+    run,
+    startedAt,
+    signal,
+    policy,
+    vault,
+    savedStorageState,
+    primaryCred,
+    runRoleSlug,
+    availableCredentials,
+  } = params
   const runId: string = run.id
 
   const [defaultRow, taskRow] = await Promise.all([
@@ -305,14 +319,15 @@ async function executeAutonomousRun(params: {
   }
 
   const AUTO_CASE_ID = '00000000-0000-4000-8000-000000000002'
-  let criticalFindings = 0
-  let majorFunctionalFindings = 0
   let totalSteps = 0
   let passedSteps = 0
 
   const result = await runAutonomous(
     {
       runId,
+      websiteId: run.task.websiteId,
+      websiteName: run.task.website.name,
+      availableCredentials,
       config,
       scope,
       policy,
@@ -336,6 +351,141 @@ async function executeAutonomousRun(params: {
     },
     {
       shouldCancel: () => signal.aborted,
+      onRegistrationCredentialsCaptured: async (cred) => {
+        try {
+          const saved = await upsertWebsiteCredential(run.task.websiteId, {
+            roleName: cred.roleName,
+            username: cred.username,
+            password: cred.password,
+          })
+          emitRunEvent(runId, 'run.credential_saved', {
+            websiteId: run.task.websiteId,
+            roleName: saved.roleName,
+            username: saved.username,
+          })
+        } catch (err) {
+          logger.warn(
+            { err, runId, websiteId: run.task.websiteId },
+            'Failed to auto-save captured registration credentials'
+          )
+        }
+      },
+      onCredentialNeeded: async (prompt: CredentialPrompt) => {
+        if (signal.aborted) return { ok: false, cancelled: true }
+
+        let liveSavedCredentials = prompt.savedCredentials
+        try {
+          const freshCreds = await prisma.credential.findMany({
+            where: { websiteId: run.task.websiteId },
+            include: { role: true },
+          })
+          liveSavedCredentials = freshCreds.map((c) => ({
+            id: c.id,
+            roleName: c.role?.name || 'User',
+            username: decryptSecret(c.usernameEncrypted),
+          }))
+        } catch {
+          // Fall back to preloaded credentials
+        }
+
+        const livePrompt: CredentialPrompt = {
+          ...prompt,
+          savedCredentials: liveSavedCredentials,
+          mode: liveSavedCredentials.length > 0 ? 'select' : 'input',
+          reason:
+            liveSavedCredentials.length > 0
+              ? 'Select or confirm which saved credentials to use for login.'
+              : 'No saved credentials found for this website. Enter login credentials to continue.',
+        }
+
+        emitRunEvent(runId, 'run.credential_required', livePrompt)
+        const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
+        const response = await new Promise<CredentialResponse | null>((resolve) => {
+          let settled = false
+          const done = (val: CredentialResponse | null) => {
+            if (settled) return
+            settled = true
+            pendingCredentialRequests.delete(livePrompt.requestId)
+            clearTimeout(timer)
+            signal.removeEventListener('abort', onAbort)
+            resolve(val)
+          }
+          const onAbort = () => done(null)
+          const timer = setTimeout(() => done(null), timeoutMs)
+          signal.addEventListener('abort', onAbort, { once: true })
+          pendingCredentialRequests.set(livePrompt.requestId, {
+            runId,
+            prompt: livePrompt,
+            resolve: done,
+          })
+        })
+
+        let ok = false
+        let chosenUsername: string | undefined
+
+        if (response?.action === 'use_saved' && response.credentialId) {
+          const row = await prisma.credential.findFirst({
+            where: { id: response.credentialId, websiteId: run.task.websiteId },
+            include: { role: true },
+          })
+          if (row) {
+            const u = decryptSecret(row.usernameEncrypted)
+            const p = decryptSecret(row.passwordEncrypted)
+            vault.set('active.username', u)
+            vault.set('active.password', p)
+            vault.set('user.username', u)
+            vault.set('user.password', p)
+            chosenUsername = u
+            ok = true
+          }
+        } else if (
+          response?.action === 'use_custom' &&
+          response.username?.trim() &&
+          response.password
+        ) {
+          const u = response.username.trim()
+          const p = response.password
+          vault.set('active.username', u)
+          vault.set('active.password', p)
+          vault.set('user.username', u)
+          vault.set('user.password', p)
+          chosenUsername = u
+          ok = true
+
+          if (response.saveToWebsite !== false) {
+            try {
+              const saved = await upsertWebsiteCredential(run.task.websiteId, {
+                roleName: response.roleName || 'User',
+                username: u,
+                password: p,
+              })
+              emitRunEvent(runId, 'run.credential_saved', {
+                websiteId: run.task.websiteId,
+                roleName: saved.roleName,
+                username: saved.username,
+              })
+            } catch (err) {
+              logger.warn(
+                { err, runId, websiteId: run.task.websiteId },
+                'Failed to persist custom credentials to website config'
+              )
+            }
+          }
+        }
+
+        emitRunEvent(runId, 'run.credential_resolved', {
+          requestId: livePrompt.requestId,
+          runId,
+          status: ok ? 'provided' : 'cancelled',
+          ...(chosenUsername ? { username: chosenUsername } : {}),
+        })
+
+        return {
+          ok,
+          ...(chosenUsername ? { username: chosenUsername } : {}),
+          cancelled: !ok,
+        }
+      },
       onApprovalNeeded: async (prompt: ApprovalPrompt) => {
         if (signal.aborted) return false
         emitRunEvent(runId, 'run.approval_required', prompt)
@@ -353,7 +503,7 @@ async function executeAutonomousRun(params: {
           const onAbort = () => done(false)
           const timer = setTimeout(() => done(false), timeoutMs)
           signal.addEventListener('abort', onAbort, { once: true })
-          pendingApprovals.set(prompt.approvalId, { runId, resolve: done })
+          pendingApprovals.set(prompt.approvalId, { runId, prompt, resolve: done })
         })
         emitRunEvent(runId, 'run.approval_resolved', {
           approvalId: prompt.approvalId,
@@ -371,8 +521,6 @@ async function executeAutonomousRun(params: {
         emitRunEvent(runId, 'run.budget', snap)
       },
       onFinding: async (f) => {
-        if (f.severity === 'critical') criticalFindings++
-        if (f.severity === 'major' && f.category === 'functional') majorFunctionalFindings++
         const row = await prisma.runFinding.create({
           data: {
             runId,
@@ -465,17 +613,18 @@ async function executeAutonomousRun(params: {
   const wasCancelled =
     signal.aborted || result.reason === 'cancelled' || currentDbRun?.status === 'cancelled'
 
+  const allChecklistPassed =
+    failedItems === 0 &&
+    blockedItems === 0 &&
+    skippedItems === 0 &&
+    unresolved === 0 &&
+    (totalItems > 0 ? passedItems === totalItems : result.reason === 'goal_complete')
+
   const finalStatus = wasCancelled
     ? 'cancelled'
     : result.reason === 'fatal_error'
       ? 'error'
-      : result.reason === 'goal_complete' &&
-          failedItems === 0 &&
-          blockedItems === 0 &&
-          skippedItems === 0 &&
-          unresolved === 0 &&
-          criticalFindings === 0 &&
-          majorFunctionalFindings === 0
+      : allChecklistPassed
         ? 'passed'
         : 'failed'
 
@@ -490,6 +639,11 @@ async function executeAutonomousRun(params: {
     prisma.runFinding.findMany({ where: { runId }, orderBy: { createdAt: 'asc' } }),
   ])
 
+  const autonomousStepLogs = stepLogs.filter((step: any) =>
+    Boolean(step.requestSummary && (step.requestSummary as any).autonomousStepId)
+  )
+  const overviewStepLogs = autonomousStepLogs.length > 0 ? autonomousStepLogs : stepLogs
+
   const overviewInput = {
     goal: config.goal,
     websiteName: run.task.website.name,
@@ -498,7 +652,7 @@ async function executeAutonomousRun(params: {
     terminationReason: wasCancelled ? 'cancelled' : result.reason,
     terminationDetail: result.error,
     scope: result.scope,
-    steps: stepLogs.map((step: any) => ({
+    steps: overviewStepLogs.map((step: any) => ({
       stepId: step.requestSummary?.autonomousStepId || step.stepId,
       status: step.status,
       checkPerformed: step.checkPerformed,
@@ -512,6 +666,7 @@ async function executeAutonomousRun(params: {
       errorMessage: step.errorMessage,
     })),
     findings: findings.map((finding: any) => ({
+      stepId: finding.stepId,
       category: finding.category,
       severity: finding.severity,
       title: finding.title,
@@ -630,18 +785,25 @@ export async function buildWebsiteExecutionContext(
     vault.set('user.password', decryptSecret(creds[0].passwordEncrypted))
   }
 
+  const availableCredentials: SavedCredentialOption[] = allCreds.map((c) => ({
+    id: c.id,
+    roleName: c.role?.name || 'User',
+    username: decryptSecret(c.usernameEncrypted),
+  }))
+
   const loginPath = new URL(website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')
   const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
   const savedStorageState = !options.skipSavedSession
     ? loadSavedSession(website.id, runRoleSlug)
     : undefined
-  const primaryCred = creds[0]
-    ? {
-        loginUrl: website.loginUrl || '/',
-        username: decryptSecret(creds[0].usernameEncrypted),
-        password: decryptSecret(creds[0].passwordEncrypted),
-      }
-    : undefined
+  const primaryCred =
+    roleId && creds[0]
+      ? {
+          loginUrl: website.loginUrl || '/',
+          username: decryptSecret(creds[0].usernameEncrypted),
+          password: decryptSecret(creds[0].passwordEncrypted),
+        }
+      : undefined
 
   const policy: Policy = {
     baseUrl: website.baseUrl,
@@ -650,7 +812,135 @@ export async function buildWebsiteExecutionContext(
     allowedMutations: [{ method: 'POST', path: loginPath }],
   }
 
-  return { policy, vault, savedStorageState, primaryCred, runRoleSlug }
+  return { policy, vault, savedStorageState, primaryCred, runRoleSlug, availableCredentials }
+}
+
+async function upsertWebsiteCredential(
+  websiteId: string,
+  input: { roleName: string; username: string; password: string }
+): Promise<SavedCredentialOption> {
+  const normalizedRoleName = ((input.roleName || 'User').trim() || 'User').slice(0, 100)
+  const username = input.username.trim()
+
+  let config =
+    (await prisma.websiteConfig.findFirst({
+      where: { websiteId, isCurrent: true },
+      include: { roles: true },
+    })) ||
+    (await prisma.websiteConfig.findFirst({
+      where: { websiteId },
+      orderBy: { version: 'desc' },
+      include: { roles: true },
+    }))
+
+  if (!config) {
+    const website = await prisma.website.findUnique({
+      where: { id: websiteId },
+      select: { createdById: true },
+    })
+    if (!website) {
+      throw new Error(`Website ${websiteId} not found`)
+    }
+    config = await prisma.websiteConfig.create({
+      data: {
+        websiteId,
+        version: 1,
+        isCurrent: true,
+        authFlow: {},
+        createdById: website.createdById,
+      },
+      include: { roles: true },
+    })
+  }
+
+  const allWebsiteRoles = await prisma.websiteRole.findMany({
+    where: { config: { websiteId } },
+  })
+  let role =
+    config.roles.find((r) => r.name.toLowerCase() === normalizedRoleName.toLowerCase()) ||
+    allWebsiteRoles.find((r) => r.name.toLowerCase() === normalizedRoleName.toLowerCase())
+
+  if (!role) {
+    role = await prisma.websiteRole.create({
+      data: {
+        configId: config.id,
+        name: normalizedRoleName,
+        landingPath: '/',
+        allowedModules: [],
+      },
+    })
+  }
+
+  const existingCreds = await prisma.credential.findMany({
+    where: { websiteId },
+    include: { role: true },
+  })
+
+  const sameUserRow = existingCreds.find((c) => {
+    try {
+      return decryptSecret(c.usernameEncrypted).trim().toLowerCase() === username.toLowerCase()
+    } catch {
+      return false
+    }
+  })
+
+  const passwordEncrypted = encryptSecret(input.password)
+
+  if (sameUserRow) {
+    const targetRoleOccupiedByOther = existingCreds.some(
+      (c) => c.id !== sameUserRow.id && c.roleId === role!.id
+    )
+    const nextRoleId = targetRoleOccupiedByOther ? sameUserRow.roleId : role.id
+    const updated = await prisma.credential.update({
+      where: { id: sameUserRow.id },
+      data: {
+        passwordEncrypted,
+        roleId: nextRoleId,
+      },
+      include: { role: true },
+    })
+    return {
+      id: updated.id,
+      roleName: updated.role?.name || normalizedRoleName,
+      username,
+    }
+  }
+
+  let targetRole = role
+  const roleTaken = existingCreds.some((c) => c.roleId === targetRole.id)
+  if (roleTaken) {
+    const suffix = username.split('@')[0].replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 24) || 'account'
+    const existingNames = new Set(allWebsiteRoles.map((r) => r.name.toLowerCase()))
+    let candidateName = `${normalizedRoleName} (${suffix})`.slice(0, 100)
+    let n = 2
+    while (existingNames.has(candidateName.toLowerCase())) {
+      candidateName = `${normalizedRoleName} (${suffix} ${n++})`.slice(0, 100)
+    }
+    targetRole = await prisma.websiteRole.create({
+      data: {
+        configId: config.id,
+        name: candidateName,
+        landingPath: '/',
+        allowedModules: [],
+      },
+    })
+  }
+
+  const created = await prisma.credential.create({
+    data: {
+      websiteId,
+      roleId: targetRole.id,
+      usernameEncrypted: encryptSecret(username),
+      passwordEncrypted,
+    },
+    include: { role: true },
+  })
+
+  return {
+    id: created.id,
+    roleName: created.role?.name || normalizedRoleName,
+    username,
+  }
 }
 
 async function processExecuteRun({ data, signal }: { jobId: string; data: RunJobData; signal: AbortSignal }) {
@@ -679,7 +969,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
 
   try {
     const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
-    const { policy, vault, savedStorageState, primaryCred, runRoleSlug } =
+    const { policy, vault, savedStorageState, primaryCred, runRoleSlug, availableCredentials } =
       await buildWebsiteExecutionContext(run.task.website, run.task.roleId, {
         skipSavedSession: authGoal,
       })
@@ -693,6 +983,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       savedStorageState,
       primaryCred: !authGoal ? primaryCred : undefined,
       runRoleSlug,
+      availableCredentials,
     })
   } catch (err: any) {
     const existing = await prisma.run
@@ -721,6 +1012,10 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       prisma.stepLog.findMany({ where: { runId }, orderBy: { startedAt: 'asc' } }),
       prisma.runFinding.findMany({ where: { runId }, orderBy: { createdAt: 'asc' } }),
     ])
+    const autonomousErrStepLogs = stepLogs.filter((step: any) =>
+      Boolean(step.requestSummary && (step.requestSummary as any).autonomousStepId)
+    )
+    const errOverviewSteps = autonomousErrStepLogs.length > 0 ? autonomousErrStepLogs : stepLogs
     const overviewInput = {
       goal: run.goal || run.task.prompt || run.task.title,
       websiteName: run.task.website.name,
@@ -729,7 +1024,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
       terminationDetail: errMsg,
       scope: run.testScope as any,
-      steps: stepLogs.map((step: any) => ({
+      steps: errOverviewSteps.map((step: any) => ({
         stepId: step.requestSummary?.autonomousStepId || step.stepId,
         status: step.status,
         checkPerformed: step.checkPerformed,
@@ -812,12 +1107,52 @@ export function markRunCancelled(runId: string) {
   runQueue.cancel(`run-${runId}`)
 }
 
-const pendingApprovals = new Map<string, { runId: string; resolve: (approved: boolean) => void }>()
+const pendingApprovals = new Map<
+  string,
+  { runId: string; prompt: ApprovalPrompt; resolve: (approved: boolean) => void }
+>()
+
+export function getPendingApprovalPrompt(runId: string): ApprovalPrompt | null {
+  const now = Date.now()
+  for (const entry of pendingApprovals.values()) {
+    if (entry.runId === runId && new Date(entry.prompt.expiresAt).getTime() > now) {
+      return entry.prompt
+    }
+  }
+  return null
+}
 
 export function resolveRunApproval(runId: string, approvalId: string, approved: boolean): boolean {
   const entry = pendingApprovals.get(approvalId)
   if (!entry || entry.runId !== runId) return false
   pendingApprovals.delete(approvalId)
   entry.resolve(approved)
+  return true
+}
+
+const pendingCredentialRequests = new Map<
+  string,
+  { runId: string; prompt: CredentialPrompt; resolve: (res: CredentialResponse | null) => void }
+>()
+
+export function getPendingCredentialPrompt(runId: string): CredentialPrompt | null {
+  const now = Date.now()
+  for (const entry of pendingCredentialRequests.values()) {
+    if (entry.runId === runId && new Date(entry.prompt.expiresAt).getTime() > now) {
+      return entry.prompt
+    }
+  }
+  return null
+}
+
+export function resolveRunCredentialRequest(
+  runId: string,
+  requestId: string,
+  response: CredentialResponse
+): boolean {
+  const entry = pendingCredentialRequests.get(requestId)
+  if (!entry || entry.runId !== runId) return false
+  pendingCredentialRequests.delete(requestId)
+  entry.resolve(response)
   return true
 }

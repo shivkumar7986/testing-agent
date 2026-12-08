@@ -217,6 +217,49 @@ export const ApprovalPrompt = z.object({
 })
 export type ApprovalPrompt = z.infer<typeof ApprovalPrompt>
 
+export const SavedCredentialOption = z.object({
+  id: z.string(),
+  roleName: z.string(),
+  username: z.string(),
+})
+export type SavedCredentialOption = z.infer<typeof SavedCredentialOption>
+
+export const CredentialPrompt = z.object({
+  requestId: z.string(),
+  runId: z.string(),
+  websiteId: z.string(),
+  websiteName: z.string(),
+  mode: z.enum(['select', 'input']),
+  savedCredentials: z.array(SavedCredentialOption).default([]),
+  reason: z.string(),
+  expiresAt: z.string(),
+})
+export type CredentialPrompt = z.infer<typeof CredentialPrompt>
+
+export const CredentialResponse = z.object({
+  action: z.enum(['use_saved', 'use_custom', 'cancel']),
+  credentialId: z.string().optional(),
+  username: z.string().max(200).optional(),
+  password: z.string().max(200).optional(),
+  roleName: z.string().max(80).optional(),
+  saveToWebsite: z.boolean().default(true),
+})
+export type CredentialResponse = z.infer<typeof CredentialResponse>
+
+export interface CapturedRegistrationCredential {
+  username: string
+  password: string
+  roleName: string
+  sourceUrl: string
+}
+
+export interface EmptySectionGap {
+  section: string
+  indicator: string
+  triggerId?: string
+  triggerLabel?: string
+}
+
 export const TerminationReason = z.enum([
   'goal_complete',
   'budget_steps',

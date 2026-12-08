@@ -212,6 +212,28 @@ export async function verifyExpectation(
     }
   }
 
+  // Recognize clean in-page AJAX login / overlay completion when URL stays on the same route
+  if (!met && !ctx?.isSubmission && expect.kind === 'url_changes') {
+    const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
+    const hasNewErrorAlert = newAlerts.some((a) =>
+      /\b(error|failed|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable)\b/i.test(a)
+    )
+    const nonStaticFailedReqs = post.telemetry.failedRequests.filter(
+      (r) =>
+        !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) &&
+        (r.status === 0 || r.status >= 400)
+    )
+    if (
+      pre.dialogs.length > post.dialogs.length &&
+      !hasNewErrorAlert &&
+      !pageError &&
+      nonStaticFailedReqs.length === 0
+    ) {
+      met = true
+      detail = `Overlay closed cleanly after action (in-page login/update on ${post.pathname})`
+    }
+  }
+
   // Do not false-fail text_appears when a clean route navigation succeeded with zero errors
   if (!met && !ctx?.isSubmission && expect.kind === 'text_appears') {
     const preBase = pre.pathname.split('?')[0]
@@ -326,11 +348,34 @@ export async function verifyExpectation(
     }
   }
 
+  let forcedServerError = false
+  if (met && !ctx?.isSubmission && expect.kind === 'state_toggles') {
+    const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+    const serverFailedReq = post.telemetry.failedRequests.find(
+      (r) =>
+        !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) &&
+        r.status >= 500
+    )
+    const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
+    const serverErrAlert =
+      post.telemetry.dialogMessages.find((m) => serverErrRe.test(m)) ||
+      newAlerts.find((a) => serverErrRe.test(a))
+    if (serverFailedReq || serverErrAlert) {
+      met = false
+      forcedServerError = true
+      const reqDesc = serverFailedReq
+        ? `${serverFailedReq.method} ${serverFailedReq.url} returned HTTP ${serverFailedReq.status}`
+        : ''
+      detail = [reqDesc, serverErrAlert].filter(Boolean).join(' — ') || 'Server error after action'
+    }
+  }
+
   let verdict: 'met' | 'not_met' | 'unclear' = met ? 'met' : 'not_met'
   if (
     !met &&
     !ctx?.isSubmission &&
     !emittedSubmissionFinding &&
+    !forcedServerError &&
     !pageError &&
     !detail.includes('already on page') &&
     post.fingerprint !== pre.fingerprint &&

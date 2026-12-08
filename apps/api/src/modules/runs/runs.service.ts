@@ -2,11 +2,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { prisma } from '@testing-agent/db'
 import { buildFallbackRunOverview } from '@testing-agent/ai'
-import type { ModelRoutingConfig } from '@testing-agent/shared'
+import type { CredentialResponse, ModelRoutingConfig } from '@testing-agent/shared'
 import {
   buildWebsiteExecutionContext,
+  getPendingApprovalPrompt,
+  getPendingCredentialPrompt,
   markRunCancelled,
   resolveRunApproval,
+  resolveRunCredentialRequest,
   runQueue,
 } from '../../queues/producers'
 import { emitRunEvent, getLatestRunFrame } from '../../realtime/eventBridge'
@@ -162,6 +165,10 @@ export const runsService = {
       (totalCases > 0 ? Math.round((passedCases / totalCases) * 100) : 0)
     let overview = reportSummary?.overview ?? null
     if (!overview && ['passed', 'failed', 'error', 'cancelled'].includes(run.status)) {
+      const autonomousStepLogs = run.stepLogs.filter((step: any) =>
+        Boolean(step.requestSummary && (step.requestSummary as any).autonomousStepId)
+      )
+      const overviewSteps = autonomousStepLogs.length > 0 ? autonomousStepLogs : run.stepLogs
       overview = buildFallbackRunOverview({
         goal: run.goal || run.task.prompt || run.task.title,
         websiteName: run.task.website.name,
@@ -170,7 +177,7 @@ export const runsService = {
         terminationReason: run.terminationReason,
         terminationDetail: reportSummary?.terminationDetail,
         scope: run.testScope as any,
-        steps: run.stepLogs.map((step: any) => ({
+        steps: overviewSteps.map((step: any) => ({
           stepId: step.requestSummary?.autonomousStepId || step.stepId,
           status: step.status,
           checkPerformed: step.checkPerformed,
@@ -184,6 +191,7 @@ export const runsService = {
           errorMessage: step.errorMessage,
         })),
         findings: run.findings.map((finding) => ({
+          stepId: finding.stepId,
           category: finding.category,
           severity: finding.severity,
           title: finding.title,
@@ -198,6 +206,8 @@ export const runsService = {
         ? findRecordedVideoUrl(run.id)
         : null)
 
+    const isRunActive = run.status === 'running' || run.status === 'queued'
+
     return {
       ...run,
       taskTitle: run.task.title,
@@ -210,10 +220,9 @@ export const runsService = {
       failedCases,
       overview,
       videoUrl: resolvedVideoUrl,
-      latestFrame:
-        run.status === 'running' || run.status === 'queued'
-          ? getLatestRunFrame(run.id) ?? null
-          : null,
+      latestFrame: isRunActive ? getLatestRunFrame(run.id) ?? null : null,
+      pendingApproval: isRunActive ? getPendingApprovalPrompt(run.id) : null,
+      pendingCredentialPrompt: isRunActive ? getPendingCredentialPrompt(run.id) : null,
       stepLogs: run.stepLogs,
     }
   },
@@ -305,6 +314,22 @@ export const runsService = {
       throw new AppError(404, 'APPROVAL_NOT_FOUND', 'Approval request expired or was already handled')
     }
     return { runId, approvalId, approved }
+  },
+
+  async respondToCredentialRequest(
+    runId: string,
+    requestId: string,
+    payload: CredentialResponse
+  ) {
+    const ok = resolveRunCredentialRequest(runId, requestId, payload)
+    if (!ok) {
+      throw new AppError(
+        404,
+        'CREDENTIAL_REQUEST_NOT_FOUND',
+        'Credential request expired or was already handled'
+      )
+    }
+    return { runId, requestId, action: payload.action }
   },
 
   async deleteRun(id: string, actor: { sub: string; name: string; role: string }) {

@@ -1,7 +1,10 @@
 import crypto from 'node:crypto'
 import type { Frame, Page } from 'playwright'
+import type { EmptySectionGap } from '@testing-agent/shared'
 import type { SecretVault } from '../index'
 import type { TelemetryCollector, TelemetrySnapshot } from './telemetry'
+
+export type { EmptySectionGap }
 
 export const EXPLICIT_MODAL_SELECTOR = [
   '[role="dialog"][aria-modal="true"]',
@@ -100,6 +103,7 @@ export interface ObservedElement {
   awaitingParent?: boolean
   framePath?: string[]
   actionHint?: string
+  hrefPath?: string
   toggleCls?: string
   sig: string
 }
@@ -132,6 +136,7 @@ export interface Observation {
   hasFloatingPopup: boolean
   alerts: string[]
   forms: ObservedFormSummary[]
+  emptySections?: EmptySectionGap[]
   tables: Array<{ id: string; name: string; columns: string[]; rowCount: number; sampleRows: string[][] }>
   brokenImages: Array<{ src: string; alt: string }>
   elements: ObservedElement[]
@@ -458,36 +463,105 @@ async function observeFrameElements(
       const scanRoot = activeDialog || document.body || document.documentElement
       collect(scanRoot, false)
 
-      // Detect hidden <input type="file"> ONLY when its field container is visible (prevents hidden wizard step leakage)
+      // Detect hidden <input type="file"> ONLY when its immediate field wrapper is visible (prevents hidden wizard step leakage)
       const fileTriggerMap = new Map<Element, string>()
       let fileLinkIdx = 1
+      const navOrSubmitBtnRe =
+        /\b(next|back|previous|submit|continue|cancel|close|preview|register|save)\b/i
       if (scanRoot) {
+        const isAncestorHidden = (node: Element | null): boolean => {
+          let cur: Element | null = node
+          while (cur && cur !== document.body && cur !== document.documentElement) {
+            const s = window.getComputedStyle(cur)
+            if (s.display === 'none' || s.visibility === 'hidden') return true
+            cur = cur.parentElement
+          }
+          return false
+        }
+        const hasNavOrSubmitBtn = (node: Element): boolean =>
+          Array.from(
+            node.querySelectorAll(
+              'button, input[type="submit"], input[type="button"], a.btn, [role="button"]'
+            )
+          ).some((b) => {
+            if (!isVis(b)) return false
+            const t = norm(
+              (b as HTMLInputElement).value || b.getAttribute('aria-label') || b.textContent || ''
+            )
+            return Boolean(t && navOrSubmitBtnRe.test(t))
+          })
+
         for (const fileInp of Array.from(scanRoot.querySelectorAll('input[type="file"]'))) {
           if (isVis(fileInp)) continue
-          const group =
-            fileInp.closest(
-              '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, section, fieldset'
-            ) || fileInp.parentElement
+          const immParent = fileInp.parentElement
+          if (!immParent || isAncestorHidden(immParent) || isCollapsedAncestor(immParent)) {
+            continue
+          }
+
+          let group: Element | null = null
+          let walk: Element | null = immParent
+          for (let depth = 0; depth < 3 && walk; depth++, walk = walk.parentElement) {
+            const wTag = walk.tagName.toUpperCase()
+            if (['BODY', 'HTML', 'MAIN', 'FORM'].includes(wTag)) break
+            if (isAncestorHidden(walk) || isCollapsedAncestor(walk)) break
+            const visNonFileInputs = Array.from(
+              walk.querySelectorAll(
+                'input:not([type="hidden"]):not([type="file"]):not([type="submit"]):not([type="button"]), select, textarea'
+              )
+            ).filter(isVis).length
+            if (visNonFileInputs > 1 || hasNavOrSubmitBtn(walk)) break
+            if (isVis(walk)) {
+              group = walk
+              if (
+                walk.matches(
+                  '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, [class*="upload" i], [class*="file" i], label'
+                )
+              ) {
+                break
+              }
+            }
+          }
           if (!group || !isVis(group) || isCollapsedAncestor(group)) continue
 
           const idAttr = fileInp.id || ''
           const forLblNode = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null
+          const rawForText =
+            forLblNode && !isErrorLabelNode(forLblNode) ? norm(forLblNode.textContent || '') : ''
+          const safeForLabel =
+            rawForText && rawForText.length <= 55 && !/^note\s*:/i.test(rawForText) ? rawForText : ''
+          const tightGroupLabel = Array.from(group.querySelectorAll('label:not(.error), h4, h5, h6'))
+            .filter((n) => isVis(n) && !isErrorLabelNode(n))
+            .map((n) => norm(n.textContent || ''))
+            .find((t) => t.length >= 2 && t.length <= 55 && !/^note\s*:/i.test(t))
+          const shortGroupP = Array.from(group.querySelectorAll('p'))
+            .filter((n) => isVis(n) && !isErrorLabelNode(n))
+            .map((n) => norm(n.textContent || ''))
+            .find((t) => t.length >= 2 && t.length <= 55 && !/^note\s*:/i.test(t))
           const groupLabel = firstNonEmpty(
-            forLblNode && !isErrorLabelNode(forLblNode) ? forLblNode.textContent : '',
-            group.querySelector('label:not(.error), h4, h5, h6, p')?.textContent,
+            safeForLabel,
+            tightGroupLabel || '',
             fileInp.getAttribute('aria-label'),
             humanizeId(fileInp.getAttribute('name') || idAttr),
+            shortGroupP || '',
             'Upload File'
           ).slice(0, 70)
+
+          const isNotNavOrSubmit = (n: Element): boolean => {
+            const t = norm(
+              (n as HTMLInputElement).value || n.getAttribute('aria-label') || n.textContent || ''
+            )
+            return !t || !navOrSubmitBtnRe.test(t)
+          }
 
           const clickableUploadBtn =
             Array.from(
               group.querySelectorAll('button, [role="button"], [onclick], i[class*="upload" i], svg')
-            ).find((n) => n !== fileInp && isVis(n)) ||
+            ).find((n) => n !== fileInp && isVis(n) && isNotNavOrSubmit(n)) ||
             Array.from(group.querySelectorAll('[class*="upload" i]')).find(
               (n) =>
                 n !== fileInp &&
                 isVis(n) &&
+                isNotNavOrSubmit(n) &&
                 !n.querySelector('button, [role="button"], input:not([type="hidden"])')
             ) ||
             null
@@ -575,13 +649,30 @@ async function observeFrameElements(
           tag === 'button' ||
           el.getAttribute('role') === 'button' ||
           el.matches('a.btn, a[class*="btn"]')
-        if (!inNavChrome && isButtonOrBtnLink) {
+        if (!inNavChrome) {
           const txt = norm(
-            (el as HTMLInputElement).value || el.getAttribute('aria-label') || el.textContent || ''
+            (el as HTMLInputElement).value ||
+              el.getAttribute('aria-label') ||
+              el.getAttribute('title') ||
+              el.textContent ||
+              ''
           )
           if (
+            isButtonOrBtnLink &&
             /\b(preview|next|continue|submit|register|create\s*account|save|create|confirm|apply|add\s*image|crop)\b/i.test(
               txt
+            )
+          ) {
+            return true
+          }
+          if (
+            /\b(add\s+(?:skills?|education|experience|memberships?|services?|awards?|images?|working\s+hours|hours)|upload)\b/i.test(
+              txt
+            ) ||
+            Boolean(
+              el.querySelector(
+                'i[class*="pencil" i], i[class*="edit" i], svg[data-icon*="pencil" i], svg[data-icon*="edit" i]'
+              )
             )
           ) {
             return true
@@ -945,7 +1036,7 @@ async function observeFrameElements(
           return cleanFallbackHeading
         })()
 
-        const name = firstNonEmpty(
+        let name = firstNonEmpty(
           isFileTrigger ? fileTriggerMap.get(el) : '',
           el.getAttribute('aria-label'),
           ariaLabelledByText,
@@ -961,6 +1052,73 @@ async function observeFrameElements(
           humanizeId(idAttr),
           iconName ? `icon:${iconName}` : ''
         ).slice(0, 80)
+
+        const rawVisibleText = norm(el.textContent || '')
+        const isGenericEditTrigger =
+          !isInputButton &&
+          tag !== 'input' &&
+          tag !== 'select' &&
+          tag !== 'textarea' &&
+          (/^(icon:)?(pencil|edit|pen|camera)$/i.test(name.trim()) ||
+            (!rawVisibleText && Boolean(iconName && /^(pencil|edit|pen|camera)$/i.test(iconName))))
+
+        if (isGenericEditTrigger) {
+          const genericStopRe =
+            /^(edit|add|upload|save|cancel|close|delete|remove|n\/?a|none|no\s+record(?:\s+found)?|not\s+added)$/i
+          let contextLabel = ''
+          let walk: Element | null = el.parentElement
+          for (let depth = 0; depth < 3 && walk; depth++, walk = walk.parentElement) {
+            const wTag = walk.tagName.toUpperCase()
+            if (['BODY', 'HTML', 'MAIN', 'FORM'].includes(wTag)) break
+            if (walk.querySelectorAll('h1, h2, h3, h4, h5, h6').length > 2) break
+
+            const labelNodes = Array.from(
+              walk.querySelectorAll(
+                'h1, h2, h3, h4, h5, h6, label, dt, strong, b, .card-title, .section-title, .field-label, .title, .heading'
+              )
+            ).filter((n) => isVis(n) && n !== el && !el.contains(n) && !n.contains(el) && !n.closest('button, a'))
+
+            const picked: string[] = []
+            for (const ln of labelNodes) {
+              const t = norm(ln.textContent || '').replace(/[*:\s]+$/, '').trim()
+              if (
+                t.length >= 2 &&
+                t.length <= 42 &&
+                !genericStopRe.test(t) &&
+                !picked.some((p) => p.toLowerCase() === t.toLowerCase())
+              ) {
+                picked.push(t)
+                if (picked.length >= 3) break
+              }
+            }
+            if (picked.length > 0) {
+              contextLabel = picked.join(' / ').slice(0, 60)
+              break
+            }
+
+            const prevSib = el.previousElementSibling
+            if (prevSib && isVis(prevSib) && !prevSib.matches('button, a, input, select, textarea')) {
+              const pt = norm(prevSib.textContent || '').replace(/[*:\s]+$/, '').trim()
+              if (pt.length >= 2 && pt.length <= 55 && !genericStopRe.test(pt)) {
+                contextLabel = pt.slice(0, 60)
+                break
+              }
+            }
+
+            const clone = walk.cloneNode(true) as HTMLElement
+            clone
+              .querySelectorAll('button, a, input, select, textarea, svg, i, script, style')
+              .forEach((n) => n.remove())
+            const ownTxt = norm(clone.textContent || '').replace(/[*:\s]+$/, '').trim()
+            if (ownTxt.length >= 2 && ownTxt.length <= 55 && !genericStopRe.test(ownTxt)) {
+              contextLabel = ownTxt.slice(0, 60)
+              break
+            }
+          }
+          if (contextLabel) {
+            name = `Edit "${contextLabel}"`.slice(0, 80)
+          }
+        }
 
         if (
           !name &&
@@ -1026,6 +1184,19 @@ async function observeFrameElements(
           if (Object.keys(c).length > 0) constraints = c
         }
 
+        const linkedFileRef = el.getAttribute('data-agent-file-ref') || ''
+        const linkedFileInput = linkedFileRef
+          ? (document.querySelector(
+              `input[type="file"][data-agent-file-id="${CSS.escape(linkedFileRef)}"]`
+            ) as HTMLInputElement | null)
+          : null
+        if (linkedFileInput) {
+          const linkedAccept = (linkedFileInput.getAttribute('accept') || '').trim()
+          if (linkedAccept && !constraints?.accept) {
+            constraints = { ...(constraints || {}), accept: linkedAccept.slice(0, 60) }
+          }
+        }
+
         const rowContext =
           role === 'button' || role === 'link' || role === 'checkbox'
             ? extractRowContext(el)
@@ -1034,15 +1205,66 @@ async function observeFrameElements(
         const isFileControl = isFileTrigger || role === 'file' || (tag === 'input' && typeAttr === 'file')
         const uploadScope = isFileControl
           ? el.closest(
-              '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, [class*="col-"], .row, section'
+              '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .card, .panel, .box, [class*="upload" i], [class*="resume" i], .col, [class*="col-"], .row, section'
             ) || el.parentElement
           : null
         const uploadFormScope = isFileControl ? el.closest('form') || uploadScope : null
         const placeholderImgRe = /default|placeholder|avatar-empty|no-image/i
-        const hasUploadedImg =
+        const uploadScopeHasError = Boolean(
+          uploadScope &&
+            Array.from(
+              uploadScope.querySelectorAll(
+                '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .help-block, [role="alert"], small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"]'
+              )
+            ).some((errNode) => {
+              if (!isVis(errNode) || errNode.closest('button, a')) return false
+              const errTxt = norm(errNode.textContent || '')
+              return (
+                errTxt.length >= 3 &&
+                /\b(required|invalid|error|please\s+upload|unsupported|must\s+be|only\s+pdf|only\s+image|file|resume|image)\b/i.test(
+                  errTxt
+                )
+              )
+            })
+        )
+        const scopeFileInputs: HTMLInputElement[] = []
+        if (linkedFileInput) scopeFileInputs.push(linkedFileInput)
+        if (uploadScope) {
+          for (const fi of Array.from(uploadScope.querySelectorAll('input[type="file"]'))) {
+            if (!scopeFileInputs.includes(fi as HTMLInputElement)) {
+              scopeFileInputs.push(fi as HTMLInputElement)
+            }
+          }
+        }
+        const hasUploadedFilenameText = Boolean(
+          uploadScope &&
+            Array.from(uploadScope.querySelectorAll('a, span, p, div, small, strong, li')).some(
+              (node) => {
+                if (!isVis(node) || node.children.length > 2) return false
+                const txt = norm(node.textContent || '')
+                if (!txt || txt.length > 140) return false
+                if (
+                  /\b(allowed|supported|accepted|only|format|formats|upload\s+your|max\s+size)\b/i.test(
+                    txt
+                  )
+                ) {
+                  return false
+                }
+                return /[a-z0-9_-]+\.(pdf|docx?|png|jpe?g|webp)\b/i.test(txt)
+              }
+            )
+        )
+        const hasUploadedFile =
           isFileControl &&
+          !uploadScopeHasError &&
           Boolean(
-            (tag === 'input' && typeAttr === 'file' && Boolean(inp.value)) ||
+            (tag === 'input' &&
+              typeAttr === 'file' &&
+              (((inp as HTMLInputElement).files?.length ?? 0) > 0 || Boolean(inp.value))) ||
+              scopeFileInputs.some(
+                (fi) => (fi.files?.length ?? 0) > 0 || Boolean((fi.value || '').trim())
+              ) ||
+              hasUploadedFilenameText ||
               (uploadScope &&
                 Array.from(uploadScope.querySelectorAll('img')).some((img) => {
                   if (!isVis(img)) return false
@@ -1068,11 +1290,15 @@ async function observeFrameElements(
                 Array.from(uploadFormScope.querySelectorAll('input[type="hidden"]')).some((hid) => {
                   const h = hid as HTMLInputElement
                   const key = `${h.name || ''} ${h.id || ''}`
-                  return /image|avatar|photo|pic|crop/i.test(key) && (h.value || '').trim().length > 10
+                  const valTrim = (h.value || '').trim()
+                  return (
+                    (/image|avatar|photo|pic|crop/i.test(key) && valTrim.length > 10) ||
+                    (/resume|cv|document|file/i.test(key) && valTrim.length >= 3)
+                  )
                 }))
           )
         const hintParts = [
-          hasUploadedImg ? 'uploaded=true' : '',
+          hasUploadedFile ? 'uploaded=true' : '',
           idAttr ? `#${idAttr}` : '',
           typeof el.className === 'string' ? norm(el.className).slice(0, 50) : '',
           el.getAttribute('href') || '',
@@ -1171,6 +1397,43 @@ async function observeFrameElements(
                 .join('|')
             : undefined
 
+        let hrefPath: string | undefined
+        const isNavRegion =
+          region === 'header' || region === 'sidebar' || region === 'popup' || region === 'footer'
+        const isModalOrAjaxTrigger =
+          el.hasAttribute('data-toggle') ||
+          el.hasAttribute('data-bs-toggle') ||
+          el.hasAttribute('data-target') ||
+          el.hasAttribute('data-bs-target') ||
+          el.hasAttribute('data-remote') ||
+          el.hasAttribute('data-fancybox') ||
+          el.hasAttribute('onclick') ||
+          /\b(modal|popup|fancybox|dialog|ajax|btn)\b/i.test(clsStr)
+        if (tag === 'a' && isNavRegion && !isModalOrAjaxTrigger) {
+          const rawHref = (el.getAttribute('href') || '').trim()
+          if (
+            rawHref &&
+            rawHref !== '#' &&
+            !rawHref.startsWith('#') &&
+            !/^(javascript|mailto|tel):/i.test(rawHref)
+          ) {
+            try {
+              const parsedHref = new URL(rawHref, window.location.href)
+              if (
+                parsedHref.origin === window.location.origin &&
+                !/_add\b|\badd_|edit_|delete_|modal|popup/i.test(parsedHref.pathname)
+              ) {
+                const normalizedPath = `${parsedHref.pathname}${parsedHref.search}`
+                  .replace(/\/{2,}/g, '/')
+                  .slice(0, 80)
+                if (normalizedPath) hrefPath = normalizedPath
+              }
+            } catch {
+              // ignore malformed href
+            }
+          }
+        }
+
         elements.push({
           id: agentId,
           tag,
@@ -1205,6 +1468,7 @@ async function observeFrameElements(
           ...(awaitingParent ? { awaitingParent: true } : {}),
           ...(fPath.length ? { framePath: fPath } : {}),
           ...(hintParts ? { actionHint: hintParts } : {}),
+          ...(hrefPath ? { hrefPath } : {}),
           ...(toggleCls ? { toggleCls } : {}),
           sig: `${baseSig}|${occ}`,
         })
@@ -1227,6 +1491,7 @@ async function observeFrameElements(
           hasFloatingPopup: visiblePopups.length > 0,
           alerts: [] as string[],
           forms: [] as ObservedFormSummary[],
+          emptySections: [] as EmptySectionGap[],
           tables: [] as Array<{
             id: string
             name: string
@@ -1645,6 +1910,233 @@ async function observeFrameElements(
         scroll = { scrollY, maxScrollY, pct, atBottom, hasFooter, footerInView }
       }
 
+      const emptySections: EmptySectionGap[] = []
+      if (dialogs.length === 0) {
+        const seenSectionKeys = new Set<string>()
+        const seenTriggerIds = new Set<string>()
+        const CHROME_EX_SEL =
+          'header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"], [role="search"], .navbar, .header, .footer'
+        const EMPTY_TEXT_RE =
+          /\b(no\s+record(?:\s+found)?|no\s+data(?:\s+available)?|no\s+awards?|no\s+images?|not\s+added|nothing\s+added)\b/i
+        const ADD_UPLOAD_TRIGGER_RE =
+          /(^\s*\+\s*add\b|\badd\s+(?:working\s+hours|hours|skill|skills|education|experience|membership|memberships|service|services|award|awards|images?|photos?|resume|cv|portfolio|project|certificate)\b|\bupload\b)/i
+        const EDIT_TRIGGER_RE = /^Edit\s+"(.+)"$/i
+
+        const addGap = (gap: EmptySectionGap) => {
+          if (emptySections.length >= 12) return
+          const secKey = gap.section.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+          if (!secKey || seenSectionKeys.has(secKey)) return
+          if (gap.triggerId && seenTriggerIds.has(gap.triggerId)) return
+          seenSectionKeys.add(secKey)
+          if (gap.triggerId) seenTriggerIds.add(gap.triggerId)
+          emptySections.push(gap)
+        }
+
+        const readHeadingFromContainer = (box: Element): string => {
+          const headingNode = Array.from(
+            box.querySelectorAll(
+              'h1, h2, h3, h4, h5, h6, .card-title, .section-title, .box-title, .panel-title, legend, strong, label'
+            )
+          ).find((h) => {
+            if (!isVis(h) || h.closest('button, a, form input')) return false
+            const t = norm(h.textContent || '').replace(/[*:\s]+$/, '').trim()
+            return (
+              t.length >= 2 &&
+              t.length <= 55 &&
+              !EMPTY_TEXT_RE.test(t) &&
+              !ADD_UPLOAD_TRIGGER_RE.test(t)
+            )
+          })
+          return headingNode ? norm(headingNode.textContent || '').replace(/[*:\s]+$/, '').trim() : ''
+        }
+
+        const findTriggerInContainer = (
+          box: Element,
+          matcher: (info: ObservedElement) => boolean
+        ): ObservedElement | undefined => {
+          for (const node of Array.from(box.querySelectorAll('[data-agent-id]'))) {
+            const id = node.getAttribute('data-agent-id') || ''
+            if (!id) continue
+            const info = elements.find((e) => e.id === id)
+            if (info && info.state.enabled && matcher(info)) return info
+          }
+          return undefined
+        }
+
+        // 1. Empty-state sections ("No Record Found", "No Data", "No Awards", "No Images", "Not Added", etc.)
+        const sectionCandidates = Array.from(
+          document.querySelectorAll(
+            'section, article, .card, .panel, .box, .widget, [class*="section" i], [class*="card" i], [class*="box" i], [class*="block" i], [class*="profile-" i], div'
+          )
+        ).filter((el) => {
+          if (!isVis(el) || el.closest(CHROME_EX_SEL)) return false
+          const r = el.getBoundingClientRect()
+          if (r.width < 120 || r.height < 30 || r.height > 1400) return false
+          const txt = norm(el.textContent || '')
+          if (!txt || txt.length > 900 || !EMPTY_TEXT_RE.test(txt)) return false
+          const hasTighterChild = Array.from(el.children).some((ch) => {
+            if (!isVis(ch)) return false
+            const ct = norm(ch.textContent || '')
+            return (
+              ct.length > 0 &&
+              ct.length < txt.length &&
+              EMPTY_TEXT_RE.test(ct) &&
+              Boolean(readHeadingFromContainer(ch))
+            )
+          })
+          return !hasTighterChild
+        })
+
+        for (const box of sectionCandidates) {
+          if (emptySections.length >= 12) break
+          const heading = readHeadingFromContainer(box)
+          const rawTxt = norm(box.textContent || '')
+          const m = rawTxt.match(EMPTY_TEXT_RE)
+          const indicator = m ? m[0] : 'empty'
+          const trigger =
+            findTriggerInContainer(box, (e) => ADD_UPLOAD_TRIGGER_RE.test(e.name)) ||
+            (box.parentElement
+              ? findTriggerInContainer(box.parentElement, (e) => ADD_UPLOAD_TRIGGER_RE.test(e.name))
+              : undefined)
+          const sectionLabel =
+            heading ||
+            (trigger?.name ? trigger.name.replace(/^\+?\s*(add|upload)\s+/i, '').trim() : '')
+          if (sectionLabel && (trigger || heading)) {
+            addGap({
+              section: sectionLabel.slice(0, 60),
+              indicator,
+              ...(trigger ? { triggerId: trigger.id, triggerLabel: trigger.name.slice(0, 60) } : {}),
+            })
+          }
+        }
+
+        // 2. Inline-edit blank fields (`Edit "..."` icon triggers with blank value areas)
+        for (const elInfo of elements) {
+          if (emptySections.length >= 12) break
+          if (
+            elInfo.region === 'header' ||
+            elInfo.region === 'footer' ||
+            elInfo.region === 'sidebar' ||
+            !elInfo.state.enabled
+          ) {
+            continue
+          }
+          const em = elInfo.name.match(EDIT_TRIGGER_RE)
+          if (!em) continue
+          const ctxLabel = em[1].trim()
+          const domEl = document.querySelector(`[data-agent-id="${CSS.escape(elInfo.id)}"]`)
+          if (!domEl || domEl.closest(CHROME_EX_SEL)) continue
+          let box: Element | null = domEl.parentElement
+          for (let d = 0; d < 2 && box && box.parentElement; d++) {
+            const txtLen = norm(box.textContent || '').length
+            if (txtLen >= ctxLabel.length && box.querySelectorAll('[data-agent-id]').length <= 4) break
+            box = box.parentElement
+          }
+          if (!box) continue
+          const clone = box.cloneNode(true) as HTMLElement
+          clone
+            .querySelectorAll('h1, h2, h3, h4, h5, h6, label, strong, button, a, svg, i, script, style')
+            .forEach((n) => n.remove())
+          let remaining = norm(clone.textContent || '')
+          for (const part of ctxLabel.split(/\s*[/,|]\s*/)) {
+            const p = part.trim()
+            if (p.length >= 2) {
+              remaining = remaining.replace(
+                new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
+                ''
+              )
+            }
+          }
+          remaining = remaining.replace(/[:\-—–/|,.\s]+/g, '').trim()
+          if (!remaining || /^(n\/?a|none|null|not\s*set|not\s*specified|-+)$/i.test(remaining)) {
+            addGap({
+              section: ctxLabel.slice(0, 60),
+              indicator: 'blank value',
+              triggerId: elInfo.id,
+              triggerLabel: elInfo.name.slice(0, 60),
+            })
+          }
+        }
+
+        // 3. Un-uploaded resume / media / sparse skills triggers
+        const MEDIA_OR_SKILL_TRIGGER_RE =
+          /\b(upload(?:\s+(?:resume|cv|document|photo|image|file))?|add\s+(?:skills?|images?|photos?|awards?|achievements?|working\s+hours|hours|education|experience|memberships?|services?))\b/i
+        for (const elInfo of elements) {
+          if (emptySections.length >= 12) break
+          if (
+            elInfo.region === 'header' ||
+            elInfo.region === 'footer' ||
+            elInfo.region === 'sidebar' ||
+            !elInfo.state.enabled
+          ) {
+            continue
+          }
+          if (!MEDIA_OR_SKILL_TRIGGER_RE.test(elInfo.name)) continue
+          if (elInfo.actionHint?.includes('uploaded=true')) continue
+          const domEl = document.querySelector(`[data-agent-id="${CSS.escape(elInfo.id)}"]`)
+          if (!domEl || domEl.closest(CHROME_EX_SEL)) continue
+          const sectionBox =
+            domEl.closest(
+              'section, article, .card, .panel, .box, [class*="section" i], [class*="card" i], [class*="box" i], [class*="block" i]'
+            ) ||
+            domEl.parentElement?.parentElement ||
+            domEl.parentElement
+          if (!sectionBox) continue
+          const boxHeading = readHeadingFromContainer(sectionBox)
+          const rawBoxText = norm(sectionBox.textContent || '')
+          const inferredSection =
+            boxHeading ||
+            (/\bresume|cv\b/i.test(`${rawBoxText} ${elInfo.name}`)
+              ? 'Resume'
+              : elInfo.name.replace(/^\+?\s*(add|upload)\s+/i, '').trim())
+          if (!inferredSection) continue
+
+          if (/\badd\s+skills?\b/i.test(elInfo.name)) {
+            const chipCount = sectionBox.querySelectorAll(
+              '.badge, .chip, .tag, .skill, [class*="skill-item" i], [class*="tag" i], li'
+            ).length
+            if (chipCount <= 1 || EMPTY_TEXT_RE.test(rawBoxText)) {
+              addGap({
+                section: inferredSection.slice(0, 60),
+                indicator: chipCount === 1 ? 'only 1 skill' : 'no skills',
+                triggerId: elInfo.id,
+                triggerLabel: elInfo.name.slice(0, 60),
+              })
+            }
+            continue
+          }
+
+          const clone = sectionBox.cloneNode(true) as HTMLElement
+          clone
+            .querySelectorAll('h1, h2, h3, h4, h5, h6, button, a, svg, i, script, style')
+            .forEach((n) => n.remove())
+          const bodyWithoutHeading = norm(clone.textContent || '')
+          const hasRealMedia = Array.from(sectionBox.querySelectorAll('img')).some((img) => {
+            if (!isVis(img)) return false
+            const src = img.getAttribute('src') || ''
+            return Boolean(src && !/default|placeholder|avatar-empty|no-image|icon|logo/i.test(src))
+          })
+          const hasUploadedDocLink = Array.from(sectionBox.querySelectorAll('a[href]')).some((a) => {
+            const href = a.getAttribute('href') || ''
+            return /\.(pdf|docx?|rtf)(\?|$)/i.test(href)
+          })
+          const looksEmptyOrPlaceholder =
+            EMPTY_TEXT_RE.test(rawBoxText) ||
+            /\b(upload\s+your|no\s+file|click\s+to\s+upload|drag\s+and\s+drop|pdf|doc|supported\s+format)\b/i.test(
+              bodyWithoutHeading
+            ) ||
+            bodyWithoutHeading.length < 18
+          if (looksEmptyOrPlaceholder && !hasRealMedia && !hasUploadedDocLink) {
+            addGap({
+              section: inferredSection.slice(0, 60),
+              indicator: /\bupload\b/i.test(elInfo.name) ? 'not uploaded' : 'empty',
+              triggerId: elInfo.id,
+              triggerLabel: elInfo.name.slice(0, 60),
+            })
+          }
+        }
+      }
+
       const fullBodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
       const bodyTextSample =
         fullBodyText.length <= 24000
@@ -1666,6 +2158,7 @@ async function observeFrameElements(
         hasFloatingPopup: visiblePopups.length > 0,
         alerts,
         forms,
+        emptySections,
         tables,
         brokenImages,
         uploadedPreviewSig,
@@ -1779,6 +2272,7 @@ export async function observe(
     hasFloatingPopup: mainRaw.hasFloatingPopup,
     alerts: mergedAlerts,
     forms: mainRaw.forms,
+    ...(mainRaw.emptySections?.length ? { emptySections: mainRaw.emptySections } : {}),
     tables: mainRaw.tables,
     brokenImages: mainRaw.brokenImages,
     elements: allElements.slice(0, 150),
@@ -1792,7 +2286,7 @@ export async function observe(
   }
 }
 
-function formatElementLine(e: ObservedElement): string {
+function formatElementLine(e: ObservedElement, lockedClickIds?: Set<string>): string {
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const flags = [
     e.widget ? `[${e.widget}]` : '',
@@ -1818,12 +2312,14 @@ function formatElementLine(e: ObservedElement): string {
     e.constraints?.validationMessage ? `INVALID="${esc(e.constraints.validationMessage)}"` : '',
     e.rowContext ? `row="${esc(e.rowContext)}"` : '',
     e.iconName ? `icon=${e.iconName}` : '',
+    e.role === 'link' && e.hrefPath ? `href="${esc(e.hrefPath)}"` : '',
     e.actionHint?.includes('uploaded=true') ? 'uploaded' : '',
     e.optionsCount !== undefined ? `optsCount=${e.optionsCount}` : '',
     e.options && e.options.length
       ? `opts=[${e.options.map(esc).join(', ')}]${e.optionsCount && e.optionsCount > e.options.length ? ` (+${e.optionsCount - e.options.length} more)` : ''}`
       : '',
     e.framePath && e.framePath.length ? `frame=${e.framePath.join('>')}` : '',
+    lockedClickIds?.has(e.id) ? '[ALREADY_TRIED_SKIP]' : '',
   ]
     .filter(Boolean)
     .join(' ')
@@ -1832,15 +2328,31 @@ function formatElementLine(e: ObservedElement): string {
 
 export function serializeObservation(
   obs: Observation,
-  opts?: { uploadedDone?: boolean }
+  opts?: {
+    uploadedDone?: boolean
+    confirmedUploadSigs?: Set<string>
+    lockedClickIds?: Set<string>
+  }
 ): string {
-  const fileElIds = opts?.uploadedDone
-    ? new Set(
-        obs.elements
-          .filter((e) => e.role === 'file' || e.widget === 'file_trigger')
-          .map((e) => e.id)
-      )
-    : null
+  const fileElIds =
+    opts?.confirmedUploadSigs && opts.confirmedUploadSigs.size > 0
+      ? new Set(
+          obs.elements
+            .filter(
+              (e) =>
+                (e.role === 'file' || e.widget === 'file_trigger') &&
+                (opts.confirmedUploadSigs!.has(e.sig.toLowerCase()) ||
+                  opts.confirmedUploadSigs!.has((e.name || '').toLowerCase()))
+            )
+            .map((e) => e.id)
+        )
+      : opts?.uploadedDone
+        ? new Set(
+            obs.elements
+              .filter((e) => e.role === 'file' || e.widget === 'file_trigger')
+              .map((e) => e.id)
+          )
+        : null
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const metaBits = [
     `PAGE_TYPE=${obs.pageType}`,
@@ -1920,13 +2432,23 @@ export function serializeObservation(
       lines.push(`FORM_STATUS ${f.id}: ${btnPart} | ${missPart}${emptyPart}${invalidPart}${pwdPart}`)
     }
   }
+  if (obs.emptySections && obs.emptySections.length > 0) {
+    const gapText = obs.emptySections
+      .map((g) =>
+        g.triggerId
+          ? `${esc(g.section)} (${g.triggerId} "${esc((g.triggerLabel || '').replace(/"/g, ''))}")`
+          : `${esc(g.section)} (${esc(g.indicator)})`
+      )
+      .join(', ')
+    lines.push(`EMPTY_SECTIONS: ${gapText}`)
+  }
 
   const regionOrder: ElementRegion[] = ['popup', 'modal', 'tabs', 'main', 'sidebar', 'header', 'footer']
   for (const reg of regionOrder) {
     const group = obs.elements.filter((e) => e.region === reg)
     if (!group.length) continue
     lines.push(`[${reg.toUpperCase()}]`)
-    for (const e of group) lines.push(formatElementLine(e))
+    for (const e of group) lines.push(formatElementLine(e, opts?.lockedClickIds))
   }
 
   return lines.join('\n')

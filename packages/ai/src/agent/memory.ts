@@ -13,12 +13,21 @@ export interface StepSummary {
 export type AgentHint = 'stuck' | 'stale_handle' | 'policy_block'
 
 const VALIDATION_ITEM_RE = /\bvalidat|\berror|\binvalid\s*format|\bempty\s*submit|\brequired\s*field/i
+const PURE_VALIDATION_TITLE_RE =
+  /\b(empty|invalid|error|required\s*field|negative\s+validat|form\s+validat)\b/i
 const FINAL_SUBMIT_ITEM_RE =
-  /\b(submit|register|registration|confirm|success\s+message|confirmation)\b/i
+  /\b(submit|submission|register|registration|confirm|success\s+message|confirmation)\b/i
+
+function isPureValidationItem(item: ChecklistItem): boolean {
+  const blob = `${item.title} ${item.scenarios.join(' ')}`
+  if (!VALIDATION_ITEM_RE.test(blob)) return false
+  if (!FINAL_SUBMIT_ITEM_RE.test(blob)) return true
+  return PURE_VALIDATION_TITLE_RE.test(item.title) && !FINAL_SUBMIT_ITEM_RE.test(item.title)
+}
 
 function isFinalSubmitItem(item: ChecklistItem): boolean {
   const blob = `${item.title} ${item.scenarios.join(' ')}`
-  return !VALIDATION_ITEM_RE.test(blob) && FINAL_SUBMIT_ITEM_RE.test(blob)
+  return FINAL_SUBMIT_ITEM_RE.test(blob) && !isPureValidationItem(item)
 }
 
 export class RunMemory {
@@ -38,6 +47,7 @@ export class RunMemory {
   hasUploadedImage = false
   hasRanValidationChecks = false
   hasSubmittedForm = false
+  hasMutatedNonAuthForm = false
 
   constructor(scope: TestScope) {
     this.scope = structuredClone(scope)
@@ -90,6 +100,12 @@ export class RunMemory {
     }
   }
 
+  markStepPassed(stepId: string) {
+    this.passedStepIds.add(stepId)
+    this.failedStepIds.delete(stepId)
+    this.unclearStepIds.delete(stepId)
+  }
+
   record(
     preFingerprint: string,
     actions: AgentAction[],
@@ -106,6 +122,7 @@ export class RunMemory {
       diff?: string
       actionSummaries?: string[]
       detail?: string
+      maxFormSteps?: number
     }
   ) {
     if (actions.length === 0) {
@@ -155,8 +172,16 @@ export class RunMemory {
       if (item && !item.evidenceStepIds.includes(stepId)) {
         item.evidenceStepIds.push(stepId)
       }
-      const limit = item?.area === 'forms' ? Math.max(maxStepsPerItem, 20) : maxStepsPerItem
-      if (item && item.status === 'in_progress' && item.evidenceStepIds.length >= limit) {
+      const limit =
+        item?.area === 'forms'
+          ? Math.max(maxStepsPerItem, opts?.maxFormSteps ?? 20)
+          : maxStepsPerItem
+      if (
+        item &&
+        item.status === 'in_progress' &&
+        item.evidenceStepIds.length >= limit &&
+        (verdict !== 'met' || item.evidenceStepIds.length > limit)
+      ) {
         item.status = 'blocked'
         item.note = `Exceeded max ${limit} steps for this item`
       }
@@ -197,9 +222,7 @@ export class RunMemory {
       const item = this.item(u.itemId)
       if (!item) continue
       const lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
-      const hasPassingEvidence = item.evidenceStepIds.some((id) => this.passedStepIds.has(id))
-      const isConfirmedFinalSubmit =
-        isFinalSubmitItem(item) && this.hasSubmittedForm && hasPassingEvidence
+      const isConfirmedFinalSubmit = isFinalSubmitItem(item) && this.hasSubmittedForm
       if (
         u.status === 'passed' &&
         !isConfirmedFinalSubmit &&
@@ -220,14 +243,32 @@ export class RunMemory {
       ) {
         if (item.status === 'pending') item.status = 'in_progress'
         rejectionNotes.push(
-          `Cannot mark ${item.id} ("${item.title}") passed yet — you have not actually clicked the final Submit/Register button and confirmed submission.`
+          `Cannot mark ${item.id} ("${item.title}") passed — no form submission was performed in this run. If the item was already applied/completed for this account (so no form opened), mark it "blocked" with a clear note stating that it was already applied/completed before this run.`
+        )
+        continue
+      }
+      const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
+      const isLoginOnlyItem =
+        /\b(log\s*in|sign\s*in|authenticat)\b/i.test(item.title) &&
+        !/\b(profile|form|edit|update|complete|improve)\b/i.test(item.title)
+      if (
+        u.status === 'passed' &&
+        item.risk === 'mutating' &&
+        !isLoginOnlyItem &&
+        /\b(fill|complete|update|edit|improve|better)\b/i.test(itemBlob) &&
+        !this.hasMutatedNonAuthForm
+      ) {
+        if (item.status === 'pending') item.status = 'in_progress'
+        rejectionNotes.push(
+          `Cannot mark ${item.id} ("${item.title}") passed yet — you clicked Submit without actually filling, editing, or uploading any profile/form fields. Inspect empty or improvable fields/sections (e.g. bio, skills, uploads, awards) and update at least one field before submitting.`
         )
         continue
       }
       if (
         u.status === 'passed' &&
         !this.hasRanValidationChecks &&
-        VALIDATION_ITEM_RE.test(`${item.title} ${item.scenarios.join(' ')}`)
+        VALIDATION_ITEM_RE.test(`${item.title} ${item.scenarios.join(' ')}`) &&
+        !(this.hasSubmittedForm && isFinalSubmitItem(item))
       ) {
         if (item.status === 'pending') item.status = 'in_progress'
         rejectionNotes.push(

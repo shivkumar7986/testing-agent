@@ -56,10 +56,57 @@ function buildDemoPng(width = 256, height = 256): Buffer {
   ])
 }
 
-const DEMO_PDF = Buffer.from(
-  '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000056 00000 n \n0000000112 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n182\n%%EOF\n',
-  'ascii'
-)
+function buildDemoPdf(): Buffer {
+  const textLines = [
+    'QA Demo Resume',
+    'Name: Alex Morgan - Senior Software Engineer',
+    'Summary: Experienced full-stack developer specializing in TypeScript, Node.js, and automated quality engineering.',
+    'Skills: TypeScript, React, Node.js, PostgreSQL, Playwright, REST APIs, CI/CD, Agile Testing.',
+    'Experience: Lead Engineer at Demo Tech Solutions (2021 - Present) - Built scalable web applications and QA tooling.',
+    'Education: B.S. in Computer Science, State University (2017 - 2021).',
+  ]
+  const ops = [
+    'BT',
+    '/F1 12 Tf',
+    '50 750 Td',
+    '16 TL',
+    ...textLines.map((line, i) => `${i === 0 ? '' : 'T* '}(${line.replace(/[()\\]/g, '')}) Tj`),
+    'ET',
+  ].join('\n')
+  const streamBuf = Buffer.from(ops, 'ascii')
+
+  const objs = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `5 0 obj\n<< /Length ${streamBuf.length} >>\nstream\n${ops}\nendstream\nendobj\n`,
+  ]
+
+  const header = '%PDF-1.4\n%\xE2\xE3\xCF\xD3\n'
+  const chunks: Buffer[] = [Buffer.from(header, 'binary')]
+  const offsets: number[] = [0]
+  let cursor = chunks[0].length
+
+  for (const obj of objs) {
+    offsets.push(cursor)
+    const buf = Buffer.from(obj, 'ascii')
+    chunks.push(buf)
+    cursor += buf.length
+  }
+
+  const xrefStart = cursor
+  const xrefLines = [
+    `xref\n0 ${objs.length + 1}\n`,
+    '0000000000 65535 f \n',
+    ...offsets.slice(1).map((off) => `${String(off).padStart(10, '0')} 00000 n \n`),
+    `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`,
+  ]
+  chunks.push(Buffer.from(xrefLines.join(''), 'ascii'))
+  return Buffer.concat(chunks)
+}
+
+const DEMO_PDF = buildDemoPdf()
 
 export interface ActResult {
   stale: boolean
@@ -136,8 +183,10 @@ interface ClickSubmitMeta {
   inCropOrAlertDialog: boolean
 }
 
+const AUTH_LOGIN_LABEL_RE = /\b(log\s*in|sign\s*in)\b/i
+
 const FINAL_SUBMIT_EXPLICIT_RE =
-  /\b(register|submit(?:\s+application)?|send\s+application|create\s+(?:account|user|profile)|finish|complete\s+(?:registration|application|order)|place\s+order|checkout|save\s+(?:profile|account|changes|user|form|application))\b/i
+  /\b(register|submit(?:\s+application)?|send\s+application|apply\s+(?:temporary\s+details|details|for\s+this\s+job|changes|and\s+submit)|create\s+(?:account|user|profile)|finish|complete\s+(?:registration|application|order)|place\s+order|checkout|save\s+(?:profile|account|changes|user|form|application))\b/i
 
 const NON_FINAL_ACTION_RE =
   /\b(add\s*image|crop|close|cancel|dismiss|preview|next|continue|back|previous|sign\s*up|apply\s*now|ok|confirm\s*crop|reset|clear)\b/i
@@ -149,8 +198,20 @@ const MODAL_CLOSE_LABEL_RE =
 
 function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   if (meta.inCropOrAlertDialog) return false
+  if (AUTH_LOGIN_LABEL_RE.test(label)) return false
   if (SEARCH_ACTION_RE.test(label) || NON_FINAL_ACTION_RE.test(label)) return false
+  if (/\b(apply\s*now|apply\s*filter|apply\s*crop)\b/i.test(label)) return false
   if (meta.isNativeSubmit && meta.formFieldCount >= 1) return true
+  if (meta.inForm && meta.formFieldCount >= 1 && /\bapply\b/i.test(label)) return true
+  if (
+    meta.inForm &&
+    meta.formFieldCount >= 1 &&
+    /^(add|save|update|submit)(\s+(skill|skills|education|experience|membership|service|services|award|awards|hours|working\s+hours|details|profile|changes))?$/i.test(
+      label.trim()
+    )
+  ) {
+    return true
+  }
   return FINAL_SUBMIT_EXPLICIT_RE.test(label)
 }
 
@@ -590,7 +651,9 @@ async function executeAction(
       const loc = await resolveHandle(page, action.agentId, elInfo)
       if (!loc) return { stale: true, summary: `Stale handle ${action.agentId}` }
 
-      await loc.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => {})
+      if (elInfo?.region !== 'header' && elInfo?.region !== 'popup') {
+        await loc.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => {})
+      }
       if (elInfo?.inDialog || obs.dialogs.length > 0) {
         await waitForElementStable(loc, 800)
       }
@@ -613,28 +676,59 @@ async function executeAction(
 
         const clickMeta: ClickSubmitMeta = await loc
           .evaluate((el) => {
+            const countVisibleFields = (root: Element | null, selector: string) =>
+              root
+                ? Array.from(root.querySelectorAll(selector)).filter((n) => {
+                    const s = window.getComputedStyle(n)
+                    const r = n.getBoundingClientRect()
+                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+                  }).length
+                : 0
+
             const tag = el.tagName.toLowerCase()
             const type = ((el as HTMLInputElement).type || '').toLowerCase()
             const isNativeSubmit =
               (tag === 'button' && (!type || type === 'submit')) || (tag === 'input' && type === 'submit')
             const form = el.closest('form')
-            const formFieldCount = form
-              ? Array.from(
-                  form.querySelectorAll(
-                    'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]), select, textarea'
-                  )
-                ).filter((n) => {
-                  const s = window.getComputedStyle(n)
-                  const r = n.getBoundingClientRect()
-                  return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
-                }).length
-              : 0
-            const inCropOrAlertDialog = Boolean(
+            let inForm = Boolean(form)
+            let formFieldCount = countVisibleFields(
+              form,
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]), select, textarea'
+            )
+
+            const inStrictCropOrAlert = Boolean(
               el.closest(
-                '[role="alertdialog"], .jconfirm, .swal2-container, .croppie-container, .cropper-container, [id*="crop" i]'
+                '[role="alertdialog"], .swal2-container, .croppie-container, .cropper-container, [id*="crop" i]'
               )
             )
-            return { isNativeSubmit, inForm: Boolean(form), formFieldCount, inCropOrAlertDialog }
+            const jconfirm = el.closest('.jconfirm')
+            let inCropOrAlertDialog = inStrictCropOrAlert
+            if (jconfirm) {
+              const jconfirmFieldCount = countVisibleFields(
+                jconfirm,
+                'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+              )
+              if (jconfirmFieldCount === 0) {
+                inCropOrAlertDialog = true
+              } else if (!form || formFieldCount === 0) {
+                inForm = true
+                formFieldCount = jconfirmFieldCount
+              }
+            } else if (!inCropOrAlertDialog && (!form || formFieldCount === 0)) {
+              const modalBox = el.closest('.modal, [role="dialog"], dialog[open]')
+              if (modalBox) {
+                const modalFieldCount = countVisibleFields(
+                  modalBox,
+                  'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+                )
+                if (modalFieldCount >= 1) {
+                  inForm = true
+                  formFieldCount = modalFieldCount
+                }
+              }
+            }
+
+            return { isNativeSubmit, inForm, formFieldCount, inCropOrAlertDialog }
           })
           .catch(() => ({ isNativeSubmit: false, inForm: false, formFieldCount: 0, inCropOrAlertDialog: false }))
 
@@ -674,8 +768,88 @@ async function executeAction(
                 clicked = true
               }
             }
+            if (!clicked && /timeout|intercepts pointer events/i.test(msg)) {
+              const markedParent = await loc
+                .evaluate((el) => {
+                  const menuRoot = el.closest('.dropdown, .dropdown-menu, [class*="menu" i], li')
+                  if (!menuRoot) return false
+                  const parentDropdown =
+                    menuRoot.classList.contains('dropdown-menu') && menuRoot.parentElement
+                      ? menuRoot.parentElement
+                      : menuRoot
+                  const toggle =
+                    parentDropdown.querySelector(
+                      '[data-toggle="dropdown"], [data-bs-toggle="dropdown"], [aria-haspopup], .dropdown-toggle, > a, > button'
+                    ) || parentDropdown
+                  toggle.setAttribute('data-agent-hover-target', '1')
+                  return true
+                })
+                .catch(() => false)
+              if (markedParent) {
+                let hoverScope: Page | FrameLocator = page
+                if (elInfo?.framePath?.length) {
+                  for (const frameSel of elInfo.framePath) {
+                    hoverScope = hoverScope.frameLocator(frameSel)
+                  }
+                }
+                const hoverLoc = hoverScope.locator('[data-agent-hover-target="1"]').first()
+                await hoverLoc.hover({ timeout: 1500 }).catch(() => {})
+                await page.waitForTimeout(250).catch(() => {})
+                await hoverLoc
+                  .evaluate((el) => el.removeAttribute('data-agent-hover-target'))
+                  .catch(() => {})
+                try {
+                  await loc.click({ timeout: 2500 })
+                  clicked = true
+                } catch {
+                  // Fall through to interception error reporting
+                }
+              }
+            }
             if (!clicked && /timeout|intercepts pointer events|disabled/i.test(msg)) {
               const interceptor = await diagnoseInterceptor(loc)
+              const isNavLinkRegion =
+                elInfo?.region === 'header' ||
+                elInfo?.region === 'sidebar' ||
+                elInfo?.region === 'popup'
+              const hrefPath = isNavLinkRegion
+                ? await loc
+                    .evaluate((el, fallbackHref) => {
+                      const anchor = el.tagName.toLowerCase() === 'a' ? el : el.closest('a')
+                      if (!anchor) return ''
+                      const cls = typeof anchor.className === 'string' ? anchor.className : ''
+                      if (
+                        anchor.hasAttribute('data-toggle') ||
+                        anchor.hasAttribute('data-bs-toggle') ||
+                        anchor.hasAttribute('data-target') ||
+                        anchor.hasAttribute('data-bs-target') ||
+                        anchor.hasAttribute('data-remote') ||
+                        anchor.hasAttribute('data-fancybox') ||
+                        anchor.hasAttribute('onclick') ||
+                        /\b(modal|popup|btn)\b/i.test(cls)
+                      ) {
+                        return ''
+                      }
+                      const raw = (anchor.getAttribute('href') || fallbackHref || '').trim()
+                      if (!raw || raw.startsWith('#') || /^(javascript|mailto|tel):/i.test(raw)) return ''
+                      try {
+                        const u = new URL(raw, window.location.href)
+                        if (u.origin !== window.location.origin) return ''
+                        if (/_add\b|\badd_|edit_|delete_|modal|popup/i.test(u.pathname)) return ''
+                        return `${u.pathname}${u.search}`.replace(/\/{2,}/g, '/').slice(0, 80)
+                      } catch {
+                        return ''
+                      }
+                    }, elInfo?.hrefPath || '')
+                    .catch(() => '')
+                : ''
+              if (hrefPath) {
+                return {
+                  stale: false,
+                  error: `Click on "${label}" was blocked (intercepted by ${interceptor || 'overlay/dropdown'}). This link points to "${hrefPath}" — use { "type": "navigate", "path": "${hrefPath}" } instead.`,
+                  summary: `Click "${label}" blocked`,
+                }
+              }
               return {
                 stale: false,
                 error: interceptor
@@ -754,6 +928,56 @@ async function executeAction(
             await waitForAnimationsSettled(page, 600)
           }
 
+          if (!isSubmission && obs.dialogs.length > 0 && AUTH_LOGIN_LABEL_RE.test(label)) {
+            const preUrl = obs.url
+            await page
+              .waitForFunction(
+                ({ explicitSel, fallbackSel, errSel, startUrl }) => {
+                  if (window.location.href !== startUrl) return true
+                  const dialogs = Array.from(
+                    document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)
+                  ).filter((el) => {
+                    if (el.getAttribute('aria-hidden') === 'true') return false
+                    const s = window.getComputedStyle(el)
+                    if (
+                      s.display === 'none' ||
+                      s.visibility === 'hidden' ||
+                      parseFloat(s.opacity || '1') <= 0.05
+                    ) {
+                      return false
+                    }
+                    const r = el.getBoundingClientRect()
+                    return r.width > 80 && r.height > 80
+                  })
+                  if (dialogs.length === 0) return true
+                  return dialogs.some((dlg) =>
+                    Array.from(dlg.querySelectorAll(errSel)).some((errEl) => {
+                      const s = window.getComputedStyle(errEl)
+                      const r = errEl.getBoundingClientRect()
+                      return (
+                        s.display !== 'none' &&
+                        s.visibility !== 'hidden' &&
+                        r.width > 0 &&
+                        r.height > 0 &&
+                        (errEl.textContent || '').trim().length > 0
+                      )
+                    })
+                  )
+                },
+                {
+                  explicitSel: EXPLICIT_MODAL_SELECTOR,
+                  fallbackSel: FALLBACK_MODAL_SELECTOR,
+                  errSel:
+                    '[role="alert"], .alert-danger, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error',
+                  startUrl: preUrl,
+                },
+                { timeout: 4500 }
+              )
+              .catch(() => {})
+            await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {})
+            await waitForAnimationsSettled(page, 600)
+          }
+
           if (isSubmission) {
             const settled = await waitForPostSubmitSettled(page, {
               navPromise,
@@ -784,37 +1008,143 @@ async function executeAction(
       }
 
       if (action.type === 'upload') {
-        const isPdf = action.fileKind === 'pdf'
-        const payload = isPdf
-          ? { name: 'demo-document.pdf', mimeType: 'application/pdf', buffer: DEMO_PDF }
-          : { name: 'demo-avatar.png', mimeType: 'image/png', buffer: buildDemoPng(1000, 1000) }
-        const tagInfo = await loc
-          .evaluate((el) => ({
-            tag: el.tagName.toLowerCase(),
-            type: ((el as HTMLInputElement).type || '').toLowerCase(),
+        const initialPdfHint =
+          action.fileKind === 'pdf' ||
+          (action.fileKind === undefined &&
+            /\b(resume|cv|document|pdf|docx?|attachment|cover\s*letter)\b/i.test(label))
+        const uploadMeta = await loc
+          .evaluate((el, wantPdf) => {
+            const isInputPaneActive = (inp: Element | null): boolean => {
+              if (!inp) return false
+              let cur: Element | null = inp.parentElement
+              while (cur && cur !== document.body && cur !== document.documentElement) {
+                const s = window.getComputedStyle(cur)
+                if (s.display === 'none' || s.visibility === 'hidden') return false
+                cur = cur.parentElement
+              }
+              return true
+            }
+            const pickByKind = (candidates: HTMLInputElement[], pdfPreferred: boolean) => {
+              const active = candidates.filter(isInputPaneActive)
+              if (active.length <= 1) return active[0] || null
+              const pdfRe = /pdf|doc|resume|cv/i
+              const imgRe = /image|png|jpe?g|webp|avatar|photo|pic|img/i
+              const matched = active.find((c) => {
+                const meta = `${c.getAttribute('accept') || ''} ${c.name || ''} ${c.id || ''}`
+                return pdfPreferred ? pdfRe.test(meta) : imgRe.test(meta) && !pdfRe.test(meta)
+              })
+              return matched || active[0]
+            }
+
+            const tag = el.tagName.toLowerCase()
+            const type = ((el as HTMLInputElement).type || '').toLowerCase()
+            let fileInput: HTMLInputElement | null =
+              tag === 'input' && type === 'file' ? (el as HTMLInputElement) : null
+
+            if (!fileInput) {
+              const fileRef = el.getAttribute('data-agent-file-ref') || ''
+              if (fileRef) {
+                const refInput = document.querySelector(
+                  `input[type="file"][data-agent-file-id="${CSS.escape(fileRef)}"]`
+                ) as HTMLInputElement | null
+                if (isInputPaneActive(refInput)) fileInput = refInput
+              }
+            }
+            if (!fileInput) {
+              const forAttr =
+                el.getAttribute('for') || el.closest('label[for]')?.getAttribute('for') || ''
+              if (forAttr) {
+                const byId = document.getElementById(forAttr)
+                if (
+                  byId &&
+                  byId.tagName.toLowerCase() === 'input' &&
+                  (byId as HTMLInputElement).type === 'file' &&
+                  isInputPaneActive(byId)
+                ) {
+                  fileInput = byId as HTMLInputElement
+                } else {
+                  const byName = document.querySelector(
+                    `input[type="file"][name="${CSS.escape(forAttr)}"]`
+                  ) as HTMLInputElement | null
+                  if (isInputPaneActive(byName)) fileInput = byName
+                }
+              }
+            }
+            if (!fileInput) {
+              const container =
+                el.closest(
+                  '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .card, .panel, .box, .modal, [role="dialog"], [class*="card" i], [class*="section" i], [class*="upload" i], [class*="resume" i], form, .col, .row, section'
+                ) || el.parentElement
+              if (container) {
+                const allCands = Array.from(
+                  container.querySelectorAll('input[type="file"]')
+                ) as HTMLInputElement[]
+                fileInput = pickByKind(allCands, wantPdf)
+              }
+            }
+
+            const accept = (
+              fileInput?.getAttribute('accept') ||
+              el.getAttribute('accept') ||
+              ''
+            ).trim()
+            const inputName = (
+              fileInput?.getAttribute('name') ||
+              el.getAttribute('name') ||
+              ''
+            ).trim()
+            const inputId = (fileInput?.getAttribute('id') || el.getAttribute('id') || '').trim()
+            const visibleLabel = (
+              el.getAttribute('aria-label') ||
+              el.getAttribute('title') ||
+              el.textContent ||
+              ''
+            )
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 120)
+
+            return { tag, type, accept, inputName, inputId, visibleLabel }
+          }, initialPdfHint)
+          .catch(() => ({
+            tag: '',
+            type: '',
+            accept: '',
+            inputName: '',
+            inputId: '',
+            visibleLabel: '',
           }))
-          .catch(() => ({ tag: '', type: '' }))
 
         if (
-          tagInfo.tag === 'textarea' ||
-          tagInfo.tag === 'select' ||
-          (tagInfo.tag === 'input' && tagInfo.type !== 'file')
+          uploadMeta.tag === 'textarea' ||
+          uploadMeta.tag === 'select' ||
+          (uploadMeta.tag === 'input' && uploadMeta.type !== 'file')
         ) {
           return {
             stale: false,
-            error: `Element "${label}" is a ${tagInfo.tag} (${tagInfo.type || 'text'}) field, not a file upload control. Use upload only on role="file" or [file_trigger] elements.`,
+            error: `Element "${label}" is a ${uploadMeta.tag} (${uploadMeta.type || 'text'}) field, not a file upload control. Use upload only on role="file" or [file_trigger] elements.`,
             summary: `Upload skipped — "${label}" is not a file input`,
           }
         }
 
-        if (tagInfo.tag === 'input' && tagInfo.type === 'file') {
+        const acceptCombined = `${uploadMeta.accept} ${elInfo?.constraints?.accept || ''}`.trim()
+        const acceptExplicitlyDocOnly =
+          /(\.pdf|application\/pdf|\.docx?\b)/i.test(acceptCombined) &&
+          !/image\/|\.(png|jpe?g|gif|webp)\b/i.test(acceptCombined)
+        const combinedUploadHint = `${label} ${uploadMeta.visibleLabel} ${uploadMeta.inputName} ${uploadMeta.inputId} ${acceptCombined}`
+        const isPdf =
+          action.fileKind === 'pdf' ||
+          acceptExplicitlyDocOnly ||
+          (action.fileKind === undefined &&
+            /\b(resume|cv|document|pdf|docx?|attachment|cover\s*letter)\b/i.test(
+              combinedUploadHint
+            ))
+        const payload = isPdf
+          ? { name: 'demo-resume.pdf', mimeType: 'application/pdf', buffer: DEMO_PDF }
+          : { name: 'demo-avatar.png', mimeType: 'image/png', buffer: buildDemoPng(1000, 1000) }
+
+        if (uploadMeta.tag === 'input' && uploadMeta.type === 'file') {
           await loc.setInputFiles(payload, { timeout: 6000 })
-          await loc
-            .evaluate((el) => {
-              el.dispatchEvent(new Event('input', { bubbles: true }))
-              el.dispatchEvent(new Event('change', { bubbles: true }))
-            })
-            .catch(() => {})
         } else {
           const countVisibleModals = () =>
             page
@@ -867,43 +1197,67 @@ async function executeAction(
             if (fileRef) {
               const linkedInput = page.locator(`input[type="file"][data-agent-file-id="${fileRef}"]`).first()
               if ((await linkedInput.count().catch(() => 0)) > 0) {
-                await linkedInput.setInputFiles(payload, { timeout: 6000 })
-                await linkedInput
-                  .evaluate((el) => {
-                    el.dispatchEvent(new Event('input', { bubbles: true }))
-                    el.dispatchEvent(new Event('change', { bubbles: true }))
+                const linkedPaneActive = await linkedInput
+                  .evaluate((inp) => {
+                    let cur: Element | null = inp.parentElement
+                    while (cur && cur !== document.body && cur !== document.documentElement) {
+                      const s = window.getComputedStyle(cur)
+                      if (s.display === 'none' || s.visibility === 'hidden') return false
+                      cur = cur.parentElement
+                    }
+                    return true
                   })
-                  .catch(() => {})
-                uploadedViaFallback = true
+                  .catch(() => false)
+                if (linkedPaneActive) {
+                  await linkedInput.setInputFiles(payload, { timeout: 6000 })
+                  uploadedViaFallback = true
+                }
               }
             }
 
-            // 2. Fallback: look for a direct <input type="file"> via `for` or enclosing container
+            // 2. Fallback: look for a direct <input type="file"> via `for` or enclosing container (active wizard pane only)
             if (!uploadedViaFallback) {
               const containerFileSelector = await loc
-                .evaluate((el) => {
+                .evaluate((el, preferPdf) => {
+                  const isInputPaneActive = (node: Element | null): boolean => {
+                    if (!node) return false
+                    let cur: Element | null = node.parentElement
+                    while (cur && cur !== document.body && cur !== document.documentElement) {
+                      const s = window.getComputedStyle(cur)
+                      if (s.display === 'none' || s.visibility === 'hidden') return false
+                      cur = cur.parentElement
+                    }
+                    return true
+                  }
+
                   let inp: HTMLInputElement | null = null
                   const forAttr =
                     el.getAttribute('for') || el.closest('label[for]')?.getAttribute('for') || ''
                   if (forAttr) {
                     const byId = document.getElementById(forAttr)
-                    if (byId && byId.tagName.toLowerCase() === 'input' && (byId as HTMLInputElement).type === 'file') {
+                    if (
+                      byId &&
+                      byId.tagName.toLowerCase() === 'input' &&
+                      (byId as HTMLInputElement).type === 'file' &&
+                      isInputPaneActive(byId)
+                    ) {
                       inp = byId as HTMLInputElement
                     } else {
-                      inp = document.querySelector(
+                      const byName = document.querySelector(
                         `input[type="file"][name="${CSS.escape(forAttr)}"]`
                       ) as HTMLInputElement | null
+                      if (isInputPaneActive(byName)) inp = byName
                     }
                   }
                   if (!inp) {
                     const container =
                       el.closest(
-                        '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, .row, section'
+                        '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .card, .panel, .box, .modal, [role="dialog"], [class*="card" i], [class*="section" i], [class*="upload" i], [class*="resume" i], form, .col, .row, section'
                       ) || el.parentElement
                     if (container) {
-                      const candidates = Array.from(
-                        container.querySelectorAll('input[type="file"]')
-                      ) as HTMLInputElement[]
+                      const candidates = (
+                        Array.from(container.querySelectorAll('input[type="file"]')) as HTMLInputElement[]
+                      ).filter(isInputPaneActive)
                       const hintKey = (
                         forAttr ||
                         el.getAttribute('data-target') ||
@@ -915,15 +1269,23 @@ async function executeAction(
                         .replace(/^#/, '')
                         .trim()
                         .toLowerCase()
-                      if (hintKey && candidates.length > 1) {
-                        inp =
-                          candidates.find(
-                            (c) =>
-                              c.id.toLowerCase() === hintKey ||
-                              c.name.toLowerCase() === hintKey ||
-                              c.id.toLowerCase().includes(hintKey) ||
-                              c.name.toLowerCase().includes(hintKey)
-                          ) || candidates[0]
+                      if (candidates.length > 1) {
+                        const pdfRe = /pdf|doc|resume|cv/i
+                        const imgRe = /image|png|jpe?g|webp|avatar|photo|pic|img/i
+                        const kindMatch = candidates.find((c) => {
+                          const meta = `${c.getAttribute('accept') || ''} ${c.name || ''} ${c.id || ''}`
+                          return preferPdf ? pdfRe.test(meta) : imgRe.test(meta) && !pdfRe.test(meta)
+                        })
+                        const keyMatch = hintKey
+                          ? candidates.find(
+                              (c) =>
+                                c.id.toLowerCase() === hintKey ||
+                                c.name.toLowerCase() === hintKey ||
+                                c.id.toLowerCase().includes(hintKey) ||
+                                c.name.toLowerCase().includes(hintKey)
+                            )
+                          : undefined
+                        inp = keyMatch || kindMatch || candidates[0]
                       } else {
                         inp = candidates[0] || null
                       }
@@ -933,18 +1295,12 @@ async function executeAction(
                   const token = `ft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
                   inp.setAttribute('data-agent-file-target', token)
                   return `[data-agent-file-target="${token}"]`
-                })
+                }, isPdf)
                 .catch(() => null)
 
               if (containerFileSelector) {
                 const targetInput = page.locator(containerFileSelector).first()
                 await targetInput.setInputFiles(payload, { timeout: 5000 })
-                await targetInput
-                  .evaluate((el) => {
-                    el.dispatchEvent(new Event('input', { bubbles: true }))
-                    el.dispatchEvent(new Event('change', { bubbles: true }))
-                  })
-                  .catch(() => {})
                 uploadedViaFallback = true
               }
             }
@@ -967,7 +1323,7 @@ async function executeAction(
                   }
                   const container =
                     el.closest(
-                      '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, .row, section'
+                      '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .card, .panel, .box, .modal, [role="dialog"], [class*="card" i], [class*="section" i], [class*="upload" i], [class*="resume" i], form, .col, .row, section'
                     ) || el.parentElement
                   if (!container) return null
                   const btn = Array.from(

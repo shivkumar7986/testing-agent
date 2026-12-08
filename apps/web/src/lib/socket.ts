@@ -7,9 +7,9 @@ import type { Run, StepLog } from '@/mocks/data/runs.mock'
 import { apiClient } from '@/lib/apiClient'
 import { getWsUrl } from '@/lib/apiBase'
 import { useAuthStore } from '@/stores/auth.store'
-import type { RunOverviewSummary } from '@testing-agent/shared'
+import type { CredentialPrompt, RunOverviewSummary } from '@testing-agent/shared'
 
-const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS !== 'false'
+const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
 const isActiveRun = (status: string) => status === 'running' || status === 'queued'
 type RunFinishedPayload = Omit<Run, 'overview'> & { overview?: RunOverviewSummary | null }
 
@@ -25,6 +25,13 @@ export function useRunSocket(runId: string) {
     elementLabel: string
     reason: string
     expiresAt: string
+  } | null>(null)
+  const [pendingCredentialPrompt, setPendingCredentialPrompt] = useState<CredentialPrompt | null>(null)
+  const [savedCredentialNotice, setSavedCredentialNotice] = useState<{
+    websiteId: string
+    roleName: string
+    username: string
+    receivedAt: number
   } | null>(null)
 
   useEffect(() => {
@@ -49,6 +56,38 @@ export function useRunSocket(runId: string) {
       }
     }
 
+    const syncPendingPrompts = (
+      r: Run & {
+        pendingApproval?: {
+          approvalId: string
+          runId: string
+          action: any
+          elementLabel: string
+          reason: string
+          expiresAt: string
+        } | null
+        pendingCredentialPrompt?: CredentialPrompt | null
+      }
+    ) => {
+      if (!isActiveRun(r.status)) {
+        setPendingApproval(null)
+        setPendingCredentialPrompt(null)
+        return
+      }
+      if ('pendingApproval' in r) {
+        const nextApproval = r.pendingApproval ?? null
+        setPendingApproval((prev) =>
+          prev && nextApproval && prev.approvalId === nextApproval.approvalId ? prev : nextApproval
+        )
+      }
+      if ('pendingCredentialPrompt' in r) {
+        const nextCred = r.pendingCredentialPrompt ?? null
+        setPendingCredentialPrompt((prev) =>
+          prev && nextCred && prev.requestId === nextCred.requestId ? prev : nextCred
+        )
+      }
+    }
+
     const hydrateFinishedRun = () => {
       apiClient
         .getRunById(runId)
@@ -69,12 +108,34 @@ export function useRunSocket(runId: string) {
             setRun((prev) => (prev ? { ...prev, status: 'running' } : prev))
           } else if (event === 'step.finished') {
             setRun((prev) => (prev ? { ...prev, stepLogs: [...prev.stepLogs, payload as StepLog] } : prev))
+          } else if (event === 'run.credential_required') {
+            const p = payload as CredentialPrompt
+            if (p?.runId === runId || p?.requestId) setPendingCredentialPrompt(p)
+          } else if (event === 'run.credential_resolved') {
+            const p = payload as { requestId?: string }
+            setPendingCredentialPrompt((prev) =>
+              prev && (!p?.requestId || prev.requestId === p.requestId) ? null : prev
+            )
+          } else if (event === 'run.credential_saved') {
+            const p = payload as { websiteId?: string; roleName?: string; username?: string }
+            if (p?.username) {
+              setSavedCredentialNotice({
+                websiteId: p.websiteId || '',
+                roleName: p.roleName || 'User',
+                username: p.username,
+                receivedAt: Date.now(),
+              })
+            }
           } else if (event === 'run.finished') {
             setIsLive(false)
+            setPendingApproval(null)
+            setPendingCredentialPrompt(null)
             setRun({ ...(payload as RunFinishedPayload) })
             stopRealtime()
           } else if (event === 'run.cancelled') {
             setIsLive(false)
+            setPendingApproval(null)
+            setPendingCredentialPrompt(null)
             setRun((prev) => (prev ? { ...prev, status: 'cancelled' } : prev))
             hydrateFinishedRun()
             stopRealtime()
@@ -130,6 +191,31 @@ export function useRunSocket(runId: string) {
           prev && (!payload?.approvalId || prev.approvalId === payload.approvalId) ? null : prev
         )
       })
+      socket.on('run.credential_required', (payload: CredentialPrompt) => {
+        if (mounted && (payload?.runId === runId || payload?.requestId)) {
+          setPendingCredentialPrompt(payload)
+        }
+      })
+      socket.on('run.credential_resolved', (payload: { requestId?: string }) => {
+        if (mounted) {
+          setPendingCredentialPrompt((prev) =>
+            prev && (!payload?.requestId || prev.requestId === payload.requestId) ? null : prev
+          )
+        }
+      })
+      socket.on(
+        'run.credential_saved',
+        (payload: { websiteId?: string; roleName?: string; username?: string }) => {
+          if (mounted && payload?.username) {
+            setSavedCredentialNotice({
+              websiteId: payload.websiteId || '',
+              roleName: payload.roleName || 'User',
+              username: payload.username,
+              receivedAt: Date.now(),
+            })
+          }
+        }
+      )
       socket.on('run.checklist', (payload: any) => {
         if (mounted) {
           setRun((prev) => (prev ? { ...prev, testScope: payload } : prev))
@@ -154,6 +240,8 @@ export function useRunSocket(runId: string) {
         if (mounted) {
           setIsLive(false)
           setLiveFrame(null)
+          setPendingApproval(null)
+          setPendingCredentialPrompt(null)
           setRun((prev) => ({ ...(prev || {}), ...payload }))
           stopRealtime()
         }
@@ -162,6 +250,8 @@ export function useRunSocket(runId: string) {
         if (mounted) {
           setIsLive(false)
           setLiveFrame(null)
+          setPendingApproval(null)
+          setPendingCredentialPrompt(null)
           setRun((prev) => (prev ? { ...prev, status: 'cancelled' } : prev))
           hydrateFinishedRun()
           stopRealtime()
@@ -179,9 +269,12 @@ export function useRunSocket(runId: string) {
             if (typeof latestFrame === 'string' && latestFrame) {
               setLiveFrame(latestFrame)
             }
+            syncPendingPrompts(r as any)
             if (!isActiveRun(r.status)) {
               setIsLive(false)
               setLiveFrame(null)
+              setPendingApproval(null)
+              setPendingCredentialPrompt(null)
               stopRealtime()
             }
           })
@@ -203,6 +296,7 @@ export function useRunSocket(runId: string) {
         if (typeof latestFrame === 'string' && latestFrame) {
           setLiveFrame(latestFrame)
         }
+        syncPendingPrompts(r as any)
         if (isActiveRun(r.status)) {
           setIsLive(true)
           startRealtime()
@@ -220,5 +314,16 @@ export function useRunSocket(runId: string) {
     }
   }, [runId, accessToken])
 
-  return { run, isLive, setRun, liveFrame, pendingApproval, setPendingApproval }
+  return {
+    run,
+    isLive,
+    setRun,
+    liveFrame,
+    pendingApproval,
+    setPendingApproval,
+    pendingCredentialPrompt,
+    setPendingCredentialPrompt,
+    savedCredentialNotice,
+    setSavedCredentialNotice,
+  }
 }

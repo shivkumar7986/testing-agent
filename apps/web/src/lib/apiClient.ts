@@ -6,6 +6,7 @@ import type { Task } from '@/mocks/data/tasks.mock'
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Member } from '@/mocks/data/users.mock'
 import type { AuditItem } from '@/mocks/data/audit.mock'
+import type { CredentialResponse } from '@testing-agent/shared'
 
 import { getApiBaseUrl } from '@/lib/apiBase'
 
@@ -233,6 +234,11 @@ const realClient = {
     request<{ runId: string; approvalId: string; approved: boolean }>(
       `/runs/${runId}/approvals/${approvalId}`,
       { method: 'POST', body: JSON.stringify({ approved }) }
+    ),
+  respondToRunCredential: (runId: string, requestId: string, payload: CredentialResponse) =>
+    request<{ runId: string; requestId: string; action: CredentialResponse['action'] }>(
+      `/runs/${encodeURIComponent(runId)}/credentials/${encodeURIComponent(requestId)}`,
+      { method: 'POST', body: JSON.stringify(payload) }
     ),
   addQaNoteToStepLog: (_runId: string, logId: string, note: string) =>
     request<any>(`/step-logs/${logId}/notes`, { method: 'POST', body: JSON.stringify({ note }) }),

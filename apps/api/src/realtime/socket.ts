@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken'
 import { env } from '../config/env'
 import { isAllowedWebOrigin } from '../config/cors'
 import { getLatestRunFrame } from './eventBridge'
+import { getPendingApprovalPrompt, getPendingCredentialPrompt } from '../queues/producers'
 import type { AuthPayload } from '../middleware/auth'
 
 export function initSocket(server: http.Server) {
@@ -32,6 +33,14 @@ export function initSocket(server: http.Server) {
       const frame = getLatestRunFrame(runId)
       if (frame) {
         socket.emit('run.frame', { image: frame })
+      }
+      const pendingApproval = getPendingApprovalPrompt(runId)
+      if (pendingApproval) {
+        socket.emit('run.approval_required', pendingApproval)
+      }
+      const pendingCredential = getPendingCredentialPrompt(runId)
+      if (pendingCredential) {
+        socket.emit('run.credential_required', pendingCredential)
       }
     })
     socket.on('leave:run', (runId: string) => {

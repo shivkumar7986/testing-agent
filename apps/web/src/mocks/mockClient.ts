@@ -6,6 +6,7 @@ import { INITIAL_MEMBERS, type Member } from './data/users.mock'
 import { INITIAL_AUDIT_LOGS, type AuditItem } from './data/audit.mock'
 import type { UserRole } from '@/stores/auth.store'
 import { paginateArray, type PaginatedResult } from '@/lib/pagination'
+import type { CredentialResponse } from '@testing-agent/shared'
 
 const STORAGE_KEYS = {
   websites: 'testing_agent_mock_websites',
@@ -472,6 +473,14 @@ export const mockClient = {
     approved: boolean
   ): Promise<{ runId: string; approvalId: string; approved: boolean }> => {
     return { runId, approvalId, approved }
+  },
+
+  respondToRunCredential: async (
+    runId: string,
+    requestId: string,
+    payload: CredentialResponse
+  ): Promise<{ runId: string; requestId: string; action: CredentialResponse['action'] }> => {
+    return { runId, requestId, action: payload.action }
   },
 
   // Members
