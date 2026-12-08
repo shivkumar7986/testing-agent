@@ -6,6 +6,7 @@ export interface StepSummary {
   actions: string[]
   verdict: 'met' | 'not_met' | 'unclear'
   diff?: string
+  detail?: string
   url: string
 }
 
@@ -103,6 +104,8 @@ export class RunMemory {
       rejectionNotes?: string[]
       sigLookup?: (a: AgentAction) => string | undefined
       diff?: string
+      actionSummaries?: string[]
+      detail?: string
     }
   ) {
     if (actions.length === 0) {
@@ -175,12 +178,15 @@ export class RunMemory {
     this.recentSteps.push({
       stepId,
       thought: decision.thought,
-      actions: actions.map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`),
+      actions: opts?.actionSummaries?.length
+        ? opts.actionSummaries.map((s) => s.slice(0, 120))
+        : actions.map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`),
       verdict,
       diff: opts?.diff,
+      ...(opts?.detail ? { detail: opts.detail.slice(0, 160) } : {}),
       url,
     })
-    if (this.recentSteps.length > 6) {
+    if (this.recentSteps.length > 10) {
       this.recentSteps.shift()
     }
   }

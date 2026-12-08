@@ -74,6 +74,15 @@ export interface ObservedElement {
   widget?: ElementWidget
   required?: boolean
   inlineError?: string
+  constraints?: {
+    minLength?: number
+    maxLength?: number
+    min?: string
+    max?: string
+    pattern?: string
+    accept?: string
+    validationMessage?: string
+  }
   rowContext?: string
   iconName?: string
   state: {
@@ -102,6 +111,8 @@ export interface ObservedFormSummary {
   unfilledRequiredIds: string[]
   missingRequired: Array<{ id: string; name: string }>
   emptyFields?: Array<{ id: string; name: string }>
+  invalidFields?: Array<{ id: string; name: string; reason: string }>
+  passwordMismatch?: boolean
   submitId?: string
   nextBtn?: { id: string; name: string; enabled: boolean }
 }
@@ -666,25 +677,51 @@ async function observeFrameElements(
       }
 
       const extractInlineError = (el: Element): string | undefined => {
+        const inlineErrSel =
+          '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .help-block, [role="alert"], small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"]'
+        const readErrNode = (node: Element | null): string | undefined => {
+          if (!node || !isVis(node) || node.closest('button, a')) return undefined
+          const t = norm(node.textContent || '')
+          return t.length >= 3 && t.length <= 120 ? t : undefined
+        }
         const desc = el.getAttribute('aria-describedby')
         if (desc) {
           for (const lid of desc.split(/\s+/)) {
-            const node = document.getElementById(lid)
-            if (node && isVis(node)) {
-              const t = norm(node.textContent || '')
-              if (t.length >= 3 && t.length <= 120) return t
-            }
+            const found = readErrNode(document.getElementById(lid))
+            if (found) return found
           }
         }
-        const group = el.closest('.form-group, .field, .mb-3, .input-group, fieldset')
-        if (group) {
-          const errNode = group.querySelector(
-            '.invalid-feedback, .error-message, .form-error, label.error, .help-block, [role="alert"], small.text-danger, p.text-danger, [class*="text-red-"]'
-          )
-          if (errNode && isVis(errNode)) {
-            const t = norm(errNode.textContent || '')
-            if (t.length >= 3 && t.length <= 120) return t
+        const nextSib = el.nextElementSibling
+        if (nextSib) {
+          if (nextSib.matches(inlineErrSel)) {
+            const found = readErrNode(nextSib)
+            if (found) return found
+          } else {
+            const nestedInSib = Array.from(nextSib.querySelectorAll(inlineErrSel)).find(
+              (n) => isVis(n) && !n.closest('button, a')
+            )
+            const found = readErrNode(nestedInSib || null)
+            if (found) return found
           }
+        }
+        let wrapper: Element | null = el.closest('.form-group, .field, .mb-3, .input-group, fieldset')
+        if (!wrapper) {
+          let cur: Element | null = el.parentElement
+          for (let depth = 0; depth < 3 && cur && cur !== document.body && cur.tagName.toLowerCase() !== 'form'; depth++) {
+            const visInputCount = Array.from(
+              cur.querySelectorAll('input:not([type="hidden"]), select, textarea')
+            ).filter(isVis).length
+            if (visInputCount > 1) break
+            wrapper = cur
+            cur = cur.parentElement
+          }
+        }
+        if (wrapper) {
+          const errNode = Array.from(wrapper.querySelectorAll(inlineErrSel)).find(
+            (n) => n !== el && !n.contains(el) && isVis(n) && !n.closest('button, a')
+          )
+          const found = readErrNode(errNode || null)
+          if (found) return found
         }
         return undefined
       }
@@ -941,21 +978,53 @@ async function observeFrameElements(
           el.hasAttribute('required') ||
           el.getAttribute('aria-required') === 'true' ||
           /\*/.test(
-            String(
-              name ||
-                forLabel ||
-                parentLabel ||
-                containerLabel ||
-                fallbackHeadingLabel ||
-                rawPlaceholder ||
-                ''
-            )
+            [name, forLabel, parentLabel, containerLabel, fallbackHeadingLabel, rawPlaceholder]
+              .filter(Boolean)
+              .join(' ')
           )
 
         const inlineError =
           tag === 'input' || tag === 'textarea' || tag === 'select' || isContentEditable
             ? extractInlineError(el)
             : undefined
+
+        let constraints: ObservedElement['constraints'] | undefined
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          const c: NonNullable<ObservedElement['constraints']> = {}
+          if (tag === 'input' || tag === 'textarea') {
+            const minLen = (el as HTMLInputElement | HTMLTextAreaElement).minLength
+            if (typeof minLen === 'number' && minLen > 0) c.minLength = minLen
+            const maxLen = (el as HTMLInputElement | HTMLTextAreaElement).maxLength
+            if (typeof maxLen === 'number' && maxLen > 0 && maxLen < 100000) c.maxLength = maxLen
+          }
+          const minAttr = (el.getAttribute('min') || '').trim()
+          if (minAttr) c.min = minAttr
+          const maxAttr = (el.getAttribute('max') || '').trim()
+          if (maxAttr) c.max = maxAttr
+          const patAttr = (el.getAttribute('pattern') || '').trim()
+          if (patAttr) c.pattern = patAttr.slice(0, 60)
+          const accAttr = (el.getAttribute('accept') || '').trim()
+          if (accAttr) c.accept = accAttr.slice(0, 60)
+
+          const rawInputVal = (el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value
+          let isUserInvalid = false
+          try {
+            isUserInvalid = el.matches(':user-invalid')
+          } catch {
+            isUserInvalid = false
+          }
+          const hasInteractedInvalid =
+            Boolean(rawInputVal) ||
+            el.getAttribute('aria-invalid') === 'true' ||
+            Boolean(inlineError) ||
+            isUserInvalid
+          const validity = (el as HTMLInputElement).validity
+          if (hasInteractedInvalid && validity && !validity.valid) {
+            const vMsg = norm((el as HTMLInputElement).validationMessage || '').slice(0, 100)
+            if (vMsg) c.validationMessage = vMsg
+          }
+          if (Object.keys(c).length > 0) constraints = c
+        }
 
         const rowContext =
           role === 'button' || role === 'link' || role === 'checkbox'
@@ -1112,6 +1181,7 @@ async function observeFrameElements(
           ...(widget ? { widget } : {}),
           ...(required ? { required: true } : {}),
           ...(inlineError ? { inlineError } : {}),
+          ...(constraints ? { constraints } : {}),
           ...(rowContext ? { rowContext } : {}),
           ...(iconName ? { iconName } : {}),
           state: {
@@ -1238,6 +1308,23 @@ async function observeFrameElements(
         return false
       }
 
+      const collectInvalidFields = (list: ObservedElement[]) =>
+        list
+          .filter((e) => Boolean(e.inlineError || e.constraints?.validationMessage))
+          .map((e) => ({
+            id: e.id,
+            name: e.name || e.id,
+            reason: e.inlineError || e.constraints?.validationMessage || 'Invalid value',
+          }))
+          .slice(0, 10)
+
+      const detectPasswordMismatch = (rootEl: Element | Document): boolean => {
+        const pwds = Array.from(rootEl.querySelectorAll('input[type="password"]')).filter(
+          isVis
+        ) as HTMLInputElement[]
+        return pwds.length >= 2 && Boolean(pwds[0].value) && Boolean(pwds[1].value) && pwds[0].value !== pwds[1].value
+      }
+
       const forms: ObservedFormSummary[] = Array.from(queryRoot.querySelectorAll('form'))
         .filter(isVis)
         .slice(0, 5)
@@ -1257,6 +1344,8 @@ async function observeFrameElements(
             .filter(isEmptyControl)
             .map((e) => ({ id: e.id, name: e.name || e.id }))
             .slice(0, 15)
+          const invalidFields = collectInvalidFields(formInputEls)
+          const passwordMismatch = detectPasswordMismatch(f)
           const requiredCount = formInputEls.filter((e) => e.required).length
 
           const btnCandidates = taggedInForm.filter(
@@ -1278,6 +1367,8 @@ async function observeFrameElements(
             unfilledRequiredIds: missingRequired.map((m) => m.id),
             missingRequired,
             emptyFields,
+            ...(invalidFields.length ? { invalidFields } : {}),
+            ...(passwordMismatch ? { passwordMismatch: true } : {}),
             submitId: primaryBtn?.id,
             ...(primaryBtn
               ? { nextBtn: { id: primaryBtn.id, name: primaryBtn.name, enabled: primaryBtn.state.enabled } }
@@ -1307,6 +1398,8 @@ async function observeFrameElements(
             .filter(isEmptyControl)
             .map((e) => ({ id: e.id, name: e.name || e.id }))
             .slice(0, 15)
+          const invalidFields = collectInvalidFields(mainInputs)
+          const passwordMismatch = detectPasswordMismatch(queryRoot)
           forms.push({
             id: activeDialog ? 'modal-form' : 'page-form',
             fields: mainInputs.map((e) => e.name || e.id).slice(0, 20),
@@ -1314,6 +1407,8 @@ async function observeFrameElements(
             unfilledRequiredIds: missingRequired.map((m) => m.id),
             missingRequired,
             emptyFields,
+            ...(invalidFields.length ? { invalidFields } : {}),
+            ...(passwordMismatch ? { passwordMismatch: true } : {}),
             submitId: mainNextBtn?.id,
             ...(mainNextBtn
               ? { nextBtn: { id: mainNextBtn.id, name: mainNextBtn.name, enabled: mainNextBtn.state.enabled } }
@@ -1714,6 +1809,13 @@ function formatElementLine(e: ObservedElement): string {
       ? `value="${esc(e.state.value)}"${e.state.value.length > 60 ? ` len=${e.state.value.length}` : ''}`
       : '',
     e.inlineError ? `ERR="${esc(e.inlineError)}"` : '',
+    e.constraints?.minLength !== undefined ? `minLen=${e.constraints.minLength}` : '',
+    e.constraints?.maxLength !== undefined ? `maxLen=${e.constraints.maxLength}` : '',
+    e.constraints?.min ? `min=${esc(e.constraints.min)}` : '',
+    e.constraints?.max ? `max=${esc(e.constraints.max)}` : '',
+    e.constraints?.pattern ? `pattern="${esc(e.constraints.pattern)}"` : '',
+    e.constraints?.accept ? `accept="${esc(e.constraints.accept)}"` : '',
+    e.constraints?.validationMessage ? `INVALID="${esc(e.constraints.validationMessage)}"` : '',
     e.rowContext ? `row="${esc(e.rowContext)}"` : '',
     e.iconName ? `icon=${e.iconName}` : '',
     e.actionHint?.includes('uploaded=true') ? 'uploaded' : '',
@@ -1792,7 +1894,7 @@ export function serializeObservation(
     )
   }
   for (const f of obs.forms) {
-    if (f.missingRequired.length > 0 || f.nextBtn) {
+    if (f.missingRequired.length > 0 || f.nextBtn || f.invalidFields?.length || f.passwordMismatch) {
       const filteredMissing = fileElIds
         ? f.missingRequired.filter((m) => !fileElIds.has(m.id))
         : f.missingRequired
@@ -1809,7 +1911,13 @@ export function serializeObservation(
         f.nextBtn && !f.nextBtn.enabled && filteredEmpty.length
           ? ` | empty_fields=[${filteredEmpty.map((m) => `${m.id} "${esc(m.name)}"`).join(', ')}]`
           : ''
-      lines.push(`FORM_STATUS ${f.id}: ${btnPart} | ${missPart}${emptyPart}`)
+      const invalidPart = f.invalidFields?.length
+        ? ` | invalid_fields=[${f.invalidFields.map((x) => `${x.id} "${esc(x.name)}": "${esc(x.reason)}"`).join(', ')}]`
+        : ''
+      const pwdPart = f.passwordMismatch
+        ? ' | PASSWORD_MISMATCH=true (re-fill Password & Confirm Password in the SAME turn with the exact same value)'
+        : ''
+      lines.push(`FORM_STATUS ${f.id}: ${btnPart} | ${missPart}${emptyPart}${invalidPart}${pwdPart}`)
     }
   }
 

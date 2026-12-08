@@ -1150,7 +1150,7 @@ export async function runFormStandardChecks(
   page: Page,
   onStep?: (res: StandardCheckResult) => Promise<void> | void,
   formAgentId?: string,
-  resetByReload = true
+  resetByReload = false
 ): Promise<StandardCheckResult[]> {
   try {
     const {
@@ -1929,13 +1929,17 @@ export async function runFormStandardChecks(
         .catch(() => {})
     }
 
-    if (inModal && !urlChanged) {
+    if ((inModal || hadPreFilledData) && !urlChanged) {
       await dismissAlertPopup(page)
       await restoreOrResetControls()
       await scrollFormToTop()
-    } else if (resetByReload || !firstFieldStillVisible || leftoverModal) {
+    } else if (
+      urlChanged ||
+      (!inModal && !hadPreFilledData && (resetByReload || !firstFieldStillVisible || leftoverModal))
+    ) {
       await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     } else {
+      await dismissAlertPopup(page)
       await restoreOrResetControls()
       await scrollFormToTop()
     }

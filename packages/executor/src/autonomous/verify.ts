@@ -300,7 +300,7 @@ export async function verifyExpectation(
         fingerprint: makeFindingFp('submit-err', post.pathname, errReason),
         evidence: {},
       })
-    } else if (!urlChanged && !uiChanged && !hasPositiveDialog) {
+    } else if (!urlChanged && !uiChanged && !hasPositiveDialog && !ctx.sawLoader) {
       met = false
       detail = `No navigation, confirmation, or error occurred after clicking "${label}"`
       emittedSubmissionFinding = true
@@ -316,9 +316,13 @@ export async function verifyExpectation(
         fingerprint: makeFindingFp('submit-nochange', post.pathname, label),
         evidence: {},
       })
-    } else if (!met && (urlChanged || uiChanged || hasPositiveDialog)) {
+    } else if (!met && (urlChanged || uiChanged || hasPositiveDialog || ctx.sawLoader)) {
       met = true
-      detail = `Submitted "${label}" (${diffSummary})`
+      const submitDetail =
+        diffSummary && diffSummary !== 'no visible UI change'
+          ? diffSummary
+          : 'loader completed and page refreshed cleanly'
+      detail = `Submitted "${label}" (${submitDetail})`
     }
   }
 

@@ -159,6 +159,15 @@ async function gotoWithFallback(page: Page, target: string, timeoutMs = 30_000):
   }
 }
 
+function clearClickLocks(keys: Set<string>, fingerprints: string[], clearAllClicks = false): void {
+  const prefixes = fingerprints.map((fp) => `${fp}|click|`)
+  for (const key of Array.from(keys)) {
+    if ((clearAllClicks && key.includes('|click|')) || prefixes.some((p) => key.startsWith(p))) {
+      keys.delete(key)
+    }
+  }
+}
+
 export async function openSessionForScope(
   policy: Policy,
   startUrl: string,
@@ -314,7 +323,6 @@ export async function runAutonomous(
     let prevObs: Observation | null = null
     let lastVerdict: 'met' | 'not_met' | 'unclear' | undefined
     let nudgedValidationFormKey = ''
-    let autoValidatedFormKey = ''
     let attemptedSubmitClick = false
     let confirmedImageUploadOnPath = ''
     const navTransitionCounts = new Map<string, number>()
@@ -506,6 +514,7 @@ export async function runAutonomous(
           detail: finishAction.type === 'finish' ? finishAction.summary : 'Completed',
           findings: [],
         }
+        const finishSummary = finishAction.type === 'finish' ? finishAction.summary : 'Finished'
         memory.record(
           obs.fingerprint,
           [finishAction],
@@ -515,13 +524,17 @@ export async function runAutonomous(
           stepId,
           post.url,
           opts.config.budget.maxStepsPerItem,
-          { skipItemUpdates: true }
+          {
+            skipItemUpdates: true,
+            actionSummaries: [finishSummary],
+            detail: verify.detail,
+          }
         )
         await hooks.onStep?.({
           stepId,
           index: stepIndex,
           decision,
-          actionSummaries: [finishAction.type === 'finish' ? finishAction.summary : 'Finished'],
+          actionSummaries: [finishSummary],
           blockedReasons: [],
           verify,
           preUrl: obs.url,
@@ -690,65 +703,6 @@ export async function runAutonomous(
           }
         }
 
-        if (action.type === 'click') {
-          const openVal = memory.getOpenValidationItem()
-          const targetName = targetEl?.name || ''
-          const isAuthScreenOrModal =
-            currentObs.pageType === 'auth' ||
-            currentObs.dialogs.some((d) => /\blog\s*in|sign\s*in\b/i.test(d.title))
-          const valIsRegOrApply = Boolean(openVal && /\b(regist|application|apply)\b/i.test(openVal.title))
-          const isFinalSubmitBtn =
-            targetEl?.role !== 'link' &&
-            !(isAuthScreenOrModal && valIsRegOrApply) &&
-            (currentObs.forms.some((f) => f.submitId === action.agentId) ||
-              /\b(submit(?:\s+application)?|register|send\s+application|create\s+account)\b/i.test(targetName)) &&
-            !/\b(sign\s*up|login|log\s*in|sign\s*in|forgot|next|continue|preview|apply\s*now|close|cancel|ok)\b/i.test(
-              targetName
-            )
-          if (openVal && isFinalSubmitBtn) {
-            const formKey = `${currentObs.pathname}|${currentObs.dialogs[0]?.title || 'main'}|${action.agentId}`
-            if (autoValidatedFormKey !== formKey) {
-              autoValidatedFormKey = formKey
-              const valRes = await act(
-                session.page,
-                { type: 'standardChecks', formAgentId: action.agentId },
-                currentObs,
-                opts.policy.baseUrl,
-                opts.vault,
-                hooks.onStandardCheck
-              )
-              if (valRes.standardChecks && valRes.standardChecks.length > 0) {
-                ranStandardChecksCount = valRes.standardChecks.length
-                for (const chk of valRes.standardChecks) {
-                  if (chk.status === 'failed') {
-                    stdFindings.push({
-                      id: crypto.randomUUID(),
-                      category: 'form_validation',
-                      severity: 'major',
-                      title: `Form validation failed: ${chk.ruleName}`.slice(0, 160),
-                      detail: chk.error || `${chk.ruleName} validation did not behave as expected`,
-                      source: 'detector',
-                      stepId,
-                      checklistItemId: openVal.id || decision.checklistItemId,
-                      url: currentObs.url,
-                      fingerprint: currentObs.fingerprint,
-                      evidence: {},
-                    })
-                  }
-                }
-                const failedValCount = valRes.standardChecks.filter((c) => c.status === 'failed').length
-                actionSummaries.push(valRes.summary)
-                executedActions.push({ type: 'standardChecks', formAgentId: action.agentId })
-                batchTruncated = true
-                pendingNotes.push(
-                  `AUTO-VALIDATION INTERCEPT: Before submitting via ${action.agentId}, standard validation checks ran on this form (${valRes.standardChecks.length - failedValCount}/${valRes.standardChecks.length} passed) and all pre-filled field values were restored. Update ${openVal.id} ("${openVal.title}") to "${failedValCount === 0 ? 'passed' : 'failed'}" in itemUpdates and click ${action.agentId} to complete the final submission.`
-                )
-                break
-              }
-            }
-          }
-        }
-
         const res = await act(
           session.page,
           action,
@@ -803,12 +757,6 @@ export async function runAutonomous(
           if (targetEl?.inDialog) actedInsideDialog = true
           if (action.type === 'fill' || action.type === 'select' || action.type === 'check' || action.type === 'upload') {
             mutatedInTurn = true
-            const clickPrefix = `${currentObs.fingerprint}|click|`
-            for (const key of Array.from(memory.triedActionKeys)) {
-              if (key.startsWith(clickPrefix)) {
-                memory.triedActionKeys.delete(key)
-              }
-            }
           }
           if (action.type === 'upload') {
             memory.hasUploadedImage = true
@@ -879,7 +827,6 @@ export async function runAutonomous(
         memory.hasUploadedImage = false
         confirmedImageUploadOnPath = ''
         nudgedValidationFormKey = ''
-        autoValidatedFormKey = ''
       }
 
       // Unlock Next/Submit/Preview click keys after form mutation, UI state change, or modal open/close
@@ -889,17 +836,11 @@ export async function runAutonomous(
         obs.dialogs.length !== post.dialogs.length ||
         actedInsideDialog
       ) {
-        const prePrefix = `${obs.fingerprint}|click|`
-        const postPrefix = `${post.fingerprint}|click|`
-        for (const key of Array.from(memory.triedActionKeys)) {
-          if (
-            key.startsWith(prePrefix) ||
-            key.startsWith(postPrefix) ||
-            (obs.dialogs.length > post.dialogs.length && key.includes('|click|'))
-          ) {
-            memory.triedActionKeys.delete(key)
-          }
-        }
+        clearClickLocks(
+          memory.triedActionKeys,
+          [obs.fingerprint, post.fingerprint],
+          obs.dialogs.length > post.dialogs.length
+        )
       }
 
       // When a batch was truncated early OR a pure fill/upload/select/check step mistakenly paired a post-submit "Success" expect,
@@ -1001,6 +942,8 @@ export async function runAutonomous(
         {
           rejectionNotes: pendingNotes,
           diff: verify.diffSummary,
+          actionSummaries,
+          detail: verify.detail,
           sigLookup: (a) =>
             'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
         }

@@ -264,11 +264,11 @@ async function hasVisibleLoader(page: Page): Promise<boolean> {
           return r.width > 0 && r.height > 0 && r.top < window.innerHeight && r.bottom > 0
         }
 
-        const tokenLoaderRe = /(^|[-_\s])(pre-?loader|page-?loader|loading|spinner)([-_\s]|$)/i
+        const tokenLoaderRe = /(^|[-_\s])(pre-?loader|page-?loader|loading(-?overlay)?|loader(-?overlay)?|spinner)([-_\s]|$)/i
         const ignoreRe = /(upload|download|lazy|crop|avatar|carousel|slider)/i
         const candidates = Array.from(
           document.querySelectorAll(
-            '[aria-busy="true"], [role="progressbar"], .spinner-border, .spinner-grow, .preloader, [class*="loading" i], [id*="loading" i], [class*="spinner" i], [id*="spinner" i], [class*="loader" i], [id*="loader" i]'
+            '[aria-busy="true"], [role="progressbar"], .spinner-border, .spinner-grow, .preloader, .loading-overlay, .loader-overlay, .page-loader, [id*="preloader" i], [class*="loading" i], [id*="loading" i], [class*="spinner" i], [id*="spinner" i], [class*="loader" i], [id*="loader" i]'
           )
         )
         const loaderVisible = candidates.some((el) => {
@@ -285,12 +285,25 @@ async function hasVisibleLoader(page: Page): Promise<boolean> {
             el.classList.contains('spinner-border') ||
             el.classList.contains('spinner-grow') ||
             el.classList.contains('preloader') ||
+            el.classList.contains('loading-overlay') ||
+            el.classList.contains('loader-overlay') ||
+            el.classList.contains('page-loader') ||
             tokenLoaderRe.test(meta)
           if (!matchesLoaderToken || !isVis(el)) return false
           const r = el.getBoundingClientRect()
           return r.width >= 16 && r.height >= 16
         })
         if (loaderVisible) return true
+
+        const loaderImgs = Array.from(
+          document.querySelectorAll('img[src*="loader" i], img[src*="loading" i], img[src*="spinner" i]')
+        )
+        const hasLoaderImg = loaderImgs.some((img) => {
+          if (!isVis(img)) return false
+          const r = img.getBoundingClientRect()
+          return r.width >= 16 && r.height >= 16
+        })
+        if (hasLoaderImg) return true
 
         const busyBtnRe = /\b(please\s+wait|loading|submitting|registering|processing|saving|sending)\b/i
         const buttons = Array.from(
@@ -323,26 +336,67 @@ async function hasVisibleLoader(page: Page): Promise<boolean> {
 }
 
 async function waitForPostSubmitSettled(
-  page: Page
+  page: Page,
+  watch?: { navPromise?: Promise<void>; hasNavigated: () => boolean }
 ): Promise<{ sawLoader: boolean; stillLoading: boolean; waitedMs: number }> {
   const startedAt = Date.now()
   await page.waitForTimeout(550).catch(() => {})
-  await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {})
   let sawLoader = await hasVisibleLoader(page)
 
-  await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {})
-  if (!sawLoader) sawLoader = await hasVisibleLoader(page)
+  if (!sawLoader && !watch?.hasNavigated()) {
+    const capDeadline = Date.now() + 12_000
+    let stopPoll = false
+    let loaderAppeared = false
 
-  const deadline = Date.now() + 10_000
-  while (Date.now() < deadline) {
-    const busy = await hasVisibleLoader(page)
-    if (busy) sawLoader = true
-    else break
-    await page.waitForTimeout(350).catch(() => {})
+    const waitLoaderAppear = (async () => {
+      while (!stopPoll && Date.now() < capDeadline && !watch?.hasNavigated()) {
+        if (await hasVisibleLoader(page)) {
+          loaderAppeared = true
+          return 'loader'
+        }
+        await page.waitForTimeout(300).catch(() => {})
+      }
+      return 'timeout'
+    })()
+
+    const waitNetIdle = page
+      .waitForLoadState('networkidle', { timeout: 8_000 })
+      .then(() => 'networkidle')
+      .catch(() => 'networkidle_timeout')
+
+    const races: Array<Promise<string>> = [waitLoaderAppear, waitNetIdle]
+    if (watch?.navPromise) {
+      races.push(watch.navPromise.then(() => 'nav'))
+    }
+    await Promise.race(races)
+    stopPoll = true
+
+    if (loaderAppeared || (await hasVisibleLoader(page))) {
+      sawLoader = true
+    }
+  }
+
+  if (sawLoader) {
+    const loaderDeadline = Date.now() + 15_000
+    while (Date.now() < loaderDeadline) {
+      const busy = await hasVisibleLoader(page)
+      if (!busy) break
+      await page.waitForTimeout(350).catch(() => {})
+    }
+    await page.waitForTimeout(500).catch(() => {})
+    await page.waitForLoadState('domcontentloaded', { timeout: 4_000 }).catch(() => {})
+    await page.waitForLoadState('networkidle', { timeout: 2_500 }).catch(() => {})
+  } else if (watch?.hasNavigated()) {
+    await page.waitForLoadState('domcontentloaded', { timeout: 4_000 }).catch(() => {})
+    await page.waitForTimeout(500).catch(() => {})
   }
 
   const stillLoading = await hasVisibleLoader(page)
-  return { sawLoader: sawLoader || stillLoading, stillLoading, waitedMs: Date.now() - startedAt }
+  return {
+    sawLoader: sawLoader || stillLoading || Boolean(watch?.hasNavigated()),
+    stillLoading,
+    waitedMs: Date.now() - startedAt,
+  }
 }
 
 function normalizeDateInput(val: string): string {
@@ -584,122 +638,149 @@ async function executeAction(
           })
           .catch(() => ({ isNativeSubmit: false, inForm: false, formFieldCount: 0, inCropOrAlertDialog: false }))
 
+        const isSubmission = isFinalSubmitClick(label, clickMeta)
+        let sawNavEvent = false
+        let resolveNav: (() => void) | null = null
+        const navPromise = isSubmission
+          ? new Promise<void>((resolve) => {
+              resolveNav = resolve
+            })
+          : undefined
+        const onNavEvent = () => {
+          sawNavEvent = true
+          resolveNav?.()
+        }
+        if (isSubmission) {
+          page.on('domcontentloaded', onNavEvent)
+          page.on('load', onNavEvent)
+        }
+
         let clicked = false
         try {
-          await loc.click({ timeout: 5000 })
-          clicked = true
-        } catch (clickErr: any) {
-          const msg = String(clickErr?.message || clickErr)
-          if (
-            obs.dialogs.length === 0 &&
-            (elInfo?.role === 'checkbox' || elInfo?.role === 'radio' || elInfo?.role === 'label') &&
-            /intercepts pointer events/i.test(msg)
-          ) {
-            const idFor = await loc.evaluate((el) => el.id || '').catch(() => '')
-            const altLabel = idFor ? page.locator(`label[for="${idFor}"]`).first() : null
-            if (altLabel && (await altLabel.count().catch(() => 0)) > 0) {
-              await altLabel.click({ timeout: 3500 })
-              clicked = true
+          try {
+            await loc.click({ timeout: 5000 })
+            clicked = true
+          } catch (clickErr: any) {
+            const msg = String(clickErr?.message || clickErr)
+            if (
+              obs.dialogs.length === 0 &&
+              (elInfo?.role === 'checkbox' || elInfo?.role === 'radio' || elInfo?.role === 'label') &&
+              /intercepts pointer events/i.test(msg)
+            ) {
+              const idFor = await loc.evaluate((el) => el.id || '').catch(() => '')
+              const altLabel = idFor ? page.locator(`label[for="${idFor}"]`).first() : null
+              if (altLabel && (await altLabel.count().catch(() => 0)) > 0) {
+                await altLabel.click({ timeout: 3500 })
+                clicked = true
+              }
             }
+            if (!clicked && /timeout|intercepts pointer events|disabled/i.test(msg)) {
+              const interceptor = await diagnoseInterceptor(loc)
+              return {
+                stale: false,
+                error: interceptor
+                  ? `Click on "${label}" was intercepted by ${interceptor} — close that overlay or open its parent menu first.`
+                  : obs.dialogs.length > 0
+                    ? `Click on "${label}" was blocked by open modal (${obs.dialogs[0]?.title || 'Dialog'}).`
+                    : `Click on "${label}" timed out or was blocked by an overlay.`,
+                summary: `Click "${label}" blocked`,
+              }
+            }
+            if (!clicked) throw clickErr
           }
-          if (!clicked && /timeout|intercepts pointer events|disabled/i.test(msg)) {
-            const interceptor = await diagnoseInterceptor(loc)
+
+          if (!isSubmission) {
+            await waitForActionSettled(page)
+          }
+
+          if (obs.dialogs.length === 0 && /\b(apply(?:\s+now)?|login|log\s*in|sign\s*in)\b/i.test(label)) {
+            const preUrl = obs.url
+            await page
+              .waitForFunction(
+                ({ explicitSel, fallbackSel, startUrl }) => {
+                  if (window.location.href !== startUrl) return true
+                  const nodes = Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`))
+                  return nodes.some((el) => {
+                    if (el.getAttribute('aria-hidden') === 'true') return false
+                    const s = window.getComputedStyle(el)
+                    if (
+                      s.display === 'none' ||
+                      s.visibility === 'hidden' ||
+                      parseFloat(s.opacity || '1') <= 0.05
+                    ) {
+                      return false
+                    }
+                    const r = el.getBoundingClientRect()
+                    return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
+                  })
+                },
+                {
+                  explicitSel: EXPLICIT_MODAL_SELECTOR,
+                  fallbackSel: FALLBACK_MODAL_SELECTOR,
+                  startUrl: preUrl,
+                },
+                { timeout: 900 }
+              )
+              .catch(() => {})
+            await waitForAnimationsSettled(page, 400)
+          }
+
+          if (/\b(next|continue|preview)\b/i.test(label)) {
+            await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
+            const deadline = Date.now() + 1500
+            while (Date.now() < deadline) {
+              const btnDisabled = await loc.isDisabled().catch(() => false)
+              if (!btnDisabled) break
+              await page.waitForTimeout(150)
+            }
+            await waitForAnimationsSettled(page, 800)
+          }
+
+          if (!isSubmission && obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
+            await page
+              .waitForFunction(
+                (sel) => {
+                  const dialogs = Array.from(document.querySelectorAll(sel))
+                  return !dialogs.some((el) => {
+                    const s = window.getComputedStyle(el)
+                    const r = el.getBoundingClientRect()
+                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 80
+                  })
+                },
+                EXPLICIT_MODAL_SELECTOR,
+                { timeout: 3500 }
+              )
+              .catch(() => {})
+            await waitForAnimationsSettled(page, 600)
+          }
+
+          if (isSubmission) {
+            const settled = await waitForPostSubmitSettled(page, {
+              navPromise,
+              hasNavigated: () => sawNavEvent,
+            })
             return {
               stale: false,
-              error: interceptor
-                ? `Click on "${label}" was intercepted by ${interceptor} — close that overlay or open its parent menu first.`
-                : obs.dialogs.length > 0
-                  ? `Click on "${label}" was blocked by open modal (${obs.dialogs[0]?.title || 'Dialog'}).`
-                  : `Click on "${label}" timed out or was blocked by an overlay.`,
-              summary: `Click "${label}" blocked`,
+              locator: captured,
+              framePath: elInfo?.framePath,
+              isSubmission: true,
+              sawLoader: settled.sawLoader,
+              stillLoading: settled.stillLoading,
+              waitedMs: settled.waitedMs,
+              summary: settled.stillLoading
+                ? `Clicked "${label}" (loading screen still active after waiting)`
+                : settled.sawLoader
+                  ? `Clicked "${label}" (loading screen completed)`
+                  : `Clicked "${label}"`,
             }
           }
-          if (!clicked) throw clickErr
-        }
-
-        await waitForActionSettled(page)
-
-        if (obs.dialogs.length === 0 && /\b(apply(?:\s+now)?|login|log\s*in|sign\s*in)\b/i.test(label)) {
-          const preUrl = obs.url
-          await page
-            .waitForFunction(
-              ({ explicitSel, fallbackSel, startUrl }) => {
-                if (window.location.href !== startUrl) return true
-                const nodes = Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`))
-                return nodes.some((el) => {
-                  if (el.getAttribute('aria-hidden') === 'true') return false
-                  const s = window.getComputedStyle(el)
-                  if (
-                    s.display === 'none' ||
-                    s.visibility === 'hidden' ||
-                    parseFloat(s.opacity || '1') <= 0.05
-                  ) {
-                    return false
-                  }
-                  const r = el.getBoundingClientRect()
-                  return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
-                })
-              },
-              {
-                explicitSel: EXPLICIT_MODAL_SELECTOR,
-                fallbackSel: FALLBACK_MODAL_SELECTOR,
-                startUrl: preUrl,
-              },
-              { timeout: 900 }
-            )
-            .catch(() => {})
-          await waitForAnimationsSettled(page, 400)
-        }
-
-        if (/\b(next|continue|preview)\b/i.test(label)) {
-          await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
-          const deadline = Date.now() + 1500
-          while (Date.now() < deadline) {
-            const btnDisabled = await loc.isDisabled().catch(() => false)
-            if (!btnDisabled) break
-            await page.waitForTimeout(150)
-          }
-          await waitForAnimationsSettled(page, 800)
-        }
-
-        const isSubmission = isFinalSubmitClick(label, clickMeta)
-
-        if (!isSubmission && obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
-          await page
-            .waitForFunction(
-              (sel) => {
-                const dialogs = Array.from(document.querySelectorAll(sel))
-                return !dialogs.some((el) => {
-                  const s = window.getComputedStyle(el)
-                  const r = el.getBoundingClientRect()
-                  return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 80
-                })
-              },
-              EXPLICIT_MODAL_SELECTOR,
-              { timeout: 3500 }
-            )
-            .catch(() => {})
-          await waitForAnimationsSettled(page, 600)
-        }
-
-        if (isSubmission) {
-          const settled = await waitForPostSubmitSettled(page)
-          return {
-            stale: false,
-            locator: captured,
-            framePath: elInfo?.framePath,
-            isSubmission: true,
-            sawLoader: settled.sawLoader,
-            stillLoading: settled.stillLoading,
-            waitedMs: settled.waitedMs,
-            summary: settled.stillLoading
-              ? `Clicked "${label}" (loading screen still active after waiting)`
-              : settled.sawLoader
-                ? `Clicked "${label}" (loading screen completed)`
-                : `Clicked "${label}"`,
+          return { stale: false, locator: captured, framePath: elInfo?.framePath, summary: `Clicked "${label}"` }
+        } finally {
+          if (isSubmission) {
+            page.off('domcontentloaded', onNavEvent)
+            page.off('load', onNavEvent)
           }
         }
-        return { stale: false, locator: captured, framePath: elInfo?.framePath, summary: `Clicked "${label}"` }
       }
 
       if (action.type === 'upload') {
@@ -1124,7 +1205,11 @@ async function executeAction(
         const countVisibleControls = () =>
           page
             .evaluate(() =>
-              Array.from(document.querySelectorAll('input:not([type="hidden"]), select, textarea, button')).filter(
+              Array.from(
+                document.querySelectorAll(
+                  'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]), select, textarea'
+                )
+              ).filter(
                 (el) => {
                   const s = getComputedStyle(el)
                   const r = el.getBoundingClientRect()

@@ -34,10 +34,15 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
 
   const recentText = ctx.recentSteps.length
     ? ctx.recentSteps
-        .map(
-          (s) =>
-            `${s.stepId}: ${s.actions.join(', ')} -> ${s.verdict}${s.diff ? ` [${s.diff}]` : ''} (${s.thought})`
-        )
+        .map((s) => {
+          const outcomeNote =
+            s.detail && (s.verdict !== 'met' || s.detail !== s.diff)
+              ? ` (${s.detail})`
+              : s.diff
+                ? ` [${s.diff}]`
+                : ''
+          return `${s.stepId}: ${s.actions.join('; ')} -> ${s.verdict}${outcomeNote}`
+        })
         .join('\n')
     : '(none yet)'
 
