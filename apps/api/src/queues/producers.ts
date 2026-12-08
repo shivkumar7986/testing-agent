@@ -11,14 +11,11 @@ import {
 } from '@testing-agent/ai'
 import {
   runAutonomous,
-  observeForScope,
-  inspectPage,
-  inspectAuthenticatedSite,
+  openSessionForScope,
   assertSafeTarget,
   resolveTargetUrl,
   SecretVault,
   type Policy,
-  type InspectedPage,
 } from '@testing-agent/executor'
 import {
   AutonomousConfig,
@@ -107,9 +104,6 @@ export function buildProvider(kind: 'ollama' | 'gemini', row: any, modelOverride
     modelOverride || row?.defaultModel || env.OLLAMA_DEFAULT_MODEL
   )
 }
-
-// 5-minute in-memory cache for DOM inspections per (websiteId, roleSlug, url)
-const inspectCache = new Map<string, { pages: InspectedPage[]; expiresAt: number }>()
 
 export function publicErrorMessage(err: any): string {
   const code = err?.code as string | undefined
@@ -269,35 +263,46 @@ async function executeAutonomousRun(params: {
   const startUrlParts = new URL(startUrl)
   const startPath = `${startUrlParts.pathname}${startUrlParts.search}`
 
-  const initialObs = await observeForScope(policy, startUrl, {
+  const shotDir = path.resolve(process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots')
+  const prepared = await openSessionForScope(policy, startUrl, {
+    runId,
     storageState: savedStorageState,
     autoAuth: primaryCred,
     vault,
     stepTimeoutMs: env.STEP_TIMEOUT_MS,
+    shotDir,
+    recordVideo: config.recordVideo !== false,
+    onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
   })
 
-  const scopeRes = await draftTestScope(provider, {
-    goal: config.goal,
-    startPath,
-    loginPath,
-    observationText: initialObs.observationText,
-    model: run.task.model || undefined,
-    routing: config.routing,
-    signal,
-  })
+  let scope
+  try {
+    const scopeRes = await draftTestScope(provider, {
+      goal: config.goal,
+      startPath,
+      loginPath,
+      observationText: prepared.observationText,
+      model: run.task.model || undefined,
+      routing: config.routing,
+      signal,
+    })
 
-  const scope = {
-    ...scopeRes.data,
-    assumptions: scopeRes.data.assumptions ?? [],
-    items: scopeRes.data.items.map((item) => ({
-      ...item,
-      status: item.status ?? 'pending',
-      evidenceStepIds: item.evidenceStepIds ?? [],
-    })),
+    scope = {
+      ...scopeRes.data,
+      assumptions: scopeRes.data.assumptions ?? [],
+      items: scopeRes.data.items.map((item) => ({
+        ...item,
+        status: item.status ?? 'pending',
+        evidenceStepIds: item.evidenceStepIds ?? [],
+      })),
+    }
+
+    await prisma.run.update({ where: { id: runId }, data: { testScope: scope as any } })
+    emitRunEvent(runId, 'run.scope', scope)
+  } catch (err) {
+    await prepared.session.close({ saveStorageState: false }).catch(() => {})
+    throw err
   }
-
-  await prisma.run.update({ where: { id: runId }, data: { testScope: scope as any } })
-  emitRunEvent(runId, 'run.scope', scope)
 
   const AUTO_CASE_ID = '00000000-0000-4000-8000-000000000002'
   let criticalFindings = 0
@@ -319,8 +324,13 @@ async function executeAutonomousRun(params: {
       storageState: savedStorageState,
       autoAuth: primaryCred,
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
-      shotDir: path.resolve(process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots'),
+      shotDir,
       signal,
+      preparedSession: {
+        session: prepared.session,
+        telemetry: prepared.telemetry,
+        initialObservation: prepared.observation,
+      },
       onSaveStorageState: (st) => saveSessionState(run.task.websiteId, runRoleSlug, st),
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
     },
@@ -440,6 +450,7 @@ async function executeAutonomousRun(params: {
   const passedItems = result.scope.items.filter((i) => i.status === 'passed').length
   const failedItems = result.scope.items.filter((i) => i.status === 'failed').length
   const blockedItems = result.scope.items.filter((i) => i.status === 'blocked').length
+  const skippedItems = result.scope.items.filter((i) => i.status === 'skipped').length
   const unresolved = result.scope.items.filter((i) => i.status === 'pending' || i.status === 'in_progress').length
   const passRate = totalItems
     ? Math.round((passedItems / totalItems) * 10000) / 100
@@ -447,19 +458,26 @@ async function executeAutonomousRun(params: {
       ? 100
       : 0
 
-  const finalStatus =
-    signal.aborted || result.reason === 'cancelled'
-      ? 'cancelled'
-      : result.reason === 'fatal_error'
-        ? 'error'
-        : result.reason === 'goal_complete' &&
-            failedItems === 0 &&
-            blockedItems === 0 &&
-            unresolved === 0 &&
-            criticalFindings === 0 &&
-            majorFunctionalFindings === 0
-          ? 'passed'
-          : 'failed'
+  const currentDbRun = await prisma.run.findUnique({
+    where: { id: runId },
+    select: { status: true },
+  })
+  const wasCancelled =
+    signal.aborted || result.reason === 'cancelled' || currentDbRun?.status === 'cancelled'
+
+  const finalStatus = wasCancelled
+    ? 'cancelled'
+    : result.reason === 'fatal_error'
+      ? 'error'
+      : result.reason === 'goal_complete' &&
+          failedItems === 0 &&
+          blockedItems === 0 &&
+          skippedItems === 0 &&
+          unresolved === 0 &&
+          criticalFindings === 0 &&
+          majorFunctionalFindings === 0
+        ? 'passed'
+        : 'failed'
 
   const videoFilename = result.videoPath ? path.basename(result.videoPath) : undefined
   const videoUrl = videoFilename
@@ -477,7 +495,7 @@ async function executeAutonomousRun(params: {
     websiteName: run.task.website.name,
     startUrl,
     finalStatus,
-    terminationReason: result.reason,
+    terminationReason: wasCancelled ? 'cancelled' : result.reason,
     terminationDetail: result.error,
     scope: result.scope,
     steps: stepLogs.map((step: any) => ({
@@ -504,7 +522,9 @@ async function executeAutonomousRun(params: {
   }
   let overview
   try {
-    overview = await summarizeRun(provider, overviewInput)
+    overview = wasCancelled
+      ? buildFallbackRunOverview(overviewInput)
+      : await summarizeRun(provider, overviewInput)
   } catch (err) {
     logger.warn({ err, runId }, 'AI run overview generation failed; using fallback summary')
     overview = buildFallbackRunOverview(overviewInput)
@@ -512,12 +532,13 @@ async function executeAutonomousRun(params: {
 
   const reportSummary = {
     mode: 'autonomous',
-    terminationReason: result.reason,
+    terminationReason: wasCancelled ? 'cancelled' : result.reason,
     ...(result.error ? { terminationDetail: result.error } : {}),
     totalItems,
     passedItems,
     failedItems,
     blockedItems,
+    skippedItems,
     unresolved,
     totalSteps,
     passedSteps,
@@ -540,7 +561,7 @@ async function executeAutonomousRun(params: {
     where: { id: runId },
     data: {
       status: finalStatus,
-      terminationReason: result.reason,
+      terminationReason: wasCancelled ? 'cancelled' : result.reason,
       budgetState: result.budget as any,
       testScope: result.scope as any,
       recordedSteps: result.recordedSteps as any,
@@ -566,7 +587,7 @@ async function executeAutonomousRun(params: {
     ...(videoUrl ? { videoUrl } : {}),
   })
 
-  return { ok: true, mode: 'autonomous', reason: result.reason }
+  return { ok: true, mode: 'autonomous', reason: wasCancelled ? 'cancelled' : result.reason }
 }
 
 export async function buildWebsiteExecutionContext(
@@ -674,6 +695,17 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       runRoleSlug,
     })
   } catch (err: any) {
+    const existing = await prisma.run
+      .findUnique({ where: { id: runId }, select: { status: true } })
+      .catch(() => null)
+    if (signal.aborted || existing?.status === 'cancelled') {
+      if (existing && existing.status !== 'cancelled') {
+        await prisma.run
+          .update({ where: { id: runId }, data: { status: 'cancelled', finishedAt: new Date() } })
+          .catch(() => {})
+      }
+      return { cancelled: true }
+    }
     const finishedAt = new Date()
     const errMsg = publicErrorMessage(err)
     await prisma.runFinding.create({

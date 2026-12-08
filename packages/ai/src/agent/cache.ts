@@ -24,11 +24,11 @@ export class FrontierCache {
   private readonly states = new Map<string, CachedFrontier>()
 
   update(obs: FrontierObservation, triedKeys: Set<string>, stepIndex: number): CachedFrontier {
+    // Include clickable non-semantic controls (div/span buttons) so modern/custom UIs stay visible in frontier
     const untriedEls = obs.elements.filter(
       (e) =>
         e.state.enabled &&
         !e.occluded &&
-        !e.nonSemantic &&
         !this.hasTriedElement(obs.fingerprint, e.sig, e.id, triedKeys)
     )
     const entry: CachedFrontier = {

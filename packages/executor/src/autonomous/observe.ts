@@ -3,6 +3,30 @@ import type { Frame, Page } from 'playwright'
 import type { SecretVault } from '../index'
 import type { TelemetryCollector, TelemetrySnapshot } from './telemetry'
 
+export const EXPLICIT_MODAL_SELECTOR = [
+  '[role="dialog"][aria-modal="true"]',
+  '[role="alertdialog"]',
+  'dialog[open]',
+  '.jconfirm.jconfirm-open',
+  '.modal.show',
+  '.modal.in',
+  '.modal[style*="display: block"]',
+  '.modal[style*="display:block"]',
+  '.ui-dialog',
+  '[data-state="open"][role="dialog"]',
+  '[class*="drawer" i][data-state="open"]',
+  '.offcanvas.show',
+].join(',')
+
+export const FALLBACK_MODAL_SELECTOR = [
+  '[role="dialog"]',
+  '.modal',
+  '[class*="modal" i]',
+  '[class*="popup" i]',
+  '[class*="apply" i]',
+  '[class*="dialog" i]',
+].join(',')
+
 export type PageType =
   | 'auth'
   | 'crud_list'
@@ -77,6 +101,7 @@ export interface ObservedFormSummary {
   requiredCount: number
   unfilledRequiredIds: string[]
   missingRequired: Array<{ id: string; name: string }>
+  emptyFields?: Array<{ id: string; name: string }>
   submitId?: string
   nextBtn?: { id: string; name: string; enabled: boolean }
 }
@@ -121,53 +146,54 @@ export interface Observation {
  */
 export async function waitForAnimationsSettled(page: Page, maxMs = 1400): Promise<void> {
   await page
-    .evaluate((limitMs) => {
-      return new Promise<void>((resolve) => {
-        const deadline = Date.now() + limitMs
-        const modalSel =
-          '[role="dialog"], [role="alertdialog"], dialog[open], .modal.show, .modal.in, .modal[style*="display: block"], .modal[style*="display:block"], .jconfirm.jconfirm-open, .ui-dialog'
+    .evaluate(
+      ({ limitMs, modalSel }) => {
+        return new Promise<void>((resolve) => {
+          const deadline = Date.now() + limitMs
 
-        const getTopModalRect = () => {
-          for (const el of Array.from(document.querySelectorAll(modalSel))) {
-            const s = window.getComputedStyle(el)
-            const r = el.getBoundingClientRect()
-            if (s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 60) {
-              return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)},${Number(s.opacity || 1).toFixed(2)}`
+          const getTopModalRect = () => {
+            for (const el of Array.from(document.querySelectorAll(modalSel))) {
+              const s = window.getComputedStyle(el)
+              const r = el.getBoundingClientRect()
+              if (s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 60) {
+                return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)},${Number(s.opacity || 1).toFixed(2)}`
+              }
             }
+            return null
           }
-          return null
-        }
 
-        const hasRunningFiniteAnimations = () => {
-          if (typeof document.getAnimations !== 'function') return false
-          return document.getAnimations().some((anim) => {
-            if (anim.playState !== 'running') return false
-            const timing = anim.effect?.getTiming?.()
-            if (!timing || timing.iterations === Infinity) return false
-            const dur = Number(timing.duration || 0)
-            return dur > 0 && dur <= 2000
-          })
-        }
-
-        let lastRect = getTopModalRect()
-        let stableTicks = 0
-
-        const poll = () => {
-          if (Date.now() >= deadline) return resolve()
-          const animating = hasRunningFiniteAnimations()
-          const rect = getTopModalRect()
-          if (!animating && rect === lastRect) {
-            stableTicks++
-            if (stableTicks >= 2 || rect === null) return resolve()
-          } else {
-            stableTicks = 0
-            lastRect = rect
+          const hasRunningFiniteAnimations = () => {
+            if (typeof document.getAnimations !== 'function') return false
+            return document.getAnimations().some((anim) => {
+              if (anim.playState !== 'running') return false
+              const timing = anim.effect?.getTiming?.()
+              if (!timing || timing.iterations === Infinity) return false
+              const dur = Number(timing.duration || 0)
+              return dur > 0 && dur <= 2000
+            })
           }
-          setTimeout(poll, 110)
-        }
-        setTimeout(poll, 80)
-      })
-    }, maxMs)
+
+          let lastRect = getTopModalRect()
+          let stableTicks = 0
+
+          const poll = () => {
+            if (Date.now() >= deadline) return resolve()
+            const animating = hasRunningFiniteAnimations()
+            const rect = getTopModalRect()
+            if (!animating && rect === lastRect) {
+              stableTicks++
+              if (stableTicks >= 2 || rect === null) return resolve()
+            } else {
+              stableTicks = 0
+              lastRect = rect
+            }
+            setTimeout(poll, 110)
+          }
+          setTimeout(poll, 80)
+        })
+      },
+      { limitMs: maxMs, modalSel: EXPLICIT_MODAL_SELECTOR }
+    )
     .catch(() => {})
 }
 
@@ -206,7 +232,13 @@ async function observeFrameElements(
   includeSummary: boolean
 ) {
   return frame.evaluate(
-    ({ startIdx: initIdx, framePath: fPath, includeSummary: withSummary }) => {
+    ({
+      startIdx: initIdx,
+      framePath: fPath,
+      includeSummary: withSummary,
+      explicitSel,
+      fallbackSel,
+    }) => {
       const norm = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim()
       const firstNonEmpty = (...vals: Array<unknown>): string => {
         for (const v of vals) {
@@ -286,20 +318,6 @@ async function observeFrameElements(
 
       const findActiveDialog = (): Element | null => {
         if (!withSummary) return null
-        const explicitSel = [
-          '[role="dialog"][aria-modal="true"]',
-          '[role="alertdialog"]',
-          'dialog[open]',
-          '.jconfirm.jconfirm-open',
-          '.modal.show',
-          '.modal.in',
-          '.modal[style*="display: block"]',
-          '.modal[style*="display:block"]',
-          '.ui-dialog',
-          '[data-state="open"][role="dialog"]',
-          '[class*="drawer" i][data-state="open"]',
-          '.offcanvas.show',
-        ].join(',')
 
         const explicitList = Array.from(document.querySelectorAll(explicitSel)).filter(isDialogVis)
         if (explicitList.length > 0) return pickTopDialog(explicitList)
@@ -312,9 +330,7 @@ async function observeFrameElements(
           if (modalWrap && isDialogVis(modalWrap)) return modalWrap
         }
 
-        const fixedDialogs = Array.from(
-          document.querySelectorAll('[role="dialog"], .modal, [class*="modal" i], [class*="popup" i], [class*="apply" i], [class*="dialog" i]')
-        ).filter((el) => {
+        const fixedDialogs = Array.from(document.querySelectorAll(fallbackSel)).filter((el) => {
           if (!isDialogVis(el)) return false
           const s = window.getComputedStyle(el)
           const r = el.getBoundingClientRect()
@@ -322,7 +338,9 @@ async function observeFrameElements(
           if (parseFloat(s.opacity || '1') <= 0.2) return false
           if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || z >= 50)) return true
           if (s.position === 'fixed' && r.width > 240 && r.height > 180) {
-            const ctrlCount = Array.from(el.querySelectorAll('input:not([type="hidden"]), select, textarea, button')).filter(isVis).length
+            const ctrlCount = Array.from(
+              el.querySelectorAll('input:not([type="hidden"]), select, textarea, button')
+            ).filter(isVis).length
             return ctrlCount >= 2
           }
           return false
@@ -347,12 +365,21 @@ async function observeFrameElements(
 
       const visiblePopups = Array.from(document.querySelectorAll(floatingPopupSelector)).filter(isVis)
 
-      for (const prev of Array.from(document.querySelectorAll('[data-agent-id]'))) {
+      for (const prev of Array.from(
+        document.querySelectorAll('[data-agent-id], [data-agent-file-id], [data-agent-file-ref]')
+      )) {
         prev.removeAttribute('data-agent-id')
+        prev.removeAttribute('data-agent-file-id')
+        prev.removeAttribute('data-agent-file-ref')
       }
 
       const interactiveSelector = [
         'a[href]',
+        'a.btn',
+        'a[class*="btn" i]',
+        'div[class*="btn" i]',
+        'span[class*="btn" i]',
+        '[id*="preview" i]',
         'button',
         'input',
         'select',
@@ -385,19 +412,29 @@ async function observeFrameElements(
           if (seen.has(el)) continue
           if (!isVis(el)) continue
           const style = window.getComputedStyle(el)
-          const matchesInteractive = el.matches(interactiveSelector)
           const hasVisibleNestedControl = Array.from(
             el.querySelectorAll('a, button, select, textarea, input:not([type="hidden"])')
           ).some(isVis)
+          const matchesInteractive =
+            el.matches(interactiveSelector) &&
+            !(['DIV', 'SPAN', 'SECTION', 'FORM'].includes(el.tagName) && hasVisibleNestedControl)
+          const shortPointerText = norm(el.textContent || '')
+          const hasBtnClass = typeof el.className === 'string' && /\bbtn\b/i.test(el.className)
+          const maxPointerChildren = shortPointerText.length > 0 && shortPointerText.length <= 40 ? 5 : 3
           const isPointerControl =
             !matchesInteractive &&
-            (el.tagName === 'DIV' || el.tagName === 'SPAN' || el.tagName === 'LABEL' || el.tagName === 'LI') &&
+            (el.tagName === 'DIV' ||
+              el.tagName === 'SPAN' ||
+              el.tagName === 'A' ||
+              el.tagName === 'LABEL' ||
+              el.tagName === 'LI') &&
             (style.cursor === 'pointer' ||
+              (el.tagName === 'A' && hasBtnClass) ||
               (el.tagName === 'LABEL' &&
                 !isErrorLabelNode(el) &&
                 (Boolean(el.getAttribute('for')) ||
                   Boolean(el.querySelector('input[type="checkbox"], input[type="radio"], input[type="file"]'))))) &&
-            el.children.length <= 3 &&
+            el.children.length <= maxPointerChildren &&
             !hasVisibleNestedControl
           if (matchesInteractive || isPointerControl) {
             seen.add(el)
@@ -412,6 +449,7 @@ async function observeFrameElements(
 
       // Detect hidden <input type="file"> ONLY when its field container is visible (prevents hidden wizard step leakage)
       const fileTriggerMap = new Map<Element, string>()
+      let fileLinkIdx = 1
       if (scanRoot) {
         for (const fileInp of Array.from(scanRoot.querySelectorAll('input[type="file"]'))) {
           if (isVis(fileInp)) continue
@@ -431,17 +469,35 @@ async function observeFrameElements(
             'Upload File'
           ).slice(0, 70)
 
+          const clickableUploadBtn =
+            Array.from(
+              group.querySelectorAll('button, [role="button"], [onclick], i[class*="upload" i], svg')
+            ).find((n) => n !== fileInp && isVis(n)) ||
+            Array.from(group.querySelectorAll('[class*="upload" i]')).find(
+              (n) =>
+                n !== fileInp &&
+                isVis(n) &&
+                !n.querySelector('button, [role="button"], input:not([type="hidden"])')
+            ) ||
+            null
+
+          const closestLbl = fileInp.closest('label')
           const visibleTrigger =
+            clickableUploadBtn ||
             (forLblNode && isVis(forLblNode) ? forLblNode : null) ||
-            fileInp.closest('label') ||
+            (closestLbl && isVis(closestLbl) ? closestLbl : null) ||
             Array.from(
               group.querySelectorAll(
-                'button, label, [role="button"], [class*="upload" i], [class*="camera" i], [class*="avatar" i], [class*="pic" i], i, svg'
+                'label, [class*="camera" i], [class*="avatar" i], [class*="pic" i], i'
               )
             ).find((n) => n !== fileInp && isVis(n)) ||
             null
 
+          const fileLinkId = `f${fileLinkIdx++}`
+          fileInp.setAttribute('data-agent-file-id', fileLinkId)
+
           if (visibleTrigger && isVis(visibleTrigger)) {
+            visibleTrigger.setAttribute('data-agent-file-ref', fileLinkId)
             fileTriggerMap.set(visibleTrigger, groupLabel)
             if (!seen.has(visibleTrigger)) {
               seen.add(visibleTrigger)
@@ -463,10 +519,17 @@ async function observeFrameElements(
         if (el.closest('aside, [role="complementary"], .sidebar, #sidebar, [class*="sidebar" i]')) {
           return 'sidebar'
         }
-        if (el.closest('header, [role="banner"], .navbar, nav.top-nav, #header')) return 'header'
+        if (
+          el.closest(
+            'header, [role="banner"], .navbar, nav.top-nav, #header, .header, .site-header, .top-header, .main-header, .topbar, .top-bar'
+          )
+        ) {
+          return 'header'
+        }
         const navAncestor = el.closest('nav')
         if (navAncestor) {
           const r = navAncestor.getBoundingClientRect()
+          if (r.top < 140 && r.height < 140) return 'header'
           return r.height > r.width * 1.3 ? 'sidebar' : 'header'
         }
         return 'main'
@@ -489,14 +552,42 @@ async function observeFrameElements(
       const isPriorityFormControl = (el: Element): boolean => {
         const tag = el.tagName.toLowerCase()
         if (tag === 'select' || tag === 'textarea') return true
-        if (tag === 'input') return (el.getAttribute('type') || '').toLowerCase() !== 'hidden'
-        if (tag === 'button' || el.getAttribute('role') === 'button') {
-          const txt = norm((el as HTMLInputElement).value || el.textContent || '')
-          if (/\b(preview|next|continue|submit|register|save|create|confirm|apply|add\s*image|crop)\b/i.test(txt)) {
+        if (tag === 'input') {
+          const inpType = (el.getAttribute('type') || '').toLowerCase()
+          if (inpType === 'hidden') return false
+          return true
+        }
+        const inNavChrome = Boolean(
+          el.closest('header, nav, footer, aside, [role="banner"], [role="navigation"], [role="contentinfo"]')
+        )
+        const isButtonOrBtnLink =
+          tag === 'button' ||
+          el.getAttribute('role') === 'button' ||
+          el.matches('a.btn, a[class*="btn"]')
+        if (!inNavChrome && isButtonOrBtnLink) {
+          const txt = norm(
+            (el as HTMLInputElement).value || el.getAttribute('aria-label') || el.textContent || ''
+          )
+          if (
+            /\b(preview|next|continue|submit|register|create\s*account|save|create|confirm|apply|add\s*image|crop)\b/i.test(
+              txt
+            )
+          ) {
             return true
           }
         }
         return fileTriggerMap.has(el)
+      }
+
+      const getVisualPos = (el: Element): { top: number; left: number } => {
+        let r = el.getBoundingClientRect()
+        if (r.width <= 1 && r.height <= 1) {
+          const grp =
+            el.closest('.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, section, fieldset') ||
+            el.parentElement
+          if (grp) r = grp.getBoundingClientRect()
+        }
+        return { top: r.top + window.scrollY, left: r.left + window.scrollX }
       }
 
       const sortMainSmart = (list: Element[]) =>
@@ -504,6 +595,12 @@ async function observeFrameElements(
           const pa = isPriorityFormControl(a) ? 0 : 1
           const pb = isPriorityFormControl(b) ? 0 : 1
           if (pa !== pb) return pa - pb
+          if (pa === 0 && pb === 0) {
+            const posA = getVisualPos(a)
+            const posB = getVisualPos(b)
+            if (Math.abs(posA.top - posB.top) > 14) return posA.top - posB.top
+            return posA.left - posB.left
+          }
           const ra = a.getBoundingClientRect()
           const rb = b.getBoundingClientRect()
           const va = ra.bottom > 0 && ra.top < window.innerHeight ? 0 : 1
@@ -530,7 +627,9 @@ async function observeFrameElements(
 
       pushBucket('popup', 40)
       if (activeDialog) {
-        for (const el of buckets.modal.slice(0, 110)) {
+        const modalList =
+          buckets.modal.length > 110 ? sortMainSmart(buckets.modal).slice(0, 110) : buckets.modal
+        for (const el of modalList) {
           orderedWithRegion.push({ el, region: 'modal' })
         }
       } else {
@@ -700,17 +799,79 @@ async function observeFrameElements(
             : ''
 
         let containerLabel = ''
+        let fallbackHeadingLabel = ''
+        const noisyCounterRe = /^\s*(?:text\s*count\s*:?\s*)?\d*\s*\/\s*\d+\s*$/i
+        const noisyUnitRe = /^(?:years?|months?|days?|hrs?|hours?|mins?|inr|usd|eur|gbp|rs\.?|%|\+\d{1,3})$/i
+        const genericSectionHeadingRe =
+          /^(?:personal|account|contact|address|professional|profile|basic|company|business|other|additional)\s+(?:details|info|information)$/i
         if (!forLabel && !parentLabel && (tag === 'input' || tag === 'textarea' || tag === 'select' || isContentEditable)) {
           const group = el.closest('.form-group, .field, .mb-3, .input-group, fieldset, td')
           if (group && group.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 2) {
             const lbl = group.querySelector('label:not(.error), .form-label, .control-label')
-            if (lbl && !isErrorLabelNode(lbl)) containerLabel = norm(lbl.textContent)
+            if (lbl && !isErrorLabelNode(lbl)) {
+              const txt = norm(lbl.textContent)
+              if (txt && !noisyCounterRe.test(txt) && !noisyUnitRe.test(txt)) {
+                containerLabel = txt
+              }
+            }
           } else if (
             el.parentElement &&
             el.parentElement.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 1
           ) {
             const lbl = el.parentElement.querySelector('label:not(.error)')
-            if (lbl && !isErrorLabelNode(lbl)) containerLabel = norm(lbl.textContent)
+            if (lbl && !isErrorLabelNode(lbl)) {
+              const txt = norm(lbl.textContent)
+              if (txt && !noisyCounterRe.test(txt) && !noisyUnitRe.test(txt)) {
+                containerLabel = txt
+              }
+            }
+          }
+
+          if (!containerLabel) {
+            const headingLabelSel = 'h4, h5, h6, label, p, span, strong, .form-label'
+            const isValidHeadingLabel = (node: Element | null, allowMajorHeading = false): string => {
+              if (!node || node === el || node.contains(el) || !isVis(node) || isErrorLabelNode(node)) return ''
+              const nTag = node.tagName.toLowerCase()
+              if (!allowMajorHeading && ['h1', 'h2', 'h3'].includes(nTag)) return ''
+              if (['h1', 'h2', 'h3'].includes(nTag)) {
+                const parentInputs = node.parentElement
+                  ? Array.from(
+                      node.parentElement.querySelectorAll('input:not([type="hidden"]), select, textarea')
+                    ).filter(isVis).length
+                  : 0
+                if (parentInputs > 1) return ''
+              }
+              if (node.querySelector('input:not([type="hidden"]), select, textarea, button')) return ''
+              const t = norm(node.textContent || '')
+              if (!t || t.length > 80) return ''
+              if (noisyCounterRe.test(t) || noisyUnitRe.test(t)) return ''
+              return t
+            }
+            const prevSibTxt = isValidHeadingLabel(el.previousElementSibling, true)
+            if (prevSibTxt) {
+              fallbackHeadingLabel = prevSibTxt
+            } else {
+              let wrapper: Element | null = el.parentElement
+              for (let depth = 0; depth < 3 && wrapper && wrapper !== document.body; depth++) {
+                const visInputs = Array.from(
+                  wrapper.querySelectorAll('input:not([type="hidden"]), select, textarea')
+                ).filter(isVis).length
+                if (visInputs > 2) break
+                const cand = Array.from(wrapper.querySelectorAll(headingLabelSel))
+                  .map((n) => isValidHeadingLabel(n, visInputs <= 1))
+                  .find(Boolean)
+                if (cand) {
+                  fallbackHeadingLabel = cand
+                  break
+                }
+                const parentPrev = isValidHeadingLabel(wrapper.previousElementSibling, visInputs <= 1)
+                if (parentPrev) {
+                  fallbackHeadingLabel = parentPrev
+                  break
+                }
+                wrapper = wrapper.parentElement
+              }
+            }
           }
         }
 
@@ -727,6 +888,26 @@ async function observeFrameElements(
           .filter(Boolean)
           .join(' ')
 
+        const cleanFallbackHeading =
+          fallbackHeadingLabel && !genericSectionHeadingRe.test(fallbackHeadingLabel.replace(/\*+/g, '').trim())
+            ? fallbackHeadingLabel
+            : ''
+        const resolvedPlaceholderOrHeading = (() => {
+          if (safePlaceholder) {
+            if (
+              cleanFallbackHeading &&
+              cleanFallbackHeading.includes('*') &&
+              !safePlaceholder
+                .toLowerCase()
+                .includes(cleanFallbackHeading.replace(/\*+/g, '').trim().toLowerCase())
+            ) {
+              return `${cleanFallbackHeading} (${safePlaceholder})`
+            }
+            return safePlaceholder
+          }
+          return cleanFallbackHeading
+        })()
+
         const name = firstNonEmpty(
           isFileTrigger ? fileTriggerMap.get(el) : '',
           el.getAttribute('aria-label'),
@@ -737,17 +918,39 @@ async function observeFrameElements(
           parentLabel,
           siblingOrWrapperLabel,
           containerLabel,
-          safePlaceholder,
+          resolvedPlaceholderOrHeading,
           tag === 'select' ? (el as HTMLSelectElement).options[0]?.text : el.textContent,
           humanizeId(inp.name || ''),
           humanizeId(idAttr),
           iconName ? `icon:${iconName}` : ''
         ).slice(0, 80)
 
+        if (
+          !name &&
+          !iconName &&
+          !el.getAttribute('aria-label') &&
+          !el.getAttribute('title') &&
+          !isFileTrigger &&
+          !isContentEditable &&
+          ['div', 'span', 'a', 'li'].includes(tag)
+        ) {
+          continue
+        }
+
         const required =
           el.hasAttribute('required') ||
           el.getAttribute('aria-required') === 'true' ||
-          /\*/.test(String(name || forLabel || parentLabel || containerLabel || rawPlaceholder || ''))
+          /\*/.test(
+            String(
+              name ||
+                forLabel ||
+                parentLabel ||
+                containerLabel ||
+                fallbackHeadingLabel ||
+                rawPlaceholder ||
+                ''
+            )
+          )
 
         const inlineError =
           tag === 'input' || tag === 'textarea' || tag === 'select' || isContentEditable
@@ -759,14 +962,46 @@ async function observeFrameElements(
             ? extractRowContext(el)
             : undefined
 
-        const hasUploadedImg = Boolean(
-          el.querySelector('img[src^="data:image"], img[src^="blob:"]') ||
-            el.parentElement?.querySelector('img[src^="data:image"], img[src^="blob:"]') ||
-            el.closest('.form-group, .upload-box, .avatar-upload, .profile-pic')?.querySelector(
-              'img[src^="data:image"], img[src^="blob:"]'
-            ) ||
-            (tag === 'input' && typeAttr === 'file' && Boolean(inp.value))
-        )
+        const isFileControl = isFileTrigger || role === 'file' || (tag === 'input' && typeAttr === 'file')
+        const uploadScope = isFileControl
+          ? el.closest(
+              '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, [class*="col-"], .row, section'
+            ) || el.parentElement
+          : null
+        const uploadFormScope = isFileControl ? el.closest('form') || uploadScope : null
+        const placeholderImgRe = /default|placeholder|avatar-empty|no-image/i
+        const hasUploadedImg =
+          isFileControl &&
+          Boolean(
+            (tag === 'input' && typeAttr === 'file' && Boolean(inp.value)) ||
+              (uploadScope &&
+                Array.from(uploadScope.querySelectorAll('img')).some((img) => {
+                  if (!isVis(img)) return false
+                  const src = img.getAttribute('src') || ''
+                  if (!src || placeholderImgRe.test(src)) return false
+                  return (
+                    src.startsWith('data:image') ||
+                    src.startsWith('blob:') ||
+                    /\/(uploads|temp)\//i.test(src)
+                  )
+                })) ||
+              (uploadScope &&
+                Array.from(
+                  uploadScope.querySelectorAll(
+                    '[id*="preview" i], [class*="preview" i], .avatar-preview, .profile-pic'
+                  )
+                ).some((node) => {
+                  if (!isVis(node)) return false
+                  const bg = window.getComputedStyle(node).backgroundImage || ''
+                  return bg.startsWith('url(') && !/none|default|placeholder|no-image/i.test(bg)
+                })) ||
+              (uploadFormScope &&
+                Array.from(uploadFormScope.querySelectorAll('input[type="hidden"]')).some((hid) => {
+                  const h = hid as HTMLInputElement
+                  const key = `${h.name || ''} ${h.id || ''}`
+                  return /image|avatar|photo|pic|crop/i.test(key) && (h.value || '').trim().length > 10
+                }))
+          )
         const hintParts = [
           hasUploadedImg ? 'uploaded=true' : '',
           idAttr ? `#${idAttr}` : '',
@@ -937,31 +1172,49 @@ async function observeFrameElements(
         }
       }
 
-      const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
+      // Scope summary extraction strictly to activeDialog when a modal is open
+      const queryRoot: Document | Element = activeDialog || document
+
+      const headings = Array.from(queryRoot.querySelectorAll('h1, h2, h3'))
         .filter(isVis)
         .map((h) => norm(h.textContent || '').slice(0, 80))
         .filter(Boolean)
         .slice(0, 12)
 
+      const alertSelector =
+        '[role="alert"], [role="status"], .alert, .toast, .toast-message, .swal2-html-container, .invalid-feedback, .help-block, label.error, .error-message, .form-error, small.text-danger, p.text-danger, div.text-danger, [class*="text-red-"]'
+      const floatingToastSelector =
+        '[data-sonner-toast], .Toastify__toast, .toast, .toast-message, .swal2-html-container, .ant-message-notice'
       const alertSet = new Set<string>()
-      for (const node of Array.from(
-        document.querySelectorAll(
-          '[role="alert"], [role="status"], .alert, .toast, .toast-message, .swal2-html-container, .invalid-feedback, .help-block, label.error, .error-message, .form-error, small.text-danger, p.text-danger, div.text-danger, [class*="text-red-"]'
-        )
-      )) {
-        if (!isVis(node) || node.children.length > 2) continue
-        if (node.closest('button, a')) continue
-        const txt = norm(node.textContent || '')
-        if (txt.length >= 4 && txt.length <= 140 && !/^[*\s]+$/.test(txt)) {
-          alertSet.add(txt)
+      const collectAlertsFrom = (nodes: Element[]) => {
+        for (const node of nodes) {
+          if (!isVis(node) || node.children.length > 2) continue
+          if (node.closest('button, a')) continue
+          const txt = norm(node.textContent || '')
+          if (txt.length >= 4 && txt.length <= 140 && !/^[*\s]+$/.test(txt)) {
+            alertSet.add(txt)
+          }
+          if (alertSet.size >= 12) break
         }
-        if (alertSet.size >= 12) break
+      }
+      collectAlertsFrom(Array.from(queryRoot.querySelectorAll(alertSelector)))
+      if (activeDialog && alertSet.size < 12) {
+        collectAlertsFrom(Array.from(document.querySelectorAll(floatingToastSelector)))
       }
       const alerts = Array.from(alertSet)
 
       const NEXT_OR_SUBMIT_RE =
         /\b(preview|next|continue|submit|register|save|create|login|log\s*in|sign\s*in|sign\s*up|apply|confirm)\b/i
+      const NEXT_OR_SUBMIT_LINK_RE =
+        /\b(preview|next|continue|submit|register|save|create|login|log\s*in|sign\s*in|apply|confirm)\b/i
       const OAUTH_RE = /\b(google|facebook|apple|github|microsoft|linkedin)\b/i
+
+      const isActionLinkWithoutHref = (agentId: string): boolean => {
+        const node = document.querySelector(`[data-agent-id="${agentId}"]`)
+        if (!node || node.tagName.toLowerCase() !== 'a') return true
+        const rawHref = (node.getAttribute('href') || '').trim()
+        return !rawHref || rawHref === '#' || /^javascript:/i.test(rawHref)
+      }
 
       const isMissingControl = (e: ObservedElement): boolean => {
         if (!e.required || !e.state.enabled) return false
@@ -973,7 +1226,19 @@ async function observeFrameElements(
         return !val || /^(select|choose|--)/i.test(val)
       }
 
-      const forms: ObservedFormSummary[] = Array.from(document.querySelectorAll('form'))
+      const isEmptyControl = (e: ObservedElement): boolean => {
+        if (!e.state.enabled) return false
+        if (e.role === 'file' || e.widget === 'file_trigger') {
+          return !e.actionHint?.includes('uploaded=true')
+        }
+        if (e.role === 'textbox' || e.role === 'combobox') {
+          const val = (e.state.value || '').trim()
+          return !val || /^(select|choose|--)/i.test(val)
+        }
+        return false
+      }
+
+      const forms: ObservedFormSummary[] = Array.from(queryRoot.querySelectorAll('form'))
         .filter(isVis)
         .slice(0, 5)
         .map((f, fIdx) => {
@@ -988,13 +1253,18 @@ async function observeFrameElements(
             .filter(isMissingControl)
             .map((e) => ({ id: e.id, name: e.name || e.id }))
             .slice(0, 15)
+          const emptyFields = formInputEls
+            .filter(isEmptyControl)
+            .map((e) => ({ id: e.id, name: e.name || e.id }))
+            .slice(0, 15)
           const requiredCount = formInputEls.filter((e) => e.required).length
 
           const btnCandidates = taggedInForm.filter(
             (e) =>
-              (e.role === 'button' || e.role === 'link') &&
               !OAUTH_RE.test(e.name) &&
-              NEXT_OR_SUBMIT_RE.test(e.name)
+              (e.role === 'button'
+                ? NEXT_OR_SUBMIT_RE.test(e.name)
+                : e.role === 'link' && isActionLinkWithoutHref(e.id) && NEXT_OR_SUBMIT_LINK_RE.test(e.name))
           )
           const primaryBtn =
             btnCandidates.find((b) =>
@@ -1007,6 +1277,7 @@ async function observeFrameElements(
             requiredCount,
             unfilledRequiredIds: missingRequired.map((m) => m.id),
             missingRequired,
+            emptyFields,
             submitId: primaryBtn?.id,
             ...(primaryBtn
               ? { nextBtn: { id: primaryBtn.id, name: primaryBtn.name, enabled: primaryBtn.state.enabled } }
@@ -1032,12 +1303,17 @@ async function observeFrameElements(
             .filter(isMissingControl)
             .map((e) => ({ id: e.id, name: e.name || e.id }))
             .slice(0, 15)
+          const emptyFields = mainInputs
+            .filter(isEmptyControl)
+            .map((e) => ({ id: e.id, name: e.name || e.id }))
+            .slice(0, 15)
           forms.push({
-            id: 'page-form',
+            id: activeDialog ? 'modal-form' : 'page-form',
             fields: mainInputs.map((e) => e.name || e.id).slice(0, 20),
             requiredCount: mainInputs.filter((e) => e.required).length,
             unfilledRequiredIds: missingRequired.map((m) => m.id),
             missingRequired,
+            emptyFields,
             submitId: mainNextBtn?.id,
             ...(mainNextBtn
               ? { nextBtn: { id: mainNextBtn.id, name: mainNextBtn.name, enabled: mainNextBtn.state.enabled } }
@@ -1046,7 +1322,7 @@ async function observeFrameElements(
         }
       }
 
-      const tables = Array.from(document.querySelectorAll('table'))
+      const tables = Array.from(queryRoot.querySelectorAll('table'))
         .filter(isVis)
         .slice(0, 4)
         .map((t, tIdx) => {
@@ -1068,14 +1344,14 @@ async function observeFrameElements(
           }
         })
 
-      const brokenImages = Array.from(document.querySelectorAll('img'))
+      const brokenImages = Array.from(queryRoot.querySelectorAll('img'))
         .filter((img) => isVis(img) && (!img.complete || img.naturalWidth === 0))
         .slice(0, 10)
         .map((img) => ({ src: (img.src || '').slice(0, 160), alt: img.alt || '' }))
 
       // Track visible cropped/uploaded image previews so saving a crop modal always updates fingerprint
       const uploadedPreviewSig = Array.from(
-        document.querySelectorAll('img[src^="data:image"], img[src^="blob:"]')
+        queryRoot.querySelectorAll('img[src^="data:image"], img[src^="blob:"]')
       )
         .filter(isVis)
         .map((img) => {
@@ -1090,7 +1366,7 @@ async function observeFrameElements(
       )
       const activeNav = activeNavNode ? norm(activeNavNode.textContent || '').slice(0, 50) : undefined
 
-      const activeTabNode = document.querySelector(
+      const activeTabNode = queryRoot.querySelector(
         '[role="tab"][aria-selected="true"], .nav-tabs .active, .nav-pills .active'
       )
       const activeTab = activeTabNode ? norm(activeTabNode.textContent || '').slice(0, 50) : undefined
@@ -1103,10 +1379,9 @@ async function observeFrameElements(
         .filter(Boolean)
         .slice(0, 6)
 
-      const stepEl = document.querySelector('[aria-current="step"], .stepper .active, .step.active')
-      const bodyStepMatch = (document.body?.innerText || '')
-        .slice(0, 1500)
-        .match(/\bstep\s+\d+\s+of\s+\d+\b/i)
+      const stepEl = queryRoot.querySelector('[aria-current="step"], .stepper .active, .step.active')
+      const stepTextSource = activeDialog ? (activeDialog as HTMLElement).innerText || '' : document.body?.innerText || ''
+      const bodyStepMatch = stepTextSource.slice(0, 1500).match(/\bstep\s+\d+\s+of\s+\d+\b/i)
       const wizardStep = bodyStepMatch
         ? bodyStepMatch[0]
         : stepEl
@@ -1123,7 +1398,9 @@ async function observeFrameElements(
         : null
 
       const confirmEl = activeDialog
-        ? Array.from(activeDialog.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a.btn')).find((b) => {
+        ? Array.from(
+            activeDialog.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a.btn')
+          ).find((b) => {
             if (!isVis(b) || !b.getAttribute('data-agent-id') || b === closeEl) return false
             const label = norm(`${(b as HTMLInputElement).value || ''} ${b.textContent || ''}`)
             return /\b(add\s*image|crop|save|apply|upload|confirm|done|ok|submit|login|continue)\b/i.test(label)
@@ -1134,8 +1411,7 @@ async function observeFrameElements(
         ? [
             {
               title: norm(
-                activeDialog.querySelector('h1,h2,h3,h4,.modal-title,.jconfirm-title')?.textContent ||
-                  'Dialog'
+                activeDialog.querySelector('h1,h2,h3,h4,.modal-title,.jconfirm-title')?.textContent || 'Dialog'
               ).slice(0, 80),
               closeId: closeEl?.getAttribute('data-agent-id') || undefined,
               confirmId: confirmEl?.getAttribute('data-agent-id') || undefined,
@@ -1147,7 +1423,7 @@ async function observeFrameElements(
         : []
 
       const hasCanvasOrSvgChart = Boolean(
-        document.querySelector('canvas, svg[class*="chart" i], [data-chart]')
+        queryRoot.querySelector('canvas, svg[class*="chart" i], [data-chart]')
       )
 
       const mainElements = elements.filter((e) => e.region === 'main' || e.region === 'modal')
@@ -1158,8 +1434,18 @@ async function observeFrameElements(
       const visibleInputCount = mainElements.filter((e) =>
         ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
       ).length
+      const nonSearchInputCount = mainElements.filter(
+        (e) =>
+          ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) &&
+          e.widget !== 'search' &&
+          !/\b(search|filter|query|find)\b/i.test(e.name)
+      ).length
       const hasVisibleSubmitOrNext = mainElements.some(
-        (e) => (e.role === 'button' || e.role === 'link') && !OAUTH_RE.test(e.name) && NEXT_OR_SUBMIT_RE.test(e.name)
+        (e) =>
+          !OAUTH_RE.test(e.name) &&
+          (e.role === 'button'
+            ? NEXT_OR_SUBMIT_RE.test(e.name)
+            : e.role === 'link' && isActionLinkWithoutHref(e.id) && NEXT_OR_SUBMIT_LINK_RE.test(e.name))
       )
       const isOnboardingOrRegRoute =
         /regist|sign[-_]?up|onboard|apply|wizard|join|create/i.test(
@@ -1173,10 +1459,10 @@ async function observeFrameElements(
       if (visiblePwdCount > 0 && visibleInputCount <= 4) {
         pageType = 'auth'
       } else if (
-        (visibleSelectOrChoiceCount >= 1 &&
-          visibleInputCount <= 3 &&
-          (!hasVisibleSubmitOrNext || isOnboardingOrRegRoute)) ||
-        (visibleInputCount >= 1 && !hasVisibleSubmitOrNext)
+        tables.length === 0 &&
+        nonSearchInputCount >= 1 &&
+        (Boolean(activeDialog) || forms.length > 0 || isOnboardingOrRegRoute) &&
+        (!hasVisibleSubmitOrNext || (visibleSelectOrChoiceCount >= 1 && nonSearchInputCount <= 3))
       ) {
         pageType = 'form_progressive'
       } else if (wizardStep && visibleInputCount >= 2) {
@@ -1191,7 +1477,7 @@ async function observeFrameElements(
         pageType = 'detail_view'
       }
 
-      const formState = Array.from(document.querySelectorAll('input, select, textarea'))
+      const formState = Array.from(queryRoot.querySelectorAll('input, select, textarea'))
         .filter((x) => {
           const t = ((x as HTMLInputElement).type || '').toLowerCase()
           if (t === 'file') {
@@ -1206,7 +1492,9 @@ async function observeFrameElements(
           const f = x as HTMLInputElement
           const filled =
             f.tagName.toLowerCase() === 'select'
-              ? ((x as HTMLSelectElement).value ? `1:${(x as HTMLSelectElement).value.slice(0, 30)}` : '0')
+              ? (x as HTMLSelectElement).value
+                ? `1:${(x as HTMLSelectElement).value.slice(0, 30)}`
+                : '0'
               : f.type === 'checkbox' || f.type === 'radio'
                 ? f.checked
                   ? '1'
@@ -1221,23 +1509,52 @@ async function observeFrameElements(
           return `${f.name || f.id}:${filled}${f.getAttribute('aria-invalid') === 'true' ? '!' : ''}`
         })
 
-      const pagerEl = document.querySelector('.pagination, [aria-label*="pagination" i], .dataTables_paginate')
+      const pagerEl = queryRoot.querySelector('.pagination, [aria-label*="pagination" i], .dataTables_paginate')
       const pager = pagerEl ? norm(pagerEl.textContent || '').slice(0, 80) : ''
-      const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0)
-      const maxScrollY = Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - window.innerHeight))
-      const pct = maxScrollY > 0 ? Math.min(100, Math.round((scrollY / maxScrollY) * 100)) : 100
-      const atBottom = maxScrollY <= 20 || scrollY >= maxScrollY - 30
-      const footerEl = document.querySelector('footer, [role="contentinfo"], #footer, .footer')
-      const hasFooter = Boolean(footerEl)
-      const footerRect = footerEl ? footerEl.getBoundingClientRect() : null
-      const footerInView = Boolean(
-        footerRect &&
-          footerRect.height > 10 &&
-          footerRect.top < window.innerHeight &&
-          footerRect.bottom > 0
-      )
 
-      const bodyTextSample = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 4000)
+      let scroll: {
+        scrollY: number
+        maxScrollY: number
+        pct: number
+        atBottom: boolean
+        hasFooter: boolean
+        footerInView: boolean
+      }
+      if (activeDialog) {
+        const modalScrollables = [activeDialog, ...Array.from(activeDialog.querySelectorAll('*'))].filter((el) => {
+          if (!isVis(el)) return false
+          const s = window.getComputedStyle(el)
+          return (s.overflowY === 'auto' || s.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 10
+        })
+        modalScrollables.sort((a, b) => b.scrollHeight - a.scrollHeight)
+        const sc = modalScrollables[0]
+        const scrollY = sc ? Math.round(sc.scrollTop) : 0
+        const maxScrollY = sc ? Math.max(0, Math.round(sc.scrollHeight - sc.clientHeight)) : 0
+        const pct = maxScrollY > 0 ? Math.min(100, Math.round((scrollY / maxScrollY) * 100)) : 100
+        const atBottom = maxScrollY <= 20 || scrollY >= maxScrollY - 24
+        scroll = { scrollY, maxScrollY, pct, atBottom, hasFooter: false, footerInView: false }
+      } else {
+        const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0)
+        const maxScrollY = Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - window.innerHeight))
+        const pct = maxScrollY > 0 ? Math.min(100, Math.round((scrollY / maxScrollY) * 100)) : 100
+        const atBottom = maxScrollY <= 20 || scrollY >= maxScrollY - 30
+        const footerEl = document.querySelector('footer, [role="contentinfo"], #footer, .footer')
+        const hasFooter = Boolean(footerEl)
+        const footerRect = footerEl ? footerEl.getBoundingClientRect() : null
+        const footerInView = Boolean(
+          footerRect &&
+            footerRect.height > 10 &&
+            footerRect.top < window.innerHeight &&
+            footerRect.bottom > 0
+        )
+        scroll = { scrollY, maxScrollY, pct, atBottom, hasFooter, footerInView }
+      }
+
+      const fullBodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
+      const bodyTextSample =
+        fullBodyText.length <= 24000
+          ? fullBodyText
+          : `${fullBodyText.slice(0, 14000)} ... ${fullBodyText.slice(-10000)}`
 
       return {
         url: window.location.href,
@@ -1262,10 +1579,16 @@ async function observeFrameElements(
         formState,
         pager,
         hasCanvasOrSvgChart,
-        scroll: { scrollY, maxScrollY, pct, atBottom, hasFooter, footerInView },
+        scroll,
       }
     },
-    { startIdx, framePath, includeSummary }
+    {
+      startIdx,
+      framePath,
+      includeSummary,
+      explicitSel: EXPLICIT_MODAL_SELECTOR,
+      fallbackSel: FALLBACK_MODAL_SELECTOR,
+    }
   )
 }
 
@@ -1405,7 +1728,17 @@ function formatElementLine(e: ObservedElement): string {
   return `  ${e.id} ${e.role} "${esc(e.name)}"${flags ? ` ${flags}` : ''}`
 }
 
-export function serializeObservation(obs: Observation): string {
+export function serializeObservation(
+  obs: Observation,
+  opts?: { uploadedDone?: boolean }
+): string {
+  const fileElIds = opts?.uploadedDone
+    ? new Set(
+        obs.elements
+          .filter((e) => e.role === 'file' || e.widget === 'file_trigger')
+          .map((e) => e.id)
+      )
+    : null
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const metaBits = [
     `PAGE_TYPE=${obs.pageType}`,
@@ -1460,13 +1793,23 @@ export function serializeObservation(obs: Observation): string {
   }
   for (const f of obs.forms) {
     if (f.missingRequired.length > 0 || f.nextBtn) {
+      const filteredMissing = fileElIds
+        ? f.missingRequired.filter((m) => !fileElIds.has(m.id))
+        : f.missingRequired
+      const filteredEmpty = fileElIds
+        ? (f.emptyFields || []).filter((m) => !fileElIds.has(m.id))
+        : f.emptyFields || []
       const btnPart = f.nextBtn
         ? `next_btn=${f.nextBtn.id} "${esc(f.nextBtn.name)}" [${f.nextBtn.enabled ? 'ENABLED' : 'DISABLED'}]`
         : 'next_btn=none'
-      const missPart = f.missingRequired.length
-        ? `missing_required=[${f.missingRequired.map((m) => `${m.id} "${esc(m.name)}"`).join(', ')}]`
+      const missPart = filteredMissing.length
+        ? `missing_required=[${filteredMissing.map((m) => `${m.id} "${esc(m.name)}"`).join(', ')}]`
         : 'missing_required=[]'
-      lines.push(`FORM_STATUS ${f.id}: ${btnPart} | ${missPart}`)
+      const emptyPart =
+        f.nextBtn && !f.nextBtn.enabled && filteredEmpty.length
+          ? ` | empty_fields=[${filteredEmpty.map((m) => `${m.id} "${esc(m.name)}"`).join(', ')}]`
+          : ''
+      lines.push(`FORM_STATUS ${f.id}: ${btnPart} | ${missPart}${emptyPart}`)
     }
   }
 
@@ -1479,14 +1822,6 @@ export function serializeObservation(obs: Observation): string {
   }
 
   return lines.join('\n')
-}
-
-export function serializeObservationOrDiff(
-  curr: Observation,
-  _prev: Observation | null,
-  _stepsSinceFull: number
-): { text: string; isFull: boolean } {
-  return { text: serializeObservation(curr), isFull: true }
 }
 
 function countFormControls(obs: Observation | null | undefined): number {
@@ -1508,17 +1843,19 @@ export function wantsVision(
   if (opts?.prevObs && opts.prevObs.pathname !== obs.pathname) return true
   if (obs.dialogs.length > (opts?.prevObs?.dialogs.length ?? 0)) return true
   if (opts?.prevObs && countFormControls(obs) - countFormControls(opts.prevObs) >= 4) return true
-  const hasIconOnlyControls = obs.elements.some(
-    (e) => !e.name.trim() && ['button', 'link'].includes(e.role)
-  )
-  const hasLayoutAnomaly = obs.elements.some((e) => e.occluded)
-  return (
-    hasIconOnlyControls ||
-    obs.hasCanvasOrSvgChart ||
-    hasLayoutAnomaly ||
-    lastVerdict === 'unclear' ||
-    lastVerdict === 'not_met'
-  )
+  if (obs.hasCanvasOrSvgChart && (!opts?.prevObs || opts.prevObs.pathname !== obs.pathname)) {
+    return true
+  }
+  const hasIconOnlyControls =
+    obs.fingerprint !== opts?.prevObs?.fingerprint &&
+    obs.elements.filter(
+      (e) =>
+        (e.region === 'main' || e.region === 'modal') &&
+        ['button', 'link'].includes(e.role) &&
+        !e.name.trim() &&
+        !e.iconName
+    ).length >= 3
+  return hasIconOnlyControls || lastVerdict === 'unclear' || lastVerdict === 'not_met'
 }
 
 export async function captureMaskedVisionJpeg(page: Page): Promise<string | undefined> {
@@ -1532,8 +1869,10 @@ export async function captureMaskedVisionJpeg(page: Page): Promise<string | unde
         layer.id = '__agent_som_layer'
         layer.style.cssText =
           'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;'
-        const nodes = Array.from(document.querySelectorAll('[data-agent-id]')).slice(0, 80)
+        const nodes = Array.from(document.querySelectorAll('[data-agent-id]'))
+        let rendered = 0
         for (const el of nodes) {
+          if (rendered >= 150) break
           const r = el.getBoundingClientRect()
           if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > window.innerHeight) continue
           const id = el.getAttribute('data-agent-id') || ''
@@ -1551,6 +1890,7 @@ export async function captureMaskedVisionJpeg(page: Page): Promise<string | unde
             'box-shadow:0 1px 2px rgba(0,0,0,.4)',
           ].join(';')
           layer.appendChild(tag)
+          rendered++
         }
         document.documentElement.appendChild(layer)
       })

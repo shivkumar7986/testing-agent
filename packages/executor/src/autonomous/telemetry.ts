@@ -37,7 +37,10 @@ export function attachTelemetry(page: Page): TelemetryCollector {
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
       const txt = msg.text().replace(/\s+/g, ' ').trim().slice(0, 300)
-      if (txt) consoleErrors.push(txt)
+      // Ignore synthetic network-guard aborts caused by our own installGuard()
+      if (txt && !/ERR_BLOCKED_BY_CLIENT/i.test(txt)) {
+        consoleErrors.push(txt)
+      }
     }
   })
 

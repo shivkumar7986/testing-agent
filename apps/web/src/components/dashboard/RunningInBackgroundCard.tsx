@@ -47,7 +47,7 @@ export function RunningNowKpiCard({ runs }: { runs: Run[] }) {
   const run = liveFirst || firstRun
   const budget = ((run as any).budgetState || {}) as { stepsUsed?: number; maxSteps?: number }
   const stepsUsed = typeof budget.stepsUsed === 'number' ? budget.stepsUsed : (run.stepLogs || []).length
-  const maxSteps = typeof budget.maxSteps === 'number' && budget.maxSteps > 0 ? budget.maxSteps : 45
+  const maxSteps = typeof budget.maxSteps === 'number' && budget.maxSteps > 0 ? budget.maxSteps : 60
 
   return (
     <Link href={`/runs/${run.id}`} className="group block">
@@ -113,7 +113,7 @@ function ActiveRunStrip({
   const budget = ((run as any).budgetState || {}) as { stepsUsed?: number; maxSteps?: number }
   const stepLogs = run.stepLogs || []
   const stepsUsed = typeof budget.stepsUsed === 'number' ? budget.stepsUsed : stepLogs.length
-  const maxSteps = typeof budget.maxSteps === 'number' && budget.maxSteps > 0 ? budget.maxSteps : 45
+  const maxSteps = typeof budget.maxSteps === 'number' && budget.maxSteps > 0 ? budget.maxSteps : 60
   const pct = Math.min(100, Math.round((stepsUsed / maxSteps) * 100))
 
   const latestStep = stepLogs.length > 0 ? stepLogs[stepLogs.length - 1] : null

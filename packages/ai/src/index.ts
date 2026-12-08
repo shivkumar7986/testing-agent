@@ -431,6 +431,66 @@ function simplifyForGeminiSchema(node: unknown): unknown {
   return out
 }
 
+function clampStr(val: unknown, max: number): string {
+  const s = typeof val === 'string' ? val : String(val ?? '')
+  if (s.length <= max) return s
+  const cut = s.slice(0, max)
+  const lastSpace = cut.lastIndexOf(' ')
+  return lastSpace > max * 0.55 ? cut.slice(0, lastSpace).trimEnd() : cut
+}
+
+function clampStructuredOutput(raw: any): void {
+  if (!raw || typeof raw !== 'object') return
+  if (typeof raw.thought === 'string') raw.thought = clampStr(raw.thought, 300)
+  if (raw.expect && typeof raw.expect === 'object' && typeof raw.expect.text === 'string') {
+    raw.expect.text = clampStr(raw.expect.text, 200)
+  }
+  if (Array.isArray(raw.actions)) {
+    if (raw.actions.length > 8) raw.actions = raw.actions.slice(0, 8)
+    for (const a of raw.actions) {
+      if (!a || typeof a !== 'object') continue
+      if (typeof a.value === 'string') a.value = clampStr(a.value, 500)
+      if (typeof a.option === 'string') a.option = clampStr(a.option, 200)
+      if (typeof a.key === 'string') a.key = clampStr(a.key, 30)
+      if (typeof a.path === 'string') a.path = clampStr(a.path, 300)
+      if (typeof a.summary === 'string') a.summary = clampStr(a.summary, 500)
+    }
+  }
+  if (Array.isArray(raw.itemUpdates)) {
+    for (const u of raw.itemUpdates) {
+      if (u && typeof u === 'object' && typeof u.note === 'string') {
+        u.note = clampStr(u.note, 200)
+      }
+    }
+  }
+  if (Array.isArray(raw.items)) {
+    if (raw.items.length > 40) raw.items = raw.items.slice(0, 40)
+    for (const it of raw.items) {
+      if (!it || typeof it !== 'object') continue
+      if (typeof it.title === 'string') it.title = clampStr(it.title, 120)
+      if (typeof it.note === 'string') it.note = clampStr(it.note, 200)
+      if (Array.isArray(it.scenarios)) {
+        it.scenarios = it.scenarios
+          .slice(0, 8)
+          .map((sc: unknown) => (typeof sc === 'string' ? clampStr(sc, 160) : sc))
+      }
+    }
+  }
+  if (typeof raw.headline === 'string') raw.headline = clampStr(raw.headline, 160)
+  if (typeof raw.plainSummary === 'string') raw.plainSummary = clampStr(raw.plainSummary, 500)
+  if (typeof raw.nextStep === 'string') raw.nextStep = clampStr(raw.nextStep, 240)
+  if (Array.isArray(raw.achieved)) {
+    raw.achieved = raw.achieved
+      .slice(0, 6)
+      .map((ac: unknown) => (typeof ac === 'string' ? clampStr(ac, 200) : ac))
+  }
+  if (raw.issue && typeof raw.issue === 'object') {
+    if (typeof raw.issue.why === 'string') raw.issue.why = clampStr(raw.issue.why, 320)
+    if (typeof raw.issue.where === 'string') raw.issue.where = clampStr(raw.issue.where, 240)
+    if (typeof raw.issue.how === 'string') raw.issue.how = clampStr(raw.issue.how, 400)
+  }
+}
+
 async function runStructuredGeneration<T>(
   provider: LLMProvider,
   req: StructuredRequest<T>
@@ -475,6 +535,7 @@ async function runStructuredGeneration<T>(
           }
         }
       }
+      clampStructuredOutput(rawJson)
       const parsed = req.schema.safeParse(rawJson)
       if (parsed.success) {
         return { data: parsed.data, usage: { inputTokens: totalIn, outputTokens: totalOut } }

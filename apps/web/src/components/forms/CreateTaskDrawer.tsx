@@ -191,7 +191,7 @@ export function CreateTaskDrawer({
       ...(startPath.trim() ? { startPath: startPath.trim() } : {}),
       vision: 'on_demand' as const,
       recordVideo,
-      budget: { maxSteps: 45 },
+      budget: { maxSteps: 60 },
     }
 
     setLoading(true)

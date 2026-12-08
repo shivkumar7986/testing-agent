@@ -253,4 +253,4 @@ export async function launchSession(
 
 export * from './standardsRunner'
 export * from './autonomousRunner'
-export { observe, serializeObservation, serializeObservationOrDiff } from './autonomous/observe'
+export { observe, serializeObservation } from './autonomous/observe'

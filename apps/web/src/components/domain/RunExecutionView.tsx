@@ -20,6 +20,7 @@ import {
   Clock,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Skeleton } from '@/components/ui/skeleton'
 import {
   ValidationCoverageCard,
   isValidationCheckLog,
@@ -44,6 +45,7 @@ export type FindingItem = {
 type BugCardView = {
   key: string
   code: string
+  category: string
   title: string
   severity: string
   expected: string
@@ -55,6 +57,41 @@ type BugCardView = {
 }
 
 const SEV_RANK: Record<string, number> = { critical: 0, major: 1, minor: 2, info: 3 }
+const BUG_CATEGORY_LABELS: Record<string, string> = {
+  form_validation: 'Form Validation',
+  functional: 'Functional',
+  console_network: 'Console & Network',
+  other: 'Other',
+}
+
+function normalizeBugCategory(cat?: string): string {
+  if (cat === 'form_validation' || cat === 'functional' || cat === 'console_network') return cat
+  return 'other'
+}
+
+function truncateWordsUi(text: string, max: number): string {
+  const norm = text.replace(/\s+/g, ' ').trim()
+  if (norm.length <= max) return norm
+  const cut = norm.slice(0, Math.max(1, max - 3))
+  const lastSpace = cut.lastIndexOf(' ')
+  const cleanCut = lastSpace > max * 0.55 ? cut.slice(0, lastSpace) : cut
+  return `${cleanCut.replace(/[,;:\-–—([{\s]+$/, '')}...`
+}
+
+function dedupeActionableFindings(findings: FindingItem[]): FindingItem[] {
+  const nonInfo = findings.filter((f) => f.severity !== 'info')
+  const httpCodes = new Set<string>()
+  for (const f of nonInfo) {
+    const m = f.title.match(/^HTTP\s+(\d{3})\b/i)
+    if (m) httpCodes.add(m[1])
+  }
+  return nonInfo.filter((f) => {
+    const blob = `${f.title} ${f.detail || ''}`
+    const cm = blob.match(/^Console error:\s*Failed to load resource:.*status of (\d{3})/i)
+    if (cm && httpCodes.has(cm[1])) return false
+    return true
+  })
+}
 const isFinishedRun = (status: string) => ['passed', 'failed', 'error', 'cancelled'].includes(status)
 
 function extractAutoStepId(log: StepLog): string | null {
@@ -425,13 +462,14 @@ function buildBugCardData(
     return {
       key: f.id,
       code,
-      title: `JavaScript error in browser console (${actual.slice(0, 60)})`,
+      category: f.category || 'console_network',
+      title: `JavaScript error in browser console (${truncateWordsUi(actual, 75)})`,
       severity: f.severity,
       expected: 'No uncaught JavaScript errors when loading or interacting with the page.',
       actual,
       pagePath,
       stepLabel,
-      suggestedFix: `Open DevTools Console on ${pagePath} and fix "${actual.slice(0, 80)}".`,
+      suggestedFix: `Open DevTools Console on ${pagePath} and fix "${truncateWordsUi(actual, 80)}".`,
       jumpLogId: matchedLog?.id,
     }
   }
@@ -442,7 +480,8 @@ function buildBugCardData(
     return {
       key: f.id,
       code,
-      title: `Validation / error blocked progress: "${actual.slice(0, 65)}"`,
+      category: f.category || 'form_validation',
+      title: `Validation / error blocked progress: "${truncateWordsUi(actual, 65)}"`,
       severity: f.severity,
       expected: 'Required fields accept valid input and advance cleanly without blocking errors.',
       actual: actionTried ? `After "${actionTried}", page displayed "${actual}".` : actual,
@@ -464,6 +503,7 @@ function buildBugCardData(
     return {
       key: f.id,
       code,
+      category: f.category || 'console_network',
       title: f.title,
       severity: f.severity,
       expected: 'Backend API and asset requests succeed with HTTP 2xx.',
@@ -478,6 +518,7 @@ function buildBugCardData(
   return {
     key: f.id,
     code,
+    category: f.category || 'other',
     title: f.title,
     severity: f.severity,
     expected: 'Control behaves as intended without blocking the user flow.',
@@ -518,7 +559,8 @@ export function RunExecutionView({
   const [activeTab, setActiveTab] = useState<'overview' | 'cases' | 'bugs' | 'video'>(() =>
     variant === 'report' || isFinishedRun(run.status) ? 'overview' : 'cases'
   )
-  const [caseFilter, setCaseFilter] = useState<'all' | 'failed' | 'passed'>('all')
+  const [caseFilter, setCaseFilter] = useState<'all' | 'failed' | 'blocked' | 'passed'>('all')
+  const [bugCategoryFilter, setBugCategoryFilter] = useState<string>('all')
   const [expandedCaseId, setExpandedCaseId] = useState<string | null | undefined>(undefined)
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null)
   const [screenshotStepId, setScreenshotStepId] = useState<string | null>(null)
@@ -537,7 +579,8 @@ export function RunExecutionView({
   const sortedFindings: FindingItem[] = [...((run as any).findings || [])].sort(
     (a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
   )
-  const actionableFindings = sortedFindings.filter((f) => f.severity !== 'info')
+  const actionableFindings = dedupeActionableFindings(sortedFindings)
+  const actionableFindingIds = new Set(actionableFindings.map((f) => f.id))
   const infoFindings = sortedFindings.filter((f) => f.severity === 'info')
 
   const stepByAutoId = new Map<string, StepLog>()
@@ -578,6 +621,7 @@ export function RunExecutionView({
     bugCards.push({
       key: primaryFailedLog.id,
       code: 'B1',
+      category: 'functional',
       title: diag.headline,
       severity: 'major',
       expected: 'Step completes and advances the flow.',
@@ -590,8 +634,14 @@ export function RunExecutionView({
   }
 
   const checklistItems = run.testScope?.items ?? []
+  const isDraftingScope = isLive && checklistItems.length === 0 && blockSteps.length === 0
+  const hasLiveBudget =
+    typeof run.budgetState?.stepsUsed === 'number' &&
+    typeof run.budgetState?.maxSteps === 'number'
   const chkPassed = checklistItems.filter((i) => i.status === 'passed').length
-  const chkFailed = checklistItems.filter((i) => i.status === 'failed' || i.status === 'blocked').length
+  const chkBlocked = checklistItems.filter((i) => i.status === 'blocked').length
+  const chkOnlyFailed = checklistItems.filter((i) => i.status === 'failed').length
+  const chkFailed = chkOnlyFailed + chkBlocked
   const chkSkipped = checklistItems.filter((i) => i.status === 'skipped' || i.status === 'pending').length
 
   const configErrors = (run.stepLogs || []).filter(
@@ -620,6 +670,7 @@ export function RunExecutionView({
     steps: StepLog[]
     durationMs: number
     findings: FindingItem[]
+    actionableBugCount: number
     screenshots: Array<{ stepId: string; stepNum: number; title: string; url: string; shotUrl: string }>
     failureInfo: { headline: string; explanation: string } | null
     suggestedFix: string | null
@@ -681,7 +732,7 @@ export function RunExecutionView({
         steps: unassigned,
       })
     }
-  } else {
+  } else if (!isDraftingScope) {
     const hasFail = blockSteps.some((l) => l.status === 'failed')
     rawTestCases.push({
       id: 'tc-default',
@@ -697,12 +748,12 @@ export function RunExecutionView({
 
   const testCasesList: TestCaseGroup[] = rawTestCases.map((tc, idx) => {
     const autoIds = new Set(tc.steps.map((s) => extractAutoStepId(s)).filter(Boolean) as string[])
+    const matchesCaseStep = (f: FindingItem) =>
+      Boolean((f.stepId && autoIds.has(f.stepId)) || (tc.includeInit && f.stepId === 'init'))
+    const tcActionable = actionableFindings.filter(matchesCaseStep)
     const tcFindings = sortedFindings.filter(
-      (f) =>
-        (f.stepId && autoIds.has(f.stepId)) ||
-        (tc.includeInit && f.stepId === 'init')
+      (f) => matchesCaseStep(f) && (f.severity === 'info' || actionableFindingIds.has(f.id))
     )
-    const tcActionable = tcFindings.filter((f) => f.severity !== 'info')
     const tcShots = tc.steps
       .map((s) => {
         const shotUrl = resolveScreenshotUrl(s)
@@ -718,10 +769,15 @@ export function RunExecutionView({
       .filter(Boolean) as TestCaseGroup['screenshots']
 
     const failedStep = tc.steps.find((s) => s.status === 'failed') || null
+    const ignoreStaleNotAttempted =
+      tc.steps.length > 0 && Boolean(tc.note && /^not attempted before finish$/i.test(tc.note.trim()))
     const failureInfo = failedStep
       ? explainStepFailure(failedStep, tcActionable)
-      : tc.status === 'failed' && tc.note
-        ? { headline: 'Test case blocked / failed', explanation: tc.note }
+      : tc.status === 'failed' && tc.note && !ignoreStaleNotAttempted
+        ? {
+            headline: tc.rawStatus === 'blocked' ? 'Test case blocked' : 'Test case failed',
+            explanation: tc.note,
+          }
         : null
 
     const matchingBug = bugCards.find((b) =>
@@ -736,15 +792,41 @@ export function RunExecutionView({
       code: `TC-${idx + 1}`,
       durationMs: tc.steps.reduce((sum, s) => sum + (s.durationMs || 0), 0),
       findings: tcFindings,
+      actionableBugCount: tcActionable.length,
       screenshots: tcShots,
       failureInfo,
       suggestedFix,
     }
   })
 
-  const filteredCases = testCasesList.filter((tc) =>
-    caseFilter === 'all' ? true : tc.status === caseFilter
+  const hasBlockedFilter = testCasesList.some((tc) => tc.rawStatus === 'blocked')
+  const caseFilterOptions: Array<'all' | 'failed' | 'blocked' | 'passed'> = hasBlockedFilter
+    ? ['all', 'failed', 'blocked', 'passed']
+    : ['all', 'failed', 'passed']
+
+  const filteredCases = testCasesList.filter((tc) => {
+    if (caseFilter === 'all') return true
+    if (caseFilter === 'blocked') return tc.rawStatus === 'blocked'
+    if (caseFilter === 'failed') {
+      return tc.rawStatus === 'failed' || (tc.rawStatus === 'blocked' && !hasBlockedFilter)
+    }
+    return tc.status === 'passed'
+  })
+
+  const bugCategoryCounts: Record<string, number> = {}
+  for (const b of bugCards) {
+    const cat = normalizeBugCategory(b.category)
+    bugCategoryCounts[cat] = (bugCategoryCounts[cat] || 0) + 1
+  }
+  const presentBugCategories = (['form_validation', 'functional', 'console_network', 'other'] as const).filter(
+    (cat) => (bugCategoryCounts[cat] || 0) > 0
   )
+  const effectiveBugCategory =
+    bugCategoryFilter === 'all' || (bugCategoryCounts[bugCategoryFilter] || 0) > 0 ? bugCategoryFilter : 'all'
+  const filteredBugCards =
+    effectiveBugCategory === 'all'
+      ? bugCards
+      : bugCards.filter((b) => normalizeBugCategory(b.category) === effectiveBugCategory)
 
   function jumpToStep(logId?: string | null) {
     if (logId) {
@@ -842,38 +924,111 @@ export function RunExecutionView({
         {/* Right Inline Metrics + Action Buttons */}
         <div className="flex flex-wrap items-center gap-6">
           <div className="flex items-center gap-5 text-[12px]">
-            <div>
-              <div className="text-[var(--text-muted)] text-[11px]">Passed</div>
-              <div className="font-semibold text-[15px] text-emerald-600 dark:text-emerald-400 tabular-nums">
-                {passedCount}
-              </div>
-            </div>
-            <div>
-              <div className="text-[var(--text-muted)] text-[11px]">Failed</div>
-              <div className="font-semibold text-[15px] text-rose-600 dark:text-rose-400 tabular-nums">
-                {failedCount}
-              </div>
-            </div>
-            <div>
-              <div className="text-[var(--text-muted)] text-[11px]">Skipped</div>
-              <div className="font-semibold text-[15px] text-[var(--text-muted)] tabular-nums">
-                {skippedCount}
-              </div>
-            </div>
-            <div>
-              <div className="text-[var(--text-muted)] text-[11px]">Bugs</div>
-              <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
-                {bugCards.length}
-              </div>
-            </div>
-            <div>
-              <div className="text-[var(--text-muted)] text-[11px]">Duration</div>
-              <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
-                {isLive && run.budgetState
-                  ? `${run.budgetState.stepsUsed}/${run.budgetState.maxSteps}`
-                  : formatDuration(run.durationMs)}
-              </div>
-            </div>
+            {isDraftingScope ? (
+              <>
+                <div>
+                  <div className="text-[var(--text-muted)] text-[11px]">Checks</div>
+                  <Skeleton className="h-5 w-10 mt-0.5" />
+                </div>
+                <div>
+                  <div className="text-[var(--text-muted)] text-[11px]">Steps</div>
+                  <Skeleton className="h-5 w-10 mt-0.5" />
+                </div>
+                <div>
+                  <div className="text-[var(--text-muted)] text-[11px]">Bugs</div>
+                  <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
+                    {bugCards.length}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[var(--text-muted)] text-[11px]">Budget</div>
+                  {hasLiveBudget ? (
+                    <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
+                      {run.budgetState!.stepsUsed}/{run.budgetState!.maxSteps}
+                    </div>
+                  ) : (
+                    <Skeleton className="h-5 w-12 mt-0.5" />
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                {checklistItems.length > 0 ? (
+                  <>
+                    <div>
+                      <div className="text-[var(--text-muted)] text-[11px]">Checks</div>
+                      <div
+                        className={cn(
+                          'font-semibold text-[15px] tabular-nums',
+                          chkPassed === checklistItems.length
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : chkOnlyFailed > 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                        )}
+                      >
+                        {chkPassed}/{checklistItems.length}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--text-muted)] text-[11px]">Failed</div>
+                      <div className="font-semibold text-[15px] text-rose-600 dark:text-rose-400 tabular-nums">
+                        {chkFailed}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--text-muted)] text-[11px]">Steps</div>
+                      <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
+                        {passedCount}/{blockSteps.length}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <div className="text-[var(--text-muted)] text-[11px]">Passed</div>
+                      <div className="font-semibold text-[15px] text-emerald-600 dark:text-emerald-400 tabular-nums">
+                        {passedCount}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--text-muted)] text-[11px]">Failed</div>
+                      <div className="font-semibold text-[15px] text-rose-600 dark:text-rose-400 tabular-nums">
+                        {failedCount}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--text-muted)] text-[11px]">Skipped</div>
+                      <div className="font-semibold text-[15px] text-[var(--text-muted)] tabular-nums">
+                        {skippedCount}
+                      </div>
+                    </div>
+                  </>
+                )}
+                <div>
+                  <div className="text-[var(--text-muted)] text-[11px]">Bugs</div>
+                  <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
+                    {bugCards.length}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[var(--text-muted)] text-[11px]">
+                    {isLive && hasLiveBudget ? 'Budget' : 'Duration'}
+                  </div>
+                  <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
+                    {isLive ? (
+                      hasLiveBudget ? (
+                        `${run.budgetState!.stepsUsed}/${run.budgetState!.maxSteps}`
+                      ) : (
+                        <Skeleton className="h-5 w-12 mt-0.5" />
+                      )
+                    ) : (
+                      formatDuration(run.durationMs)
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -931,15 +1086,25 @@ export function RunExecutionView({
                     className="w-full max-h-[420px] object-contain rounded-lg border border-[var(--border)] bg-white"
                   />
                 ) : (
-                  <div className="flex flex-col items-center justify-center text-center gap-2 py-12 text-[var(--text-muted)]">
-                    <Loader2 className="h-6 w-6 animate-spin text-sky-500" />
-                    <div className="text-[13px] font-medium text-[var(--text)]">
-                      Observing page and starting live stream...
+                  <div className="w-full h-full min-h-[300px] rounded-lg border border-[var(--border)] bg-[var(--surface)]/60 p-5 flex flex-col justify-between gap-4">
+                    <div className="space-y-3">
+                      <div className="flex items-center gap-3">
+                        <Skeleton className="h-6 w-28" />
+                        <Skeleton className="h-6 flex-1 max-w-xs" />
+                        <Skeleton className="h-6 w-16 ml-auto" />
+                      </div>
+                      <Skeleton className="h-36 w-full rounded-lg" />
                     </div>
-                    <div className="text-[11.5px]">
-                      {run.budgetState
-                        ? `Agent step ${run.budgetState.stepsUsed} / ${run.budgetState.maxSteps}`
-                        : 'Connecting to Playwright browser session'}
+                    <div className="flex flex-col items-center justify-center text-center gap-1.5 py-2 text-[var(--text-muted)]">
+                      <div className="inline-flex items-center gap-2 text-[13px] font-medium text-[var(--text)]">
+                        <Loader2 className="h-4 w-4 animate-spin text-sky-500" />
+                        Observing page and starting live stream...
+                      </div>
+                      <div className="text-[11.5px]">
+                        {hasLiveBudget
+                          ? `Agent step ${run.budgetState!.stepsUsed} / ${run.budgetState!.maxSteps}`
+                          : 'Connecting to Playwright browser session'}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -967,15 +1132,28 @@ export function RunExecutionView({
                 What is being checked
               </span>
               <span className="text-[11.5px] text-[var(--text-muted)]">
-                {liveItems.length > 0 ? `${liveDoneCount} of ${liveItems.length} done` : `${blockSteps.length} steps`}
+                {liveItems.length > 0
+                  ? `${liveDoneCount} of ${liveItems.length} done`
+                  : 'Drafting plan...'}
               </span>
             </div>
 
             <div className="flex-1 max-h-[400px] overflow-y-auto divide-y divide-[var(--border)]">
               {liveItems.length === 0 ? (
-                <div className="px-4 py-8 text-center text-[12px] text-[var(--text-muted)] space-y-1.5">
-                  <Loader2 className="h-4 w-4 animate-spin mx-auto text-indigo-500" />
-                  <div>Drafting test checklist from live page...</div>
+                <div>
+                  <div className="px-4 py-3 flex items-center gap-2 text-[12px] text-[var(--text-muted)] bg-indigo-500/[0.04]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500 shrink-0" />
+                    <span>Drafting test checklist from live page...</span>
+                  </div>
+                  {[0, 1, 2, 3].map((idx) => (
+                    <div key={idx} className="px-4 py-3 flex items-start gap-2.5">
+                      <Skeleton className="h-4 w-4 rounded-full shrink-0 mt-0.5" />
+                      <div className="flex-1 space-y-2">
+                        <Skeleton className={cn('h-3.5', idx % 2 === 0 ? 'w-4/5' : 'w-3/5')} />
+                        <Skeleton className="h-2.5 w-20" />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : (
                 liveItems.map((it: any) => {
@@ -1035,7 +1213,10 @@ export function RunExecutionView({
           {(
             [
               { id: 'overview', label: 'Overview' },
-              { id: 'cases', label: `Test Cases (${testCasesList.length})` },
+              {
+                id: 'cases',
+                label: isDraftingScope ? 'Test Cases' : `Test Cases (${testCasesList.length})`,
+              },
               { id: 'bugs', label: `Bugs (${bugCards.length})` },
               ...(fullVideoUrl ? [{ id: 'video' as const, label: 'Video' }] : []),
             ] satisfies Array<{ id: 'overview' | 'cases' | 'bugs' | 'video'; label: string }>
@@ -1141,6 +1322,55 @@ export function RunExecutionView({
             </p>
           </section>
 
+          {!isLive && testCasesList.length > 0 && (
+            <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Test checks
+                </span>
+                <span className="text-[11.5px] text-[var(--text-muted)]">
+                  {testCasesList.filter((tc) => tc.status === 'passed').length} of {testCasesList.length} passed
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {testCasesList.map((tc) => {
+                  const pillDot =
+                    tc.rawStatus === 'passed' || tc.status === 'passed'
+                      ? 'bg-emerald-500'
+                      : tc.rawStatus === 'blocked'
+                        ? 'bg-amber-500'
+                        : tc.rawStatus === 'failed' || tc.status === 'failed'
+                          ? 'bg-rose-500'
+                          : 'bg-neutral-400'
+                  return (
+                    <button
+                      key={tc.id}
+                      type="button"
+                      onClick={() => {
+                        setExpandedCaseId(tc.id)
+                        setCaseFilter('all')
+                        setCaseSubTab('trace')
+                        setActiveTab('cases')
+                      }}
+                      className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)]/40 hover:bg-[var(--hover-row)] px-3 py-1.5 text-left text-[12px] transition-colors cursor-pointer"
+                    >
+                      <span className={cn('h-2 w-2 rounded-full shrink-0', pillDot)} />
+                      <span className="mono-data text-[11px] text-[var(--text-muted)]">{tc.code}</span>
+                      <span className="font-medium text-[var(--text)] truncate max-w-[220px]">
+                        {truncateWordsUi(tc.title, 44)}
+                      </span>
+                      {tc.actionableBugCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
+                          {tc.actionableBugCount} {tc.actionableBugCount === 1 ? 'bug' : 'bugs'}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
           {!isLive && overview?.issue && (
             <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
               <h3 className="text-sm font-semibold text-[var(--text)]">What went wrong</h3>
@@ -1202,10 +1432,36 @@ export function RunExecutionView({
       {/* ==================== TAB 1: TEST CASES ==================== */}
       {activeTab === 'cases' && (
         <div className="space-y-3">
+          {isDraftingScope ? (
+            <div className="space-y-3">
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                  <span>Analyzing the live page and drafting test cases...</span>
+                </div>
+                <Skeleton className="h-4 w-16" />
+              </div>
+              {[0, 1, 2].map((idx) => (
+                <div
+                  key={idx}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-4 space-y-2.5"
+                >
+                  <div className="flex items-center gap-2">
+                    <Skeleton className="h-3 w-14" />
+                    <Skeleton className="h-3 w-10" />
+                    <Skeleton className="h-3 w-16" />
+                    <Skeleton className="h-3 w-20" />
+                  </div>
+                  <Skeleton className={cn('h-4', idx === 0 ? 'w-2/3' : idx === 1 ? 'w-1/2' : 'w-3/5')} />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <>
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
             <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1">
-                {(['all', 'failed', 'passed'] as const).map((f) => (
+                {caseFilterOptions.map((f) => (
                   <button
                     key={f}
                     type="button"
@@ -1244,11 +1500,13 @@ export function RunExecutionView({
               const dotCls =
                 testCase.status === 'passed'
                   ? 'bg-emerald-500'
-                  : testCase.status === 'failed'
-                    ? 'bg-rose-500'
-                    : testCase.status === 'in_progress'
-                      ? 'bg-sky-500 animate-pulse'
-                      : 'bg-neutral-400'
+                  : testCase.rawStatus === 'blocked'
+                    ? 'bg-amber-500'
+                    : testCase.status === 'failed'
+                      ? 'bg-rose-500'
+                      : testCase.status === 'in_progress'
+                        ? 'bg-sky-500 animate-pulse'
+                        : 'bg-neutral-400'
 
               return (
                 <section key={testCase.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
@@ -1273,6 +1531,11 @@ export function RunExecutionView({
                         <span className="capitalize">{testCase.area}</span>
                         <span className="capitalize">{testCase.risk} risk</span>
                         <span className="mono-data">{testCase.steps.length} steps · {formatSec(testCase.durationMs)}</span>
+                        {testCase.actionableBugCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
+                            {testCase.actionableBugCount} {testCase.actionableBugCount === 1 ? 'bug' : 'bugs'}
+                          </span>
+                        )}
                       </div>
                       <div className="text-[13px] font-semibold text-[var(--text)] leading-snug">
                         {testCase.title}
@@ -1350,7 +1613,11 @@ export function RunExecutionView({
                           Root Cause &amp; Suggested Fix
                         </div>
                         <div className="px-4 py-3 text-[12.5px] text-[var(--text-muted)] space-y-1.5">
-                          {selectedCase.note && <p className="text-[var(--text)]">{selectedCase.note}</p>}
+                          {selectedCase.note &&
+                            !(
+                              selectedCase.steps.length > 0 &&
+                              /^not attempted before finish$/i.test(selectedCase.note.trim())
+                            ) && <p className="text-[var(--text)]">{selectedCase.note}</p>}
                           <p>{selectedCase.suggestedFix}</p>
                         </div>
                       </div>
@@ -1539,18 +1806,52 @@ export function RunExecutionView({
               )
             })
           )}
+            </>
+          )}
         </div>
       )}
 
       {/* ==================== TAB 2: BUGS (1-row Accordion Stack + Minor Suggestions) ==================== */}
       {activeTab === 'bugs' && (
         <div className="space-y-4">
+          {bugCards.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setBugCategoryFilter('all')}
+                className={cn(
+                  'px-3 py-1 rounded-full border text-[12px] font-medium transition-colors cursor-pointer',
+                  effectiveBugCategory === 'all'
+                    ? 'border-[var(--text)] bg-[var(--text)] text-[var(--surface)]'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                )}
+              >
+                All ({bugCards.length})
+              </button>
+              {presentBugCategories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setBugCategoryFilter(cat)}
+                  className={cn(
+                    'px-3 py-1 rounded-full border text-[12px] font-medium transition-colors cursor-pointer',
+                    effectiveBugCategory === cat
+                      ? 'border-[var(--text)] bg-[var(--text)] text-[var(--surface)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                  )}
+                >
+                  {BUG_CATEGORY_LABELS[cat]} ({bugCategoryCounts[cat]})
+                </button>
+              ))}
+            </div>
+          )}
+
           {bugCards.length === 0 ? (
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center text-[13px] text-[var(--text-muted)]">
               No critical, major, or minor bugs were detected in this run.
             </div>
           ) : (
-            bugCards.map((b, idx) => {
+            filteredBugCards.map((b, idx) => {
               const isExpanded = expandedBugKeys[b.key] ?? idx === 0
               const sevDot =
                 b.severity === 'critical' || b.severity === 'major' ? 'bg-rose-500' : 'bg-amber-500'

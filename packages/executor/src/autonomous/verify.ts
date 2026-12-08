@@ -108,12 +108,19 @@ export async function verifyExpectation(
         if (foundNow && alreadyInPre) {
           const preFieldKeys = pre.formState.map((s) => s.split(':')[0]).join(',')
           const postFieldKeys = post.formState.map((s) => s.split(':')[0]).join(',')
+          const preElKeys = new Set(pre.elements.map((e) => `${e.region}|${e.role}|${e.name}`))
+          const revealedNewControls = post.elements.some(
+            (e) =>
+              (e.region === 'main' || e.region === 'modal' || e.region === 'popup') &&
+              !preElKeys.has(`${e.region}|${e.role}|${e.name}`)
+          )
           const progressed =
             post.pathname !== pre.pathname ||
             post.wizardStep !== pre.wizardStep ||
             preFieldKeys !== postFieldKeys ||
             pre.headings.join('|') !== post.headings.join('|') ||
-            post.dialogs.length !== pre.dialogs.length
+            post.dialogs.length !== pre.dialogs.length ||
+            revealedNewControls
           const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
           const newErr =
             newAlerts.find((a) => /\b(error|required|invalid|missing|please|fail)\b/i.test(a)) ||
@@ -177,10 +184,30 @@ export async function verifyExpectation(
       met = true
       detail = `Navigated to ${livePath}`
     } else if (expect.kind === 'text_appears' && expect.text && !detail.includes('already on page')) {
+      const needle = expect.text.toLowerCase()
+      const preTextHaystack = [
+        pre.title,
+        ...pre.headings,
+        ...pre.alerts,
+        ...pre.elements.map((e) => e.name),
+        pre.bodyTextSample || '',
+      ]
+        .join(' ')
+        .toLowerCase()
+      const wasAlreadyInPre = Boolean(needle && preTextHaystack.includes(needle))
       const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
-      if (bodyText.includes(expect.text.toLowerCase())) {
-        met = true
-        detail = `Visible text "${expect.text}" confirmed after render`
+      if (bodyText.includes(needle)) {
+        const sameRoute = post.pathname === pre.pathname
+        const noNewDialog = post.dialogs.length === pre.dialogs.length
+        const noNewHeading = pre.headings.join('|') === post.headings.join('|')
+        const noProgression = post.fingerprint === pre.fingerprint || wasAlreadyInPre
+        if (sameRoute && noNewDialog && noNewHeading && noProgression) {
+          met = false
+          detail = `Text "${expect.text}" was already on page and step did not advance`
+        } else {
+          met = true
+          detail = `Visible text "${expect.text}" confirmed after render`
+        }
       }
     }
   }

@@ -3,7 +3,13 @@ import type { FrameLocator, Locator, Page } from 'playwright'
 import type { AgentAction, RecordedLocator } from '@testing-agent/shared'
 import { resolveTargetUrl, type SecretVault } from '../index'
 import { runFormStandardChecks, type StandardCheckResult } from '../standardsRunner'
-import { waitForAnimationsSettled, type Observation, type ObservedElement } from './observe'
+import {
+  EXPLICIT_MODAL_SELECTOR,
+  FALLBACK_MODAL_SELECTOR,
+  waitForAnimationsSettled,
+  type Observation,
+  type ObservedElement,
+} from './observe'
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff
@@ -123,13 +129,29 @@ export async function captureRobustLocator(
   }
 }
 
-const FINAL_SUBMIT_LABEL_RE =
-  /\b(register|submit|confirm|create|finish|complete|save(?:\s+(?:profile|account|changes|user|and\s+continue))?)\b/i
+interface ClickSubmitMeta {
+  isNativeSubmit: boolean
+  inForm: boolean
+  formFieldCount: number
+  inCropOrAlertDialog: boolean
+}
 
-const MODAL_CLOSE_LABEL_RE = /\b(close|cancel|dismiss|add image|crop|save image|apply|done)\b|×|✕/i
+const FINAL_SUBMIT_EXPLICIT_RE =
+  /\b(register|submit(?:\s+application)?|send\s+application|create\s+(?:account|user|profile)|finish|complete\s+(?:registration|application|order)|place\s+order|checkout|save\s+(?:profile|account|changes|user|form|application))\b/i
 
-function isFinalSubmitLabel(label: string): boolean {
-  return FINAL_SUBMIT_LABEL_RE.test(label) && !/\b(add image|crop|close|cancel|preview|sign\s*up)\b/i.test(label)
+const NON_FINAL_ACTION_RE =
+  /\b(add\s*image|crop|close|cancel|dismiss|preview|next|continue|back|previous|sign\s*up|apply\s*now|ok|confirm\s*crop|reset|clear)\b/i
+
+const SEARCH_ACTION_RE = /\b(search|filter|find|go)\b/i
+
+const MODAL_CLOSE_LABEL_RE =
+  /\b(close|cancel|dismiss|add\s*image|crop|save\s*image|apply\s*(?:crop|filter|changes)|done)\b|×|✕/i
+
+function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
+  if (meta.inCropOrAlertDialog) return false
+  if (SEARCH_ACTION_RE.test(label) || NON_FINAL_ACTION_RE.test(label)) return false
+  if (meta.isNativeSubmit && meta.formFieldCount >= 1) return true
+  return FINAL_SUBMIT_EXPLICIT_RE.test(label)
 }
 
 async function waitForElementStable(loc: Locator, maxMs = 800): Promise<void> {
@@ -230,45 +252,73 @@ async function waitForCascadingOrProgressiveChange(
 
 async function hasVisibleLoader(page: Page): Promise<boolean> {
   return page
-    .evaluate(() => {
-      const tokenLoaderRe = /(^|[-_\s])(pre-?loader|page-?loader|loading|spinner)([-_\s]|$)/i
-      const ignoreRe = /(upload|download|lazy|crop|avatar|carousel|slider)/i
-      const candidates = Array.from(
-        document.querySelectorAll(
-          '[aria-busy="true"], [role="progressbar"], .spinner-border, .spinner-grow, .preloader, [class*="loading" i], [id*="loading" i], [class*="spinner" i], [id*="spinner" i], [class*="loader" i], [id*="loader" i]'
-        )
-      )
-      const loaderVisible = candidates.some((el) => {
-        const tag = el.tagName.toLowerCase()
-        if (['script', 'style', 'link', 'input', 'label'].includes(tag)) return false
-        if (el.closest('[hidden], .d-none, .hidden')) return false
-        if (el.querySelectorAll('input, select, textarea').length > 0 && el.getAttribute('aria-busy') !== 'true') {
-          return false
+    .evaluate(
+      ({ explicitSel, fallbackSel }) => {
+        const isVis = (el: Element): boolean => {
+          if (el.closest('[hidden], .d-none, .hidden')) return false
+          const s = window.getComputedStyle(el)
+          if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+            return false
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.height > 0 && r.top < window.innerHeight && r.bottom > 0
         }
-        const meta = `${typeof el.className === 'string' ? el.className : ''} ${el.id || ''}`
-        if (ignoreRe.test(meta)) return false
-        const matchesLoaderToken =
-          el.getAttribute('aria-busy') === 'true' ||
-          el.getAttribute('role') === 'progressbar' ||
-          el.classList.contains('spinner-border') ||
-          el.classList.contains('spinner-grow') ||
-          el.classList.contains('preloader') ||
-          tokenLoaderRe.test(meta)
-        if (!matchesLoaderToken) return false
 
-        const s = window.getComputedStyle(el)
-        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
-          return false
-        }
-        const r = el.getBoundingClientRect()
-        return r.width >= 16 && r.height >= 16 && r.top < window.innerHeight && r.bottom > 0
-      })
-      if (loaderVisible) return true
-      const bodyText = (document.body?.innerText || '').slice(0, 2000)
-      return /\b(please wait|loading\s*\.{2,}|submitting\s*\.{2,}|registering\s*\.{2,}|processing\s*\.{2,}|saving\s*\.{2,})\b/i.test(
-        bodyText
-      )
-    })
+        const tokenLoaderRe = /(^|[-_\s])(pre-?loader|page-?loader|loading|spinner)([-_\s]|$)/i
+        const ignoreRe = /(upload|download|lazy|crop|avatar|carousel|slider)/i
+        const candidates = Array.from(
+          document.querySelectorAll(
+            '[aria-busy="true"], [role="progressbar"], .spinner-border, .spinner-grow, .preloader, [class*="loading" i], [id*="loading" i], [class*="spinner" i], [id*="spinner" i], [class*="loader" i], [id*="loader" i]'
+          )
+        )
+        const loaderVisible = candidates.some((el) => {
+          const tag = el.tagName.toLowerCase()
+          if (['script', 'style', 'link', 'input', 'label'].includes(tag)) return false
+          if (el.querySelectorAll('input, select, textarea').length > 0 && el.getAttribute('aria-busy') !== 'true') {
+            return false
+          }
+          const meta = `${typeof el.className === 'string' ? el.className : ''} ${el.id || ''}`
+          if (ignoreRe.test(meta)) return false
+          const matchesLoaderToken =
+            el.getAttribute('aria-busy') === 'true' ||
+            el.getAttribute('role') === 'progressbar' ||
+            el.classList.contains('spinner-border') ||
+            el.classList.contains('spinner-grow') ||
+            el.classList.contains('preloader') ||
+            tokenLoaderRe.test(meta)
+          if (!matchesLoaderToken || !isVis(el)) return false
+          const r = el.getBoundingClientRect()
+          return r.width >= 16 && r.height >= 16
+        })
+        if (loaderVisible) return true
+
+        const busyBtnRe = /\b(please\s+wait|loading|submitting|registering|processing|saving|sending)\b/i
+        const buttons = Array.from(
+          document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
+        )
+        const hasBusyButton = buttons.some((btn) => {
+          if (!isVis(btn)) return false
+          const text =
+            btn instanceof HTMLInputElement
+              ? btn.value || ''
+              : (btn as HTMLElement).innerText || btn.textContent || ''
+          return busyBtnRe.test(text.trim())
+        })
+        if (hasBusyButton) return true
+
+        const modalEls = Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)).filter(isVis)
+        const modalText = modalEls
+          .map((m) => (m as HTMLElement).innerText || '')
+          .join('\n')
+          .slice(0, 4000)
+        const bodyText = (document.body?.innerText || '').slice(0, 4000)
+        const combinedText = `${modalText}\n${bodyText}`
+        return /\b(please wait|loading\s*\.{2,}|submitting\s*\.{2,}|registering\s*\.{2,}|processing\s*\.{2,}|saving\s*\.{2,}|sending\s*\.{2,})\b/i.test(
+          combinedText
+        )
+      },
+      { explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR }
+    )
     .catch(() => false)
 }
 
@@ -276,7 +326,7 @@ async function waitForPostSubmitSettled(
   page: Page
 ): Promise<{ sawLoader: boolean; stillLoading: boolean; waitedMs: number }> {
   const startedAt = Date.now()
-  await page.waitForTimeout(450).catch(() => {})
+  await page.waitForTimeout(550).catch(() => {})
   await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {})
   let sawLoader = await hasVisibleLoader(page)
 
@@ -360,41 +410,66 @@ async function executeAction(
         let scrolledModal = false
         if (obs.dialogs.length > 0) {
           scrolledModal = await page
-            .evaluate((y) => {
-              const modalSel =
-                '[role="dialog"], dialog[open], .modal.show, .modal.in, .modal[style*="display: block"], .modal[style*="display:block"], .jconfirm.jconfirm-open'
-              const dialogs = Array.from(document.querySelectorAll(modalSel)).filter((el) => {
-                const s = window.getComputedStyle(el)
-                const r = el.getBoundingClientRect()
-                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 160 && r.height > 100
-              })
-              if (dialogs.length === 0) return false
-              let topDialog = dialogs[dialogs.length - 1]
-              let bestZ = -Infinity
-              for (const d of dialogs) {
-                const z = parseInt(window.getComputedStyle(d).zIndex || '0', 10)
-                const effZ = Number.isFinite(z) ? z : 0
-                if (effZ >= bestZ) {
-                  bestZ = effZ
-                  topDialog = d
+            .evaluate(
+              ({ y, explicitSel, fallbackSel }) => {
+                const isDialogVis = (el: Element) => {
+                  if (el.getAttribute('aria-hidden') === 'true') return false
+                  const s = window.getComputedStyle(el)
+                  const r = el.getBoundingClientRect()
+                  return (
+                    s.display !== 'none' &&
+                    s.visibility !== 'hidden' &&
+                    parseFloat(s.opacity || '1') > 0.05 &&
+                    r.width > 160 &&
+                    r.height > 100 &&
+                    r.bottom > 0 &&
+                    r.top < window.innerHeight
+                  )
                 }
-              }
-              const candidates = [topDialog, ...Array.from(topDialog.querySelectorAll('*'))]
-              const scrollables = candidates.filter((el) => {
-                const s = window.getComputedStyle(el)
-                return (
-                  (s.overflowY === 'auto' || s.overflowY === 'scroll') &&
-                  el.scrollHeight > el.clientHeight + 20
-                )
-              })
-              scrollables.sort((a, b) => b.scrollHeight - a.scrollHeight)
-              for (const target of scrollables) {
-                const before = target.scrollTop
-                target.scrollBy(0, y)
-                if (target.scrollTop !== before) return true
-              }
-              return false
-            }, dy)
+                const pickTop = (list: Element[]) => {
+                  let best = list[list.length - 1]
+                  let bestZ = -Infinity
+                  for (const d of list) {
+                    const z = parseInt(window.getComputedStyle(d).zIndex || '0', 10)
+                    const effZ = Number.isFinite(z) ? z : 0
+                    if (effZ >= bestZ) {
+                      bestZ = effZ
+                      best = d
+                    }
+                  }
+                  return best
+                }
+                let dialogs = Array.from(document.querySelectorAll(explicitSel)).filter(isDialogVis)
+                if (dialogs.length === 0) {
+                  dialogs = Array.from(document.querySelectorAll(fallbackSel)).filter((el) => {
+                    if (!isDialogVis(el)) return false
+                    const s = window.getComputedStyle(el)
+                    const r = el.getBoundingClientRect()
+                    const z = parseInt(s.zIndex || '0', 10)
+                    if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || z >= 50)) return true
+                    return s.position === 'fixed' && r.width > 240 && r.height > 180
+                  })
+                }
+                if (dialogs.length === 0) return false
+                const topDialog = pickTop(dialogs)
+                const candidates = [topDialog, ...Array.from(topDialog.querySelectorAll('*'))]
+                const scrollables = candidates.filter((el) => {
+                  const s = window.getComputedStyle(el)
+                  return (
+                    (s.overflowY === 'auto' || s.overflowY === 'scroll') &&
+                    el.scrollHeight > el.clientHeight + 20
+                  )
+                })
+                scrollables.sort((a, b) => b.scrollHeight - a.scrollHeight)
+                for (const target of scrollables) {
+                  const before = target.scrollTop
+                  target.scrollBy(0, y)
+                  if (target.scrollTop !== before) return true
+                }
+                return false
+              },
+              { y: dy, explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR }
+            )
             .catch(() => false)
         }
         if (!scrolledModal) {
@@ -481,6 +556,34 @@ async function executeAction(
             summary: `Click "${label}" skipped (disabled)`,
           }
         }
+
+        const clickMeta: ClickSubmitMeta = await loc
+          .evaluate((el) => {
+            const tag = el.tagName.toLowerCase()
+            const type = ((el as HTMLInputElement).type || '').toLowerCase()
+            const isNativeSubmit =
+              (tag === 'button' && (!type || type === 'submit')) || (tag === 'input' && type === 'submit')
+            const form = el.closest('form')
+            const formFieldCount = form
+              ? Array.from(
+                  form.querySelectorAll(
+                    'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]), select, textarea'
+                  )
+                ).filter((n) => {
+                  const s = window.getComputedStyle(n)
+                  const r = n.getBoundingClientRect()
+                  return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+                }).length
+              : 0
+            const inCropOrAlertDialog = Boolean(
+              el.closest(
+                '[role="alertdialog"], .jconfirm, .swal2-container, .croppie-container, .cropper-container, [id*="crop" i]'
+              )
+            )
+            return { isNativeSubmit, inForm: Boolean(form), formFieldCount, inCropOrAlertDialog }
+          })
+          .catch(() => ({ isNativeSubmit: false, inForm: false, formFieldCount: 0, inCropOrAlertDialog: false }))
+
         let clicked = false
         try {
           await loc.click({ timeout: 5000 })
@@ -516,6 +619,38 @@ async function executeAction(
 
         await waitForActionSettled(page)
 
+        if (obs.dialogs.length === 0 && /\b(apply(?:\s+now)?|login|log\s*in|sign\s*in)\b/i.test(label)) {
+          const preUrl = obs.url
+          await page
+            .waitForFunction(
+              ({ explicitSel, fallbackSel, startUrl }) => {
+                if (window.location.href !== startUrl) return true
+                const nodes = Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`))
+                return nodes.some((el) => {
+                  if (el.getAttribute('aria-hidden') === 'true') return false
+                  const s = window.getComputedStyle(el)
+                  if (
+                    s.display === 'none' ||
+                    s.visibility === 'hidden' ||
+                    parseFloat(s.opacity || '1') <= 0.05
+                  ) {
+                    return false
+                  }
+                  const r = el.getBoundingClientRect()
+                  return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
+                })
+              },
+              {
+                explicitSel: EXPLICIT_MODAL_SELECTOR,
+                fallbackSel: FALLBACK_MODAL_SELECTOR,
+                startUrl: preUrl,
+              },
+              { timeout: 900 }
+            )
+            .catch(() => {})
+          await waitForAnimationsSettled(page, 400)
+        }
+
         if (/\b(next|continue|preview)\b/i.test(label)) {
           await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
           const deadline = Date.now() + 1500
@@ -527,29 +662,26 @@ async function executeAction(
           await waitForAnimationsSettled(page, 800)
         }
 
-        if (obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
+        const isSubmission = isFinalSubmitClick(label, clickMeta)
+
+        if (!isSubmission && obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
           await page
             .waitForFunction(
-              () => {
-                const dialogs = Array.from(
-                  document.querySelectorAll(
-                    '[role="dialog"][aria-modal="true"], dialog[open], .jconfirm.jconfirm-open, .modal.show, .modal.in, .modal[style*="display: block"], .modal[style*="display:block"], .ui-dialog'
-                  )
-                )
+              (sel) => {
+                const dialogs = Array.from(document.querySelectorAll(sel))
                 return !dialogs.some((el) => {
                   const s = window.getComputedStyle(el)
                   const r = el.getBoundingClientRect()
                   return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 80
                 })
               },
-              undefined,
+              EXPLICIT_MODAL_SELECTOR,
               { timeout: 3500 }
             )
             .catch(() => {})
           await waitForAnimationsSettled(page, 600)
         }
 
-        const isSubmission = isFinalSubmitLabel(label)
         if (isSubmission) {
           const settled = await waitForPostSubmitSettled(page)
           return {
@@ -603,41 +735,204 @@ async function executeAction(
             })
             .catch(() => {})
         } else {
+          const countVisibleModals = () =>
+            page
+              .evaluate(
+                ({ explicitSel, fallbackSel }) => {
+                  const isVisModal = (m: Element) => {
+                    if (m.getAttribute('aria-hidden') === 'true') return false
+                    const s = window.getComputedStyle(m)
+                    if (
+                      s.display === 'none' ||
+                      s.visibility === 'hidden' ||
+                      parseFloat(s.opacity || '1') <= 0.05
+                    ) {
+                      return false
+                    }
+                    const r = m.getBoundingClientRect()
+                    return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
+                  }
+                  const all = Array.from(
+                    document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)
+                  ).filter(isVisModal)
+                  return all.filter((m) => !all.some((other) => other !== m && other.contains(m))).length
+                },
+                { explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR }
+              )
+              .catch(() => 0)
+
+          const preModalCount = await countVisibleModals()
           const chooserPromise = page.waitForEvent('filechooser', { timeout: 2500 }).catch(() => null)
           await loc.click({ timeout: 4000 }).catch(() => {})
           const chooser = await chooserPromise
           if (chooser) {
             await chooser.setFiles(payload)
           } else {
-            const containerFileId = await loc
-              .evaluate((el) => {
-                const container =
-                  el.closest('.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col') ||
-                  el.parentElement
-                const inp = container?.querySelector('input[type="file"]') as HTMLInputElement | null
-                if (!inp) return null
-                if (!inp.getAttribute('data-agent-file-target')) {
-                  inp.setAttribute('data-agent-file-target', '1')
-                }
-                return '[data-agent-file-target="1"]'
-              })
-              .catch(() => null)
-
-            if (!containerFileId) {
+            await waitForAnimationsSettled(page, 600)
+            const postModalCount = await countVisibleModals()
+            if (postModalCount > preModalCount) {
               return {
                 stale: false,
-                error: `No file input found inside "${label}" container. Pick the actual role="file" element instead.`,
+                locator: captured,
+                framePath: elInfo?.framePath,
+                summary: `Opened upload dialog via "${label}"`,
+              }
+            }
+
+            let uploadedViaFallback = false
+
+            // 1. Direct stamped link from observe.ts (`data-agent-file-ref` -> `data-agent-file-id`)
+            const fileRef = await loc.getAttribute('data-agent-file-ref').catch(() => null)
+            if (fileRef) {
+              const linkedInput = page.locator(`input[type="file"][data-agent-file-id="${fileRef}"]`).first()
+              if ((await linkedInput.count().catch(() => 0)) > 0) {
+                await linkedInput.setInputFiles(payload, { timeout: 6000 })
+                await linkedInput
+                  .evaluate((el) => {
+                    el.dispatchEvent(new Event('input', { bubbles: true }))
+                    el.dispatchEvent(new Event('change', { bubbles: true }))
+                  })
+                  .catch(() => {})
+                uploadedViaFallback = true
+              }
+            }
+
+            // 2. Fallback: look for a direct <input type="file"> via `for` or enclosing container
+            if (!uploadedViaFallback) {
+              const containerFileSelector = await loc
+                .evaluate((el) => {
+                  let inp: HTMLInputElement | null = null
+                  const forAttr =
+                    el.getAttribute('for') || el.closest('label[for]')?.getAttribute('for') || ''
+                  if (forAttr) {
+                    const byId = document.getElementById(forAttr)
+                    if (byId && byId.tagName.toLowerCase() === 'input' && (byId as HTMLInputElement).type === 'file') {
+                      inp = byId as HTMLInputElement
+                    } else {
+                      inp = document.querySelector(
+                        `input[type="file"][name="${CSS.escape(forAttr)}"]`
+                      ) as HTMLInputElement | null
+                    }
+                  }
+                  if (!inp) {
+                    const container =
+                      el.closest(
+                        '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, .row, section'
+                      ) || el.parentElement
+                    if (container) {
+                      const candidates = Array.from(
+                        container.querySelectorAll('input[type="file"]')
+                      ) as HTMLInputElement[]
+                      const hintKey = (
+                        forAttr ||
+                        el.getAttribute('data-target') ||
+                        el.getAttribute('aria-controls') ||
+                        el.getAttribute('name') ||
+                        el.getAttribute('id') ||
+                        ''
+                      )
+                        .replace(/^#/, '')
+                        .trim()
+                        .toLowerCase()
+                      if (hintKey && candidates.length > 1) {
+                        inp =
+                          candidates.find(
+                            (c) =>
+                              c.id.toLowerCase() === hintKey ||
+                              c.name.toLowerCase() === hintKey ||
+                              c.id.toLowerCase().includes(hintKey) ||
+                              c.name.toLowerCase().includes(hintKey)
+                          ) || candidates[0]
+                      } else {
+                        inp = candidates[0] || null
+                      }
+                    }
+                  }
+                  if (!inp) return null
+                  const token = `ft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+                  inp.setAttribute('data-agent-file-target', token)
+                  return `[data-agent-file-target="${token}"]`
+                })
+                .catch(() => null)
+
+              if (containerFileSelector) {
+                const targetInput = page.locator(containerFileSelector).first()
+                await targetInput.setInputFiles(payload, { timeout: 5000 })
+                await targetInput
+                  .evaluate((el) => {
+                    el.dispatchEvent(new Event('input', { bubbles: true }))
+                    el.dispatchEvent(new Event('change', { bubbles: true }))
+                  })
+                  .catch(() => {})
+                uploadedViaFallback = true
+              }
+            }
+
+            // 3. Fallback: click a visible upload button/icon inside the same container and check filechooser / modal
+            if (!uploadedViaFallback) {
+              const altUploadBtnSel = await loc
+                .evaluate((el) => {
+                  const isVisBtn = (n: Element) => {
+                    const s = window.getComputedStyle(n)
+                    if (
+                      s.display === 'none' ||
+                      s.visibility === 'hidden' ||
+                      parseFloat(s.opacity || '1') <= 0.05
+                    ) {
+                      return false
+                    }
+                    const r = n.getBoundingClientRect()
+                    return r.width > 4 && r.height > 4 && r.bottom > 0 && r.top < window.innerHeight
+                  }
+                  const container =
+                    el.closest(
+                      '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .col, .row, section'
+                    ) || el.parentElement
+                  if (!container) return null
+                  const btn = Array.from(
+                    container.querySelectorAll(
+                      'button, [role="button"], [class*="upload" i], i[class*="upload" i]'
+                    )
+                  ).find((n) => n !== el && !n.contains(el) && isVisBtn(n))
+                  if (!btn) return null
+                  const token = `ub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+                  btn.setAttribute('data-agent-upload-btn', token)
+                  return `[data-agent-upload-btn="${token}"]`
+                })
+                .catch(() => null)
+
+              if (altUploadBtnSel) {
+                const altBtn = page.locator(altUploadBtnSel).first()
+                const altChooserPromise = page
+                  .waitForEvent('filechooser', { timeout: 2500 })
+                  .catch(() => null)
+                await altBtn.click({ timeout: 4000 }).catch(() => {})
+                const altChooser = await altChooserPromise
+                if (altChooser) {
+                  await altChooser.setFiles(payload)
+                  uploadedViaFallback = true
+                } else {
+                  await waitForAnimationsSettled(page, 600)
+                  const postAltModalCount = await countVisibleModals()
+                  if (postAltModalCount > preModalCount) {
+                    return {
+                      stale: false,
+                      locator: captured,
+                      framePath: elInfo?.framePath,
+                      summary: `Opened upload dialog via "${label}"`,
+                    }
+                  }
+                }
+              }
+            }
+
+            if (!uploadedViaFallback) {
+              return {
+                stale: false,
+                error: `No file input found inside "${label}". Do NOT give up or assume uploads are unsupported — try clicking the visible upload button/icon (e.g. "icon:upload") to open the upload dialog, or pick a different role="file" element.`,
                 summary: `Upload skipped — no file input in "${label}"`,
               }
             }
-            const targetInput = page.locator(containerFileId).first()
-            await targetInput.setInputFiles(payload, { timeout: 5000 })
-            await targetInput
-              .evaluate((el) => {
-                el.dispatchEvent(new Event('input', { bubbles: true }))
-                el.dispatchEvent(new Event('change', { bubbles: true }))
-              })
-              .catch(() => {})
           }
         }
         await waitForActionSettled(page, 2200)

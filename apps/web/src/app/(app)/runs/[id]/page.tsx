@@ -3,6 +3,7 @@
 import React, { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { RunExecutionView } from '@/components/domain/RunExecutionView'
+import { Skeleton } from '@/components/ui/skeleton'
 import { useRunSocket } from '@/lib/socket'
 import { apiClient } from '@/lib/apiClient'
 import { mockSocket } from '@/mocks/mockSocket'
@@ -15,8 +16,60 @@ export default function RunPage({ params }: { params: { id: string } }) {
 
   if (!run) {
     return (
-      <div className="py-12 text-center text-[var(--text-muted)]">
-        Loading execution run...
+      <div className="animate-enter space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <Skeleton className="h-4 w-16" />
+              <Skeleton className="h-4 w-14" />
+              <Skeleton className="h-5 w-24" />
+            </div>
+            <Skeleton className="h-7 w-72" />
+          </div>
+          <div className="flex items-center gap-5">
+            <Skeleton className="h-9 w-12" />
+            <Skeleton className="h-9 w-12" />
+            <Skeleton className="h-9 w-12" />
+            <Skeleton className="h-9 w-16" />
+            <Skeleton className="h-8 w-24 rounded-md" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-8 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+            <Skeleton className="h-7 w-full" />
+            <Skeleton className="h-[320px] w-full rounded-lg" />
+          </div>
+          <div className="lg:col-span-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+            <Skeleton className="h-5 w-40" />
+            {[0, 1, 2, 3].map((idx) => (
+              <div key={idx} className="flex items-start gap-2.5 pt-2">
+                <Skeleton className="h-4 w-4 rounded-full shrink-0" />
+                <div className="flex-1 space-y-1.5">
+                  <Skeleton className="h-3.5 w-4/5" />
+                  <Skeleton className="h-2.5 w-20" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex items-center gap-6 border-b border-[var(--border)] pb-2.5">
+            <Skeleton className="h-4 w-16" />
+            <Skeleton className="h-4 w-24" />
+            <Skeleton className="h-4 w-16" />
+          </div>
+          {[0, 1, 2].map((idx) => (
+            <div
+              key={idx}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-2"
+            >
+              <Skeleton className="h-3 w-48" />
+              <Skeleton className="h-4 w-2/3" />
+            </div>
+          ))}
+        </div>
       </div>
     )
   }

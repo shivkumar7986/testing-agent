@@ -11,12 +11,22 @@ export interface StepSummary {
 
 export type AgentHint = 'stuck' | 'stale_handle' | 'policy_block'
 
+const VALIDATION_ITEM_RE = /\bvalidat|\berror|\binvalid\s*format|\bempty\s*submit|\brequired\s*field/i
+const FINAL_SUBMIT_ITEM_RE =
+  /\b(submit|register|registration|confirm|success\s+message|confirmation)\b/i
+
+function isFinalSubmitItem(item: ChecklistItem): boolean {
+  const blob = `${item.title} ${item.scenarios.join(' ')}`
+  return !VALIDATION_ITEM_RE.test(blob) && FINAL_SUBMIT_ITEM_RE.test(blob)
+}
+
 export class RunMemory {
   readonly scope: TestScope
   readonly visitedFingerprints = new Set<string>()
   readonly triedActionKeys = new Set<string>()
   readonly findingTitles: string[] = []
   readonly recentSteps: StepSummary[] = []
+  private readonly passedStepIds = new Set<string>()
   private readonly failedStepIds = new Set<string>()
   private readonly unclearStepIds = new Set<string>()
   private consecutiveStalls = 0
@@ -35,6 +45,15 @@ export class RunMemory {
   item(id?: string): ChecklistItem | undefined {
     if (!id) return undefined
     return this.scope.items.find((i) => i.id === id)
+  }
+
+  getOpenValidationItem(): ChecklistItem | undefined {
+    if (this.hasRanValidationChecks) return undefined
+    return this.scope.items.find(
+      (i) =>
+        (i.status === 'pending' || i.status === 'in_progress') &&
+        VALIDATION_ITEM_RE.test(`${i.title} ${i.scenarios.join(' ')}`)
+    )
   }
 
   actionKey(fingerprint: string, a: AgentAction, elementSig?: string): string {
@@ -92,10 +111,16 @@ export class RunMemory {
       this.consecutiveNoOpSteps = 0
     }
 
+    // Only lock an action on preFingerprint if it failed, produced zero UI state change, or was standardChecks.
+    // Successful state-changing actions stay reusable if the agent legitimately revisits a screen/step.
+    const stateChanged = postFingerprint !== preFingerprint
     const actionsToTrack = verdict !== 'met' && actions.length > 1 ? [actions[0]] : actions
     for (const a of actionsToTrack) {
-      this.triedActionKeys.add(this.actionKey(preFingerprint, a, opts?.sigLookup?.(a)))
+      if (a.type === 'standardChecks' || !stateChanged || verdict !== 'met') {
+        this.triedActionKeys.add(this.actionKey(preFingerprint, a, opts?.sigLookup?.(a)))
+      }
     }
+
     if (actions.length > 0 && actions.every((a) => a.type === 'scroll')) {
       this.consecutiveScrolls++
     } else if (actions.length > 0) {
@@ -105,7 +130,9 @@ export class RunMemory {
     this.visitedFingerprints.add(preFingerprint)
     this.visitedFingerprints.add(postFingerprint)
 
-    if (verdict === 'not_met') {
+    if (verdict === 'met') {
+      this.passedStepIds.add(stepId)
+    } else if (verdict === 'not_met') {
       this.failedStepIds.add(stepId)
     } else if (verdict === 'unclear') {
       this.unclearStepIds.add(stepId)
@@ -114,7 +141,12 @@ export class RunMemory {
       this.activeItemId = decision.checklistItemId
       const item = this.item(decision.checklistItemId)
       if (item && item.status === 'pending') item.status = 'in_progress'
-      if (verdict === 'not_met' && item && item.status === 'passed') {
+      if (
+        verdict === 'not_met' &&
+        item &&
+        item.status === 'passed' &&
+        !(isFinalSubmitItem(item) && this.hasSubmittedForm)
+      ) {
         item.status = 'in_progress'
       }
       if (item && !item.evidenceStepIds.includes(stepId)) {
@@ -159,8 +191,12 @@ export class RunMemory {
       const item = this.item(u.itemId)
       if (!item) continue
       const lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+      const hasPassingEvidence = item.evidenceStepIds.some((id) => this.passedStepIds.has(id))
+      const isConfirmedFinalSubmit =
+        isFinalSubmitItem(item) && this.hasSubmittedForm && hasPassingEvidence
       if (
         u.status === 'passed' &&
+        !isConfirmedFinalSubmit &&
         (!lastStepId || this.failedStepIds.has(lastStepId) || this.unclearStepIds.has(lastStepId))
       ) {
         if (item.status === 'pending') item.status = 'in_progress'
@@ -169,12 +205,12 @@ export class RunMemory {
         )
         continue
       }
+      // Enforce submission evidence regardless of item.area (covers both 'forms' and 'overlays' modals)
       if (
         u.status === 'passed' &&
         !this.hasSubmittedForm &&
         item.risk === 'mutating' &&
-        item.area === 'forms' &&
-        /\b(submit|register|apply|confirm|success\s+message|confirmation)\b/i.test(item.title)
+        isFinalSubmitItem(item)
       ) {
         if (item.status === 'pending') item.status = 'in_progress'
         rejectionNotes.push(
@@ -185,12 +221,10 @@ export class RunMemory {
       if (
         u.status === 'passed' &&
         !this.hasRanValidationChecks &&
-        /\bvalidat|\berror|\binvalid\s*format|\bempty\s*submit/i.test(
-          `${item.title} ${item.scenarios.join(' ')}`
-        )
+        VALIDATION_ITEM_RE.test(`${item.title} ${item.scenarios.join(' ')}`)
       ) {
         if (item.status === 'pending') item.status = 'in_progress'
-        rejectionNotes?.push(
+        rejectionNotes.push(
           `Cannot mark ${item.id} ("${item.title}") passed yet — run standardChecks or trigger a validation_error check first.`
         )
         continue

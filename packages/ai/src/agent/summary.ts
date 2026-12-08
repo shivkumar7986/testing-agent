@@ -62,8 +62,8 @@ Rules:
 1. Use simple, everyday English. NEVER mention internal IDs like e12, chk-2, DOM fingerprints, Zod, or Playwright internals.
 2. If the run PASSED (goalAchieved=true): omit "issue" (leave undefined), and list 2-4 concrete things the test verified in "achieved".
 3. If the run FAILED / BLOCKED / PARTIAL / ERROR (goalAchieved=false): ALWAYS include "issue" with clear "why", "where", and "how". Still include any steps that succeeded in "achieved".
-4. Distinguish clearly between a real website bug (e.g. broken button, 500 error, missing validation, login failure) vs a blocked flow (e.g. account/auth required, budget reached).
-5. Keep every sentence short, direct, and honest — never claim the goal was achieved unless all critical parts passed.`
+4. Distinguish clearly between a real website bug (e.g. broken button, 500 error, missing validation, login failure) vs a blocked/skipped flow (e.g. validation skipped, account/auth required, budget reached).
+5. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending.`
 
 function shortPath(rawUrl?: string): string {
   if (!rawUrl) return 'the target page'
@@ -75,13 +75,21 @@ function shortPath(rawUrl?: string): string {
   }
 }
 
+function truncateWords(text: string, max: number): string {
+  if (text.length <= max) return text
+  const cut = text.slice(0, Math.max(1, max - 3))
+  const lastSpace = cut.lastIndexOf(' ')
+  const cleanCut = lastSpace > max * 0.55 ? cut.slice(0, lastSpace) : cut
+  return `${cleanCut.replace(/[,;:\-–—\s]+$/, '')}...`
+}
+
 function cleanText(s?: string | null, max = 180): string {
-  return String(s || '')
+  const normalized = String(s || '')
     .replace(/\be\d{1,4}\b/g, 'the control')
     .replace(/\bchk-\d+\b/gi, 'the test check')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, max)
+  return truncateWords(normalized, max)
 }
 
 function reasonToPlainText(reason?: string | null): string {
@@ -111,14 +119,44 @@ function reasonToPlainText(reason?: string | null): string {
   }
 }
 
+const CAT_PRIORITY: Record<string, number> = {
+  functional: 0,
+  form_validation: 1,
+  console_network: 3,
+}
+const SEV_PRIORITY: Record<string, number> = {
+  critical: 0,
+  major: 1,
+  minor: 2,
+}
+
+export function dedupeActionableFindings(
+  findings: SummarizeRunFindingInput[]
+): SummarizeRunFindingInput[] {
+  const nonInfo = findings.filter((f) => f.severity !== 'info')
+  const httpCodes = new Set<string>()
+  for (const f of nonInfo) {
+    const m = f.title.match(/^HTTP\s+(\d{3})\b/i)
+    if (m) httpCodes.add(m[1])
+  }
+  return nonInfo.filter((f) => {
+    const blob = `${f.title} ${f.detail || ''}`
+    const cm = blob.match(/^Console error:\s*Failed to load resource:.*status of (\d{3})/i)
+    if (cm && httpCodes.has(cm[1])) return false
+    return true
+  })
+}
+
 export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewSummary {
   const items = input.scope?.items ?? []
   const passedItems = items.filter((i) => i.status === 'passed')
   const failedItems = items.filter((i) => i.status === 'failed')
   const blockedItems = items.filter((i) => i.status === 'blocked' || i.status === 'pending' || i.status === 'in_progress')
-  const realBugs = input.findings.filter((f) => f.severity === 'critical' || f.severity === 'major')
+  const skippedItems = items.filter((i) => i.status === 'skipped')
+  const actionableBugs = dedupeActionableFindings(input.findings)
+  const realBugs = actionableBugs.filter((f) => f.severity === 'critical' || f.severity === 'major')
 
-  const isPassed = input.finalStatus === 'passed'
+  const isPassed = input.finalStatus === 'passed' && skippedItems.length === 0
   const isCancelled = input.finalStatus === 'cancelled' || input.terminationReason === 'cancelled'
   const isError = input.finalStatus === 'error' || input.terminationReason === 'fatal_error'
 
@@ -130,7 +168,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
         ? 'error'
         : failedItems.length > 0 || realBugs.length > 0
           ? 'failed'
-          : passedItems.length > 0 && blockedItems.length > 0
+          : passedItems.length > 0 && (blockedItems.length > 0 || skippedItems.length > 0)
             ? 'partial'
             : 'blocked'
 
@@ -148,22 +186,26 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
 
   if (isPassed) {
     const site = input.websiteName ? ` on ${input.websiteName}` : ''
+    const verifiedCount = passedItems.length || input.steps.length
     return {
       verdict: 'passed',
       goalAchieved: true,
-      headline: `Goal completed — all ${items.length || input.steps.length} check(s) passed${site}.`,
-      plainSummary: `The test ran end-to-end for "${cleanText(input.goal, 120)}" with no blocking errors. ${
-        passedItems.length > 0
-          ? `All ${passedItems.length} planned test check(s) were verified successfully.`
-          : 'Every executed step met its expected outcome.'
-      }`,
+      headline: cleanText(`Goal completed — all ${verifiedCount} check(s) passed${site}.`, 160),
+      plainSummary: cleanText(
+        `The test ran end-to-end for "${cleanText(input.goal, 140)}" with no blocking errors. ${
+          passedItems.length > 0
+            ? `All ${passedItems.length} planned test check(s) were verified successfully.`
+            : 'Every executed step met its expected outcome.'
+        }`,
+        480
+      ),
       achieved: achieved.length ? achieved : ['Completed the requested flow without critical errors.'],
       nextStep: 'No action needed — you can export this run as a reusable regression test plan.',
       generatedBy: 'fallback',
     }
   }
 
-  const firstProblemItem = failedItems[0] || blockedItems[0]
+  const firstProblemItem = failedItems[0] || blockedItems[0] || skippedItems[0]
   let lastFailedIdx = -1
   for (let i = input.steps.length - 1; i >= 0; i--) {
     if (input.steps[i].status === 'failed') {
@@ -173,7 +215,13 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   }
   const lastFailedStep = lastFailedIdx >= 0 ? input.steps[lastFailedIdx] : undefined
   const lastStep = input.steps[input.steps.length - 1]
-  const topBug = realBugs[0]
+  const rankedBugs = [...actionableBugs].sort((a, b) => {
+    const ca = CAT_PRIORITY[a.category] ?? 2
+    const cb = CAT_PRIORITY[b.category] ?? 2
+    if (ca !== cb) return ca - cb
+    return (SEV_PRIORITY[a.severity] ?? 9) - (SEV_PRIORITY[b.severity] ?? 9)
+  })
+  const topBug = rankedBugs[0]
 
   const whereUrl = lastFailedStep?.postUrl || lastFailedStep?.preUrl || lastStep?.postUrl || input.startUrl
   const whereParts = [
@@ -184,9 +232,15 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
 
   const isStuckOrBudget =
     input.terminationReason === 'stuck' || Boolean(input.terminationReason?.startsWith('budget_'))
+  const hasRealStepFailure = Boolean(
+    lastFailedStep?.blockedReasons?.[0] || lastFailedStep?.errorMessage || lastFailedStep?.detail
+  )
+  const trimmedNote = firstProblemItem?.note?.trim() || ''
   const usableItemNote =
-    firstProblemItem?.note && !/^successfully\b/i.test(firstProblemItem.note.trim())
-      ? firstProblemItem.note
+    trimmedNote &&
+    !/^successfully\b/i.test(trimmedNote) &&
+    !(hasRealStepFailure && /^not attempted before finish$/i.test(trimmedNote))
+      ? firstProblemItem?.note
       : undefined
 
   const why = cleanText(
@@ -195,6 +249,9 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
         ? lastFailedStep?.blockedReasons?.[0] || reasonToPlainText(input.terminationReason)
         : undefined) ||
       usableItemNote ||
+      (firstProblemItem?.status === 'skipped'
+        ? `"${firstProblemItem.title}" was skipped without verification.`
+        : undefined) ||
       lastFailedStep?.blockedReasons?.[0] ||
       lastFailedStep?.errorMessage ||
       topBug?.title ||
@@ -218,7 +275,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
 
   const how = recentBeforeFail.length
     ? cleanText(
-        `The test performed: ${recentBeforeFail.join(' -> ')}. Then it could not continue because: ${
+        `The test performed: ${recentBeforeFail.join(' -> ')}. Then it could not finish cleanly because: ${
           lastFailedStep?.blockedReasons?.[0] ||
           lastFailedStep?.errorMessage ||
           lastFailedStep?.detail ||
@@ -228,30 +285,46 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       )
     : cleanText(reasonToPlainText(input.terminationReason), 380)
 
-  const headline = isCancelled
-    ? 'Test run was stopped before completing the goal.'
-    : isError
-      ? `Test run stopped due to an error: ${cleanText(why, 100)}`
-      : firstProblemItem
-        ? `Goal not completed — ${cleanText(firstProblemItem.title, 90)} ${
-            firstProblemItem.status === 'blocked' ? 'was blocked' : 'failed'
-          }.`
-        : 'Goal not completed — the test ran into a blocking issue.'
+  const statusVerb =
+    firstProblemItem?.status === 'blocked'
+      ? 'was blocked'
+      : firstProblemItem?.status === 'skipped'
+        ? 'was skipped'
+        : 'failed'
+
+  const headline = cleanText(
+    isCancelled
+      ? 'Test run was stopped before completing the goal.'
+      : isError
+        ? `Test run stopped due to an error: ${cleanText(why, 100)}`
+        : firstProblemItem
+          ? `Goal not fully verified — ${cleanText(firstProblemItem.title, 90)} ${statusVerb}.`
+          : 'Goal not completed — the test ran into a blocking issue.',
+    160
+  )
 
   const plainSummary = cleanText(
     `${
       passedItems.length > 0
-        ? `${passedItems.length} of ${items.length} check(s) passed, but the goal was not fully completed.`
+        ? `${passedItems.length} of ${items.length} check(s) passed, but not every required check was verified.`
         : 'The test could not complete the requested goal.'
-    } ${why}${realBugs.length > 0 ? ` (${realBugs.length} bug${realBugs.length > 1 ? 's' : ''} also detected.)` : ''}`,
+    } ${why}${actionableBugs.length > 0 ? ` (${actionableBugs.length} bug${actionableBugs.length > 1 ? 's' : ''} also detected.)` : ''}`,
     480
   )
 
+  const problemIsFailedOrBlocked =
+    firstProblemItem?.status === 'failed' || firstProblemItem?.status === 'blocked'
   const nextStep = isCancelled
     ? 'Re-run the test when ready to get a complete result.'
-    : topBug
-      ? `Review the reported bug (${cleanText(topBug.title, 90)}) in the Bugs tab, fix it, and re-run.`
-      : `Inspect the failed step on ${shortPath(whereUrl)} under Test Cases, verify the screen flow or credentials, and re-run.`
+    : problemIsFailedOrBlocked && (!topBug || topBug.category === 'console_network')
+      ? `Inspect "${cleanText(firstProblemItem.title, 70)}" on ${shortPath(whereUrl)} under Test Cases${
+          actionableBugs.length > 0
+            ? ` (and review ${actionableBugs.length} reported bug${actionableBugs.length > 1 ? 's' : ''} in the Bugs tab)`
+            : ''
+        }, then re-run.`
+      : topBug
+        ? `Review the reported bug (${cleanText(topBug.title, 90)}) in the Bugs tab, fix it, and re-run.`
+        : `Inspect "${cleanText(firstProblemItem?.title || 'the incomplete check', 70)}" on ${shortPath(whereUrl)} under Test Cases and re-run.`
 
   return {
     verdict,
@@ -282,8 +355,7 @@ export async function summarizeRun(
       const res = s.detail || s.errorMessage || s.status
       return `${idx + 1}. [${s.status}] ${cleanText(act, 120)} => ${cleanText(res, 140)} (${shortPath(s.postUrl || s.preUrl)})`
     })
-    const findingLines = input.findings
-      .filter((f) => f.severity !== 'info')
+    const findingLines = dedupeActionableFindings(input.findings)
       .slice(0, 8)
       .map((f) => `- [${f.severity}/${f.category}] ${f.title}: ${cleanText(f.detail, 140)}`)
 
@@ -315,13 +387,15 @@ export async function summarizeRun(
       temperature: 0.1,
     })
 
+    const hasIncompleteItems = (input.scope?.items ?? []).some((i) => i.status !== 'passed')
+    const passedRun = input.finalStatus === 'passed' && !hasIncompleteItems
+
     return {
       ...res.data,
+      verdict: passedRun ? res.data.verdict : res.data.verdict === 'passed' ? fallback.verdict : res.data.verdict,
       achieved: res.data.achieved ?? [],
-      goalAchieved: input.finalStatus === 'passed' ? res.data.goalAchieved : false,
-      ...(input.finalStatus !== 'passed' && !res.data.issue && fallback.issue
-        ? { issue: fallback.issue }
-        : {}),
+      goalAchieved: passedRun ? res.data.goalAchieved : false,
+      ...(!passedRun && !res.data.issue && fallback.issue ? { issue: fallback.issue } : {}),
       generatedBy: 'ai',
     }
   } catch {

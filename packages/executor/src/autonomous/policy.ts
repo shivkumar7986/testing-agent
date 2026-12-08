@@ -8,6 +8,17 @@ export type PolicyVerdict =
 
 const DESTRUCTIVE =
   /\b(delete|remove|destroy|deactivate|deactive|archive|revoke|reset|purge|terminate|log ?out|sign ?out)\b/i
+const BENIGN_RESET_RE =
+  /\breset\s+(?:filters?|search|form|view|sorting|sort|selection|fields?|table|zoom|layout|password)\b/i
+
+function isDestructiveText(s: string): boolean {
+  return DESTRUCTIVE.test(s.replace(BENIGN_RESET_RE, ''))
+}
+
+function normOrigin(raw: string): string {
+  const u = new URL(raw)
+  return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
+}
 
 export class ActionPolicy {
   constructor(
@@ -25,7 +36,7 @@ export class ActionPolicy {
     if (a.type === 'navigate') {
       try {
         const u = new URL(a.path, obs.url)
-        if (u.origin !== this.origin) {
+        if (normOrigin(u.origin) !== normOrigin(this.origin)) {
           return { kind: 'block', reason: `Off-origin navigation blocked (${u.origin})` }
         }
         const normTarget = u.pathname.replace(/\/+$/, '') || '/'
@@ -63,9 +74,9 @@ export class ActionPolicy {
       }
       if (el && a.type === 'click') {
         const isDestructiveLabel =
-          DESTRUCTIVE.test(el.name) || DESTRUCTIVE.test(el.actionHint || '')
+          isDestructiveText(el.name) || isDestructiveText(el.actionHint || '')
         const inDestructiveDialog =
-          obs.dialogs.some((d) => DESTRUCTIVE.test(d.title)) &&
+          obs.dialogs.some((d) => isDestructiveText(d.title)) &&
           /\b(yes|confirm|ok|proceed|continue)\b/i.test(el.name)
 
         const mode = this.cfg.allowDestructive ? 'allow' : (this.cfg.destructiveMode ?? 'ask_approval')
