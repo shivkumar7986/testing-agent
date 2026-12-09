@@ -97,14 +97,14 @@ export function Pagination({
   return (
     <div
       className={cn(
-        'px-4 sm:px-6 py-3 border-t border-[#7c9cc9] dark:border-[var(--border)] bg-[var(--table-footer-bg)] flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[#14213d] dark:text-[var(--text)]',
+        'px-4 sm:px-6 py-3 border-t border-[var(--border)] bg-[var(--table-footer-bg)] flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[var(--text)]',
         className
       )}
     >
-      <div className="text-[#14213d] dark:text-[var(--text-muted)] mono-data font-medium">
-        Showing <span className="font-bold text-[#14213d] dark:text-[var(--text)]">{startRow}</span>–
-        <span className="font-bold text-[#14213d] dark:text-[var(--text)]">{endRow}</span> of{' '}
-        <span className="font-bold text-[#14213d] dark:text-[var(--text)]">{total}</span>
+      <div className="text-[var(--text-muted)] mono-data font-medium">
+        Showing <span className="font-bold text-[var(--text)]">{startRow}</span>–
+        <span className="font-bold text-[var(--text)]">{endRow}</span> of{' '}
+        <span className="font-bold text-[var(--text)]">{total}</span>
       </div>
 
       <div className="flex flex-wrap items-center gap-3">
@@ -123,7 +123,7 @@ export function Pagination({
             disabled={loading || safePage <= 1}
             onClick={() => onPageChange(safePage - 1)}
             aria-label="Previous page"
-            className="h-8 px-2.5 inline-flex items-center gap-1 rounded-[6px] border border-[#7c9cc9] dark:border-[var(--border)] bg-white dark:bg-[var(--surface)] text-[#14213d] dark:text-[var(--text)] hover:bg-[#ebf1ff] dark:hover:bg-[var(--hover-subtle)] disabled:opacity-65 disabled:pointer-events-none transition-colors cursor-pointer"
+            className="h-8 px-2.5 inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--hover-subtle)] disabled:opacity-65 disabled:pointer-events-none transition-colors cursor-pointer"
           >
             <ChevronLeft className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Prev</span>
@@ -133,7 +133,7 @@ export function Pagination({
             item === 'dots' ? (
               <span
                 key={`dots-${idx}`}
-                className="px-1.5 text-[#14213d] dark:text-[var(--text-muted)] select-none"
+                className="px-1.5 text-[var(--text-muted)] select-none"
               >
                 …
               </span>
@@ -147,8 +147,8 @@ export function Pagination({
                 className={cn(
                   'h-8 min-w-[32px] px-2 rounded-[6px] border text-[12px] font-medium mono-data transition-colors cursor-pointer disabled:opacity-65',
                   item === safePage
-                    ? 'border-[#415a77] bg-[#415a77] text-white font-semibold'
-                    : 'border-[#7c9cc9] dark:border-[var(--border)] bg-white dark:bg-[var(--surface)] text-[#14213d] dark:text-[var(--text-muted)] hover:bg-[#ebf1ff] dark:hover:bg-[var(--hover-subtle)]'
+                    ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-text)] font-semibold'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:bg-[var(--hover-subtle)]'
                 )}
               >
                 {item}
@@ -161,7 +161,7 @@ export function Pagination({
             disabled={loading || safePage >= safeTotalPages}
             onClick={() => onPageChange(safePage + 1)}
             aria-label="Next page"
-            className="h-8 px-2.5 inline-flex items-center gap-1 rounded-[6px] border border-[#7c9cc9] dark:border-[var(--border)] bg-white dark:bg-[var(--surface)] text-[#14213d] dark:text-[var(--text)] hover:bg-[#ebf1ff] dark:hover:bg-[var(--hover-subtle)] disabled:opacity-65 disabled:pointer-events-none transition-colors cursor-pointer"
+            className="h-8 px-2.5 inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--hover-subtle)] disabled:opacity-65 disabled:pointer-events-none transition-colors cursor-pointer"
           >
             <span className="hidden sm:inline">Next</span>
             <span className="sr-only">Next</span>

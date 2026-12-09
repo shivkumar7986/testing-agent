@@ -30,6 +30,19 @@ function isFinalSubmitItem(item: ChecklistItem): boolean {
   return FINAL_SUBMIT_ITEM_RE.test(blob) && !isPureValidationItem(item)
 }
 
+function isLoginOnlyItem(item: ChecklistItem): boolean {
+  return (
+    /\b(log\s*in|sign\s*in|authenticat\w*)\b/i.test(item.title) &&
+    !/\b(profile|form|edit|update|complete|improve|regist|sign\s*up)\b/i.test(item.title)
+  )
+}
+
+function stepNumericIndex(stepId?: string): number {
+  if (!stepId) return 0
+  const m = stepId.match(/(\d+)/)
+  return m ? Number(m[1]) : 0
+}
+
 export class RunMemory {
   readonly scope: TestScope
   readonly visitedFingerprints = new Set<string>()
@@ -48,6 +61,7 @@ export class RunMemory {
   hasUploadedImage = false
   hasRanValidationChecks = false
   hasSubmittedForm = false
+  hasCompletedLogin = false
   hasMutatedNonAuthForm = false
 
   constructor(scope: TestScope) {
@@ -85,7 +99,14 @@ export class RunMemory {
 
   alreadyTried(fingerprint: string, a: AgentAction, elementSig?: string): boolean {
     if (a.type === 'scroll') return this.consecutiveScrolls >= 8
-    if (a.type === 'finish' || a.type === 'goBack') return false
+    if (
+      a.type === 'finish' ||
+      a.type === 'goBack' ||
+      a.type === 'request_credentials' ||
+      a.type === 'request_otp'
+    ) {
+      return false
+    }
     return this.triedActionKeys.has(this.actionKey(fingerprint, a, elementSig))
   }
 
@@ -113,6 +134,18 @@ export class RunMemory {
     this.passedStepIds.add(stepId)
     this.failedStepIds.delete(stepId)
     this.unclearStepIds.delete(stepId)
+  }
+
+  creditLoginStep(stepId: string) {
+    this.hasCompletedLogin = true
+    this.markStepPassed(stepId)
+    for (const item of this.scope.items) {
+      if ((item.status === 'pending' || item.status === 'in_progress') && isLoginOnlyItem(item)) {
+        if (!item.evidenceStepIds.includes(stepId)) {
+          item.evidenceStepIds.push(stepId)
+        }
+      }
+    }
   }
 
   record(
@@ -145,6 +178,7 @@ export class RunMemory {
     const stateChanged = postFingerprint !== preFingerprint
     const actionsToTrack = verdict !== 'met' && actions.length > 1 ? [actions[0]] : actions
     for (const a of actionsToTrack) {
+      if (a.type === 'request_credentials' || a.type === 'request_otp') continue
       const key = this.actionKey(preFingerprint, a, opts?.sigLookup?.(a))
       if (a.type === 'standardChecks') {
         this.triedActionKeys.add(key)
@@ -184,7 +218,7 @@ export class RunMemory {
         verdict === 'not_met' &&
         item &&
         item.status === 'passed' &&
-        !(isFinalSubmitItem(item) && this.hasSubmittedForm)
+        !(isFinalSubmitItem(item) && (isLoginOnlyItem(item) ? this.hasCompletedLogin : this.hasSubmittedForm))
       ) {
         item.status = 'in_progress'
       }
@@ -243,10 +277,41 @@ export class RunMemory {
     for (const u of updates) {
       const item = this.item(u.itemId)
       if (!item) continue
-      const lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+      let lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+      const maxPassedIdx = Array.from(this.passedStepIds).reduce(
+        (max, id) => Math.max(max, stepNumericIndex(id)),
+        0
+      )
+      const latestPassedId = Array.from(this.passedStepIds).reduce<string | undefined>(
+        (best, id) => (!best || stepNumericIndex(id) >= stepNumericIndex(best) ? id : best),
+        undefined
+      )
       if (
         u.status === 'passed' &&
-        (!lastStepId || this.failedStepIds.has(lastStepId) || this.unclearStepIds.has(lastStepId))
+        !lastStepId &&
+        this.passedStepIds.size > 0 &&
+        latestPassedId &&
+        ((item.risk === 'safe' && !VALIDATION_ITEM_RE.test(`${item.title} ${item.scenarios.join(' ')}`)) ||
+          (isLoginOnlyItem(item) && this.hasCompletedLogin))
+      ) {
+        item.evidenceStepIds.push(latestPassedId)
+        lastStepId = latestPassedId
+      }
+      const isLastFailedOrUnclear = Boolean(
+        lastStepId && (this.failedStepIds.has(lastStepId) || this.unclearStepIds.has(lastStepId))
+      )
+      const canRecoverFailedOrUnclear =
+        isLastFailedOrUnclear &&
+        ((isLoginOnlyItem(item) && this.hasCompletedLogin) ||
+          (item.risk === 'safe' && this.passedStepIds.size > 0) ||
+          maxPassedIdx > stepNumericIndex(lastStepId))
+      if (canRecoverFailedOrUnclear && latestPassedId && !item.evidenceStepIds.includes(latestPassedId)) {
+        item.evidenceStepIds.push(latestPassedId)
+        lastStepId = latestPassedId
+      }
+      if (
+        u.status === 'passed' &&
+        (!lastStepId || (isLastFailedOrUnclear && !canRecoverFailedOrUnclear))
       ) {
         if (item.status === 'pending') item.status = 'in_progress'
         rejectionNotes.push(
@@ -255,26 +320,28 @@ export class RunMemory {
         continue
       }
       // Enforce submission evidence regardless of item.area (covers both 'forms' and 'overlays' modals)
-      if (
-        u.status === 'passed' &&
-        !this.hasSubmittedForm &&
-        item.risk === 'mutating' &&
-        isFinalSubmitItem(item)
-      ) {
-        if (item.status === 'pending') item.status = 'in_progress'
-        rejectionNotes.push(
-          `Cannot mark ${item.id} ("${item.title}") passed — no form submission was performed in this run. If the item was already applied/completed for this account (so no form opened), mark it "blocked" with a clear note stating that it was already applied/completed before this run.`
-        )
-        continue
+      if (u.status === 'passed' && item.risk === 'mutating' && isFinalSubmitItem(item)) {
+        if (isLoginOnlyItem(item)) {
+          if (!this.hasCompletedLogin) {
+            if (item.status === 'pending') item.status = 'in_progress'
+            rejectionNotes.push(
+              `Cannot mark ${item.id} ("${item.title}") passed yet — complete login authentication and reach the authenticated state first.`
+            )
+            continue
+          }
+        } else if (!this.hasSubmittedForm) {
+          if (item.status === 'pending') item.status = 'in_progress'
+          rejectionNotes.push(
+            `Cannot mark ${item.id} ("${item.title}") passed — no form submission was performed in this run. If the item was already applied/completed for this account (so no form opened), mark it "blocked" with a clear note stating that it was already applied/completed before this run.`
+          )
+          continue
+        }
       }
       const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
-      const isLoginOnlyItem =
-        /\b(log\s*in|sign\s*in|authenticat)\b/i.test(item.title) &&
-        !/\b(profile|form|edit|update|complete|improve)\b/i.test(item.title)
       if (
         u.status === 'passed' &&
         item.risk === 'mutating' &&
-        !isLoginOnlyItem &&
+        !isLoginOnlyItem(item) &&
         /\b(fill|complete|update|edit|improve|better)\b/i.test(itemBlob) &&
         !this.hasMutatedNonAuthForm
       ) {
@@ -325,7 +392,9 @@ export class RunMemory {
 
   recordFindings(findings: Finding[]) {
     for (const f of findings) {
+      if (f.severity === 'info') continue
       if (f.title.startsWith('Page error after action:')) continue
+      if (/non-semantic\s+clickable/i.test(f.title)) continue
       this.addFindingTitle(`[${f.category}] ${f.title}`)
     }
   }

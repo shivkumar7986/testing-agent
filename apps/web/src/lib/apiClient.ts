@@ -205,6 +205,31 @@ const realClient = {
 
   // Runs
   getRuns: () => request<any[]>('/runs'),
+  compareRuns: (runAId: string, runBId: string) =>
+    request<{
+      runA: Run
+      runB: Run
+      diffs: Array<{
+        stepId: string
+        checkPerformed: string
+        statusA: string
+        statusB: string
+        durationMsA: number | null
+        durationMsB: number | null
+        durationDeltaMs: number | null
+        changed: boolean
+      }>
+      checklistDiffs?: Array<{
+        id: string
+        title: string
+        statusA: string
+        statusB: string
+        changed: boolean
+      }>
+    }>('/reports/compare', {
+      method: 'POST',
+      body: JSON.stringify({ runAId, runBId }),
+    }),
   getRunsPaginated: (params?: {
     page?: number
     limit?: number
@@ -218,7 +243,16 @@ const realClient = {
   getRunById: (id: string) => request<Run>(`/runs/${id}`),
   triggerAutonomousRun: (
     taskId: string,
-    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean; recordVideo?: boolean }
+    body?: {
+      goal?: string
+      startUrl?: string
+      maxSteps?: number
+      maxWallMs?: number
+      allowDestructive?: boolean
+      recordVideo?: boolean
+      viewport?: 'desktop' | 'tablet' | 'mobile'
+      formValidation?: 'auto' | 'always' | 'off'
+    }
   ) =>
     request<any>(`/tasks/${encodeURIComponent(taskId)}/autonomous-runs`, {
       method: 'POST',
@@ -295,6 +329,39 @@ const realClient = {
 
 const mockFallbackClient = {
   ...mockClient,
+  compareRuns: async (runAId: string, runBId: string) => {
+    const [runA, runB] = await Promise.all([
+      mockClient.getRunById(runAId),
+      mockClient.getRunById(runBId),
+    ])
+    if (!runA || !runB) throw new Error('One or both runs not found')
+    const mapB = new Map(runB.stepLogs.map((s) => [s.stepId, s]))
+    const diffs = runA.stepLogs.map((stepA) => {
+      const stepB = mapB.get(stepA.stepId)
+      return {
+        stepId: stepA.stepId,
+        checkPerformed: stepA.checkPerformed || stepA.action || stepA.stepId,
+        statusA: stepA.status,
+        statusB: stepB?.status ?? 'missing',
+        durationMsA: stepA.durationMs,
+        durationMsB: stepB?.durationMs ?? null,
+        durationDeltaMs: stepB ? stepB.durationMs - stepA.durationMs : null,
+        changed: stepA.status !== stepB?.status,
+      }
+    })
+    return {
+      runA,
+      runB,
+      diffs,
+      checklistDiffs: [] as Array<{
+        id: string
+        title: string
+        statusA: string
+        statusB: string
+        changed: boolean
+      }>,
+    }
+  },
   respondToRunOtp: async (
     runId: string,
     requestId: string,

@@ -78,7 +78,7 @@ table thead th {
   display: grid;
   grid-template-columns: 1fr;
   min-height: 100vh;
-  background-color: #ebf1ff;
+  background-color: var(--bg);
 }
 
 .login-left-panel {
@@ -144,20 +144,20 @@ table thead th {
 @keyframes loginNode1 {
   0%,
   5% {
-    background-color: #d1ddee;
-    border-color: #415a77;
+    background-color: var(--primary-tint);
+    border-color: var(--primary);
     transform: scale(1);
   }
   12%,
   75% {
-    background-color: #415a77;
-    border-color: #415a77;
+    background-color: var(--primary);
+    border-color: var(--primary);
     transform: scale(1.06);
   }
   88%,
   100% {
-    background-color: #d1ddee;
-    border-color: #92afd7;
+    background-color: var(--primary-tint);
+    border-color: var(--border-hover);
     transform: scale(1);
   }
 }
@@ -165,20 +165,20 @@ table thead th {
 @keyframes loginNode2 {
   0%,
   20% {
-    background-color: #d1ddee;
-    border-color: #92afd7;
+    background-color: var(--primary-tint);
+    border-color: var(--border-hover);
     transform: scale(1);
   }
   28%,
   75% {
-    background-color: #415a77;
-    border-color: #415a77;
+    background-color: var(--primary);
+    border-color: var(--primary);
     transform: scale(1.06);
   }
   88%,
   100% {
-    background-color: #d1ddee;
-    border-color: #92afd7;
+    background-color: var(--primary-tint);
+    border-color: var(--border-hover);
     transform: scale(1);
   }
 }
@@ -186,20 +186,20 @@ table thead th {
 @keyframes loginNode3 {
   0%,
   42% {
-    background-color: #d1ddee;
-    border-color: #92afd7;
+    background-color: var(--primary-tint);
+    border-color: var(--border-hover);
     transform: scale(1);
   }
   50%,
   75% {
-    background-color: #415a77;
-    border-color: #415a77;
+    background-color: var(--primary);
+    border-color: var(--primary);
     transform: scale(1.06);
   }
   88%,
   100% {
-    background-color: #d1ddee;
-    border-color: #92afd7;
+    background-color: var(--primary-tint);
+    border-color: var(--border-hover);
     transform: scale(1);
   }
 }
@@ -207,20 +207,20 @@ table thead th {
 @keyframes loginNode4 {
   0%,
   64% {
-    background-color: #d1ddee;
-    border-color: #92afd7;
+    background-color: var(--primary-tint);
+    border-color: var(--border-hover);
     transform: scale(1);
   }
   72%,
   82% {
-    background-color: #415a77;
-    border-color: #415a77;
+    background-color: var(--primary);
+    border-color: var(--primary);
     transform: scale(1.06);
   }
   90%,
   100% {
-    background-color: #d1ddee;
-    border-color: #92afd7;
+    background-color: var(--primary-tint);
+    border-color: var(--border-hover);
     transform: scale(1);
   }
 }

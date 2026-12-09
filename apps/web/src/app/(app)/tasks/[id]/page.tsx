@@ -12,6 +12,28 @@ import type { Run } from '@/mocks/data/runs.mock'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 
+function formatTerminationReason(reason?: string | null, status?: string): string {
+  if (!reason) return '—'
+  switch (reason) {
+    case 'goal_complete':
+      return status === 'passed' ? 'Completed' : 'Finished (incomplete checks)'
+    case 'llm_failure':
+      return 'AI response error'
+    case 'budget_steps':
+      return 'Step limit reached'
+    case 'budget_time':
+      return 'Time limit reached'
+    case 'stuck':
+      return 'Stopped (no progress)'
+    case 'auth_lost':
+      return 'Session expired'
+    case 'cancelled':
+      return 'Stopped by user'
+    default:
+      return reason.replace(/_/g, ' ')
+  }
+}
+
 export default function TaskDetailPage({ params }: { params: { id: string } }) {
   const router = useRouter()
   const [task, setTask] = useState<Task | null>(null)
@@ -85,6 +107,7 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
         ...(config.startPath ? { startUrl: config.startPath } : {}),
         ...(config.budget?.maxSteps ? { maxSteps: config.budget.maxSteps } : {}),
         ...(config.recordVideo !== undefined ? { recordVideo: Boolean(config.recordVideo) } : {}),
+        ...(config.formValidation ? { formValidation: config.formValidation } : {}),
       })
       toast.success('Autonomous run started!')
       router.push(`/runs/${run.id}`)
@@ -151,6 +174,12 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
           <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30">
             Autonomous Agent
           </span>
+          {(task.autonomousConfig?.formValidation === 'always' ||
+            task.autonomousConfig?.formValidation === 'off') && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)]">
+              Validation: {task.autonomousConfig.formValidation === 'always' ? 'Always' : 'Off'}
+            </span>
+          )}
         </div>
         <Button
           variant="primary"
@@ -252,8 +281,8 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
                             {run.status}
                           </span>
                         </td>
-                        <td className="py-3.5 px-4 font-mono text-[12px] text-[var(--text-muted)]">
-                          {run.terminationReason || '—'}
+                        <td className="py-3.5 px-4 text-[12.5px] text-[var(--text-muted)]">
+                          {formatTerminationReason(run.terminationReason, run.status)}
                         </td>
                         <td className="py-3.5 px-4 font-mono text-[12px] text-[var(--text-muted)]">
                           {run.durationMs ? `${(run.durationMs / 1000).toFixed(1)}s` : 'In progress'}

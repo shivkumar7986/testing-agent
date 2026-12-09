@@ -458,6 +458,8 @@ function clampStructuredOutput(raw: any): void {
       if (typeof a.key === 'string') a.key = clampStr(a.key, 30)
       if (typeof a.path === 'string') a.path = clampStr(a.path, 300)
       if (typeof a.summary === 'string') a.summary = clampStr(a.summary, 500)
+      if (typeof a.reason === 'string') a.reason = clampStr(a.reason, 200)
+      if (typeof a.hint === 'string') a.hint = clampStr(a.hint, 160)
     }
   }
   if (Array.isArray(raw.itemUpdates)) {

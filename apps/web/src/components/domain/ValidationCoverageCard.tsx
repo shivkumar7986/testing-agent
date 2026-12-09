@@ -19,6 +19,23 @@ export function isValidationCheckLog(log: StepLog): boolean {
   )
 }
 
+const FRIENDLY_RULE_TITLES: Record<string, string> = {
+  'Empty / Required field validation': 'Required fields (empty submit)',
+  'Lowercase & uppercase input validation': 'Case handling (upper & lowercase)',
+  'Min & max length validation': 'Character length limits',
+  'Email, contact & URL format validation': 'Email, phone & URL format',
+  'Number & date boundary validation': 'Number & date limits',
+  'Whitespace-only input rejected': 'Spaces-only input rejected',
+  'Semantic form controls & accessibility': 'Field labels & accessibility',
+  'Password input masking': 'Password masking',
+  'File upload type restriction check': 'File type restrictions',
+  'Invalid credentials rejected': 'Invalid credentials blocked',
+}
+
+function toFriendlyRuleTitle(rawRuleName: string): string {
+  return FRIENDLY_RULE_TITLES[rawRuleName] || rawRuleName
+}
+
 function humanizeToken(raw: string): string {
   const cleaned = raw
     .replace(/^#/, '')
@@ -66,6 +83,29 @@ function extractLegacyInputNames(log: StepLog): string[] {
   return ['Form Field']
 }
 
+function formatAccessibilityInventory(fields: string[], status: 'passed' | 'failed'): string {
+  const raw = fields.join(', ').trim()
+  const parts: string[] = []
+  const tokenRe = /(Inputs|Dropdowns|Checkboxes|Radios|Textareas|Controls)\s*\((\d+)\)/gi
+  let match: RegExpExecArray | null
+  while ((match = tokenRe.exec(raw)) !== null) {
+    const kindRaw = match[1].toLowerCase()
+    const count = Number(match[2])
+    const nounMap: Record<string, [string, string]> = {
+      inputs: ['form input', 'form inputs'],
+      dropdowns: ['dropdown', 'dropdowns'],
+      checkboxes: ['checkbox', 'checkboxes'],
+      radios: ['radio option', 'radio options'],
+      textareas: ['text area', 'text areas'],
+      controls: ['control', 'controls'],
+    }
+    const [singular, plural] = nounMap[kindRaw] || ['control', 'controls']
+    parts.push(`${count} ${count === 1 ? singular : plural}`)
+  }
+  const summaryText = parts.length > 0 ? parts.join(', ') : raw || 'Form inputs'
+  return status === 'passed' ? `${summaryText} — all properly labeled` : summaryText
+}
+
 function resolvePageAndForm(
   log: StepLog,
   allLogs: StepLog[],
@@ -94,42 +134,44 @@ function resolvePageAndForm(
   return { pageName, formName }
 }
 
-interface MergedCategoryRow {
+export interface ValidationRuleRow {
   key: string
+  rawRuleName: string
   ruleName: string
   status: 'passed' | 'failed'
   fields: string[]
   errors: string[]
+  summaries: string[]
 }
 
-interface FormGroup {
+export interface ValidationFormGroup {
   key: string
   formName: string
   pageName: string
   requiredFields: string[]
-  rows: MergedCategoryRow[]
+  rows: ValidationRuleRow[]
   passedCount: number
   failedCount: number
 }
 
-interface ValidationCoverageCardProps {
-  logs: StepLog[]
-  fallbackPath?: string
-  websiteName?: string
-  defaultOpen?: boolean
+export interface ValidationCoverageSummary {
+  totalChecks: number
+  totalPassed: number
+  totalFailed: number
+  groups: ValidationFormGroup[]
 }
 
-export function ValidationCoverageCard({
-  logs,
+export function summarizeValidationCoverage(
+  logs: StepLog[],
   fallbackPath = '/',
-  websiteName,
-  defaultOpen = false,
-}: ValidationCoverageCardProps) {
-  const [open, setOpen] = useState(defaultOpen)
+  websiteName?: string
+): ValidationCoverageSummary {
   const valLogs = logs.filter(isValidationCheckLog)
-  if (valLogs.length === 0) return null
+  if (valLogs.length === 0) {
+    return { totalChecks: 0, totalPassed: 0, totalFailed: 0, groups: [] }
+  }
 
-  const groupsMap = new Map<string, FormGroup>()
+  const groupsMap = new Map<string, ValidationFormGroup>()
 
   for (const v of valLogs) {
     const resp = (v as any)?.responseSummary || {}
@@ -156,17 +198,21 @@ export function ValidationCoverageCard({
       }
     }
 
-    const ruleName = cleanRuleTitle(v.action || (v as any)?.checkPerformed) || 'Validation check'
+    const rawRuleName = cleanRuleTitle(v.action || (v as any)?.checkPerformed) || 'Validation check'
+    const ruleName = toFriendlyRuleTitle(rawRuleName)
     const inputs = extractLegacyInputNames(v)
     const status: 'passed' | 'failed' = v.status === 'failed' ? 'failed' : 'passed'
-    let row = group.rows.find((r) => r.ruleName === ruleName)
+
+    let row = group.rows.find((r) => r.rawRuleName === rawRuleName)
     if (!row) {
       row = {
-        key: `${gKey}::${ruleName}`,
+        key: `${gKey}::${rawRuleName}`,
+        rawRuleName,
         ruleName,
         status,
         fields: [],
         errors: [],
+        summaries: [],
       }
       group.rows.push(row)
     } else if (status === 'failed') {
@@ -179,21 +225,205 @@ export function ValidationCoverageCard({
     if (status === 'failed' && v.errorMessage && !row.errors.includes(v.errorMessage)) {
       row.errors.push(v.errorMessage)
     }
+    if (
+      status === 'passed' &&
+      typeof resp.verifiedSummary === 'string' &&
+      resp.verifiedSummary.trim()
+    ) {
+      const s = resp.verifiedSummary.trim()
+      if (!row.summaries.includes(s)) row.summaries.push(s)
+    }
   }
 
-  const groups = Array.from(groupsMap.values()).map((g) => ({
-    ...g,
-    passedCount: g.rows.filter((r) => r.status === 'passed').length,
-    failedCount: g.rows.filter((r) => r.status === 'failed').length,
-  }))
+  const groups = Array.from(groupsMap.values()).map((g) => {
+    const sortedRows = [...g.rows].sort((a, b) => {
+      if (a.status === b.status) return 0
+      return a.status === 'failed' ? -1 : 1
+    })
+    return {
+      ...g,
+      rows: sortedRows,
+      passedCount: sortedRows.filter((r) => r.status === 'passed').length,
+      failedCount: sortedRows.filter((r) => r.status === 'failed').length,
+    }
+  })
 
   const totalChecks = groups.reduce((acc, g) => acc + g.rows.length, 0)
   const totalPassed = groups.reduce((acc, g) => acc + g.passedCount, 0)
   const totalFailed = groups.reduce((acc, g) => acc + g.failedCount, 0)
+
+  return { totalChecks, totalPassed, totalFailed, groups }
+}
+
+interface ValidationCoverageCardProps {
+  logs: StepLog[]
+  fallbackPath?: string
+  websiteName?: string
+  defaultOpen?: boolean
+  standalone?: boolean
+}
+
+export function ValidationCoverageCard({
+  logs,
+  fallbackPath = '/',
+  websiteName,
+  defaultOpen = false,
+  standalone = false,
+}: ValidationCoverageCardProps) {
+  const [open, setOpen] = useState(defaultOpen || standalone)
+  const { totalChecks, totalPassed, totalFailed, groups } = summarizeValidationCoverage(
+    logs,
+    fallbackPath,
+    websiteName
+  )
+  if (totalChecks === 0) return null
+
   const headlineContext =
     groups.length === 1
       ? `${groups[0].formName} · Page: ${groups[0].pageName}`
       : `${groups.length} forms audited`
+
+  const isExpanded = standalone || open
+
+  const groupsBody = (
+    <div className={standalone ? 'divide-y divide-[var(--border)]' : 'border-t border-[var(--border)] divide-y divide-[var(--border)]'}>
+      {groups.map((g) => {
+        const groupTotal = g.rows.length || 1
+        const passPct = Math.round((g.passedCount / groupTotal) * 100)
+        const failPct = 100 - passPct
+
+        return (
+          <div key={g.key} className="divide-y divide-[var(--border)]">
+            {/* Compact Per-Form Group Header */}
+            <div className="px-4 py-3 bg-[var(--surface-elevated)]/40 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span>
+                    <span className="text-[var(--text-muted)]">Form: </span>
+                    <b className="text-[var(--text)]">{g.formName}</b>
+                  </span>
+                  <span>
+                    <span className="text-[var(--text-muted)]">Page: </span>
+                    <b className="text-[var(--text)]">{g.pageName}</b>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-[11.5px] mono-data">
+                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                    {g.passedCount}/{g.rows.length} passed
+                  </span>
+                  {g.failedCount > 0 && (
+                    <span className="text-rose-600 dark:text-rose-400 font-medium">
+                      · {g.failedCount} failed
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Slim Progress Bar */}
+              <div className="h-1.5 w-full rounded-full overflow-hidden bg-[var(--border)] flex">
+                {g.passedCount > 0 && (
+                  <div
+                    className="h-full bg-emerald-500/80 transition-all"
+                    style={{ width: `${passPct}%` }}
+                  />
+                )}
+                {g.failedCount > 0 && (
+                  <div
+                    className="h-full bg-rose-500/80 transition-all"
+                    style={{ width: `${failPct}%` }}
+                  />
+                )}
+              </div>
+
+              {g.requiredFields.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  <span className="font-medium text-[var(--text-muted)] mr-1">
+                    Required fields ({g.requiredFields.length}):
+                  </span>
+                  {g.requiredFields.map((rf) => (
+                    <span
+                      key={rf}
+                      className="px-2 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--text)]"
+                    >
+                      {rf}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Clean 3-Column Table Header */}
+            <div className="hidden md:grid grid-cols-12 gap-3 px-4 py-2 bg-[var(--surface-elevated)]/20 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              <div className="col-span-4">Validation Check</div>
+              <div className="col-span-4">Fields Tested</div>
+              <div className="col-span-4">Result</div>
+            </div>
+
+            {/* Rows (Failed First) */}
+            {g.rows.map((r) => {
+              const isSemanticCheck = r.rawRuleName === 'Semantic form controls & accessibility'
+              const resultText =
+                r.status === 'failed'
+                  ? r.errors.join(' · ') || 'Validation did not block invalid input'
+                  : isSemanticCheck
+                  ? 'All controls properly labeled'
+                  : r.summaries[0] || 'Blocked invalid input cleanly'
+
+              return (
+                <div
+                  key={r.key}
+                  className="px-4 py-3 grid grid-cols-1 md:grid-cols-12 gap-2 md:gap-3 items-start text-[12.5px]"
+                >
+                  {/* Col 1: Validation Check */}
+                  <div className="md:col-span-4 flex items-center gap-2.5 min-w-0">
+                    <StatusBadge status={r.status as StatusValue} />
+                    <span className="font-medium text-[var(--text)]">{r.ruleName}</span>
+                  </div>
+
+                  {/* Col 2: Fields Tested */}
+                  <div className="md:col-span-4 min-w-0">
+                    {isSemanticCheck ? (
+                      <span className="text-[12px] text-[var(--text)]">
+                        {formatAccessibilityInventory(r.fields, r.status)}
+                      </span>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {r.fields.map((fld) => (
+                          <span
+                            key={fld}
+                            className="inline-flex items-center px-2 py-0.5 rounded text-[11.5px] bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text)]"
+                          >
+                            {fld}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Col 3: Result */}
+                  <div className="md:col-span-4 min-w-0">
+                    {r.status === 'failed' ? (
+                      <p className="text-[12px] leading-5 text-rose-600 dark:text-rose-400">
+                        {resultText}
+                      </p>
+                    ) : (
+                      <p className="text-[12px] leading-5 text-[var(--text-muted)]">
+                        {resultText}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )
+      })}
+    </div>
+  )
+
+  if (standalone) {
+    return <Card className="overflow-hidden">{groupsBody}</Card>
+  }
 
   return (
     <Card className="overflow-hidden">
@@ -224,81 +454,7 @@ export function ValidationCoverageCard({
         </span>
       </button>
 
-      {open && (
-        <div className="border-t border-[var(--border)] divide-y divide-[var(--border)]">
-          {groups.map((g) => (
-            <div key={g.key} className="divide-y divide-[var(--border)]">
-              {/* Form & Page Summary Header */}
-              <div className="px-4 py-3 bg-[var(--surface-elevated)]/40 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                    <span>
-                      <span className="text-[var(--text-muted)]">Form: </span>
-                      <b className="text-[var(--text)]">{g.formName}</b>
-                    </span>
-                    <span>
-                      <span className="text-[var(--text-muted)]">Page: </span>
-                      <b className="text-[var(--text)]">{g.pageName}</b>
-                    </span>
-                  </div>
-                  <span className="text-[11.5px] mono-data text-[var(--text-muted)]">
-                    {g.passedCount} passed · {g.failedCount} failed
-                  </span>
-                </div>
-
-                {g.requiredFields.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                    <span className="font-medium text-[var(--text-muted)] mr-1">
-                      Required fields ({g.requiredFields.length}):
-                    </span>
-                    {g.requiredFields.map((rf) => (
-                      <span
-                        key={rf}
-                        className="px-2 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--text)]"
-                      >
-                        {rf}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Validation Category Table */}
-              <div className="hidden md:grid grid-cols-12 gap-3 px-4 py-2 bg-[var(--surface-elevated)]/20 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                <div className="col-span-5">Validation Check</div>
-                <div className="col-span-7">Inputs / Controls Tested</div>
-              </div>
-
-              {g.rows.map((r) => (
-                <div
-                  key={r.key}
-                  className="px-4 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 md:gap-3 items-start text-[12.5px]"
-                >
-                  <div className="md:col-span-5 flex items-center gap-2.5 min-w-0">
-                    <StatusBadge status={r.status as StatusValue} />
-                    <span className="font-medium text-[var(--text)]">{r.ruleName}</span>
-                  </div>
-                  <div className="md:col-span-7 space-y-1 min-w-0">
-                    <div className="flex flex-wrap gap-1.5">
-                      {r.fields.map((fld) => (
-                        <span
-                          key={fld}
-                          className="inline-flex items-center px-2 py-0.5 rounded text-[11.5px] bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text)]"
-                        >
-                          {fld}
-                        </span>
-                      ))}
-                    </div>
-                    {r.errors.length > 0 && (
-                      <p className="text-[11.5px] text-[var(--danger)]">{r.errors.join(' · ')}</p>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ))}
-        </div>
-      )}
+      {isExpanded && groupsBody}
     </Card>
   )
 }

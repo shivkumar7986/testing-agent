@@ -71,6 +71,9 @@ runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
       ...(prevTaskCfg.vision ? { vision: prevTaskCfg.vision } : {}),
       ...(prevTaskCfg.recordVideo !== undefined ? { recordVideo: Boolean(prevTaskCfg.recordVideo) } : {}),
       ...(prevTaskCfg.viewport ? { viewport: prevTaskCfg.viewport } : {}),
+      ...(prevBudget.formValidation || prevTaskCfg.formValidation
+        ? { formValidation: prevBudget.formValidation || prevTaskCfg.formValidation }
+        : {}),
     }
     const run = await runsService.triggerAutonomousRun(
       prev.taskId,

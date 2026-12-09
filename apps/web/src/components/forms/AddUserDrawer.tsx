@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
-import { X, ChevronDown } from 'lucide-react'
+import { X, ChevronDown, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import { useUIStore } from '@/stores/ui.store'
 import { useAuthStore, type UserRole } from '@/stores/auth.store'
@@ -109,16 +109,16 @@ export function AddUserDrawer({
   }
 
   const inputClasses =
-    'w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all'
+    'w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all'
 
   const selectClasses =
-    'w-full h-11 px-3.5 pr-10 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] appearance-none focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all cursor-pointer'
+    'w-full h-11 px-3.5 pr-10 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] appearance-none focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all cursor-pointer'
 
   return (
     <div className="fixed inset-0 z-[100] flex justify-end">
       {/* Backdrop */}
       <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[7px] transition-opacity animate-fade-in"
+        className="fixed inset-0 bg-[var(--overlay-bg)] backdrop-blur-[7px] transition-opacity animate-fade-in"
         onClick={handleClose}
         aria-hidden="true"
       />
@@ -135,17 +135,18 @@ export function AddUserDrawer({
             {/* Header */}
             <div className="flex items-start justify-between pb-1">
               <div>
-                <h2 className="text-[20px] font-bold text-gray-900 dark:text-white tracking-tight leading-snug">
-                  Add QA Lead or QA Employee
+                <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
+                  <Sparkles className="h-4 w-4 text-[var(--primary)] shrink-0" />
+                  <span>Add QA Lead or QA Employee</span>
                 </h2>
-                <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
+                <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
                   Admins can create, edit, or reassign QA Leads and QA Employees.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={handleClose}
-                className="rounded-[6px] p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+                className="rounded-[6px] p-1 text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
                 aria-label="Close"
               >
                 <X className="h-4 w-4" />
@@ -154,7 +155,7 @@ export function AddUserDrawer({
 
             {/* Field 1: Full name */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Full name
               </label>
               <input
@@ -170,7 +171,7 @@ export function AddUserDrawer({
 
             {/* Field 2: Work email */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Work email
               </label>
               <input
@@ -186,11 +187,11 @@ export function AddUserDrawer({
             {/* Field 3: Temporary / Initial Password */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Password
                 </label>
-                <span className="text-[11px] text-gray-400 dark:text-neutral-500">
-                  Default: <code className="text-[#7846b9] font-mono">password123</code>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  Default: <code className="text-[var(--primary)] font-mono">password123</code>
                 </span>
               </div>
               <input
@@ -201,14 +202,14 @@ export function AddUserDrawer({
                 onChange={(e) => setPassword(e.target.value)}
                 className={inputClasses}
               />
-              <p className="text-[11px] text-gray-500 dark:text-neutral-400">
+              <p className="text-[11px] text-[var(--text-muted)]">
                 User will use this password and work email to sign in at /login.
               </p>
             </div>
 
             {/* Field 4: Platform role */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Platform role
               </label>
               <div className="relative">
@@ -231,14 +232,14 @@ export function AddUserDrawer({
                     </option>
                   )}
                 </select>
-                <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 pointer-events-none" />
+                <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
               </div>
             </div>
 
             {/* Field 4: Assigned QA Lead (ONLY shown when role is QA Employee) */}
             {role === 'qa_engineer' && (
               <div className="space-y-1.5 animate-enter">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Assigned QA Lead
                 </label>
                 <div className="relative">
@@ -256,14 +257,14 @@ export function AddUserDrawer({
                       <option value="">No QA Leads available</option>
                     )}
                   </select>
-                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 pointer-events-none" />
+                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
                 </div>
               </div>
             )}
 
             {/* Field 5: Account status */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Account status
               </label>
               <div className="relative">
@@ -275,7 +276,7 @@ export function AddUserDrawer({
                   <option value="active">Active</option>
                   <option value="invited">Invited</option>
                 </select>
-                <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 pointer-events-none" />
+                <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
               </div>
             </div>
           </div>
@@ -288,14 +289,14 @@ export function AddUserDrawer({
                 resetForm()
                 handleClose()
               }}
-              className="h-10 px-5 rounded-lg border border-[var(--border)] text-[var(--text)] bg-[var(--surface-elevated)] hover:bg-[var(--hover-subtle)] text-[13px] font-medium transition-colors"
+              className="h-10 px-5 rounded-lg border border-[var(--border)] text-[var(--text)] bg-[var(--surface)] hover:bg-[var(--hover-subtle)] text-[13px] font-medium transition-colors cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={loading}
-              className="h-10 px-5 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50"
+              className="h-10 px-5 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none disabled:opacity-50 cursor-pointer"
             >
               {loading ? 'Adding...' : 'Add user'}
             </button>

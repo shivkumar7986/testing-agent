@@ -30,13 +30,7 @@ function isNotificationApiSupported(): boolean {
 }
 
 function areDesktopAlertsEnabled(): boolean {
-  if (!isNotificationApiSupported()) return false
-  if (Notification.permission !== 'granted') return false
-  try {
-    return localStorage.getItem(ALERTS_PREF_KEY) !== '0'
-  } catch {
-    return true
-  }
+  return isNotificationApiSupported() && Notification.permission === 'granted'
 }
 
 function claimCrossTabDedupe(dedupeKey: string): boolean {
@@ -115,6 +109,17 @@ export function RunNotificationBridge() {
   routerRef.current = router
 
   const baseTitleRef = useRef<string>('')
+
+  useEffect(() => {
+    if (!isNotificationApiSupported() || Notification.permission !== 'default') return
+    const requestOnce = () => {
+      void Notification.requestPermission().catch(() => {})
+    }
+    window.addEventListener('pointerdown', requestOnce, { once: true })
+    return () => {
+      window.removeEventListener('pointerdown', requestOnce)
+    }
+  }, [])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -459,13 +464,13 @@ export function NotificationBellToggle() {
       onClick={() => void handleToggle()}
       title={tooltip}
       aria-label={tooltip}
-      className="relative h-8 w-8 rounded-[6px] border border-white/25 flex items-center justify-center text-white hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
+      className="relative h-8 w-8 rounded-[6px] border border-[var(--topbar-border)] flex items-center justify-center text-[var(--topbar-text)] hover:bg-[var(--topbar-hover)] transition-colors shrink-0 cursor-pointer"
     >
       {isActive ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4 opacity-80" />}
       <span
         className={cn(
           'absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full',
-          isActive ? 'bg-emerald-400' : isBlocked ? 'bg-rose-400' : 'bg-white/45'
+          isActive ? 'bg-emerald-400' : isBlocked ? 'bg-rose-400' : 'bg-[var(--topbar-text-muted)] opacity-55'
         )}
       />
     </button>

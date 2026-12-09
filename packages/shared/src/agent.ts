@@ -20,6 +20,17 @@ export const AgentAction = z.discriminatedUnion('type', [
   z.object({ type: z.literal('goBack') }),
   z.object({ type: z.literal('standardChecks'), formAgentId: AgentId }),
   z.object({ type: z.literal('finish'), summary: z.string().max(500) }),
+  z.object({
+    type: z.literal('request_credentials'),
+    purpose: z.enum(['login', 'registration']),
+    reason: z.string().max(200).optional(),
+  }),
+  z.object({
+    type: z.literal('request_otp'),
+    hint: z.string().max(160).optional(),
+    length: z.number().int().min(4).max(10).optional(),
+    reason: z.string().max(200).optional(),
+  }),
 ])
 export type AgentAction = z.infer<typeof AgentAction>
 
@@ -116,6 +127,8 @@ export const AgentActionWire = z.object({
     'goBack',
     'standardChecks',
     'finish',
+    'request_credentials',
+    'request_otp',
   ]),
   agentId: z.string().optional(),
   value: z.string().optional(),
@@ -128,6 +141,10 @@ export const AgentActionWire = z.object({
   path: z.string().optional(),
   formAgentId: z.string().optional(),
   summary: z.string().optional(),
+  purpose: z.enum(['login', 'registration']).optional(),
+  reason: z.string().optional(),
+  hint: z.string().optional(),
+  length: z.number().int().optional(),
 })
 
 export const AgentDecisionWire = AgentDecision.extend({
@@ -188,6 +205,7 @@ export const AutonomousConfig = z.object({
   vision: z.enum(['off', 'on_demand']).default('off'),
   recordVideo: z.boolean().default(true),
   viewport: z.enum(['desktop', 'tablet', 'mobile']).default('desktop'),
+  formValidation: z.enum(['auto', 'always', 'off']).default('auto'),
 })
 export type AutonomousConfig = z.infer<typeof AutonomousConfig>
 

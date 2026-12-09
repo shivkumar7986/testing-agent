@@ -241,6 +241,8 @@ export const runsService = {
           allowDestructive?: boolean
           vision?: 'off' | 'on_demand'
           recordVideo?: boolean
+          viewport?: 'desktop' | 'tablet' | 'mobile'
+          formValidation?: 'auto' | 'always' | 'off'
           routing?: ModelRoutingConfig
         }
       | undefined,

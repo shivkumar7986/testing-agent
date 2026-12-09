@@ -79,7 +79,7 @@ function ConfigSideDrawer({
     <div className="fixed inset-0 z-[100] flex justify-end">
       {/* Blurred Backdrop covering entire screen */}
       <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[7px] transition-opacity animate-fade-in"
+        className="fixed inset-0 bg-[var(--overlay-bg)] backdrop-blur-[7px] transition-opacity animate-fade-in"
         onClick={onClose}
         aria-hidden="true"
       />
@@ -95,12 +95,12 @@ function ConfigSideDrawer({
           className="h-full flex flex-col justify-between"
         >
           {/* Header & Fields Container (Scrollable) matching CreateTaskDrawer */}
-          <div className="px-8 pt-8 pb-4 space-y-4 overflow-y-auto">
+          <div className="px-8 pt-8 pb-4 space-y-5 overflow-y-auto flex-1">
             {/* Header */}
             <div className="flex items-start justify-between pb-1">
               <div>
                 <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
-                  <Sparkles className="h-4 w-4 text-[#7846b9]" /> {title}
+                  <Sparkles className="h-4 w-4 text-[var(--primary)]" /> {title}
                 </h2>
                 {description && (
                   <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
@@ -873,7 +873,7 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated roles mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] transition-colors"
               />
               <button
                 type="button"
@@ -1009,7 +1009,7 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated modules mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] transition-colors"
               />
               <button
                 type="button"
@@ -1042,7 +1042,7 @@ export default function WebsiteConfigPage({
             {/* Row 1 */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               <div className="space-y-1.5">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Auth method
                 </label>
                 <div className="relative">
@@ -1052,7 +1052,7 @@ export default function WebsiteConfigPage({
                     onChange={(e) =>
                       setAuthForm((p) => ({ ...p, authMethod: e.target.value }))
                     }
-                    className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#7846b9] appearance-none cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                    className="w-full h-10 px-3.5 pr-8 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[var(--primary)] appearance-none cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     <option value="Form login (Email / Password)">
                       Form login (Email / Password)
@@ -1067,7 +1067,7 @@ export default function WebsiteConfigPage({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Post-login redirect target
                 </label>
                 <input
@@ -1080,7 +1080,7 @@ export default function WebsiteConfigPage({
                       redirectTarget: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#7846b9] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[var(--primary)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -1088,7 +1088,7 @@ export default function WebsiteConfigPage({
             {/* Row 2 */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               <div className="space-y-1.5">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Username field name / selector
                 </label>
                 <input
@@ -1101,12 +1101,12 @@ export default function WebsiteConfigPage({
                       usernameSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#7846b9] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[var(--primary)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Password field name / selector
                 </label>
                 <input
@@ -1119,7 +1119,7 @@ export default function WebsiteConfigPage({
                       passwordSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#7846b9] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[var(--primary)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -1127,7 +1127,7 @@ export default function WebsiteConfigPage({
             {/* Row 3 */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               <div className="space-y-1.5">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Success indicator
                 </label>
                 <input
@@ -1140,12 +1140,12 @@ export default function WebsiteConfigPage({
                       successIndicatorSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#7846b9] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[var(--primary)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Expected failure message
                 </label>
                 <input
@@ -1158,7 +1158,7 @@ export default function WebsiteConfigPage({
                       failureMessageSelector: e.target.value,
                     }))
                   }
-                  className="w-full h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#7846b9] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[var(--primary)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -1172,7 +1172,7 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated auth flow mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] transition-colors"
               />
               <button
                 type="button"
@@ -1230,7 +1230,7 @@ export default function WebsiteConfigPage({
                       P1
                     </span>
                   ) : rule.priority === "P3" || rule.priority === "low" ? (
-                    <span className="mono-data text-[11px] font-bold px-2 py-0.5 rounded-[4px] bg-[#E0E7FF] text-[#7846b9] dark:bg-emerald-950/40 dark:text-emerald-400 shrink-0">
+                    <span className="mono-data text-[11px] font-bold px-2 py-0.5 rounded-[4px] bg-[var(--primary-tint)] text-[var(--primary)] shrink-0">
                       P3
                     </span>
                   ) : (
@@ -1264,7 +1264,7 @@ export default function WebsiteConfigPage({
                     <Switch
                       checked={rule.isActive}
                       onCheckedChange={() => toggleRule(rule.id)}
-                      className="data-[state=checked]:bg-[#7846b9]"
+                      className="data-[state=checked]:bg-[var(--primary)]"
                     />
                     <button
                       type="button"
@@ -1300,7 +1300,7 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated business rules mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] transition-colors"
               />
               <button
                 type="button"
@@ -1330,7 +1330,7 @@ export default function WebsiteConfigPage({
           {/* Content */}
           <div className="p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 System instructions
               </label>
               <span className="mono-data text-[12px] text-gray-400">
@@ -1344,7 +1344,7 @@ export default function WebsiteConfigPage({
               value={instructionsText}
               onChange={(e) => setInstructionsText(e.target.value)}
               placeholder="Enter instructions appended directly to all AI agent reasoning loops..."
-              className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] transition-colors resize-none leading-relaxed disabled:opacity-60 disabled:cursor-not-allowed"
+              className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] transition-colors resize-none leading-relaxed disabled:opacity-60 disabled:cursor-not-allowed"
             />
 
             {/* Quick Insert Examples */}
@@ -1400,7 +1400,7 @@ export default function WebsiteConfigPage({
                 placeholder="Version note (e.g. Updated instructions mapping)..."
                 value={versionNote}
                 onChange={(e) => setVersionNote(e.target.value)}
-                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] transition-colors"
+                className="flex-1 h-10 px-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] transition-colors"
               />
               <button
                 type="button"
@@ -1542,7 +1542,7 @@ export default function WebsiteConfigPage({
         submitLabel={editingRole ? "Update Role" : "Add Role"}
       >
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Role name *
           </label>
           <input
@@ -1553,13 +1553,13 @@ export default function WebsiteConfigPage({
               setRoleForm((p) => ({ ...p, name: e.target.value }))
             }
             placeholder="e.g. Dispatcher, Billing Specialist, Auditor"
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
             autoFocus
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Description
           </label>
           <input
@@ -1569,12 +1569,12 @@ export default function WebsiteConfigPage({
               setRoleForm((p) => ({ ...p, description: e.target.value }))
             }
             placeholder="e.g. Operates dispatch orders and fleet assign"
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Landing path
           </label>
           <input
@@ -1584,12 +1584,12 @@ export default function WebsiteConfigPage({
               setRoleForm((p) => ({ ...p, landingPath: e.target.value }))
             }
             placeholder="e.g. /dashboard or /orders"
-            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Allowed modules (comma-separated)
           </label>
           <input
@@ -1599,7 +1599,7 @@ export default function WebsiteConfigPage({
               setRoleForm((p) => ({ ...p, allowedModules: e.target.value }))
             }
             placeholder="e.g. Dashboard, Orders, Tracking"
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
       </ConfigSideDrawer>
@@ -1614,7 +1614,7 @@ export default function WebsiteConfigPage({
         submitLabel={editingModule ? "Update Module" : "Add Module"}
       >
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Module name *
           </label>
           <input
@@ -1625,13 +1625,13 @@ export default function WebsiteConfigPage({
               setModuleForm((p) => ({ ...p, name: e.target.value }))
             }
             placeholder="e.g. Tracking, Orders, Invoices"
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
             autoFocus
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Target route path *
           </label>
           <input
@@ -1642,12 +1642,12 @@ export default function WebsiteConfigPage({
               setModuleForm((p) => ({ ...p, path: e.target.value }))
             }
             placeholder="e.g. /tracking or /invoices"
-            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Expected heading
           </label>
           <input
@@ -1657,12 +1657,12 @@ export default function WebsiteConfigPage({
               setModuleForm((p) => ({ ...p, expectedHeading: e.target.value }))
             }
             placeholder="e.g. Live Shipment Tracking"
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Navigation path
           </label>
           <input
@@ -1672,7 +1672,7 @@ export default function WebsiteConfigPage({
               setModuleForm((p) => ({ ...p, navigationPath: e.target.value }))
             }
             placeholder="e.g. Sidebar → Logistics → Tracking"
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
       </ConfigSideDrawer>
@@ -1687,7 +1687,7 @@ export default function WebsiteConfigPage({
         submitLabel={editingRule ? "Update Rule" : "Add Rule"}
       >
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Rule description *
           </label>
           <textarea
@@ -1698,14 +1698,14 @@ export default function WebsiteConfigPage({
               setRuleForm((p) => ({ ...p, text: e.target.value }))
             }
             placeholder="e.g. Dispatcher role cannot access /billing/invoices without OTP"
-            className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 resize-none leading-relaxed transition-all"
+            className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] resize-none leading-relaxed transition-all"
             autoFocus
           />
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-1.5">
-            <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+            <label className="block text-[13px] font-medium text-[var(--text)]">
               Priority
             </label>
             <select
@@ -1716,7 +1716,7 @@ export default function WebsiteConfigPage({
                   priority: e.target.value as "P1" | "P2" | "P3",
                 }))
               }
-              className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all cursor-pointer"
+              className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all cursor-pointer"
             >
               <option value="P1">P1 (Critical Assertion)</option>
               <option value="P2">P2 (Standard Invariant)</option>
@@ -1725,7 +1725,7 @@ export default function WebsiteConfigPage({
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+            <label className="block text-[13px] font-medium text-[var(--text)]">
               Active status
             </label>
             <div className="h-11 px-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] flex items-center justify-between">
@@ -1753,7 +1753,7 @@ export default function WebsiteConfigPage({
         submitLabel={editingCred ? "Save Credential" : "Add Credential"}
       >
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Role *
           </label>
           <input
@@ -1764,12 +1764,12 @@ export default function WebsiteConfigPage({
               setCredForm((p) => ({ ...p, roleName: e.target.value }))
             }
             placeholder="e.g. employee or admin"
-            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Username / Email *
           </label>
           <input
@@ -1780,13 +1780,13 @@ export default function WebsiteConfigPage({
               setCredForm((p) => ({ ...p, usernameMasked: e.target.value }))
             }
             placeholder="e.g. dispatcher@acme.internal"
-            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
             autoFocus
           />
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+          <label className="block text-[13px] font-medium text-[var(--text)]">
             Password{" "}
             {editingCred ? "(Leave blank to keep existing)" : "*"}
           </label>
@@ -1798,7 +1798,7 @@ export default function WebsiteConfigPage({
               setCredForm((p) => ({ ...p, secretMasked: e.target.value }))
             }
             placeholder="••••••••••••"
-            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+            className="w-full h-11 px-3.5 text-[14px] font-mono rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
           />
         </div>
       </ConfigSideDrawer>

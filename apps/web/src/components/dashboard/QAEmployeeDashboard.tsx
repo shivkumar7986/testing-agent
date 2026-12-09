@@ -179,7 +179,7 @@ export function QAEmployeeDashboard({
               className={cn(
                 "h-9 px-3.5 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] flex items-center gap-2 transition-colors select-none",
                 envOpen
-                  ? "border-[#7846b9] ring-2 ring-[#7846b9]/20"
+                  ? "border-[var(--primary)] ring-2 ring-[var(--ai-ring)]"
                   : "hover:border-[var(--border-hover)]",
               )}
             >
@@ -212,7 +212,7 @@ export function QAEmployeeDashboard({
                         className={cn(
                           "w-full text-left px-3.5 py-2 text-[12px] flex items-center justify-between transition-colors",
                           isSelected
-                            ? "bg-[#f1edf8] dark:bg-emerald-950/40 text-[#7846b9] font-semibold"
+                            ? "bg-[var(--primary-tint)] text-[var(--primary)] font-semibold"
                             : "text-[var(--text)] hover:bg-[var(--hover-row)]",
                         )}
                       >
@@ -243,7 +243,7 @@ export function QAEmployeeDashboard({
             size="md"
             type="button"
             onClick={() => openFormDrawer("create-task")}
-            className="gap-1.5 font-medium bg-[#7846b9] hover:bg-[#603894] text-white"
+            className="gap-1.5 font-medium"
           >
             <Plus className="h-3.5 w-3.5" /> Create task
           </Button>
@@ -344,7 +344,7 @@ export function QAEmployeeDashboard({
                         <div className="flex items-center gap-2">
                           <Link
                             href={`/tasks/${task.id}`}
-                            className="font-semibold text-[13px] text-gray-900 dark:text-white hover:text-[#7846b9] transition-colors truncate"
+                            className="font-semibold text-[13px] text-[var(--text)] hover:text-[var(--primary)] transition-colors truncate"
                           >
                             {task.title}
                           </Link>
@@ -373,7 +373,7 @@ export function QAEmployeeDashboard({
                         variant="primary"
                         size="sm"
                         onClick={() => handleRunTask(task.title, task.taskId)}
-                        className="shrink-0 h-8 px-3.5 text-[12px] font-medium bg-[#7846b9] hover:bg-[#603894] text-white gap-1"
+                        className="shrink-0 h-8 px-3.5 text-[12px] font-medium gap-1"
                       >
                         <Play className="h-3 w-3 fill-current" /> Run
                       </Button>
@@ -477,7 +477,7 @@ export function QAEmployeeDashboard({
         {/* Left: My Recent Runs */}
         <div className="lg:col-span-8">
           <Card className="p-0 overflow-hidden">
-            <div className="p-4 border-b border-[var(--border)] bg-[#d1ddee] dark:bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
+            <div className="p-4 border-b border-[var(--border)] bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
                   My Recent Runs

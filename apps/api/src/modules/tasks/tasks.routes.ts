@@ -8,9 +8,9 @@ import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { tasksService } from './tasks.service'
 
 const UpdateTaskBodySchema = z.object({
-  title: z.string().min(2).max(200).optional(),
-  prompt: z.string().min(5).max(4000).optional(),
-  instruction: z.string().min(5).max(4000).optional(),
+  title: z.string().trim().min(2).max(200).optional(),
+  prompt: z.string().trim().min(5).max(4000).optional(),
+  instruction: z.string().trim().min(5).max(4000).optional(),
   autonomousConfig: z.record(z.unknown()).optional(),
 })
 

@@ -406,7 +406,16 @@ export const mockClient = {
 
   triggerAutonomousRun: async (
     taskId: string,
-    body?: { goal?: string; startUrl?: string; maxSteps?: number; maxWallMs?: number; allowDestructive?: boolean; recordVideo?: boolean }
+    body?: {
+      goal?: string
+      startUrl?: string
+      maxSteps?: number
+      maxWallMs?: number
+      allowDestructive?: boolean
+      recordVideo?: boolean
+      viewport?: 'desktop' | 'tablet' | 'mobile'
+      formValidation?: 'auto' | 'always' | 'off'
+    }
   ): Promise<Run> => {
     const task = await mockClient.getTaskById(taskId)
     const runId = `run-${Date.now()}`

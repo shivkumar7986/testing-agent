@@ -160,7 +160,7 @@ export function AdminDashboard({
 
       {/* Recent Runs */}
       <Card className="p-0 overflow-hidden">
-        <div className="p-4 pb-3 border-b border-[var(--border)] bg-[#d1ddee] dark:bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
+        <div className="p-4 pb-3 border-b border-[var(--border)] bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-[14px] font-semibold text-[var(--text)]">
             Recent Runs
           </h3>

@@ -192,7 +192,7 @@ export function QALeadDashboard({
               className={cn(
                 'h-9 px-3.5 rounded-[6px] bg-[var(--surface)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] flex items-center gap-2 transition-colors select-none',
                 envOpen
-                  ? 'border-[#7846b9] ring-2 ring-[#7846b9]/20'
+                  ? 'border-[var(--primary)] ring-2 ring-[var(--ai-ring)]'
                   : 'hover:border-[var(--border-hover)]'
               )}
             >
@@ -224,7 +224,7 @@ export function QALeadDashboard({
                         className={cn(
                           'w-full text-left px-3.5 py-2 text-[12px] flex items-center justify-between transition-colors',
                           isSelected
-                            ? 'bg-[#f1edf8] dark:bg-emerald-950/40 text-[#7846b9] font-semibold'
+                            ? 'bg-[var(--primary-tint)] text-[var(--primary)] font-semibold'
                             : 'text-[var(--text)] hover:bg-[var(--hover-row)]'
                         )}
                       >
@@ -236,7 +236,7 @@ export function QALeadDashboard({
                           )}
                           <span>{opt.label}</span>
                         </div>
-                        {isSelected && <Check className="h-3.5 w-3.5 text-[#7846b9]" />}
+                        {isSelected && <Check className="h-3.5 w-3.5 text-[var(--primary)]" />}
                       </button>
                     )
                   })}
@@ -262,7 +262,7 @@ export function QALeadDashboard({
             size="md"
             type="button"
             onClick={() => openFormDrawer('create-task')}
-            className="gap-1.5 font-medium bg-[#7846b9] hover:bg-[#603894] text-white"
+            className="gap-1.5 font-medium"
           >
             <Plus className="h-3.5 w-3.5" /> Create task
           </Button>
@@ -469,7 +469,7 @@ export function QALeadDashboard({
         {/* Left: Recent Team Runs */}
         <div className="lg:col-span-8">
           <Card className="p-0 overflow-hidden">
-            <div className="p-4 border-b border-[var(--border)] bg-[#d1ddee] dark:bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
+            <div className="p-4 border-b border-[var(--border)] bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
                   Recent Team Runs
@@ -589,7 +589,7 @@ export function QALeadDashboard({
               {STABILITY_BARS.map((bar, i) => (
                 <div key={i} className="flex-1 flex flex-col items-center h-full justify-end group">
                   <div
-                    className="w-full rounded-t-[3px] bg-[#D4D7F8] dark:bg-[#3E4378] group-hover:bg-[#7846b9] transition-colors duration-150"
+                    className="w-full rounded-t-[3px] bg-[var(--primary-tint)] group-hover:bg-[var(--primary)] transition-colors duration-150"
                     style={{ height: `${bar.height}%` }}
                     title={`Day ${i + 1}: ${bar.height}%`}
                   />

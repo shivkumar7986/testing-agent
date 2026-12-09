@@ -3,11 +3,11 @@ import '@/styles/globals.css'
 import { Providers } from './providers'
 
 export const metadata: Metadata = {
-  title: { default: 'Testing Agent', template: '%s | Testing Agent' },
-  description: 'AI Autonomous Testing Agent',
+  title: { default: 'Testing Agent — Autonomous QA', template: '%s | Testing Agent' },
+  description: 'AI Autonomous Web Testing & QA Platform',
 }
 
-const themeScript = `(function(){try{var s=localStorage.getItem('testing-agent-ui')||localStorage.getItem('sentinel-ui');var t=s?JSON.parse(s).state?.theme:null;if(t==='dark'){document.documentElement.classList.add('dark')}else{document.documentElement.classList.remove('dark')}}catch(e){}})();`
+const themeScript = `(function(){try{var s=localStorage.getItem('testing-agent-ui')||localStorage.getItem('sentinel-ui');var st=s?JSON.parse(s).state:null;var t=st?st.theme:null;var p=st?st.themePreset:null;if(t==='dark'){document.documentElement.classList.add('dark')}else{document.documentElement.classList.remove('dark')}document.documentElement.dataset.theme=(p&&['azure','white','black','emerald','slate','indigo'].indexOf(p)!==-1)?p:'azure'}catch(e){document.documentElement.dataset.theme='azure'}})();`
 
 export default function RootLayout({
   children,

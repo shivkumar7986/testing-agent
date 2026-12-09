@@ -257,6 +257,7 @@ async function executeAutonomousRun(params: {
           ? Boolean(taskCfg.recordVideo)
           : false,
     viewport: (runOverrides as any)?.viewport || taskCfg.viewport || 'desktop',
+    formValidation: (runOverrides as any)?.formValidation || taskCfg.formValidation || 'auto',
     routing: taskCfg.routing,
   })
 
@@ -299,6 +300,7 @@ async function executeAutonomousRun(params: {
       goal: config.goal,
       startPath,
       loginPath,
+      formValidation: config.formValidation,
       observationText: prepared.observationText,
       model: run.task.model || undefined,
       routing: config.routing,
@@ -740,12 +742,24 @@ async function executeAutonomousRun(params: {
   const wasCancelled =
     signal.aborted || result.reason === 'cancelled' || currentDbRun?.status === 'cancelled'
 
+  const skippedOnlySafeValidation = result.scope.items
+    .filter((i) => i.status === 'skipped')
+    .every(
+      (i) =>
+        config.formValidation === 'off' ||
+        (i.risk === 'safe' &&
+          /\b(validat|error|required|empty|format|form)\b/i.test(
+            `${i.title} ${(i.scenarios || []).join(' ')}`
+          ))
+    )
+
   const allChecklistPassed =
     failedItems === 0 &&
     blockedItems === 0 &&
-    skippedItems === 0 &&
     unresolved === 0 &&
-    (totalItems > 0 ? passedItems === totalItems : result.reason === 'goal_complete')
+    (totalItems > 0
+      ? passedItems > 0 && (skippedItems === 0 || skippedOnlySafeValidation)
+      : result.reason === 'goal_complete')
 
   const finalStatus = wasCancelled
     ? 'cancelled'

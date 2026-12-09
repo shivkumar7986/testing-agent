@@ -24,6 +24,8 @@ interface FormField {
   initialValue: string
   tag: 'input' | 'textarea'
   kind: 'email' | 'password' | 'phone' | 'number' | 'url' | 'date' | 'textarea' | 'text'
+  inputType?: string
+  placeholderText?: string
   labelName: string
   required: boolean
   minLength: number | null
@@ -315,18 +317,68 @@ async function detectForm(
       if (modalCandidates.length === 0) {
         modalCandidates = Array.from(document.querySelectorAll(fallbackSel)).filter((m) => {
           if (!isDialogVis(m)) return false
+          if (m.matches('header, nav, footer, main') || m.closest('header, nav, footer')) return false
           const s = window.getComputedStyle(m)
           const r = m.getBoundingClientRect()
-          if (m.matches('[role="dialog"], .modal') && (s.position === 'fixed' || parseInt(s.zIndex || '0', 10) >= 50)) {
+          const z = parseInt(s.zIndex || '0', 10)
+          const effZ = Number.isFinite(z) ? z : 0
+          if (m.matches('[role="dialog"], .modal') && (s.position === 'fixed' || effZ >= 50)) {
             return true
           }
-          if (s.position === 'fixed' && r.width > 240 && r.height > 140) {
+          if ((s.position === 'fixed' || (s.position === 'absolute' && effZ >= 10)) && r.width > 240 && r.height > 140) {
             return Array.from(m.querySelectorAll('input:not([type="hidden"]), select, textarea, button')).some(
               isVisibleEl
             )
           }
           return false
         })
+      }
+      if (modalCandidates.length === 0) {
+        modalCandidates = Array.from(
+          document.querySelectorAll(
+            'body > div, body > section, #__next > div, #root > div, [class*="overlay" i], [class*="backdrop" i], [class*="fixed" i], [id*="modal" i], [id*="popup" i], [id*="dialog" i], [id*="auth" i], [style*="z-index"]'
+          )
+        )
+          .filter((m) => {
+            if (!isDialogVis(m)) return false
+            if (['HTML', 'BODY', 'MAIN', 'HEADER', 'NAV', 'FOOTER'].includes(m.tagName)) return false
+            if (['root', '__next', 'app'].includes(m.id)) return false
+            if (m.closest('header, nav, footer')) return false
+            const s = window.getComputedStyle(m)
+            const r = m.getBoundingClientRect()
+            const z = parseInt(s.zIndex || '0', 10)
+            const effZ = Number.isFinite(z) ? z : 0
+            if (!(s.position === 'fixed' || (s.position === 'absolute' && effZ >= 10))) return false
+            if (r.width < 240 || r.height < 140) return false
+            if (hintEl && !m.contains(hintEl)) {
+              const hasInputs = countVisibleInputs(m) >= 1
+              const hasBtn = Array.from(
+                m.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
+              ).some(isVisibleEl)
+              if (!hasInputs || !hasBtn) return false
+            }
+            return countVisibleInputs(m) >= 1
+          })
+          .map((m) => {
+            const mr = m.getBoundingClientRect()
+            if (mr.width < window.innerWidth * 0.85 || mr.height < window.innerHeight * 0.85) return m
+            const totalInputs = countVisibleInputs(m)
+            const card = Array.from(m.querySelectorAll('div, section, article, form')).find((c) => {
+              if (!isVisibleEl(c)) return false
+              if (hintEl && !c.contains(hintEl)) return false
+              const cr = c.getBoundingClientRect()
+              return (
+                cr.width >= 240 &&
+                cr.width <= window.innerWidth * 0.9 &&
+                cr.height >= 140 &&
+                countVisibleInputs(c) === totalInputs &&
+                Array.from(
+                  c.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
+                ).some(isVisibleEl)
+              )
+            })
+            return card || m
+          })
       }
 
       let activeModal: Element | null = null
@@ -379,6 +431,19 @@ async function detectForm(
 
       let targetForm: Element | null = null
       let excludeChromeControls = false
+      const findHintContainer = (el: Element): Element | null => {
+        let cur: Element | null = el.parentElement
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          if (cur.matches('header, nav, footer, main, [role="main"]')) break
+          if (cur.id === 'root' || cur.id === '__next' || cur.id === 'app') break
+          if (isVisibleEl(cur) && countVisibleInputs(cur) >= 1) {
+            return cur
+          }
+          cur = cur.parentElement
+        }
+        return null
+      }
+
       if (activeModal) {
         const modalForms = Array.from(activeModal.querySelectorAll('form')).filter(isVisibleEl)
         if (hintForm && activeModal.contains(hintForm) && isVisibleEl(hintForm)) {
@@ -392,18 +457,26 @@ async function detectForm(
         const visibleForms = Array.from(document.querySelectorAll('form')).filter(isVisibleEl)
         const nonNavForms = visibleForms.filter((f) => !isSearchOrNavForm(f))
         const nonNavFormsWithInputs = nonNavForms.filter((f) => countVisibleInputs(f) > 0)
+        const nonFooterFormsWithInputs = nonNavFormsWithInputs.filter((f) => !f.closest('footer'))
         const hintInNonChrome = Boolean(hintEl && !hintEl.closest(PAGE_CHROME_EXCLUDE_SEL))
+        const hintContainer = hintEl && hintInNonChrome && isVisibleEl(hintEl) ? findHintContainer(hintEl) : null
         const fallbackRoot = document.querySelector('main, [role="main"]') || document.body
 
         if (hintForm && isVisibleEl(hintForm) && !isSearchOrNavForm(hintForm)) {
           targetForm = hintForm
-        } else if (nonNavFormsWithInputs.length > 0) {
-          targetForm = nonNavFormsWithInputs
+        } else if (hintContainer) {
+          targetForm = hintContainer
+        } else if (nonFooterFormsWithInputs.length > 0) {
+          targetForm = nonFooterFormsWithInputs
             .slice()
             .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
         } else if (hintInNonChrome || countNonChromeInputs(fallbackRoot) >= 2) {
           targetForm = fallbackRoot
           excludeChromeControls = true
+        } else if (nonNavFormsWithInputs.length > 0) {
+          targetForm = nonNavFormsWithInputs
+            .slice()
+            .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
         } else if (nonNavForms.length > 0) {
           targetForm = nonNavForms
             .slice()
@@ -413,13 +486,25 @@ async function detectForm(
 
       const pathSegs = window.location.pathname.split('/').filter(Boolean)
       const routeSegment = pathSegs[pathSegs.length - 1] || ''
-      const pageHeading = Array.from(document.querySelectorAll('main h1, .page-title, h1, h2'))
+      const modalTitle = activeModal
+        ? Array.from(
+            activeModal.querySelectorAll('h1, h2, h3, h4, h5, .modal-title, [class*="title" i], [class*="heading" i]')
+          )
+            .filter(isVisibleEl)
+            .map((el) => cleanText(el.textContent))
+            .find((t) => t.length >= 2 && t.length <= 45)
+        : undefined
+      const pageHeading = Array.from(document.querySelectorAll('main h1, .page-title, h1'))
         .filter(isVisibleEl)
         .map((el) => cleanText(el.textContent))
         .find((t) => t.length >= 2 && t.length <= 45)
       const docTitleHead = cleanText((document.title || '').split(/[|\-—–]/)[0])
       const pageName =
-        pageHeading || (routeSegment ? humanize(routeSegment) : '') || docTitleHead || window.location.pathname || 'Page'
+        (activeModal && modalTitle) ||
+        pageHeading ||
+        (routeSegment ? humanize(routeSegment) : 'Home') ||
+        docTitleHead ||
+        'Home'
 
       const emptyInventory: SemanticInventory = {
         requiredFields: [],
@@ -616,6 +701,8 @@ async function detectForm(
           initialValue: (el as HTMLInputElement | HTMLTextAreaElement).value || '',
           tag,
           kind,
+          inputType: type,
+          placeholderText: placeholder,
           labelName: meta.labelName,
           required: meta.isReq,
           minLength: minLenAttr ? Number(minLenAttr) : null,
@@ -821,7 +908,7 @@ async function detectForm(
 
       const isSubmitText = (b: Element) => {
         if (isDisallowedAuthAnchor(b)) return false
-        return /\b(sign\s*in|log\s*in|sign\s*up|register|join(?:\s+\w+)?|get\s*started|submit|save|create|preview|next|continue)\b/i.test(
+        return /\b(sign\s*in|log\s*in|login|sign\s*up|register|join(?:\s+\w+)?|get\s*started|submit|save|create|verify|preview|next|continue)\b/i.test(
           getSubmitControlText(b)
         )
       }
@@ -1968,6 +2055,10 @@ export async function runFormStandardChecks(
 
         for (const ef of emailFields) {
           if (Date.now() >= runnerDeadline) break
+          const emailFieldMeta = `${ef.labelName} ${ef.placeholderText || ''}`
+          if (ef.inputType !== 'email' && /\b(user\s*name|username)\b/i.test(emailFieldMeta)) {
+            continue
+          }
           if (!(await safeFill(page, ef.selector, 'invalid-email'))) {
             if (!(await ensureFormAlive(page, fields, restampList))) {
               formGone = true

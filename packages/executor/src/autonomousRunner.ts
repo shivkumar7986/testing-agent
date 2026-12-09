@@ -111,6 +111,7 @@ export interface AutonomousRunOptions {
     session: LaunchedSession
     telemetry: ReturnType<typeof attachTelemetry>
     initialObservation: Observation
+    autoLoggedIn?: boolean
   }
 }
 
@@ -254,8 +255,8 @@ function isLoginPromptVisible(obs: Observation): boolean {
       (e) =>
         e.region !== 'header' &&
         e.region !== 'footer' &&
-        (e.role === 'button' || e.role === 'submit') &&
-        /\b(continue|next|sign\s*in|log\s*in)\b/i.test(e.name || '') &&
+        ['button', 'submit', 'link', 'div', 'span'].includes(e.role) &&
+        /^\s*(continue|next|sign\s*in|log\s*in|login)\s*$/i.test(e.name || '') &&
         !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
     )
     return hasIdentifierInput && hasStepOneBtn
@@ -416,6 +417,7 @@ export async function openSessionForScope(
   url: string
   observationText: string
   observation: Observation
+  autoLoggedIn?: boolean
 }> {
   const session = await launchSession(policy, {
     runId: opts.runId,
@@ -431,7 +433,8 @@ export async function openSessionForScope(
     const target = resolveTargetUrl(startUrl, policy.baseUrl)
     await gotoWithFallback(session.page, target, 30_000)
     await session.page.waitForTimeout(400)
-    if (await maybeAutoLogin(session.page, opts.autoAuth)) {
+    const autoLoggedIn = await maybeAutoLogin(session.page, opts.autoAuth)
+    if (autoLoggedIn) {
       await gotoWithFallback(session.page, target, 30_000).catch(() => {})
       await session.page.waitForTimeout(400)
     }
@@ -442,36 +445,11 @@ export async function openSessionForScope(
       url: observation.url,
       observationText: serializeObservation(observation),
       observation,
+      autoLoggedIn,
     }
   } catch (err) {
     await session.close({ saveStorageState: false }).catch(() => {})
     throw err
-  }
-}
-
-export async function observeForScope(
-  policy: Policy,
-  startUrl: string,
-  opts: {
-    storageState?: RunOptions['storageState']
-    autoAuth?: RunOptions['autoAuth']
-    vault?: SecretVault
-    stepTimeoutMs?: number
-    viewport?: 'desktop' | 'tablet' | 'mobile'
-  } = {}
-): Promise<{ url: string; observationText: string; observation: Observation }> {
-  const prepared = await openSessionForScope(policy, startUrl, {
-    ...opts,
-    recordVideo: false,
-  })
-  try {
-    return {
-      url: prepared.url,
-      observationText: prepared.observationText,
-      observation: prepared.observation,
-    }
-  } finally {
-    await prepared.session.close({ saveStorageState: false })
   }
 }
 
@@ -492,7 +470,13 @@ export async function runAutonomous(
       })
 
   const origin = new URL(opts.policy.baseUrl).origin
-  const actionPolicy = new ActionPolicy(opts.config.safety, opts.scope, origin, opts.loginPath)
+  const actionPolicy = new ActionPolicy(
+    opts.config.safety,
+    opts.scope,
+    origin,
+    opts.loginPath,
+    opts.config.formValidation
+  )
   const budget = new Budget(opts.config.budget)
   const memory = new RunMemory(opts.scope)
   const frontier = new FrontierCache()
@@ -555,6 +539,9 @@ export async function runAutonomous(
     if (opts.preparedSession) {
       activeTelemetry = opts.preparedSession.telemetry
       obs = opts.preparedSession.initialObservation
+      if (opts.preparedSession.autoLoggedIn) {
+        memory.hasCompletedLogin = true
+      }
     } else {
       activeTelemetry = attachTelemetry(activePage)
       const target = resolveTargetUrl(opts.startUrl, opts.policy.baseUrl)
@@ -562,6 +549,7 @@ export async function runAutonomous(
       await activePage.waitForTimeout(400)
 
       if (await maybeAutoLogin(activePage, opts.autoAuth)) {
+        memory.hasCompletedLogin = true
         await gotoWithFallback(activePage, target, 30_000).catch(() => {})
         await activePage.waitForTimeout(400)
       }
@@ -623,7 +611,15 @@ export async function runAutonomous(
       sawRegRoute: false,
       saved: false,
     }
-    let loginCredState: 'unresolved' | 'ready' | 'cancelled' = 'unresolved'
+    const authPromptState: {
+      login: 'unresolved' | 'ready' | 'cancelled'
+      reg: 'unresolved' | 'provided' | 'dummy'
+      otp: 'idle' | 'ready' | 'cancelled'
+    } = {
+      login: 'unresolved',
+      reg: 'unresolved',
+      otp: 'idle',
+    }
     let activeLoginLabel = ''
     let loginCredRetries = 0
     let liveAutoReloginCount = 0
@@ -633,10 +629,8 @@ export async function runAutonomous(
       /\b(new\s+user|fresh\s+user|sign\s*up|register|registration|create\s+account)\b/i.test(
         opts.config.goal
       )
-    let regCredState: 'unresolved' | 'provided' | 'dummy' = 'unresolved'
     let activeRegEmail = ''
     let regCompletedInRun = false
-    let otpState: 'idle' | 'ready' | 'cancelled' = 'idle'
     let otpPromptKey = ''
     let otpRetries = 0
     let lastOtpFailureReason = ''
@@ -697,7 +691,8 @@ export async function runAutonomous(
           reason = 'auth_lost'
           break
         }
-      } else if (!opts.autoAuth && loginCredState === 'ready' && isLoginPromptVisible(obs)) {
+        memory.hasCompletedLogin = true
+      } else if (!opts.autoAuth && authPromptState.login === 'ready' && isLoginPromptVisible(obs)) {
         if (loginCredRetries >= 2) {
           reason = 'auth_lost'
           break
@@ -719,52 +714,53 @@ export async function runAutonomous(
       }
 
       // Auto-nudge when a form's Submit button becomes visible while a validation checklist item is still open
-      const openValItem = memory.getOpenValidationItem()
-      if (openValItem) {
-        const readyForm = obs.forms.find((f) => Boolean(f.submitId))
-        if (readyForm?.submitId) {
-          const formKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}|${readyForm.id}`
-          if (nudgedValidationFormKey !== formKey) {
-            nudgedValidationFormKey = formKey
-            const btnLabel = readyForm.nextBtn?.name ? ` "${readyForm.nextBtn.name}"` : ''
-            pendingNotes.push(
-              `VALIDATION REMINDER: Submit button ${readyForm.submitId}${btnLabel} is now visible and ${openValItem.id} ("${openValItem.title}") has not been validated yet. Run { "type": "standardChecks", "formAgentId": "${readyForm.submitId}" } BEFORE clicking Submit.`
-            )
+      if (opts.config.formValidation !== 'off') {
+        const openValItem = memory.getOpenValidationItem()
+        if (openValItem) {
+          const readyForm = obs.forms.find((f) => Boolean(f.submitId))
+          if (readyForm?.submitId) {
+            const formKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}|${readyForm.id}`
+            if (nudgedValidationFormKey !== formKey) {
+              nudgedValidationFormKey = formKey
+              const btnLabel = readyForm.nextBtn?.name ? ` "${readyForm.nextBtn.name}"` : ''
+              pendingNotes.push(
+                `VALIDATION REMINDER: Submit button ${readyForm.submitId}${btnLabel} is now visible and ${openValItem.id} ("${openValItem.title}") has not been validated yet. Run { "type": "standardChecks", "formAgentId": "${readyForm.submitId}" } BEFORE clicking Submit.`
+              )
+            }
           }
         }
       }
 
-      if (
-        hasRegistrationGoal &&
-        regCredState === 'unresolved' &&
-        hooks.onCredentialNeeded &&
-        isRegistrationPromptVisible(obs)
-      ) {
+      const promptForRegistrationCreds = async (
+        customReason?: string
+      ): Promise<'provided' | 'dummy' | 'run_cancelled'> => {
         if (opts.onFrame) {
           const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
           if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
         }
-        const credRes = await hooks.onCredentialNeeded({
-          requestId: crypto.randomUUID(),
-          runId: opts.runId,
-          runNumber: opts.runNumber,
-          taskTitle: opts.taskTitle,
-          websiteId: opts.websiteId || '',
-          websiteName: opts.websiteName || 'Target Website',
-          purpose: 'registration',
-          mode: 'input',
-          allowSkipToDummy: true,
-          savedCredentials: [],
-          reason:
-            'Enter email and password to register with your own account (saved after signup succeeds), or skip to use dummy details.',
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        })
+        const credRes = hooks.onCredentialNeeded
+          ? await hooks.onCredentialNeeded({
+              requestId: crypto.randomUUID(),
+              runId: opts.runId,
+              runNumber: opts.runNumber,
+              taskTitle: opts.taskTitle,
+              websiteId: opts.websiteId || '',
+              websiteName: opts.websiteName || 'Target Website',
+              purpose: 'registration',
+              mode: 'input',
+              allowSkipToDummy: true,
+              savedCredentials: [],
+              reason:
+                customReason ||
+                'Enter email and password to register with your own account (saved after signup succeeds), or skip to use dummy details.',
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            })
+          : { ok: false, useDummy: true }
         if (await hooks.shouldCancel?.()) {
-          reason = 'cancelled'
-          break
+          return 'run_cancelled'
         }
         if (credRes?.ok) {
-          regCredState = 'provided'
+          authPromptState.reg = 'provided'
           activeRegEmail = credRes.username || ''
           regCapture.email = activeRegEmail
           regCapture.password = credRes.password || ''
@@ -772,25 +768,25 @@ export async function runAutonomous(
           pendingNotes.push(
             `REGISTRATION CREDENTIALS READY (email: ${activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
           )
-        } else {
-          regCredState = 'dummy'
-          pendingNotes.push(
-            'User skipped custom registration credentials. Proceed with a unique dummy email (e.g. qa_user4821@example.com) and strong password (e.g. QaPass123!).'
-          )
+          return 'provided'
         }
-      } else if (regCredState === 'provided' && isRegistrationPromptVisible(obs)) {
+        authPromptState.reg = 'dummy'
         pendingNotes.push(
-          `REGISTRATION CREDENTIALS READY (email: ${activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+          'User skipped custom registration credentials. Proceed with a unique dummy email (e.g. qa_user4821@example.com) and strong password (e.g. QaPass123!).'
         )
+        return 'dummy'
       }
 
-      const waitingForRegistrationFirst = hasRegistrationGoal && !regCompletedInRun
-      if (
-        loginCredState === 'unresolved' &&
-        !waitingForRegistrationFirst &&
-        hooks.onCredentialNeeded &&
-        isLoginPromptVisible(obs)
-      ) {
+      const promptForLoginCreds = async (
+        customReason?: string
+      ): Promise<'ready' | 'cancelled' | 'run_cancelled'> => {
+        if (!hooks.onCredentialNeeded) {
+          authPromptState.login = 'cancelled'
+          pendingNotes.push(
+            'Login credentials unavailable. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
+          )
+          return 'cancelled'
+        }
         if (opts.onFrame) {
           const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
           if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
@@ -809,43 +805,45 @@ export async function runAutonomous(
           savedCredentials: savedCreds,
           reason: lastLoginFailureReason
             ? `Previous login failed (${lastLoginFailureReason}). Select a different account or enter valid credentials.`
-            : savedCreds.length > 0
-              ? 'Select or confirm which saved credentials to use for login.'
-              : 'No saved credentials found for this website. Enter login credentials to continue.',
+            : customReason ||
+              (savedCreds.length > 0
+                ? 'Select or confirm which saved credentials to use for login.'
+                : 'No saved credentials found for this website. Enter login credentials to continue.'),
           expiresAt: new Date(Date.now() + 180_000).toISOString(),
         })
         if (await hooks.shouldCancel?.()) {
-          reason = 'cancelled'
-          break
+          return 'run_cancelled'
         }
         if (credRes?.ok) {
-          loginCredState = 'ready'
+          authPromptState.login = 'ready'
           activeLoginLabel = credRes.username || ''
           lastLoginFailureReason = ''
           pendingNotes.push(
             `LOGIN CREDENTIALS READY (account: ${activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
           )
-        } else {
-          loginCredState = 'cancelled'
-          pendingNotes.push(
-            'User skipped/cancelled or timed out providing login credentials. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
-          )
+          return 'ready'
         }
-      } else if (loginCredState === 'ready' && isLoginPromptVisible(obs)) {
+        authPromptState.login = 'cancelled'
         pendingNotes.push(
-          `LOGIN CREDENTIALS READY (account: ${activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+          'User skipped/cancelled or timed out providing login credentials. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
         )
+        return 'cancelled'
       }
 
-      const currentOtpKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}`
-      if (otpPromptKey && currentOtpKey !== otpPromptKey && otpState !== 'idle') {
-        otpState = 'idle'
-        otpPromptKey = ''
-        otpRetries = 0
-        lastOtpFailureReason = ''
-      }
-      const otpCheck = isOtpPromptVisible(obs)
-      if (otpState === 'idle' && hooks.onOtpNeeded && otpCheck.visible) {
+      const promptForOtpCode = async (
+        curObs: Observation,
+        toolOpts?: { length?: number; hint?: string; reason?: string }
+      ): Promise<'ready' | 'cancelled' | 'run_cancelled'> => {
+        const key = `${curObs.pathname}|${curObs.dialogs[0]?.title || 'main'}`
+        const otpDet = isOtpPromptVisible(curObs)
+        if (!hooks.onOtpNeeded) {
+          authPromptState.otp = 'cancelled'
+          otpPromptKey = key
+          pendingNotes.push(
+            'OTP input handler unavailable. Do not guess an OTP; mark OTP-dependent checklist items as blocked.'
+          )
+          return 'cancelled'
+        }
         if (opts.onFrame) {
           const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
           if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
@@ -857,32 +855,83 @@ export async function runAutonomous(
           websiteName: opts.websiteName || 'Target Website',
           runNumber: opts.runNumber,
           taskTitle: opts.taskTitle,
-          length: otpCheck.length,
-          hint: otpCheck.hint,
+          length: toolOpts?.length ?? otpDet.length,
+          hint: toolOpts?.hint ?? otpDet.hint,
           reason: lastOtpFailureReason
             ? `Previous OTP failed (${lastOtpFailureReason}). Enter a fresh verification code.`
-            : 'This page requires a verification code (OTP) to continue.',
+            : toolOpts?.reason || 'This page requires a verification code (OTP) to continue.',
           expiresAt: new Date(Date.now() + 180_000).toISOString(),
         })
         if (await hooks.shouldCancel?.()) {
-          reason = 'cancelled'
-          break
+          return 'run_cancelled'
         }
         if (otpRes?.ok) {
-          otpState = 'ready'
-          otpPromptKey = currentOtpKey
+          authPromptState.otp = 'ready'
+          otpPromptKey = key
           lastOtpFailureReason = ''
           pendingNotes.push(
             'OTP CODE READY. Fill the verification code / OTP input using valueRef "secret:otp.code" and click Verify / Continue / Submit.'
           )
-        } else {
-          otpState = 'cancelled'
-          otpPromptKey = currentOtpKey
-          pendingNotes.push(
-            'User skipped/cancelled or timed out providing the OTP. Do not guess an OTP; mark OTP-dependent checklist items as blocked.'
-          )
+          return 'ready'
         }
-      } else if (otpState === 'ready' && otpCheck.visible) {
+        authPromptState.otp = 'cancelled'
+        otpPromptKey = key
+        pendingNotes.push(
+          'User skipped/cancelled or timed out providing the OTP. Do not guess an OTP; mark OTP-dependent checklist items as blocked.'
+        )
+        return 'cancelled'
+      }
+
+      if (
+        hasRegistrationGoal &&
+        authPromptState.reg === 'unresolved' &&
+        hooks.onCredentialNeeded &&
+        isRegistrationPromptVisible(obs)
+      ) {
+        const outcome = await promptForRegistrationCreds()
+        if (outcome === 'run_cancelled') {
+          reason = 'cancelled'
+          break
+        }
+      } else if (authPromptState.reg === 'provided' && isRegistrationPromptVisible(obs)) {
+        pendingNotes.push(
+          `REGISTRATION CREDENTIALS READY (email: ${activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+        )
+      }
+
+      const waitingForRegistrationFirst = hasRegistrationGoal && !regCompletedInRun
+      if (
+        authPromptState.login === 'unresolved' &&
+        !waitingForRegistrationFirst &&
+        hooks.onCredentialNeeded &&
+        isLoginPromptVisible(obs)
+      ) {
+        const outcome = await promptForLoginCreds()
+        if (outcome === 'run_cancelled') {
+          reason = 'cancelled'
+          break
+        }
+      } else if (authPromptState.login === 'ready' && isLoginPromptVisible(obs)) {
+        pendingNotes.push(
+          `LOGIN CREDENTIALS READY (account: ${activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+        )
+      }
+
+      const currentOtpKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}`
+      if (otpPromptKey && currentOtpKey !== otpPromptKey && authPromptState.otp !== 'idle') {
+        authPromptState.otp = 'idle'
+        otpPromptKey = ''
+        otpRetries = 0
+        lastOtpFailureReason = ''
+      }
+      const otpCheck = isOtpPromptVisible(obs)
+      if (authPromptState.otp === 'idle' && hooks.onOtpNeeded && otpCheck.visible) {
+        const outcome = await promptForOtpCode(obs)
+        if (outcome === 'run_cancelled') {
+          reason = 'cancelled'
+          break
+        }
+      } else if (authPromptState.otp === 'ready' && otpCheck.visible) {
         pendingNotes.push(
           'OTP CODE READY. Fill the verification code / OTP input using valueRef "secret:otp.code" and click Verify / Continue / Submit.'
         )
@@ -918,6 +967,7 @@ export async function runAutonomous(
           goal: opts.config.goal,
           scope: memory.scope,
           loginPath: opts.loginPath,
+          formValidation: opts.config.formValidation,
           observationText,
           pageType: obs.pageType,
           hasOverlay: obs.dialogs.length > 0 || obs.hasFloatingPopup,
@@ -1055,19 +1105,21 @@ export async function runAutonomous(
           ),
           findings: [],
         }
-        const finishModelFindings: Finding[] = (decision.reportedIssues || []).map((iss) => ({
-          id: crypto.randomUUID(),
-          category: iss.category,
-          severity: iss.severity,
-          title: opts.vault.scrub(iss.title).slice(0, 160),
-          detail: opts.vault.scrub(iss.detail).slice(0, 1000),
-          source: 'model',
-          stepId,
-          checklistItemId: decision.checklistItemId,
-          url: post.url,
-          fingerprint: post.fingerprint,
-          evidence: {},
-        }))
+        const finishModelFindings: Finding[] = (decision.reportedIssues || [])
+          .filter((iss) => iss.category !== 'console_network')
+          .map((iss) => ({
+            id: crypto.randomUUID(),
+            category: iss.category,
+            severity: iss.severity,
+            title: opts.vault.scrub(iss.title).slice(0, 160),
+            detail: opts.vault.scrub(iss.detail).slice(0, 1000),
+            source: 'model',
+            stepId,
+            checklistItemId: decision.checklistItemId,
+            url: post.url,
+            fingerprint: post.fingerprint,
+            evidence: {},
+          }))
         await emitUniqueFindings(finishModelFindings)
         memory.record(
           obs.fingerprint,
@@ -1137,19 +1189,108 @@ export async function runAutonomous(
       let attemptedLoginClickInTurn = false
       let attemptedOtpSubmitInTurn = false
       let lastActionSettled = false
+      let requestedPromptResult: { summary: string } | null = null
 
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath = currentObs.pathname.split('?')[0].replace(/\/+$/, '').toLowerCase()
 
       for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
         let action = decision.actions[actionIdx]
+        if (
+          action.type === 'fill' &&
+          typeof action.value === 'string' &&
+          !action.valueRef &&
+          /^secret:[a-zA-Z0-9_.-]+$/i.test(action.value.trim())
+        ) {
+          action = { type: 'fill', agentId: action.agentId, valueRef: action.value.trim() }
+        }
+        if (action.type === 'request_credentials') {
+          if (action.purpose === 'registration') {
+            if (authPromptState.reg === 'unresolved') {
+              const outcome = await promptForRegistrationCreds(action.reason)
+              if (outcome === 'run_cancelled') {
+                reason = 'cancelled'
+                batchTruncated = true
+                break
+              }
+            } else {
+              pendingNotes.push(
+                authPromptState.reg === 'provided'
+                  ? `REGISTRATION CREDENTIALS READY (email: ${activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+                  : 'User skipped custom registration credentials. Proceed with a unique dummy email (e.g. qa_user4821@example.com) and strong password (e.g. QaPass123!).'
+              )
+            }
+            const sum =
+              authPromptState.reg === 'provided'
+                ? `Registration credentials provided (${activeRegEmail || 'custom'})`
+                : 'Registration credentials skipped (use dummy details)'
+            actionSummaries.push(sum)
+            executedActions.push(action)
+            requestedPromptResult = { summary: sum }
+            if (actionIdx < decision.actions.length - 1) batchTruncated = true
+            break
+          }
+
+          if (authPromptState.login === 'unresolved') {
+            const outcome = await promptForLoginCreds(action.reason)
+            if (outcome === 'run_cancelled') {
+              reason = 'cancelled'
+              batchTruncated = true
+              break
+            }
+          } else if (authPromptState.login === 'ready') {
+            pendingNotes.push(
+              `LOGIN CREDENTIALS READY (account: ${activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+            )
+          }
+          if (authPromptState.login === 'ready') {
+            const sum = `Login credentials ready (${activeLoginLabel || 'selected'})`
+            actionSummaries.push(sum)
+            executedActions.push(action)
+            requestedPromptResult = { summary: sum }
+            if (actionIdx < decision.actions.length - 1) batchTruncated = true
+            break
+          }
+          blockedReasons.push('Login credentials cancelled or timed out')
+          if (actionIdx < decision.actions.length - 1) batchTruncated = true
+          break
+        }
+        if (action.type === 'request_otp') {
+          if (authPromptState.otp === 'idle') {
+            const outcome = await promptForOtpCode(currentObs, {
+              length: action.length,
+              hint: action.hint,
+              reason: action.reason,
+            })
+            if (outcome === 'run_cancelled') {
+              reason = 'cancelled'
+              batchTruncated = true
+              break
+            }
+          } else if (authPromptState.otp === 'ready') {
+            pendingNotes.push(
+              'OTP CODE READY. Fill the verification code / OTP input using valueRef "secret:otp.code" and click Verify / Continue / Submit.'
+            )
+          }
+          if (authPromptState.otp === 'ready') {
+            const sum = 'OTP code ready (secret:otp.code)'
+            actionSummaries.push(sum)
+            executedActions.push(action)
+            requestedPromptResult = { summary: sum }
+            if (actionIdx < decision.actions.length - 1) batchTruncated = true
+            break
+          }
+          blockedReasons.push('OTP cancelled or timed out')
+          if (actionIdx < decision.actions.length - 1) batchTruncated = true
+          break
+        }
         const targetId = 'agentId' in action && action.agentId ? action.agentId : ''
         const targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
         const targetSig = targetEl?.sig
 
         // Safety guard: enforce secret vault references on active login forms once live credentials are ready
         if (
-          loginCredState === 'ready' &&
+          authPromptState.login === 'ready' &&
           isLoginPromptVisible(currentObs) &&
           action.type === 'fill' &&
           action.value !== undefined &&
@@ -1176,7 +1317,7 @@ export async function runAutonomous(
 
         // Safety guard: enforce user-provided registration credentials via SecretVault
         if (
-          regCredState === 'provided' &&
+          authPromptState.reg === 'provided' &&
           isRegistrationPromptVisible(currentObs) &&
           action.type === 'fill' &&
           action.value !== undefined &&
@@ -1193,7 +1334,7 @@ export async function runAutonomous(
 
         // Safety guard: enforce user-provided OTP code via SecretVault
         if (
-          otpState === 'ready' &&
+          authPromptState.otp === 'ready' &&
           isOtpPromptVisible(currentObs).visible &&
           action.type === 'fill' &&
           action.value !== undefined &&
@@ -1326,41 +1467,15 @@ export async function runAutonomous(
             } catch {
               hasSecret = false
             }
-            if (!hasSecret && loginCredState === 'unresolved' && hooks.onCredentialNeeded) {
-              if (opts.onFrame) {
-                const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
-                if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
-              }
-              const savedCreds = opts.availableCredentials ?? []
-              const credRes = await hooks.onCredentialNeeded({
-                requestId: crypto.randomUUID(),
-                runId: opts.runId,
-                runNumber: opts.runNumber,
-                taskTitle: opts.taskTitle,
-                websiteId: opts.websiteId || '',
-                websiteName: opts.websiteName || 'Target Website',
-                purpose: 'login',
-                mode: savedCreds.length > 0 ? 'select' : 'input',
-                allowSkipToDummy: false,
-                savedCredentials: savedCreds,
-                reason: 'Select a saved account or enter login credentials to continue.',
-                expiresAt: new Date(Date.now() + 180_000).toISOString(),
-              })
-              if (await hooks.shouldCancel?.()) {
+            if (!hasSecret && authPromptState.login === 'unresolved' && hooks.onCredentialNeeded) {
+              const outcome = await promptForLoginCreds('Select a saved account or enter login credentials to continue.')
+              if (outcome === 'run_cancelled') {
                 reason = 'cancelled'
                 batchTruncated = true
                 break
               }
-              if (credRes?.ok) {
-                loginCredState = 'ready'
-                activeLoginLabel = credRes.username || ''
-                lastLoginFailureReason = ''
-              } else {
-                loginCredState = 'cancelled'
+              if (outcome !== 'ready') {
                 blockedReasons.push('Login credentials cancelled or timed out')
-                pendingNotes.push(
-                  'User skipped/cancelled or timed out providing login credentials. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
-                )
                 batchTruncated = true
                 break
               }
@@ -1559,7 +1674,7 @@ export async function runAutonomous(
           }
           if (
             action.type === 'click' &&
-            otpState === 'ready' &&
+            authPromptState.otp === 'ready' &&
             isOtpPromptVisible(currentObs).visible &&
             /\b(verify|submit|confirm|continue|next|validate)\b/i.test(clickedLabel)
           ) {
@@ -1683,7 +1798,14 @@ export async function runAutonomous(
           ? { kind: 'state_toggles' as const }
           : decision.expect
 
-      const verify = await verifyExpectation(activePage, effectiveExpect, obs, post, stepId, submissionCtx)
+      const verify: VerifyOutcome = requestedPromptResult
+        ? {
+            verdict: 'met',
+            detail: requestedPromptResult.summary,
+            diffSummary: 'interactive prompt completed',
+            findings: [],
+          }
+        : await verifyExpectation(activePage, effectiveExpect, obs, post, stepId, submissionCtx)
 
       // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
       if (verify.verdict === 'met' && executedActions.some((a) => a.type === 'navigate')) {
@@ -1741,10 +1863,13 @@ export async function runAutonomous(
         lastUploadTargetKey = ''
       }
 
-      if (attemptedLoginClickInTurn && loginCredState === 'ready') {
-        if (!isLoginPromptVisible(post)) {
-          hasCompletedLiveLogin = true
-        } else {
+      if (attemptedLoginClickInTurn) {
+        if (!isLoginPromptVisible(post) && (verify.verdict === 'met' || post.pathname !== obs.pathname)) {
+          memory.creditLoginStep(stepId)
+          if (authPromptState.login === 'ready') {
+            hasCompletedLiveLogin = true
+          }
+        } else if (authPromptState.login === 'ready') {
           if (hasCompletedLiveLogin) {
             liveAutoReloginCount++
           }
@@ -1760,7 +1885,7 @@ export async function runAutonomous(
             loginCredRetries++
             lastLoginFailureReason = failureMsg.slice(0, 140)
             if (loginCredRetries < 2) {
-              loginCredState = 'unresolved'
+              authPromptState.login = 'unresolved'
               pendingNotes.push(
                 `Login failed (${lastLoginFailureReason}). Re-prompting the user for valid login credentials on the next turn.`
               )
@@ -1774,7 +1899,7 @@ export async function runAutonomous(
 
       if (
         attemptedOtpSubmitInTurn &&
-        otpState === 'ready' &&
+        authPromptState.otp === 'ready' &&
         isOtpPromptVisible(post).visible &&
         otpRetries < 2
       ) {
@@ -1786,7 +1911,7 @@ export async function runAutonomous(
         const otpErrMsg = (matchedOtpAlert || matchedOtpInline || '').trim()
         if (otpErrMsg) {
           otpRetries++
-          otpState = 'idle'
+          authPromptState.otp = 'idle'
           lastOtpFailureReason = otpErrMsg.slice(0, 140)
           pendingNotes.push(
             `OTP verification failed (${lastOtpFailureReason}). Re-prompting the user for a fresh verification code on the next turn.`
@@ -1814,13 +1939,43 @@ export async function runAutonomous(
       }
 
       if (ranStandardChecksCount > 0) {
+        const openVal = memory.getOpenValidationItem()
         memory.hasRanValidationChecks = true
         if (stdFindings.length === 0 && effectiveExpect.kind === 'validation_error') {
           verify.verdict = 'met'
           verify.detail = `Form standard validation checks passed (${ranStandardChecksCount}/${ranStandardChecksCount})`
         }
+        if (openVal && openVal.id !== decision.checklistItemId) {
+          if (!openVal.evidenceStepIds.includes(stepId)) {
+            openVal.evidenceStepIds.push(stepId)
+          }
+          if (stdFindings.length === 0) {
+            openVal.status = 'passed'
+            openVal.note = `Verified form validation checks (${ranStandardChecksCount}/${ranStandardChecksCount} passed)`
+            pendingNotes.push(
+              `Checklist item ${openVal.id} ("${openVal.title}") is already passed based on standardChecks (${ranStandardChecksCount}/${ranStandardChecksCount}); move directly to the next open item.`
+            )
+          }
+        }
       } else if (effectiveExpect.kind === 'validation_error' && verify.verdict === 'met') {
         memory.hasRanValidationChecks = true
+      }
+
+      if (!memory.hasRanValidationChecks) {
+        const actedInFormOrLogin =
+          (obs.forms.length > 0 || obs.dialogs.length > 0 || isLoginPromptVisible(obs)) &&
+          executedActions.some((a) => ['click', 'fill', 'select', 'check', 'press'].includes(a.type))
+        const valErrRe =
+          /\b(invalid|incorrect|required|please\s+enter|must\s+be|not\s+found|unregistered)\b/i
+        const newValidationAlert = post.alerts.some(
+          (a) => !obs.alerts.includes(a) && valErrRe.test(a)
+        )
+        const inlineValidationErr = post.elements.some(
+          (e) => Boolean(e.inlineError && valErrRe.test(e.inlineError))
+        )
+        if (actedInFormOrLogin && (newValidationAlert || inlineValidationErr)) {
+          memory.hasRanValidationChecks = true
+        }
       }
 
       if (executedActions.length === 0 && verify.verdict !== 'not_met') {
@@ -1873,19 +2028,21 @@ export async function runAutonomous(
         screenshotPath = shotFile
       }
 
-      const modelFindings: Finding[] = (decision.reportedIssues || []).map((iss) => ({
-        id: crypto.randomUUID(),
-        category: iss.category,
-        severity: iss.severity,
-        title: opts.vault.scrub(iss.title).slice(0, 160),
-        detail: opts.vault.scrub(iss.detail).slice(0, 1000),
-        source: 'model',
-        stepId,
-        checklistItemId: decision.checklistItemId,
-        url: post.url,
-        fingerprint: post.fingerprint,
-        evidence: {},
-      }))
+      const modelFindings: Finding[] = (decision.reportedIssues || [])
+        .filter((iss) => iss.category !== 'console_network')
+        .map((iss) => ({
+          id: crypto.randomUUID(),
+          category: iss.category,
+          severity: iss.severity,
+          title: opts.vault.scrub(iss.title).slice(0, 160),
+          detail: opts.vault.scrub(iss.detail).slice(0, 1000),
+          source: 'model',
+          stepId,
+          checklistItemId: decision.checklistItemId,
+          url: post.url,
+          fingerprint: post.fingerprint,
+          evidence: {},
+        }))
       await emitUniqueFindings([...stdFindings, ...verify.findings, ...modelFindings])
 
       const isMultiStepFormRun =

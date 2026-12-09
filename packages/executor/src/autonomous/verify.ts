@@ -79,12 +79,51 @@ export async function verifyExpectation(
           (pre.dialogs.map((d) => d.title).join('|') !== post.dialogs.map((d) => d.title).join('|') ||
             pre.headings.join('|') !== post.headings.join('|') ||
             dialogInputsSig(pre) !== dialogInputsSig(post))
-        met = openedNewOverlay || modalViewSwitched
+
+        const hasAuthIdInput = (o: Observation) =>
+          o.elements.some(
+            (e) =>
+              e.region !== 'footer' &&
+              e.widget !== 'search' &&
+              !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+              (e.widget === 'email' ||
+                (e.role === 'textbox' &&
+                  /\b(email|e-mail|user\s*name|login|phone|account)\b/i.test(e.name || '')))
+          )
+        const hasAuthCtaBtn = (o: Observation) =>
+          o.elements.some(
+            (e) =>
+              e.region !== 'header' &&
+              e.region !== 'footer' &&
+              ['button', 'submit', 'link', 'div', 'span'].includes(e.role) &&
+              /\b(continue|next|sign\s*in|log\s*in|login|sign\s*up|join(?:\s+\w+)?)\b/i.test(
+                e.name || ''
+              ) &&
+              !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+          )
+        const authHeadingRe = /\b(sign\s*in|log\s*in|sign\s*up|register|password|otp|verify)\b/i
+        const preHeadingSet = new Set(pre.headings.map((h) => h.trim().toLowerCase()))
+        const newPasswordAppeared =
+          !pre.elements.some((e) => e.widget === 'password') &&
+          post.elements.some((e) => e.widget === 'password')
+        const newAuthPairAppeared =
+          (!hasAuthIdInput(pre) || !hasAuthCtaBtn(pre)) && hasAuthIdInput(post) && hasAuthCtaBtn(post)
+        const newAuthHeadingAppeared = post.headings.some(
+          (h) => authHeadingRe.test(h) && !preHeadingSet.has(h.trim().toLowerCase())
+        )
+        const authFormOpened =
+          !openedNewOverlay &&
+          !modalViewSwitched &&
+          (newPasswordAppeared || newAuthPairAppeared || newAuthHeadingAppeared)
+
+        met = openedNewOverlay || modalViewSwitched || authFormOpened
         detail = openedNewOverlay
           ? `Overlay opened (${post.dialogs[0]?.title || 'Popup'})`
           : modalViewSwitched
             ? `Modal view switched (${post.dialogs[0]?.title || 'updated'})`
-            : 'No dialog or popup opened'
+            : authFormOpened
+              ? 'Auth/form view opened'
+              : 'No dialog or popup opened'
         break
       }
       case 'dialog_closes':
@@ -280,6 +319,49 @@ export async function verifyExpectation(
     ) {
       met = true
       detail = `Overlay closed cleanly after action (in-page login/update on ${post.pathname})`
+    }
+  }
+
+  // Factual in-place verification when URL/dialog counters didn't change on SPAs or custom drawers/modals
+  if (
+    !met &&
+    !ctx?.isSubmission &&
+    (expect.kind === 'url_changes' || expect.kind === 'dialog_opens') &&
+    post.fingerprint !== pre.fingerprint &&
+    !pageError &&
+    post.telemetry.consoleErrors.length === 0
+  ) {
+    const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
+    const hasNewErrorAlert = newAlerts.some((a) =>
+      /\b(error|failed|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable)\b/i.test(a)
+    )
+    const nonStaticFailedReqs = post.telemetry.failedRequests.filter(
+      (r) =>
+        !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) &&
+        (r.status === 0 || r.status >= 400)
+    )
+    const preElKeys = new Set(pre.elements.map((e) => `${e.region}|${e.role}|${e.widget || ''}|${e.name}`))
+    const revealedControls = post.elements.some(
+      (e) =>
+        (e.region === 'main' || e.region === 'modal' || e.region === 'popup') &&
+        !preElKeys.has(`${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
+    )
+    const preHeadSet = new Set(pre.headings.map((h) => h.trim().toLowerCase()))
+    const revealedHeadingOrAlert =
+      post.headings.some((h) => !preHeadSet.has(h.trim().toLowerCase())) ||
+      newAlerts.some((a) => !/\b(error|failed|invalid)\b/i.test(a))
+    const revealedSectionOrForm =
+      post.forms.length > pre.forms.length ||
+      post.dialogs.length > pre.dialogs.length ||
+      (post.bodyTextSample || '').slice(0, 1200) !== (pre.bodyTextSample || '').slice(0, 1200)
+
+    if (
+      !hasNewErrorAlert &&
+      nonStaticFailedReqs.length === 0 &&
+      (revealedControls || revealedHeadingOrAlert || revealedSectionOrForm)
+    ) {
+      met = true
+      detail = `UI updated in-place (${diffSummary})`
     }
   }
 

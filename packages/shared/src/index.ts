@@ -31,20 +31,31 @@ export const UpdateWebsiteSchema = CreateWebsiteSchema.partial().extend({
   status: z.enum(['active', 'archived']).optional(),
 })
 
-export const CreateTaskSchema = z.object({
-  websiteId: z.string().uuid(),
-  title: z.string().min(2).max(200),
-  prompt: z.string().min(5).optional(),
-  instruction: z.string().min(5).optional(),
-  roleId: z.string().uuid().optional().nullable(),
-  role: z.string().optional().nullable(),
-  providerKind: ProviderKindSchema.optional(),
-  engine: z.enum(['ollama', 'gemini', 'hybrid']).optional(),
-  model: z.string().max(120).optional().nullable(),
-  priority: z.enum(['high', 'medium', 'low', 'P0', 'P1', 'P2', 'P3']).optional().default('medium'),
-  tags: z.array(z.string()).optional().default([]),
-  autonomousConfig: AutonomousConfig.partial().optional(),
-})
+export const CreateTaskSchema = z
+  .object({
+    websiteId: z.string().uuid(),
+    title: z.string().trim().min(2).max(200),
+    prompt: z.string().trim().min(5).optional(),
+    instruction: z.string().trim().min(5).optional(),
+    roleId: z.string().uuid().optional().nullable(),
+    role: z.string().optional().nullable(),
+    providerKind: ProviderKindSchema.optional(),
+    engine: z.enum(['ollama', 'gemini', 'hybrid']).optional(),
+    model: z.string().max(120).optional().nullable(),
+    priority: z.enum(['high', 'medium', 'low', 'P0', 'P1', 'P2', 'P3']).optional().default('medium'),
+    tags: z.array(z.string()).optional().default([]),
+    autonomousConfig: AutonomousConfig.partial().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const goalText = (data.prompt || data.instruction || data.autonomousConfig?.goal || '').trim()
+    if (goalText.length < 5) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['prompt'],
+        message: 'Task goal is required and must be at least 5 characters.',
+      })
+    }
+  })
 
 export function secretKey(roleName: string): string {
   return (
@@ -55,29 +66,6 @@ export function secretKey(roleName: string): string {
       .replace(/^-|-$/g, '') || 'user'
   )
 }
-
-export const ErrorCodes = {
-  UNAUTHORIZED: 'UNAUTHORIZED',
-  TOKEN_EXPIRED: 'TOKEN_EXPIRED',
-  SESSION_REVOKED: 'SESSION_REVOKED',
-  FORBIDDEN: 'FORBIDDEN',
-  INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
-  ACCOUNT_LOCKED: 'ACCOUNT_LOCKED',
-  VALIDATION_ERROR: 'VALIDATION_ERROR',
-  NOT_FOUND: 'NOT_FOUND',
-  DUPLICATE_WEBSITE: 'DUPLICATE_WEBSITE',
-  WEBSITE_ARCHIVED: 'WEBSITE_ARCHIVED',
-  PLAN_LOCKED: 'PLAN_LOCKED',
-  PLAN_IMMUTABLE: 'PLAN_IMMUTABLE',
-  STALE_PLAN: 'STALE_PLAN',
-  INVALID_STATE: 'INVALID_STATE',
-  GENERATION_IN_PROGRESS: 'GENERATION_IN_PROGRESS',
-  PLAN_LINT_FAILED: 'PLAN_LINT_FAILED',
-  UNSAFE_TARGET: 'UNSAFE_TARGET',
-  PLAN_NOT_APPROVED: 'PLAN_NOT_APPROVED',
-  RUN_ALREADY_FINISHED: 'RUN_ALREADY_FINISHED',
-  INTERNAL_ERROR: 'INTERNAL_ERROR',
-} as const
 
 export * from './agent'
 export * from './overview'

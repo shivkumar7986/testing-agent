@@ -59,7 +59,7 @@ export function RunningNowKpiCard({ runs }: { runs: Run[] }) {
               Running Now
             </span>
           </div>
-          <span className="px-2 py-0.5 rounded-full bg-[#415a77] text-white text-[10px] font-semibold tracking-wider uppercase shrink-0">
+          <span className="px-2 py-0.5 rounded-full bg-[var(--primary)] text-[var(--primary-text)] text-[10px] font-semibold tracking-wider uppercase shrink-0">
             LIVE
           </span>
         </div>
@@ -67,7 +67,7 @@ export function RunningNowKpiCard({ runs }: { runs: Run[] }) {
           <span className="mono-data text-[28px] font-bold text-[var(--text)] leading-none">
             {activeRuns.length}
           </span>
-          <span className="mono-data text-[11.5px] font-medium text-[#2563eb] dark:text-sky-400 truncate">
+          <span className="mono-data text-[11.5px] font-medium text-[var(--primary)] truncate">
             Step {stepsUsed}/{maxSteps} • {formatElapsedMs(run.startedAt, nowMs)}
           </span>
         </div>
@@ -142,7 +142,7 @@ function ActiveRunStrip({
       {/* Left: Live dot + #run + title + current activity */}
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
         <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse shrink-0" />
-        <span className="mono-data text-[12px] font-semibold text-[#2563eb] dark:text-sky-400 shrink-0">
+        <span className="mono-data text-[12px] font-semibold text-[var(--primary)] shrink-0">
           #{run.runNumber}
         </span>
         <span className="text-[13px] font-semibold text-[var(--text)] shrink-0 max-w-[220px] truncate">
@@ -161,9 +161,9 @@ function ActiveRunStrip({
       {/* Right: Progress bar + step count + duration + Inspect Live + Stop */}
       <div className="flex items-center gap-3 shrink-0 ml-auto">
         <div className="hidden md:flex items-center gap-2.5">
-          <div className="w-20 h-1.5 rounded-full bg-[#d1ddee] dark:bg-[var(--track-bg)] overflow-hidden">
+          <div className="w-20 h-1.5 rounded-full bg-[var(--track-bg)] overflow-hidden">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-[#415a77] to-[#2563eb] transition-all duration-300"
+              className="h-full rounded-full bg-[var(--primary)] transition-all duration-300"
               style={{ width: `${Math.max(6, pct)}%` }}
             />
           </div>

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import { DEFAULT_THEME_PRESET, type ThemePresetId } from '@/lib/themes'
 
 type Theme = 'light' | 'dark'
 export type FormDrawerType =
@@ -17,14 +18,18 @@ export interface FormDrawerData {
   [key: string]: any
 }
 
+const VALID_PRESETS: ThemePresetId[] = ['azure', 'white', 'black', 'emerald', 'slate', 'indigo']
+
 interface UIState {
   theme: Theme
+  themePreset: ThemePresetId
   sidebarCollapsed: boolean
   commandMenuOpen: boolean
   formDrawer: FormDrawerType
   formDrawerData: FormDrawerData | null
   deleteUserModal: any | null
   setTheme: (t: Theme) => void
+  setThemePreset: (preset: ThemePresetId) => void
   toggleSidebar: () => void
   setCommandMenuOpen: (open: boolean) => void
   openFormDrawer: (drawer: FormDrawerType, data?: FormDrawerData | null) => void
@@ -37,12 +42,17 @@ export const useUIStore = create<UIState>()(
   persist(
     (set) => ({
       theme: 'light',
+      themePreset: DEFAULT_THEME_PRESET,
       sidebarCollapsed: false,
       commandMenuOpen: false,
       formDrawer: null,
       formDrawerData: null,
       deleteUserModal: null,
       setTheme: (theme) => set({ theme: theme === 'dark' ? 'dark' : 'light' }),
+      setThemePreset: (preset) =>
+        set({
+          themePreset: VALID_PRESETS.includes(preset) ? preset : DEFAULT_THEME_PRESET,
+        }),
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
       setCommandMenuOpen: (commandMenuOpen) => set({ commandMenuOpen }),
       openFormDrawer: (formDrawer, formDrawerData = null) => set({ formDrawer, formDrawerData: formDrawerData ?? null }),
@@ -52,7 +62,11 @@ export const useUIStore = create<UIState>()(
     }),
     {
       name: 'testing-agent-ui',
-      partialize: (s) => ({ theme: s.theme, sidebarCollapsed: s.sidebarCollapsed }),
+      partialize: (s) => ({
+        theme: s.theme,
+        themePreset: s.themePreset,
+        sidebarCollapsed: s.sidebarCollapsed,
+      }),
     }
   )
 )

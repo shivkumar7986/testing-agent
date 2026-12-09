@@ -1,20 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { chromium, type BrowserContext, type Page, type Request } from 'playwright'
+import { chromium, type BrowserContext, type Request } from 'playwright'
 import { DOM_HELPERS_INIT_SCRIPT } from './autonomous/domHelpers'
-export {
-  inspectPage,
-  inspectLivePage,
-  inspectAuthenticatedSite,
-  type InspectedPage,
-  type InspectedInput,
-  type InspectedButton,
-  type InspectedLink,
-  type InspectResult,
-  type InspectOptions,
-  type AuthenticatedInspectOptions,
-  type AuthenticatedInspectResult,
-} from './inspect'
+export { submitLoginForm } from './inspect'
 export { assertSafeTarget, UnsafeTargetError } from './safeTarget'
 
 export type Policy = {

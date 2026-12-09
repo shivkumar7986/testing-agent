@@ -515,6 +515,12 @@ async function executeAction(
     case 'finish':
       return { stale: false, summary: action.summary }
 
+    case 'request_credentials':
+      return { stale: false, summary: `Requested ${action.purpose} credentials` }
+
+    case 'request_otp':
+      return { stale: false, summary: 'Requested OTP verification code' }
+
     case 'goBack':
       await page.goBack({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {})
       await waitForActionSettled(page)
@@ -1003,6 +1009,12 @@ async function executeAction(
 
           if (/\b(next|continue|preview)\b/i.test(label)) {
             await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
+            if (await hasVisibleLoader(page)) {
+              const loaderDeadline = Date.now() + 6_000
+              while (Date.now() < loaderDeadline && (await hasVisibleLoader(page))) {
+                await page.waitForTimeout(250).catch(() => {})
+              }
+            }
             const deadline = Date.now() + 1500
             while (Date.now() < deadline) {
               const btnDisabled = await loc.isDisabled().catch(() => false)

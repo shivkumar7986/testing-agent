@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
-import { X, ChevronDown, Trash2, AlertTriangle, ShieldCheck } from 'lucide-react'
+import { X, ChevronDown, Trash2, AlertTriangle, ShieldCheck, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import { useAuthStore, type UserRole } from '@/stores/auth.store'
 import { useUIStore } from '@/stores/ui.store'
@@ -111,16 +111,16 @@ export function EditUserDrawer({
   }
 
   const inputClasses =
-    'w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all'
+    'w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all disabled:bg-[var(--surface-elevated)] disabled:text-[var(--text-muted)]'
 
   const selectClasses =
-    'w-full h-11 px-3.5 pr-10 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] appearance-none focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all cursor-pointer'
+    'w-full h-11 px-3.5 pr-10 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] appearance-none focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all cursor-pointer disabled:bg-[var(--surface-elevated)] disabled:text-[var(--text-muted)]'
 
   return (
     <div className="fixed inset-0 z-[100] flex justify-end">
       {/* Blurred Backdrop covering entire screen */}
       <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[7px] transition-opacity animate-fade-in"
+        className="fixed inset-0 bg-[var(--overlay-bg)] backdrop-blur-[7px] transition-opacity animate-fade-in"
         onClick={handleClose}
         aria-hidden="true"
       />
@@ -137,17 +137,18 @@ export function EditUserDrawer({
             {/* Header */}
             <div className="flex items-start justify-between pb-1">
               <div>
-                <h2 className="text-[20px] font-bold text-gray-900 dark:text-white tracking-tight leading-snug">
-                  Edit user
+                <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
+                  <Sparkles className="h-4 w-4 text-[var(--primary)] shrink-0" />
+                  <span>Edit user</span>
                 </h2>
-                <p className="text-[13px] text-gray-500 dark:text-neutral-400 mt-0.5">
+                <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
                   Update role permissions, squad assignment, and account status.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={handleClose}
-                className="rounded-[6px] p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+                className="rounded-[6px] p-1 text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
                 aria-label="Close"
               >
                 <X className="h-4 w-4" />
@@ -156,7 +157,7 @@ export function EditUserDrawer({
 
             {/* Field 1: Full name */}
             <div className="space-y-1.5 pt-1">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Full name
               </label>
               <input
@@ -173,7 +174,7 @@ export function EditUserDrawer({
 
             {/* Field 2: Work email */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Work email
               </label>
               <input
@@ -190,10 +191,10 @@ export function EditUserDrawer({
             {/* Field 3: Password */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Password
                 </label>
-                <span className="text-[11px] text-gray-400 dark:text-neutral-500">
+                <span className="text-[11px] text-[var(--text-muted)]">
                   User login credential
                 </span>
               </div>
@@ -210,7 +211,7 @@ export function EditUserDrawer({
 
             {/* Field 4: Platform role */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Platform role
               </label>
               <div className="relative">
@@ -236,7 +237,7 @@ export function EditUserDrawer({
                   </div>
                 )}
                 {user?.role === 'admin' && (
-                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 pointer-events-none" />
+                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
                 )}
               </div>
             </div>
@@ -244,7 +245,7 @@ export function EditUserDrawer({
             {/* Field 5: Assigned QA Lead (ONLY shown when role is QA Employee) */}
             {role === 'qa_engineer' && (
               <div className="space-y-1.5 animate-enter">
-                <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Assigned QA Lead
                 </label>
                 <div className="relative">
@@ -261,14 +262,14 @@ export function EditUserDrawer({
                       </option>
                     ))}
                   </select>
-                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 pointer-events-none" />
+                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
                 </div>
               </div>
             )}
 
             {/* Field 6: Account status */}
             <div className="space-y-1.5">
-              <label className="block text-[13px] font-medium text-gray-700 dark:text-gray-300">
+              <label className="block text-[13px] font-medium text-[var(--text)]">
                 Account status
               </label>
               <div className="relative">
@@ -282,7 +283,7 @@ export function EditUserDrawer({
                   <option value="invited">Invited</option>
                   <option value="disabled">Disabled</option>
                 </select>
-                <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 pointer-events-none" />
+                <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-muted)] pointer-events-none" />
               </div>
             </div>
 
@@ -298,7 +299,7 @@ export function EditUserDrawer({
                   handleClose()
                   openDeleteUserModal(member)
                 }}
-                className="h-10 px-3.5 rounded-lg border border-rose-500/30 text-rose-400 hover:bg-rose-500/10 text-[13px] font-medium flex items-center gap-1.5 transition-colors"
+                className="h-10 px-3.5 rounded-lg border border-[var(--danger)]/30 text-[var(--danger)] hover:bg-[var(--danger-tint)] text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Trash2 className="h-4 w-4" /> Delete user
               </button>
@@ -311,14 +312,14 @@ export function EditUserDrawer({
               <button
                 type="button"
                 onClick={handleClose}
-                className="h-10 px-5 rounded-lg border border-[var(--border)] text-[var(--text)] bg-[var(--surface-elevated)] hover:bg-[var(--hover-subtle)] text-[13px] font-medium transition-colors"
+                className="h-10 px-5 rounded-lg border border-[var(--border)] text-[var(--text)] bg-[var(--surface)] hover:bg-[var(--hover-subtle)] text-[13px] font-medium transition-colors cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={loading || !canManage}
-                className="h-10 px-5 rounded-lg bg-[#7846b9] hover:bg-[#603894] text-white text-[13px] font-medium transition-colors shadow-none disabled:opacity-50"
+                className="h-10 px-5 rounded-lg bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[13px] font-medium transition-colors shadow-none disabled:opacity-50 cursor-pointer"
               >
                 {loading ? 'Saving...' : 'Save changes'}
               </button>

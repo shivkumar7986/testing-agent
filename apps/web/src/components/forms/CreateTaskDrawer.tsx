@@ -35,6 +35,7 @@ export function CreateTaskDrawer({
   const [role, setRole] = useState('Admin')
   const [startPath, setStartPath] = useState('')
   const [recordVideo, setRecordVideo] = useState(false)
+  const [formValidation, setFormValidation] = useState<'auto' | 'always' | 'off'>('auto')
   const [loading, setLoading] = useState(false)
   const [goalFocused, setGoalFocused] = useState(false)
   const [goalSuggestion, setGoalSuggestion] = useState<string | null>(null)
@@ -71,6 +72,8 @@ export function CreateTaskDrawer({
         setRole(editingTask.roleName || editingTask.role || 'Admin')
         setStartPath(editingTask.autonomousConfig?.startPath || '')
         setRecordVideo(editingTask.autonomousConfig?.recordVideo === true)
+        const fv = editingTask.autonomousConfig?.formValidation
+        setFormValidation(fv === 'always' || fv === 'off' ? fv : 'auto')
         if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
       } else {
         setTitle('')
@@ -79,6 +82,7 @@ export function CreateTaskDrawer({
         setRole('Admin')
         setStartPath('')
         setRecordVideo(false)
+        setFormValidation('auto')
         if (formDrawerData?.websiteId) {
           setSelectedWebsiteId(formDrawerData.websiteId)
         }
@@ -178,19 +182,24 @@ export function CreateTaskDrawer({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    const effectiveInstruction =
-      instruction.trim() ||
-      `Thoroughly test "${title.trim()}"${startPath.trim() ? ` starting at ${startPath.trim()}` : ''}: explore relevant pages, UI, forms, validations, console errors, and network requests.`
-    if (!title.trim() || !effectiveInstruction) {
-      toast.error('Please fill in all required fields')
+    const trimmedTitle = title.trim()
+    const trimmedGoal = instruction.trim()
+    if (trimmedTitle.length < 2) {
+      toast.error('Please enter a task title (at least 2 characters)')
+      return
+    }
+    if (trimmedGoal.length < 5) {
+      toast.error('Please enter a Goal / What to Test (at least 5 characters)')
+      goalTextareaRef.current?.focus()
       return
     }
 
     const autonomousConfig = {
-      goal: effectiveInstruction || title.trim(),
+      goal: trimmedGoal,
       ...(startPath.trim() ? { startPath: startPath.trim() } : {}),
       vision: 'on_demand' as const,
       recordVideo,
+      formValidation,
       budget: { maxSteps: 60 },
     }
 
@@ -198,9 +207,9 @@ export function CreateTaskDrawer({
     try {
       if (editingTask) {
         await apiClient.updateTask(editingTask.id, {
-          title: title.trim(),
-          prompt: effectiveInstruction,
-          instruction: effectiveInstruction,
+          title: trimmedTitle,
+          prompt: trimmedGoal,
+          instruction: trimmedGoal,
           autonomousConfig,
         })
         toast.success('Task updated')
@@ -216,9 +225,9 @@ export function CreateTaskDrawer({
       const created = await apiClient.createTask({
         websiteId: selectedWebsiteId,
         websiteName: selectedSite?.name || 'Logistics Portal',
-        title,
-        instruction: effectiveInstruction,
-        prompt: effectiveInstruction,
+        title: trimmedTitle,
+        instruction: trimmedGoal,
+        prompt: trimmedGoal,
         priority,
         role,
         roleName: role,
@@ -229,8 +238,8 @@ export function CreateTaskDrawer({
       handleClose()
       if (propOnSuccess) propOnSuccess()
       router.push(`/tasks/${created.id}`)
-    } catch {
-      toast.error('Failed to create task')
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to save task')
     } finally {
       setLoading(false)
     }
@@ -240,7 +249,7 @@ export function CreateTaskDrawer({
     <div className="fixed inset-0 z-[100] flex justify-end">
       {/* Blurred Backdrop */}
       <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[7px] transition-opacity animate-fade-in"
+        className="fixed inset-0 bg-[var(--overlay-bg)] backdrop-blur-[7px] transition-opacity animate-fade-in"
         onClick={handleClose}
         aria-hidden="true"
       />
@@ -253,16 +262,22 @@ export function CreateTaskDrawer({
       >
         <form onSubmit={handleSubmit} className="h-full flex flex-col justify-between">
           {/* Header & Fields */}
-          <div className="px-8 pt-8 pb-4 space-y-4 overflow-y-auto">
+          <div className="px-8 pt-8 pb-4 space-y-5 overflow-y-auto flex-1">
             {/* Header */}
-            <div className="flex items-center justify-between pb-1">
-              <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
-                <Sparkles className="h-4 w-4 text-[#7846b9]" /> {editingTask ? 'Edit Task' : 'Create Task'}
-              </h2>
+            <div className="flex items-start justify-between pb-1">
+              <div>
+                <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
+                  <Sparkles className="h-4 w-4 text-[var(--primary)] shrink-0" />
+                  <span>{editingTask ? 'Edit Task' : 'Create Task'}</span>
+                </h2>
+                <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
+                  Configure the target application, goal, and validation rules.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={handleClose}
-                className="rounded-[6px] p-1 text-[var(--text-muted)] hover:text-[var(--text)] transition-colors"
+                className="rounded-[6px] p-1 text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
                 aria-label="Close"
               >
                 <X className="h-4 w-4" />
@@ -288,8 +303,8 @@ export function CreateTaskDrawer({
                 className={cn(
                   'w-full h-11 px-3.5 text-[14px] rounded-lg border transition-all',
                   isWebsiteLocked
-                    ? 'border-[var(--border)] bg-[var(--hover-subtle)] text-[var(--text-muted)] cursor-not-allowed select-none opacity-90'
-                    : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 cursor-pointer'
+                    ? 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)] cursor-not-allowed select-none opacity-90'
+                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] cursor-pointer'
                 )}
               >
                 {websites.map((w) => (
@@ -311,13 +326,13 @@ export function CreateTaskDrawer({
                 placeholder="e.g. Verify login and filter active shipments"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
                 autoFocus
               />
             </div>
 
             {/* Record Video Toggle */}
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5">
               <div className="flex items-center gap-2.5 min-w-0">
                 <Video className="h-4 w-4 text-[var(--primary)] shrink-0" />
                 <span className="text-[13px] font-medium text-[var(--text)]">Record Video</span>
@@ -329,8 +344,55 @@ export function CreateTaskDrawer({
               />
             </div>
 
-            <div className="space-y-1">
-                <label className="block text-[12px] font-medium text-[var(--text-muted)]">
+            {/* Form Validation Mode */}
+            <div className="space-y-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <label className="text-[13px] font-medium text-[var(--text)]">
+                  Form Validation
+                </label>
+                <div
+                  role="radiogroup"
+                  aria-label="Form Validation Mode"
+                  className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--surface-elevated)] p-0.5"
+                >
+                  {(
+                    [
+                      { value: 'auto', label: 'Auto' },
+                      { value: 'always', label: 'Always' },
+                      { value: 'off', label: 'Off' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = formValidation === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => setFormValidation(opt.value)}
+                        className={`px-2.5 py-1 text-[12px] font-medium rounded transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[var(--primary)] text-[var(--primary-text)]'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+              <p className="text-[11.5px] leading-4 text-[var(--text-muted)]">
+                {formValidation === 'auto'
+                  ? 'Run validation on form creation, registration, or validation goals.'
+                  : formValidation === 'always'
+                  ? 'Run full negative & boundary checks on every form (including login).'
+                  : 'Skip automated form validation checks for faster flows.'}
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+                <label className="block text-[13px] font-medium text-[var(--text)]">
                   Start Path (optional)
                 </label>
                 <input
@@ -338,19 +400,21 @@ export function CreateTaskDrawer({
                   placeholder="e.g. /admin/staff (leave empty to start from home)"
                   value={startPath}
                   onChange={(e) => setStartPath(e.target.value)}
-                  className="w-full h-9 px-3 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)]"
+                  className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
                 />
             </div>
 
             {/* Instructions */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Goal / What to Test (optional)
+                Goal / What to Test <span className="text-rose-500">*</span>
               </label>
               <textarea
                 ref={goalTextareaRef}
+                required
+                minLength={5}
                 rows={5}
-                placeholder="Describe the goal and expected outcome..."
+                placeholder="Describe the goal and expected outcome (required)..."
                 value={instruction}
                 onFocus={() => setGoalFocused(true)}
                 onChange={(e) => {
@@ -375,7 +439,7 @@ export function CreateTaskDrawer({
                     setGoalSuggestion(null)
                   }
                 }}
-                className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all resize-none"
+                className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all resize-none"
               />
 
               {suggestLoading && (

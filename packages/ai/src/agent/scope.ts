@@ -6,6 +6,7 @@ export interface DraftScopeInput {
   goal: string
   startPath: string
   loginPath?: string
+  formValidation?: 'auto' | 'always' | 'off'
   observationText: string
   model?: string
   routing?: ModelRoutingConfig
@@ -23,6 +24,7 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
     `<goal>${input.goal}</goal>`,
     `<start_path>${sanitizeStartPath(input.startPath)}</start_path>`,
     input.loginPath ? `<login_path>${input.loginPath}</login_path>` : '',
+    `<form_validation_mode>${input.formValidation ?? 'auto'}</form_validation_mode>`,
     `<observation>\n${input.observationText}\n</observation>`,
   ]
     .filter(Boolean)
@@ -38,11 +40,22 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
     signal: input.signal,
     temperature: 0.1,
   })
+  const fallback = sanitizeStartPath(input.startPath)
+  const candidate = sanitizeStartPath(res.data.startPath)
+  const escapedCandidate = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const observedInObs =
+    candidate !== '/' &&
+    (input.observationText.includes(`href=${candidate}`) ||
+      new RegExp(`(?:^|[\\s="'])${escapedCandidate}(?:[/?#\\s"'\\]]|$)`).test(input.observationText))
+  const isValidStartPath =
+    candidate === fallback ||
+    Boolean(input.loginPath && candidate === sanitizeStartPath(input.loginPath)) ||
+    observedInObs
   return {
     ...res,
     data: {
       ...res.data,
-      startPath: sanitizeStartPath(res.data.startPath),
+      startPath: isValidStartPath ? candidate : fallback,
     },
   }
 }

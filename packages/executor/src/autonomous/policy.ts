@@ -25,12 +25,26 @@ export class ActionPolicy {
     private cfg: SafetyConfig,
     private scope: TestScope,
     private origin: string,
-    private loginPath?: string
+    private loginPath?: string,
+    private formValidation: 'auto' | 'always' | 'off' = 'auto'
   ) {}
 
   check(a: AgentAction, obs: Observation, item?: ChecklistItem): PolicyVerdict {
-    if (a.type === 'finish' || a.type === 'goBack' || a.type === 'scroll') {
+    if (
+      a.type === 'finish' ||
+      a.type === 'goBack' ||
+      a.type === 'scroll' ||
+      a.type === 'request_credentials' ||
+      a.type === 'request_otp'
+    ) {
       return { kind: 'allow' }
+    }
+
+    if (a.type === 'standardChecks' && this.formValidation === 'off') {
+      return {
+        kind: 'block',
+        reason: 'Form validation is disabled (formValidation=off) for this task',
+      }
     }
 
     if (a.type === 'navigate') {

@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
-import { X } from 'lucide-react'
+import { X, Sparkles } from 'lucide-react'
 import { apiClient } from "@/lib/apiClient"
 import type { Website } from '@/mocks/data/websites.mock'
 import { toast } from 'sonner'
@@ -144,7 +144,7 @@ export function AddWebsiteDrawer({
     <div className="fixed inset-0 z-[100] flex justify-end">
       {/* Blurred Backdrop covering entire screen */}
       <div
-        className="fixed inset-0 bg-black/45 backdrop-blur-[7px] transition-opacity animate-fade-in"
+        className="fixed inset-0 bg-[var(--overlay-bg)] backdrop-blur-[7px] transition-opacity animate-fade-in"
         onClick={handleClose}
         aria-hidden="true"
       />
@@ -157,12 +157,13 @@ export function AddWebsiteDrawer({
       >
         <form onSubmit={handleSubmit} className="h-full flex flex-col justify-between">
           {/* Header & Fields container */}
-          <div className="px-8 pt-8 pb-4 space-y-4 overflow-y-auto">
+          <div className="px-8 pt-8 pb-4 space-y-5 overflow-y-auto flex-1">
             {/* Header */}
             <div className="flex items-start justify-between pb-1">
               <div>
-                <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug">
-                  {editingSite ? 'Edit website' : 'Add website'}
+                <h2 className="text-[20px] font-bold text-[var(--text)] tracking-tight leading-snug flex items-center gap-1.5">
+                  <Sparkles className="h-4 w-4 text-[var(--primary)] shrink-0" />
+                  <span>{editingSite ? 'Edit website' : 'Add website'}</span>
                 </h2>
                 <p className="text-[13px] text-[var(--text-muted)] mt-0.5">
                   Register a target application for automated testing.
@@ -171,7 +172,7 @@ export function AddWebsiteDrawer({
               <button
                 type="button"
                 onClick={handleClose}
-                className="rounded-[6px] p-1 text-[var(--text-muted)] hover:text-[var(--text)] transition-colors"
+                className="rounded-[6px] p-1 text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
                 aria-label="Close"
               >
                 <X className="h-4 w-4" />
@@ -179,7 +180,7 @@ export function AddWebsiteDrawer({
             </div>
 
             {error && (
-              <div className="p-3 text-[12px] text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-[6px]">
+              <div className="p-3 text-[12px] text-[var(--danger)] bg-[var(--danger-tint)] border border-[var(--danger)]/30 rounded-[6px]">
                 {error}
               </div>
             )}
@@ -195,7 +196,7 @@ export function AddWebsiteDrawer({
                 placeholder="e.g. Logistics Portal"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
                 autoFocus
               />
             </div>
@@ -215,7 +216,7 @@ export function AddWebsiteDrawer({
                   setBaseUrl(url)
                   if (!loginUrl) setLoginUrl(url ? `${url.replace(/\/$/, '')}/login` : '')
                 }}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
               />
             </div>
 
@@ -229,7 +230,7 @@ export function AddWebsiteDrawer({
                 placeholder="https://staging.logistics.internal/login"
                 value={loginUrl}
                 onChange={(e) => setLoginUrl(e.target.value)}
-                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#7846b9] focus:ring-2 focus:ring-[#7846b9]/20 transition-all"
+                className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
               />
             </div>
           </div>

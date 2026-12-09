@@ -27,6 +27,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import {
   ValidationCoverageCard,
   isValidationCheckLog,
+  summarizeValidationCoverage,
 } from '@/components/domain/ValidationCoverageCard'
 import { MinorSuggestionsCard } from '@/components/domain/MinorSuggestionsCard'
 import type { Run, StepLog } from '@/mocks/data/runs.mock'
@@ -385,6 +386,19 @@ function ExecutionVideoPlayer({
   )
 }
 
+function formatStepDetailText(text: string): string {
+  return text
+    .replace(/UI state updated\s*\(DOM state updated\)/gi, 'Page updated')
+    .replace(/\bDOM state updated\b/gi, 'Page updated')
+}
+
+function formatRiskLabel(risk: string): string {
+  const r = risk.toLowerCase()
+  if (r === 'mutating') return 'Form Action'
+  if (r === 'destructive') return 'Destructive'
+  return 'Read-only'
+}
+
 function resolveScreenshotUrl(log: StepLog | null): string | null {
   if (!log) return null
   const rawShot = (log as any)?.responseSummary?.screenshot
@@ -463,7 +477,7 @@ function buildBugCardData(
     stepNum !== null && stepNum !== undefined
       ? `Step ${stepNum}`
       : f.stepId === 'init'
-        ? 'Initial load'
+        ? 'Initial Load'
         : f.stepId || 'During run'
 
   if (f.title.startsWith('Console error:')) {
@@ -1018,7 +1032,7 @@ export function RunExecutionView({
   onCancel,
   onRerun,
 }: RunExecutionViewProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'cases' | 'bugs' | 'video'>(() =>
+  const [activeTab, setActiveTab] = useState<'overview' | 'cases' | 'validations' | 'bugs' | 'video'>(() =>
     variant === 'report' || isFinishedRun(run.status) ? 'overview' : 'cases'
   )
   const [caseFilter, setCaseFilter] = useState<'all' | 'failed' | 'blocked' | 'passed'>('all')
@@ -1033,6 +1047,11 @@ export function RunExecutionView({
   const isLive = run.status === 'running' || run.status === 'queued'
   const overview: RunOverviewSummary | null | undefined = run.overview
   const fallbackPath = run.testScope?.startPath || '/'
+  const valSummary = summarizeValidationCoverage(run.stepLogs || [], fallbackPath, run.websiteName)
+  const valPassed = valSummary.totalPassed
+  const valFailed = valSummary.totalFailed
+  const valTotal = valSummary.totalChecks
+  const valFormNames = valSummary.groups.map((g) => g.formName).filter(Boolean).join(', ')
 
   useEffect(() => {
     if (isFinishedRun(run.status)) setActiveTab('overview')
@@ -1103,7 +1122,6 @@ export function RunExecutionView({
   const chkPassed = checklistItems.filter((i) => i.status === 'passed').length
   const chkBlocked = checklistItems.filter((i) => i.status === 'blocked').length
   const chkOnlyFailed = checklistItems.filter((i) => i.status === 'failed').length
-  const chkFailed = chkOnlyFailed + chkBlocked
   const chkSkipped = checklistItems.filter((i) => i.status === 'skipped' || i.status === 'pending').length
 
   const configErrors = (run.stepLogs || []).filter(
@@ -1210,9 +1228,10 @@ export function RunExecutionView({
 
   const testCasesList: TestCaseGroup[] = rawTestCases.map((tc, idx) => {
     const autoIds = new Set(tc.steps.map((s) => extractAutoStepId(s)).filter(Boolean) as string[])
+    const matchesCaseStepOnly = (f: FindingItem) => Boolean(f.stepId && autoIds.has(f.stepId))
     const matchesCaseStep = (f: FindingItem) =>
       Boolean((f.stepId && autoIds.has(f.stepId)) || (tc.includeInit && f.stepId === 'init'))
-    const tcActionable = actionableFindings.filter(matchesCaseStep)
+    const tcActionable = actionableFindings.filter(matchesCaseStepOnly)
     const tcFindings = sortedFindings.filter(
       (f) => matchesCaseStep(f) && (f.severity === 'info' || actionableFindingIds.has(f.id))
     )
@@ -1274,6 +1293,11 @@ export function RunExecutionView({
     }
     return tc.status === 'passed'
   })
+
+  const defaultExpandedCaseId = (
+    filteredCases.find((tc) => tc.status === 'failed' || tc.rawStatus === 'blocked') ||
+    filteredCases[0]
+  )?.id
 
   const bugCategoryCounts: Record<string, number> = {}
   for (const b of bugCards) {
@@ -1435,9 +1459,17 @@ export function RunExecutionView({
                     <div>
                       <div className="text-[var(--text-muted)] text-[11px]">Failed</div>
                       <div className="font-semibold text-[15px] text-rose-600 dark:text-rose-400 tabular-nums">
-                        {chkFailed}
+                        {chkOnlyFailed}
                       </div>
                     </div>
+                    {chkBlocked > 0 && (
+                      <div>
+                        <div className="text-[var(--text-muted)] text-[11px]">Blocked</div>
+                        <div className="font-semibold text-[15px] text-amber-600 dark:text-amber-400 tabular-nums">
+                          {chkBlocked}
+                        </div>
+                      </div>
+                    )}
                     {chkSkipped > 0 && (
                       <div>
                         <div className="text-[var(--text-muted)] text-[11px]">Skipped</div>
@@ -1729,9 +1761,12 @@ export function RunExecutionView({
                 id: 'cases',
                 label: isDraftingScope ? 'Test Cases' : `Test Cases (${testCasesList.length})`,
               },
+              ...(valTotal > 0
+                ? [{ id: 'validations' as const, label: `Validations (${valPassed}/${valTotal})` }]
+                : []),
               { id: 'bugs', label: `Bugs (${bugCards.length})` },
               ...(fullVideoUrl ? [{ id: 'video' as const, label: 'Video' }] : []),
-            ] satisfies Array<{ id: 'overview' | 'cases' | 'bugs' | 'video'; label: string }>
+            ] satisfies Array<{ id: 'overview' | 'cases' | 'validations' | 'bugs' | 'video'; label: string }>
           ).map((t) => (
             <button
               key={t.id}
@@ -1918,6 +1953,41 @@ export function RunExecutionView({
             </section>
           )}
 
+          {!isLive && valTotal > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2.5 min-w-0 text-[13px]">
+                <span
+                  className={cn(
+                    'h-2 w-2 rounded-full shrink-0',
+                    valFailed > 0 ? 'bg-amber-500' : 'bg-emerald-500'
+                  )}
+                />
+                <span className="font-semibold text-[var(--text)]">Form Validation</span>
+                <span className="mono-data text-[12.5px] text-[var(--text)]">
+                  {valPassed}/{valTotal} checks passed
+                  {valFailed > 0 && (
+                    <span className="text-rose-600 dark:text-rose-400">
+                      {' '}
+                      · {valFailed} failed
+                    </span>
+                  )}
+                </span>
+                {valFormNames && (
+                  <span className="text-[12px] text-[var(--text-muted)] truncate max-w-[260px]">
+                    ({valFormNames})
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('validations')}
+                className="shrink-0 text-[12.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
+              >
+                View Validations →
+              </button>
+            </div>
+          )}
+
           <footer className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)]/50 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-sm leading-5 text-[var(--text-muted)]">
               {isLive
@@ -2010,7 +2080,7 @@ export function RunExecutionView({
                 caseSubTab === 'network' && selectedCase.findings.length === 0 ? 'trace' : caseSubTab
               const isExpanded =
                 expandedCaseId === undefined
-                  ? testCase.id === filteredCases[0]?.id
+                  ? testCase.id === defaultExpandedCaseId
                   : expandedCaseId === testCase.id
               const dotCls =
                 testCase.status === 'passed'
@@ -2044,7 +2114,7 @@ export function RunExecutionView({
                         </span>
                         <span className="mono-data">{testCase.code}</span>
                         <span className="capitalize">{testCase.area}</span>
-                        <span className="capitalize">{testCase.risk} risk</span>
+                        <span>{formatRiskLabel(testCase.risk)}</span>
                         <span className="mono-data">{testCase.steps.length} steps · {formatSec(testCase.durationMs)}</span>
                         {testCase.actionableBugCount > 0 && (
                           <span className="px-2 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
@@ -2100,11 +2170,11 @@ export function RunExecutionView({
                   ))}
                 </div>
 
-                {/* Sub-tab 1: Failure & Trace / Playwright Step Waterfall */}
+                {/* Sub-tab 1: Failure & Trace / Execution Steps */}
                 {effectiveCaseSubTab === 'trace' && (
                   <div className="space-y-4">
                     {/* Error Banner when Failed */}
-                    {selectedCase.failureInfo && (
+                    {selectedCase.status === 'failed' && selectedCase.failureInfo && (
                       <div className="rounded-xl border border-rose-500/30 bg-rose-500/[0.04] overflow-hidden">
                         <div className="px-4 py-2.5 border-b border-rose-500/20 flex items-center justify-between gap-3">
                           <span className="text-[12.5px] font-semibold text-rose-600 dark:text-rose-400">
@@ -2138,10 +2208,10 @@ export function RunExecutionView({
                       </div>
                     )}
 
-                    {/* Playwright Step Waterfall */}
+                    {/* Execution Steps */}
                     <div className="rounded-xl border border-[var(--border)] overflow-hidden">
                       <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-elevated)]/40 text-[12.5px] font-semibold text-[var(--text)]">
-                        Playwright Step Waterfall
+                        Execution Steps
                       </div>
 
                       {selectedCase.steps.length === 0 ? (
@@ -2255,10 +2325,12 @@ export function RunExecutionView({
                                       <span className="font-semibold text-[var(--text)]">
                                         {isFail ? 'Observed / error: ' : 'Result: '}
                                       </span>
-                                      {responseSummary.detail ||
-                                        errMsg ||
-                                        (log as any).verifiedSummary ||
-                                        (isFail ? 'The expected result was not confirmed.' : 'Verified cleanly.')}
+                                      {formatStepDetailText(
+                                        responseSummary.detail ||
+                                          errMsg ||
+                                          (log as any).verifiedSummary ||
+                                          (isFail ? 'The expected result was not confirmed.' : 'Verified cleanly.')
+                                      )}
                                     </div>
                                     {relatedFindings.map((finding) => (
                                       <div
@@ -2445,10 +2517,17 @@ export function RunExecutionView({
             logs={run.stepLogs || []}
             fallbackPath={fallbackPath}
           />
+        </div>
+      )}
+
+      {/* ==================== TAB: VALIDATIONS ==================== */}
+      {activeTab === 'validations' && valTotal > 0 && (
+        <div className="space-y-4">
           <ValidationCoverageCard
             logs={run.stepLogs || []}
             fallbackPath={fallbackPath}
             websiteName={run.websiteName}
+            standalone
           />
         </div>
       )}

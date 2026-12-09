@@ -106,19 +106,32 @@ export const tasksService = {
         ? config.roles.find((r) => r.name.toLowerCase() === String(input.role).toLowerCase())?.id ?? null
         : null)
 
+    const effectivePrompt = String(
+      input.prompt || input.instruction || input.autonomousConfig?.goal || ''
+    ).trim()
+    if (effectivePrompt.length < 5) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'Task goal is required and must be at least 5 characters.'
+      )
+    }
+
     const task = await prisma.task.create({
       data: {
         websiteId: input.websiteId,
         configVersion: config.version,
-        title: input.title,
-        prompt: input.prompt || input.instruction || input.title,
+        title: String(input.title || '').trim(),
+        prompt: effectivePrompt,
         roleId: resolvedRoleId,
         providerKind: mappedProvider,
         model: input.model ?? null,
         priority: mappedPriority,
         tags: input.tags ?? [],
         mode: 'autonomous',
-        ...(input.autonomousConfig ? { autonomousConfig: input.autonomousConfig } : {}),
+        ...(input.autonomousConfig
+          ? { autonomousConfig: { ...input.autonomousConfig, goal: effectivePrompt } }
+          : {}),
         createdById: actor.sub,
       },
       include: { website: true },

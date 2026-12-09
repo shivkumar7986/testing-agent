@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Eye, EyeOff } from 'lucide-react'
+import { BrandLogo } from '@/components/layout/BrandLogo'
 import { useAuthStore, MOCK_USERS, type UserRole } from '@/stores/auth.store'
 import { apiClient } from '@/lib/apiClient'
 import { ROLE_DEFINITIONS } from '@/lib/permissions'
@@ -72,11 +73,10 @@ export default function LoginPage() {
     <div className="login-split">
       {/* Left graphic panel (1.1fr, hidden below 860px) */}
       <div
-        className="login-left-panel relative flex-col items-center justify-center px-10 py-12 overflow-hidden border-r border-[#c5d6f0]"
+        className="login-left-panel relative flex-col items-center justify-center px-10 py-12 overflow-hidden border-r border-[var(--border)] bg-[var(--bg)]"
         style={{
-          backgroundColor: '#ebf1ff',
           backgroundImage:
-            'linear-gradient(to right, rgba(146, 175, 215, 0.35) 1px, transparent 1px), linear-gradient(to bottom, rgba(146, 175, 215, 0.35) 1px, transparent 1px)',
+            'linear-gradient(to right, var(--primary-tint) 1px, transparent 1px), linear-gradient(to bottom, var(--primary-tint) 1px, transparent 1px)',
           backgroundSize: '32px 32px',
         }}
       >
@@ -86,12 +86,10 @@ export default function LoginPage() {
             {/* Connecting track */}
             <div
               aria-hidden="true"
-              className="absolute top-[20px] left-[12%] right-[12%] h-[2px]"
-              style={{ backgroundColor: '#d1ddee' }}
+              className="absolute top-[20px] left-[12%] right-[12%] h-[2px] bg-[var(--primary-tint)]"
             >
               <div
-                className="login-flow-dot absolute top-1/2 -translate-y-1/2 -translate-x-1/2 h-2.5 w-2.5 rounded-full"
-                style={{ backgroundColor: '#415a77' }}
+                className="login-flow-dot absolute top-1/2 -translate-y-1/2 -translate-x-1/2 h-2.5 w-2.5 rounded-full bg-[var(--primary)]"
               />
             </div>
 
@@ -100,16 +98,9 @@ export default function LoginPage() {
               {FLOW_STEPS.map((step) => (
                 <div key={step.label} className="flex flex-col items-center gap-3">
                   <div
-                    className={`${step.nodeClass} h-10 w-10 rounded-full border-2 shadow-sm transition-colors`}
-                    style={{
-                      backgroundColor: '#d1ddee',
-                      borderColor: '#92afd7',
-                    }}
+                    className={`${step.nodeClass} h-10 w-10 rounded-full border-2 border-[var(--border-hover)] bg-[var(--primary-tint)] shadow-sm transition-colors`}
                   />
-                  <span
-                    className="text-[14px] font-semibold tracking-tight"
-                    style={{ color: '#14213d' }}
-                  >
+                  <span className="text-[14px] font-semibold tracking-tight text-[var(--text)]">
                     {step.label}
                   </span>
                 </div>
@@ -117,35 +108,31 @@ export default function LoginPage() {
             </div>
           </div>
 
-          <h2
-            className="text-[30px] font-bold tracking-tight mb-3"
-            style={{ color: '#14213d' }}
-          >
+          <h2 className="text-[30px] font-bold tracking-tight mb-3 text-[var(--text)]">
             From idea to report
           </h2>
-          <p
-            className="text-[16px] leading-relaxed max-w-[380px]"
-            style={{ color: '#354b6b' }}
-          >
+          <p className="text-[16px] leading-relaxed max-w-[380px] text-[var(--text-muted)]">
             Set a goal, let the autonomous agent explore, and get a clear report.
           </p>
         </div>
       </div>
 
       {/* Right form panel (1fr) */}
-      <div
-        className="flex items-center justify-center p-6 sm:p-10"
-        style={{ backgroundColor: '#f5f8ff' }}
-      >
+      <div className="flex items-center justify-center p-6 sm:p-10 bg-[var(--surface)]">
         <div className="animate-login-fade-up w-full max-w-[400px]">
           <div className="mb-7">
-            <h1
-              className="text-[28px] font-bold tracking-tight leading-tight mb-1.5"
-              style={{ color: '#14213d' }}
-            >
+            <div className="flex items-center gap-2.5 mb-5">
+              <div className="h-9 w-9 rounded-lg bg-[var(--primary)] text-[var(--primary-text)] flex items-center justify-center shrink-0">
+                <BrandLogo className="h-5 w-5" />
+              </div>
+              <span className="text-[16px] font-bold tracking-tight text-[var(--text)]">
+                Testing Agent
+              </span>
+            </div>
+            <h1 className="text-[28px] font-bold tracking-tight leading-tight mb-1.5 text-[var(--text)]">
               Welcome back
             </h1>
-            <p className="text-[14px]" style={{ color: '#354b6b' }}>
+            <p className="text-[14px] text-[var(--text-muted)]">
               Sign in to Testing Agent
             </p>
           </div>
@@ -156,8 +143,7 @@ export default function LoginPage() {
               <div>
                 <label
                   htmlFor="login-email"
-                  className="block text-[14px] font-bold mb-2"
-                  style={{ color: '#14213d' }}
+                  className="block text-[14px] font-bold mb-2 text-[var(--text)]"
                 >
                   Email
                 </label>
@@ -173,7 +159,7 @@ export default function LoginPage() {
                   required
                   autoComplete="email"
                   autoFocus
-                  className="h-[48px] w-full rounded-xl px-4 text-[14px] bg-white outline-none transition-all border border-[#c5d6f0] text-[#14213d] placeholder:text-[#354b6b]/70 focus:border-[#415a77] focus:shadow-[0_0_0_4px_rgba(65,90,119,0.16)]"
+                  className="h-[48px] w-full rounded-xl px-4 text-[14px] bg-[var(--surface)] outline-none transition-all border border-[var(--border)] text-[var(--text)] placeholder:text-[var(--text-muted)]/70 focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)]"
                 />
               </div>
 
@@ -181,8 +167,7 @@ export default function LoginPage() {
               <div>
                 <label
                   htmlFor="login-password"
-                  className="block text-[14px] font-bold mb-2"
-                  style={{ color: '#14213d' }}
+                  className="block text-[14px] font-bold mb-2 text-[var(--text)]"
                 >
                   Password
                 </label>
@@ -198,12 +183,12 @@ export default function LoginPage() {
                     placeholder="Enter your password"
                     required
                     autoComplete="current-password"
-                    className="h-[48px] w-full rounded-xl pl-4 pr-11 text-[14px] bg-white outline-none transition-all border border-[#c5d6f0] text-[#14213d] placeholder:text-[#354b6b]/70 focus:border-[#415a77] focus:shadow-[0_0_0_4px_rgba(65,90,119,0.16)]"
+                    className="h-[48px] w-full rounded-xl pl-4 pr-11 text-[14px] bg-[var(--surface)] outline-none transition-all border border-[var(--border)] text-[var(--text)] placeholder:text-[var(--text-muted)]/70 focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)]"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPass((v) => !v)}
-                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#354b6b] hover:text-[#14213d] transition-colors cursor-pointer"
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
                     aria-label={showPass ? 'Hide password' : 'Show password'}
                   >
                     {showPass ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
@@ -211,7 +196,7 @@ export default function LoginPage() {
                 </div>
 
                 {error && (
-                  <p role="alert" className="mt-2 text-[13px] font-medium text-[#DC2626]">
+                  <p role="alert" className="mt-2 text-[13px] font-medium text-[var(--danger)]">
                     {error}
                   </p>
                 )}
@@ -221,7 +206,7 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={loading}
-              className="mt-[24px] h-[48px] w-full rounded-xl bg-[#415a77] hover:bg-[#334861] text-white text-[15px] font-semibold transition-all duration-200 hover:-translate-y-[2px] disabled:opacity-70 disabled:hover:translate-y-0 cursor-pointer"
+              className="mt-[24px] h-[48px] w-full rounded-xl bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[15px] font-semibold transition-all duration-200 hover:-translate-y-[2px] disabled:opacity-70 disabled:hover:translate-y-0 cursor-pointer"
             >
               {loading ? 'Signing in...' : 'Sign in'}
             </button>

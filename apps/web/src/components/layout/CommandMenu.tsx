@@ -40,6 +40,12 @@ const DEFAULT_COMMANDS: CommandItem[] = [
     route: '/settings/providers',
     category: 'quick',
   },
+  {
+    id: 'settings-themes',
+    title: '🎨 Workspace Themes & Appearance',
+    route: '/settings/themes',
+    category: 'quick',
+  },
   // Additional searchable index items
   {
     id: 'web-1',

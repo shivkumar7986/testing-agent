@@ -7,6 +7,7 @@ export interface DecideContext {
   goal: string
   scope: TestScope
   loginPath?: string
+  formValidation?: 'auto' | 'always' | 'off'
   observationText: string
   pageType?: string
   hasOverlay?: boolean
@@ -49,6 +50,7 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
   const userContent = [
     `<goal>${ctx.goal}</goal>`,
     ctx.loginPath ? `<login_path>${ctx.loginPath}</login_path>` : '',
+    `<form_validation_mode>${ctx.formValidation ?? 'auto'}</form_validation_mode>`,
     `<budget stepsLeft="${ctx.stepsLeft}" msLeft="${ctx.msLeft}" triedActions="${ctx.triedActionsCount}"/>`,
     `<checklist>\n${checklistText}\n</checklist>`,
     `<recent_steps>\n${recentText}\n</recent_steps>`,

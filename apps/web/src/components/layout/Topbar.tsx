@@ -6,7 +6,6 @@ import { usePathname } from 'next/navigation'
 import { PanelLeft } from 'lucide-react'
 import { useUIStore } from '@/stores/ui.store'
 import { UserRoleMenu } from '@/components/layout/UserRoleMenu'
-import { NotificationBellToggle } from '@/components/domain/RunNotificationBridge'
 import { apiClient } from "@/lib/apiClient"
 
 function getRunTaskId(runId: string): string | null {
@@ -38,6 +37,7 @@ const PATH_LABELS: Record<string, string> = {
   config: 'Configuration',
   general: 'General',
   providers: 'AI Providers',
+  themes: 'Themes',
   users: 'Users',
   audit: 'Audit Trail',
   compare: 'Compare',
@@ -138,7 +138,7 @@ function getBreadcrumbItems(pathname: string, dynamicParentId?: string | null): 
   // Module 5: Settings (/settings, /settings/general, /settings/providers, etc.)
   if (module === 'settings') {
     const items: BreadcrumbItem[] = [rootItem]
-    items.push({ label: 'Settings', href: segments.length > 1 ? '/settings/providers' : undefined })
+    items.push({ label: 'Settings', href: segments.length > 1 ? '/settings' : undefined })
 
     if (segments[1]) {
       const subLabel = PATH_LABELS[segments[1]] || segments[1]
@@ -214,14 +214,14 @@ export function Topbar() {
 
   return (
     <header
-      className="sticky top-0 z-20 h-14 flex items-center justify-between px-6 border-b border-white/15 dark:border-[var(--border)] shrink-0 gap-4"
+      className="sticky top-0 z-20 h-14 flex items-center justify-between px-6 border-b border-[var(--topbar-border)] shrink-0 gap-4"
       style={{ background: 'var(--topbar-bg)' }}
     >
       {/* Left: Breadcrumbs with Links */}
       <div className="flex items-center gap-3 min-w-0">
         <button
           onClick={toggleSidebar}
-          className="h-8 w-8 rounded-[6px] border border-white/25 flex items-center justify-center text-white hover:bg-white/10 transition-colors shrink-0"
+          className="h-8 w-8 rounded-[6px] border border-[var(--topbar-border)] flex items-center justify-center text-[var(--topbar-text)] hover:bg-[var(--topbar-hover)] transition-colors shrink-0 cursor-pointer"
           title="Toggle sidebar"
           aria-label="Toggle sidebar"
         >
@@ -238,18 +238,18 @@ export function Topbar() {
             return (
               <React.Fragment key={idx}>
                 {idx > 0 && (
-                  <span className="text-white/60 select-none shrink-0">/</span>
+                  <span className="text-[var(--topbar-text-muted)] opacity-65 select-none shrink-0">/</span>
                 )}
 
                 {crumb.href && !isLast ? (
                   <Link
                     href={crumb.href}
-                    className="text-[#e6effa] hover:text-white hover:underline transition-colors shrink-0 flex items-center"
+                    className="text-[var(--topbar-text-muted)] hover:text-[var(--topbar-text)] hover:underline transition-colors shrink-0 flex items-center"
                   >
                     <span>{crumb.label}</span>
                   </Link>
                 ) : (
-                  <span className="text-white font-semibold shrink-0 flex items-center">
+                  <span className="text-[var(--topbar-text)] font-semibold shrink-0 flex items-center">
                     <span>{crumb.label}</span>
                   </span>
                 )}
@@ -259,9 +259,8 @@ export function Topbar() {
         </nav>
       </div>
 
-      {/* Right: Alerts & User Account */}
+      {/* Right: User Account */}
       <div className="flex items-center gap-2 shrink-0">
-        <NotificationBellToggle />
         <UserRoleMenu />
       </div>
     </header>
