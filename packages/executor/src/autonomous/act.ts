@@ -882,6 +882,14 @@ async function executeAction(
         }
 
         const isSubmission = isFinalSubmitClick(label, clickMeta)
+        const isTwoStepAuthContinue =
+          /^(?:continue|next)$/i.test(label.trim()) &&
+          !obs.elements.some((e) => e.widget === 'password') &&
+          (obs.dialogs.length > 0 ||
+            Boolean(elInfo?.inDialog) ||
+            obs.pageType === 'auth' ||
+            /(login|sign[-_]?in|auth)/i.test(obs.pathname || '') ||
+            obs.headings.some((h) => /\b(sign\s*in|log\s*in|login|account)\b/i.test(h)))
         const isSubmitOrCta =
           isSubmission ||
           Boolean(actOpts?.afterMutation) ||
@@ -951,7 +959,24 @@ async function executeAction(
         const onRequestDone = (req: Request) => {
           inFlightReqs.delete(req)
         }
-        if (isSubmission) {
+        const preContinueErrors = isTwoStepAuthContinue
+          ? await page
+              .evaluate(() => {
+                const errSel =
+                  '[role="alert"], .alert-danger, .alert-error, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast'
+                return Array.from(document.querySelectorAll(errSel))
+                  .filter((el) => {
+                    const s = window.getComputedStyle(el)
+                    const r = el.getBoundingClientRect()
+                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0
+                  })
+                  .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+                  .filter(Boolean)
+              })
+              .catch(() => [] as string[])
+          : []
+        const trackReqs = isSubmission || isTwoStepAuthContinue
+        if (trackReqs) {
           page.on('domcontentloaded', onNavEvent)
           page.on('load', onNavEvent)
           page.on('request', onRequest)
@@ -1110,20 +1135,86 @@ async function executeAction(
           }
 
           if (/\b(next|continue|preview)\b/i.test(label)) {
-            await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
-            if (await hasVisibleLoader(page)) {
-              const loaderDeadline = Date.now() + 6_000
-              while (Date.now() < loaderDeadline && (await hasVisibleLoader(page))) {
-                await page.waitForTimeout(250).catch(() => {})
+            if (isTwoStepAuthContinue) {
+              const authWaitDeadline = Date.now() + 4500
+              const preErrSet = new Set(preContinueErrors)
+              let authAdvanced = false
+              let settledXhrTick = false
+              while (Date.now() < authWaitDeadline) {
+                const probe = await page
+                  .evaluate((knownErrs: string[]) => {
+                    const isVis = (el: Element): boolean => {
+                      const s = window.getComputedStyle(el)
+                      if (
+                        s.display === 'none' ||
+                        s.visibility === 'hidden' ||
+                        parseFloat(s.opacity || '1') <= 0.05
+                      ) {
+                        return false
+                      }
+                      const r = el.getBoundingClientRect()
+                      return r.width > 0 && r.height > 0
+                    }
+                    const hasNextAuthInput = Array.from(
+                      document.querySelectorAll(
+                        'input[type="password"], input[autocomplete="one-time-code"], input[name*="otp" i], [data-otp]'
+                      )
+                    ).some(isVis)
+                    const known = new Set(knownErrs)
+                    const errSel =
+                      '[role="alert"], .alert-danger, .alert-error, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast'
+                    const hasNewError = Array.from(document.querySelectorAll(errSel)).some((el) => {
+                      if (!isVis(el)) return false
+                      const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+                      return txt.length > 0 && !known.has(txt)
+                    })
+                    return {
+                      hasNextAuthInput,
+                      hasNewError,
+                      hrefChanged: window.location.href,
+                    }
+                  }, Array.from(preErrSet))
+                  .catch(() => ({ hasNextAuthInput: false, hasNewError: false, hrefChanged: obs.url }))
+
+                if (probe.hasNextAuthInput || probe.hasNewError || probe.hrefChanged !== obs.url) {
+                  authAdvanced = true
+                  break
+                }
+                if (
+                  sawMutatingReq &&
+                  inFlightReqs.size === 0 &&
+                  !(await hasVisibleLoader(page))
+                ) {
+                  if (settledXhrTick) break
+                  settledXhrTick = true
+                  await page.waitForTimeout(350).catch(() => {})
+                  continue
+                }
+                await page.waitForTimeout(150).catch(() => {})
               }
+              if (!authAdvanced && (await hasVisibleLoader(page))) {
+                const loaderDeadline = Date.now() + 2000
+                while (Date.now() < loaderDeadline && (await hasVisibleLoader(page))) {
+                  await page.waitForTimeout(200).catch(() => {})
+                }
+              }
+              await waitForAnimationsSettled(page, 400)
+            } else {
+              await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
+              if (await hasVisibleLoader(page)) {
+                const loaderDeadline = Date.now() + 6_000
+                while (Date.now() < loaderDeadline && (await hasVisibleLoader(page))) {
+                  await page.waitForTimeout(250).catch(() => {})
+                }
+              }
+              const deadline = Date.now() + 1500
+              while (Date.now() < deadline) {
+                const btnDisabled = await loc.isDisabled().catch(() => false)
+                if (!btnDisabled) break
+                await page.waitForTimeout(150)
+              }
+              await waitForAnimationsSettled(page, 800)
             }
-            const deadline = Date.now() + 1500
-            while (Date.now() < deadline) {
-              const btnDisabled = await loc.isDisabled().catch(() => false)
-              if (!btnDisabled) break
-              await page.waitForTimeout(150)
-            }
-            await waitForAnimationsSettled(page, 800)
           }
 
           if (!isSubmission && obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
@@ -1225,7 +1316,7 @@ async function executeAction(
             summary: `Clicked "${label}"`,
           }
         } finally {
-          if (isSubmission) {
+          if (trackReqs) {
             page.off('domcontentloaded', onNavEvent)
             page.off('load', onNavEvent)
             page.off('request', onRequest)

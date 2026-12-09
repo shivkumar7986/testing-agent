@@ -645,18 +645,28 @@ export async function verifyExpectation(
     }
   }
 
+  const urlChanged = post.pathname !== pre.pathname || post.url !== pre.url
+  const isErrorPage =
+    /\b(404|403|500|502|503|not\s+found|server\s+error|something\s+went\s+wrong|access\s+denied)\b/i.test(
+      `${post.title} ${post.headings.slice(0, 2).join(' ')}`
+    )
+  const routeChangedCleanly = urlChanged && !isErrorPage
+
   // Do not false-fail text_appears when a clean route navigation succeeded with zero errors
   if (!met && !ctx?.isSubmission && expect.kind === 'text_appears') {
     const preBase = pre.pathname.split('?')[0]
     const postBase = post.pathname.split('?')[0]
+    const hasMutatingOrServerFailure = sameOriginFailedReqs.some(
+      (r) => r.status >= 500 || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method.toUpperCase())
+    )
     if (
       postBase !== preBase &&
+      !isErrorPage &&
       newErrors.length === 0 &&
-      post.telemetry.consoleErrors.length === 0 &&
-      sameOriginFailedReqs.length === 0
+      !hasMutatingOrServerFailure
     ) {
       met = true
-      detail = `Navigated cleanly to ${post.pathname}`
+      detail = `Navigated to ${post.pathname}`
     }
   }
 
@@ -683,17 +693,12 @@ export async function verifyExpectation(
                 r.resourceType === 'xhr' ||
                 r.resourceType === 'fetch') &&
               r.status !== null &&
-              (r.status === 0 || r.status >= 400)
+              (r.status === 0 || r.status >= 400) &&
+              !(routeChangedCleanly && r.status === 0 && !MUTATING_METHODS.has(r.method.toUpperCase()))
           )
           .map((r) => ({ method: r.method, url: r.url, status: r.status ?? 0 }))
       : sameOriginFailedReqs
 
-    const urlChanged = post.pathname !== pre.pathname || post.url !== pre.url
-    const isErrorPage =
-      /\b(404|403|500|502|503|not\s+found|server\s+error|something\s+went\s+wrong|access\s+denied)\b/i.test(
-        `${post.title} ${post.headings.slice(0, 2).join(' ')}`
-      )
-    const routeChangedCleanly = urlChanged && !isErrorPage
     const modalClosed = post.dialogs.length < pre.dialogs.length
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
