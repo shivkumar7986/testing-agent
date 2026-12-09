@@ -210,27 +210,50 @@ function isPasswordInputElement(e: Observation['elements'][number]): boolean {
 }
 
 function isLoginPromptVisible(obs: Observation): boolean {
-  const dialogPwdCount =
+  const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
+  const dialogPwdCount = dialogEls.filter(isPasswordInputElement).length
+  const scopeEls =
     obs.dialogs.length > 0
-      ? obs.elements.filter((e) => e.inDialog && isPasswordInputElement(e)).length
-      : 0
-  const scopeEls = dialogPwdCount > 0 ? obs.elements.filter((e) => e.inDialog) : obs.elements
+      ? dialogEls
+      : dialogPwdCount > 0
+        ? dialogEls
+        : obs.elements
   const passwordCount = scopeEls.filter(isPasswordInputElement).length
   const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
   const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(obs.pathname || '')
+  const hasRegHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some((h) =>
+    /\b(regist|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join\s+us)\b/i.test(
+      h
+    )
+  )
 
   if (passwordCount === 0) {
-    if (isRegRoute && !hasLoginModal) return false
-    const onAuthRouteOrModal =
-      /(login|sign[-_]?in|auth)/i.test(obs.pathname || '') || hasLoginModal
-    if (!onAuthRouteOrModal) return false
+    if ((isRegRoute || hasRegHeading) && !hasLoginModal) return false
+    const hasLoginContext =
+      /(login|sign[-_]?in|auth)/i.test(obs.pathname || '') ||
+      hasLoginModal ||
+      obs.headings.some((h) => /^\s*(sign\s*in|log\s*in|member\s*login|account\s*login)\s*$/i.test(h)) ||
+      obs.forms.some((f) => /\b(sign\s*in|log\s*in)\b/i.test(`${f.id || ''} ${f.nextBtn?.name || ''}`)) ||
+      scopeEls.some(
+        (e) =>
+          e.region !== 'header' &&
+          e.region !== 'footer' &&
+          /\b(forgot\s+password|sign\s*in\s+with\s+google|not\s+registered|join\s+us)\b/i.test(e.name || '')
+      )
+    if (!hasLoginContext) return false
     const hasIdentifierInput = scopeEls.some(
       (e) =>
-        e.widget === 'email' ||
-        (e.role === 'textbox' && /\b(email|user\s*name|phone|login|account)\b/i.test(e.name || ''))
+        e.region !== 'footer' &&
+        e.widget !== 'search' &&
+        !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+        (e.widget === 'email' ||
+          (e.role === 'textbox' &&
+            /\b(email|e-mail|user\s*name|phone|login|account)\b/i.test(e.name || '')))
     )
     const hasStepOneBtn = scopeEls.some(
       (e) =>
+        e.region !== 'header' &&
+        e.region !== 'footer' &&
         (e.role === 'button' || e.role === 'submit') &&
         /\b(continue|next|sign\s*in|log\s*in)\b/i.test(e.name || '') &&
         !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
@@ -1293,6 +1316,65 @@ export async function runAutonomous(
           )
         }
 
+        if (action.type === 'fill' && typeof action.valueRef === 'string') {
+          const activeSecretMatch = action.valueRef.match(/^secret:(active\.(?:username|password))$/i)
+          if (activeSecretMatch) {
+            const secretKey = activeSecretMatch[1].toLowerCase()
+            let hasSecret = true
+            try {
+              opts.vault.resolve(`{{secret:${secretKey}}}`)
+            } catch {
+              hasSecret = false
+            }
+            if (!hasSecret && loginCredState === 'unresolved' && hooks.onCredentialNeeded) {
+              if (opts.onFrame) {
+                const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+                if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
+              }
+              const savedCreds = opts.availableCredentials ?? []
+              const credRes = await hooks.onCredentialNeeded({
+                requestId: crypto.randomUUID(),
+                runId: opts.runId,
+                runNumber: opts.runNumber,
+                taskTitle: opts.taskTitle,
+                websiteId: opts.websiteId || '',
+                websiteName: opts.websiteName || 'Target Website',
+                purpose: 'login',
+                mode: savedCreds.length > 0 ? 'select' : 'input',
+                allowSkipToDummy: false,
+                savedCredentials: savedCreds,
+                reason: 'Select a saved account or enter login credentials to continue.',
+                expiresAt: new Date(Date.now() + 180_000).toISOString(),
+              })
+              if (await hooks.shouldCancel?.()) {
+                reason = 'cancelled'
+                batchTruncated = true
+                break
+              }
+              if (credRes?.ok) {
+                loginCredState = 'ready'
+                activeLoginLabel = credRes.username || ''
+                lastLoginFailureReason = ''
+              } else {
+                loginCredState = 'cancelled'
+                blockedReasons.push('Login credentials cancelled or timed out')
+                pendingNotes.push(
+                  'User skipped/cancelled or timed out providing login credentials. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
+                )
+                batchTruncated = true
+                break
+              }
+            } else if (!hasSecret) {
+              blockedReasons.push(`Missing vault secret "${action.valueRef}"`)
+              pendingNotes.push(
+                'Login credentials are not available in vault. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
+              )
+              batchTruncated = true
+              break
+            }
+          }
+        }
+
         const verdict = actionPolicy.check(action, currentObs, memory.item(decision.checklistItemId))
         if (verdict.kind === 'block') {
           blockedReasons.push(verdict.reason)
@@ -1325,7 +1407,8 @@ export async function runAutonomous(
           currentObs,
           opts.policy.baseUrl,
           opts.vault,
-          hooks.onStandardCheck
+          hooks.onStandardCheck,
+          { afterMutation: mutatedInTurn }
         )
         lastActionSettled = Boolean(res.alreadySettled)
 
@@ -1367,7 +1450,11 @@ export async function runAutonomous(
 
         if (res.error) {
           const scrubbedErr = opts.vault.scrub(res.error)
-          if (/DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)) {
+          const isStalePostMutationDisable = mutatedInTurn && /\bDISABLED\b/.test(scrubbedErr)
+          if (
+            !isStalePostMutationDisable &&
+            /DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)
+          ) {
             memory.markHardBlocked(currentObs.fingerprint, action, targetSig)
           }
           pendingNotes.push(`Action error: ${scrubbedErr}. Try another element, value, or mark item blocked/failed.`)
@@ -1487,7 +1574,7 @@ export async function runAutonomous(
             !isLoginActionClick &&
             !isNonSubmitDialogBtn &&
             (currentObs.forms.length > 0 || currentObs.dialogs.length > 0 || Boolean(targetEl?.inDialog)) &&
-            /\b(submit|register|processing|apply\s+(?:temporary|details|for\s+this\s+job)|confirm\s+application)\b/i.test(
+            /\b(submit|register|join(?:\s+\w+)?|create\s*account|sign\s*up|processing|apply\s+(?:temporary|details|for\s+this\s+job)|confirm\s+application)\b/i.test(
               clickedLabel
             )
           const isDialogFormActionClick =

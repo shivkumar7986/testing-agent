@@ -771,22 +771,49 @@ async function detectForm(
         ((b as HTMLInputElement).value || b.textContent || '').replace(/\s+/g, ' ').trim()
 
       const hasPasswordField = fields.some((f) => f.kind === 'password')
-      const modalTitleTxt = activeModal?.querySelector('h1, h2, h3, h4, .modal-title')?.textContent || ''
+      const modalTitleTxt = activeModal?.querySelector('h1, h2, h3, h4, h5, .modal-title')?.textContent || ''
+      const formHeadingTxt = `${formName} ${modalTitleTxt}`
+      const isRegistrationFormOrModal =
+        /\b(regist|sign\s*up|create\s*account|join(?:\s+\w+)?|get\s*started)\b/i.test(formHeadingTxt)
       const isLoginFormOrModal =
-        /\b(log\s*in|sign\s*in)\b/i.test(`${formName} ${modalTitleTxt}`) ||
-        (hasPasswordField &&
-          fields.length <= 4 &&
-          !/\b(regist|sign\s*up|create\s*account)\b/i.test(`${formName} ${modalTitleTxt}`))
+        (!isRegistrationFormOrModal && /\b(log\s*in|sign\s*in)\b/i.test(formHeadingTxt)) ||
+        (hasPasswordField && fields.length <= 4 && !isRegistrationFormOrModal)
+
+      const authSwitchPhraseRe =
+        /\b(already\s+have\s+(?:a|an)\s+account|not\s+registered|don'?t\s+have\s+an?\s+account|forgot\s+(?:your\s+)?password|sign\s*in\s*with\s*(?:google|facebook|apple|github)|continue\s+with\s*(?:google|facebook|apple|github))\b/i
+      const oauthProviderRe = /\b(google|facebook|apple|github|microsoft|linkedin)\b/i
 
       const isDisallowedAuthAnchor = (b: Element) => {
         const txt = getSubmitControlText(b)
-        const isAnchor = b.tagName.toLowerCase() === 'a'
-        const href = isAnchor ? (b.getAttribute('href') || '').trim() : ''
-        const hasHref = Boolean(href && href !== '#')
-        if (isAnchor && hasHref && /\b(sign\s*up|create\s*account|forgot)\b/i.test(txt)) {
+        if (!txt) return false
+        if (oauthProviderRe.test(txt) || authSwitchPhraseRe.test(txt)) {
           return true
         }
-        if (isLoginFormOrModal && /\b(sign\s*up|create\s*account|forgot)\b/i.test(txt)) {
+        const tag = b.tagName.toLowerCase()
+        const isAnchor = tag === 'a'
+        const isNativeSubmit =
+          (tag === 'button' && ((b as HTMLButtonElement).type || 'submit').toLowerCase() === 'submit') ||
+          (tag === 'input' && (b as HTMLInputElement).type.toLowerCase() === 'submit')
+        if (!isNativeSubmit) {
+          const wrap = b.closest('p, small, span, li, div')
+          if (
+            wrap &&
+            !wrap.querySelector('input:not([type="hidden"]), select, textarea') &&
+            (wrap.textContent || '').trim().length <= 160 &&
+            authSwitchPhraseRe.test((wrap.textContent || '').replace(/\s+/g, ' ').trim())
+          ) {
+            return true
+          }
+        }
+        const href = isAnchor ? (b.getAttribute('href') || '').trim() : ''
+        const hasHref = Boolean(href && href !== '#' && !/^javascript:/i.test(href))
+        if (isAnchor && hasHref && /\b(sign\s*up|sign\s*in|log\s*in|create\s*account|forgot)\b/i.test(txt)) {
+          return true
+        }
+        if (isLoginFormOrModal && /\b(sign\s*up|create\s*account|register|join\s+now|forgot)\b/i.test(txt)) {
+          return true
+        }
+        if (isRegistrationFormOrModal && /\b(sign\s*in|log\s*in|forgot)\b/i.test(txt)) {
           return true
         }
         return false
@@ -794,10 +821,30 @@ async function detectForm(
 
       const isSubmitText = (b: Element) => {
         if (isDisallowedAuthAnchor(b)) return false
-        return /sign\s*in|log\s*in|sign\s*up|register|submit|save|create|preview|next|continue/i.test(
+        return /\b(sign\s*in|log\s*in|sign\s*up|register|join(?:\s+\w+)?|get\s*started|submit|save|create|preview|next|continue)\b/i.test(
           getSubmitControlText(b)
         )
       }
+
+      const nativeSubmitBtn =
+        Array.from(targetForm.querySelectorAll('button[type="submit"], input[type="submit"]')).find(
+          (b) => isVisibleEl(b) && isAllowedInTarget(b) && !isDisallowedAuthAnchor(b)
+        ) || null
+
+      const loginSubmitBtn = isLoginFormOrModal
+        ? Array.from(targetForm.querySelectorAll('button, input[type="button"], [role="button"]')).find(
+            (b) =>
+              isVisibleEl(b) &&
+              isAllowedInTarget(b) &&
+              !isDisallowedAuthAnchor(b) &&
+              /\b(login|log\s*in|sign\s*in|submit)\b/i.test(getSubmitControlText(b))
+          ) || null
+        : null
+
+      const primaryButtonSubmit =
+        Array.from(targetForm.querySelectorAll('button, input[type="button"], [role="button"]')).find(
+          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)
+        ) || null
 
       const validHintEl =
         hintEl &&
@@ -806,7 +853,7 @@ async function detectForm(
         isAllowedInTarget(hintEl) &&
         !isDisallowedAuthAnchor(hintEl) &&
         (hintEl.tagName.toLowerCase() === 'button' ||
-          (hintEl.tagName.toLowerCase() === 'a' && !isLoginFormOrModal) ||
+          (hintEl.tagName.toLowerCase() === 'a' && !isLoginFormOrModal && !nativeSubmitBtn && !primaryButtonSubmit) ||
           hintEl.getAttribute('role') === 'button' ||
           (hintEl.tagName.toLowerCase() === 'input' &&
             ['submit', 'button'].includes((hintEl as HTMLInputElement).type.toLowerCase()))) &&
@@ -814,27 +861,17 @@ async function detectForm(
           ? hintEl
           : null
 
-      const nativeSubmitBtn =
-        Array.from(targetForm.querySelectorAll('button[type="submit"], input[type="submit"]')).find(
-          (b) => isVisibleEl(b) && isAllowedInTarget(b)
+      const styledAnchorSubmit =
+        Array.from(targetForm.querySelectorAll('a.btn, a[class*="btn"], a[role="button"]')).find(
+          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)
         ) || null
-
-      const loginSubmitBtn = isLoginFormOrModal
-        ? Array.from(targetForm.querySelectorAll('button, input[type="button"], [role="button"]')).find(
-            (b) =>
-              isVisibleEl(b) &&
-              isAllowedInTarget(b) &&
-              /\b(login|log\s*in|sign\s*in|submit)\b/i.test(getSubmitControlText(b))
-          ) || null
-        : null
 
       const submitEl =
         validHintEl ||
         nativeSubmitBtn ||
         loginSubmitBtn ||
-        Array.from(
-          targetForm.querySelectorAll('button, input[type="button"], [role="button"], a.btn, a[class*="btn"]')
-        ).find((b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)) ||
+        primaryButtonSubmit ||
+        styledAnchorSubmit ||
         Array.from(targetForm.querySelectorAll('a')).find(
           (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)
         ) ||

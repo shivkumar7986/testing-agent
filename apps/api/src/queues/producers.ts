@@ -417,8 +417,6 @@ async function executeAutonomousRun(params: {
             const p = response.password
             vault.set('reg.username', u)
             vault.set('reg.password', p)
-            vault.set('active.username', u)
-            vault.set('active.password', p)
             emitRunEvent(runId, 'run.credential_resolved', {
               requestId: livePrompt.requestId,
               runId,

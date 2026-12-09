@@ -371,12 +371,18 @@ async function observeFrameElements(
 
         const fixedDialogs = Array.from(document.querySelectorAll(fallbackSel)).filter((el) => {
           if (!isDialogVis(el)) return false
+          if (el.matches('header, nav, footer, main') || el.closest('header, nav, footer')) return false
           const s = window.getComputedStyle(el)
           const r = el.getBoundingClientRect()
           const z = parseInt(s.zIndex || '0', 10)
+          const effZ = Number.isFinite(z) ? z : 0
           if (parseFloat(s.opacity || '1') <= 0.2) return false
-          if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || z >= 50)) return true
-          if (s.position === 'fixed' && r.width > 240 && r.height > 180) {
+          if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || effZ >= 50)) return true
+          if (
+            (s.position === 'fixed' || (s.position === 'absolute' && effZ >= 20)) &&
+            r.width > 240 &&
+            r.height > 160
+          ) {
             const ctrlCount = Array.from(
               el.querySelectorAll('input:not([type="hidden"]), select, textarea, button')
             ).filter(isVis).length
@@ -384,7 +390,141 @@ async function observeFrameElements(
           }
           return false
         })
-        return pickTopDialog(fixedDialogs)
+        if (fixedDialogs.length > 0) return pickTopDialog(fixedDialogs)
+
+        // Fallback for custom modal overlays without role="dialog" or ".modal" class names
+        const isBackdropWrapperRect = (rect: DOMRect) =>
+          rect.width >= window.innerWidth * 0.85 && rect.height >= window.innerHeight * 0.85
+
+        const unwrapModalCard = (overlay: Element): Element => {
+          const or = overlay.getBoundingClientRect()
+          if (!isBackdropWrapperRect(or)) return overlay
+          const totalInputs = Array.from(
+            overlay.querySelectorAll('input:not([type="hidden"]), select, textarea')
+          ).filter(isVis).length
+          const cards = Array.from(overlay.querySelectorAll('div, section, article, form')).filter((c) => {
+            if (!isVis(c)) return false
+            const cr = c.getBoundingClientRect()
+            if (cr.width < 260 || cr.width > window.innerWidth * 0.9 || cr.height < 160) return false
+            const hasInputsOrForm =
+              Boolean(c.querySelector('form')) ||
+              Array.from(c.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(isVis)
+            const hasHeading = Array.from(
+              c.querySelectorAll('h1, h2, h3, h4, h5, [class*="title" i], [class*="heading" i]')
+            ).some(isVis)
+            if (!hasInputsOrForm && !hasHeading) return false
+            if (totalInputs > 0) {
+              const cardInputs = Array.from(
+                c.querySelectorAll('input:not([type="hidden"]), select, textarea')
+              ).filter(isVis).length
+              return cardInputs === totalInputs
+            }
+            return true
+          })
+          // Shallowest card covering all controls keeps headings, close icon, and form together
+          return cards[0] || overlay
+        }
+
+        const authOrFormHeadingRe =
+          /\b(sign\s*in|log\s*in|sign\s*up|register|join(?:\s+\w+)?|otp|verif(?:y|ication)|forgot\s+password|create\s+account)\b/i
+        const closeTriggerMetaRe =
+          /(?:close|dismiss|fa-times|fa-close|modal[-_]?close|popup[-_]?close|btn[-_]?close|icon[-_]?close|\btimes\b|\bcancel\b)/i
+
+        const customOverlays = Array.from(
+          document.querySelectorAll(
+            'body > div, body > section, #__next > div, #root > div, [class*="overlay" i], [class*="backdrop" i], [class*="fixed" i], [id*="modal" i], [id*="popup" i], [id*="dialog" i], [id*="auth" i], [style*="z-index"]'
+          )
+        )
+          .filter((el) => {
+            if (!isDialogVis(el)) return false
+            if (['HTML', 'BODY', 'MAIN', 'HEADER', 'NAV', 'FOOTER'].includes(el.tagName)) return false
+            if (['root', '__next', 'app'].includes(el.id)) return false
+            if (el.closest('header, nav, footer')) return false
+            if (
+              el.matches(
+                '[role="menu"], [role="listbox"], [data-sonner-toast], .Toastify__toast, .alert, .toast, .toast-message'
+              )
+            ) {
+              return false
+            }
+            const s = window.getComputedStyle(el)
+            const r = el.getBoundingClientRect()
+            const z = parseInt(s.zIndex || '0', 10)
+            const effZ = Number.isFinite(z) ? z : 0
+            if (parseFloat(s.opacity || '1') <= 0.2) return false
+            const isFloatingOverlay =
+              s.position === 'fixed' || (s.position === 'absolute' && effZ >= 10)
+            if (!isFloatingOverlay || r.width < 260 || r.height < 160) return false
+            if (isBackdropWrapperRect(r) && s.position !== 'fixed' && effZ < 10) return false
+
+            const visInputs = Array.from(
+              el.querySelectorAll('input:not([type="hidden"]), select, textarea')
+            ).filter(isVis)
+            const visBtns = Array.from(
+              el.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
+            ).filter(isVis)
+            const hasFormOrInputs =
+              (Boolean(el.querySelector('form')) && visBtns.length >= 1) ||
+              (visInputs.length >= 1 && visBtns.length >= 1)
+            const hasAnyInputOrBtn = visInputs.length >= 1 || visBtns.length >= 1
+            if (!hasFormOrInputs && !hasAnyInputOrBtn) return false
+
+            const hasCloseCtrl = Array.from(
+              el.querySelectorAll('button, [role="button"], a, span, i, img')
+            ).some((c) => {
+              if (!isVis(c)) return false
+              const meta = [
+                c.getAttribute('aria-label') || '',
+                c.getAttribute('title') || '',
+                c.getAttribute('alt') || '',
+                c.getAttribute('src') || '',
+                typeof (c as HTMLElement).className === 'string' ? (c as HTMLElement).className : '',
+                c.id || '',
+              ].join(' ')
+              if (closeTriggerMetaRe.test(meta)) return true
+              return /^(×|✕|x)$/i.test(norm(c.textContent || ''))
+            })
+            const hasAuthHeading = Array.from(
+              el.querySelectorAll('h1, h2, h3, h4, h5, [class*="title" i], [class*="heading" i], legend')
+            ).some((h) => isVis(h) && authOrFormHeadingRe.test(norm(h.textContent || '')))
+            const bgMatch = (s.backgroundColor || '').match(
+              /rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*([0-9.]+))?\s*\)/i
+            )
+            const bgAlpha = bgMatch?.[1] !== undefined ? parseFloat(bgMatch[1]) : 1
+            const hasInnerCard =
+              isBackdropWrapperRect(r) &&
+              Array.from(el.querySelectorAll('div, section, article, form')).some((c) => {
+                if (!isVis(c)) return false
+                const cr = c.getBoundingClientRect()
+                if (cr.width < 260 || cr.width > window.innerWidth * 0.9 || cr.height < 160) return false
+                return (
+                  Boolean(c.querySelector('form')) ||
+                  Array.from(c.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(isVis) ||
+                  Array.from(c.querySelectorAll('h1, h2, h3, h4, h5')).some(isVis)
+                )
+              })
+            const hasBackdrop =
+              hasInnerCard ||
+              (isBackdropWrapperRect(r) && bgAlpha >= 0.15) ||
+              Boolean(s.backdropFilter && s.backdropFilter !== 'none')
+            const isCenteredAuthCard =
+              r.width < window.innerWidth * 0.95 &&
+              r.left > 0 &&
+              r.right < window.innerWidth &&
+              visInputs.some((i) =>
+                ['password', 'email'].includes(((i as HTMLInputElement).type || '').toLowerCase())
+              )
+            if (hasAuthHeading && hasAnyInputOrBtn && (hasBackdrop || hasFloatingModalLikePosition(s, effZ))) {
+              return true
+            }
+            return hasFormOrInputs && (hasCloseCtrl || hasBackdrop || isCenteredAuthCard)
+          })
+          .map(unwrapModalCard)
+        return pickTopDialog(customOverlays)
+
+        function hasFloatingModalLikePosition(style: CSSStyleDeclaration, effZ: number) {
+          return style.position === 'fixed' || effZ >= 10
+        }
       }
 
       const activeDialog = findActiveDialog()
@@ -1643,10 +1783,29 @@ async function observeFrameElements(
       const alerts = Array.from(alertSet)
 
       const NEXT_OR_SUBMIT_RE =
-        /\b(preview|next|continue|submit|register|save|create|login|log\s*in|sign\s*in|sign\s*up|apply|confirm)\b/i
+        /\b(preview|next|continue|submit|register|join(?:\s+\w+)?|get\s*started|save|create|login|log\s*in|sign\s*in|sign\s*up|apply|confirm)\b/i
       const NEXT_OR_SUBMIT_LINK_RE =
         /\b(preview|next|continue|submit|register|save|create|login|log\s*in|sign\s*in|apply|confirm)\b/i
       const OAUTH_RE = /\b(google|facebook|apple|github|microsoft|linkedin)\b/i
+      const AUTH_SWITCH_TEXT_RE =
+        /\b(already\s+have\s+(?:a|an)\s+account|not\s+registered|don'?t\s+have\s+an?\s+account|forgot\s+(?:your\s+)?password|sign\s*in\s*with\s*(?:google|facebook|apple|github)|continue\s+with\s*(?:google|facebook|apple|github))\b/i
+
+      const isAuthSwitchLinkNode = (agentId: string): boolean => {
+        const node = agentElMap.get(agentId) || document.querySelector(`[data-agent-id="${agentId}"]`)
+        if (!node) return false
+        const txt = norm((node as HTMLInputElement).value || node.textContent || '')
+        if (AUTH_SWITCH_TEXT_RE.test(txt)) return true
+        const wrap = node.closest('p, small, span, li, div')
+        if (
+          wrap &&
+          !wrap.querySelector('input:not([type="hidden"]), select, textarea') &&
+          norm(wrap.textContent || '').length <= 160 &&
+          AUTH_SWITCH_TEXT_RE.test(norm(wrap.textContent || ''))
+        ) {
+          return true
+        }
+        return false
+      }
 
       const isActionLinkWithoutHref = (agentId: string): boolean => {
         const node = agentElMap.get(agentId) || document.querySelector(`[data-agent-id="${agentId}"]`)
@@ -1720,16 +1879,19 @@ async function observeFrameElements(
           const btnCandidates = taggedInForm.filter(
             (e) =>
               !OAUTH_RE.test(e.name) &&
+              !(e.role === 'link' && isAuthSwitchLinkNode(e.id)) &&
               (e.role === 'button'
                 ? NEXT_OR_SUBMIT_RE.test(e.name)
                 : e.role === 'link' && isActionLinkWithoutHref(e.id) && NEXT_OR_SUBMIT_LINK_RE.test(e.name))
           )
+          const buttonOnlyCandidates = btnCandidates.filter((b) => b.role === 'button')
+          const candidatePool = buttonOnlyCandidates.length > 0 ? buttonOnlyCandidates : btnCandidates
           const primaryBtn =
-            btnCandidates.find((b) =>
+            candidatePool.find((b) =>
               (agentElMap.get(b.id) || document.querySelector(`[data-agent-id="${b.id}"]`))?.matches(
                 'button[type="submit"], input[type="submit"]'
               )
-            ) || btnCandidates[btnCandidates.length - 1]
+            ) || candidatePool[candidatePool.length - 1]
 
           return {
             id: f.id || `form-${fIdx + 1}`,
@@ -1895,8 +2057,14 @@ async function observeFrameElements(
         ? Array.from(activeDialog.querySelectorAll('button, [role="button"], a, span, div')).find((b) => {
           if (!isVis(b) || !b.getAttribute('data-agent-id')) return false
           if (b.classList.contains('ui-dialog-titlebar-close')) return false
-          const label = norm(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''} ${b.id || ''}`)
-          return /^(\s*(×|✕|x|close|cancel|dismiss)\s*)$/i.test(label) || /closebutton/i.test(b.id || '')
+          const label = norm(
+            `${b.getAttribute('aria-label') || ''} ${b.textContent || ''} ${b.id || ''} ${typeof (b as HTMLElement).className === 'string' ? (b as HTMLElement).className : ''}`
+          )
+          return (
+            /^(\s*(×|✕|x|close|cancel|dismiss)\s*)$/i.test(label) ||
+            /closebutton/i.test(b.id || '') ||
+            /\bclose\b/i.test(b.getAttribute('aria-label') || '')
+          )
         })
         : null
 
@@ -1910,12 +2078,18 @@ async function observeFrameElements(
         })
         : null
 
+      const dialogHeadingEl = activeDialog
+        ? Array.from(
+            activeDialog.querySelectorAll(
+              'h1,h2,h3,h4,h5,.modal-title,.jconfirm-title,[class*="title" i],[class*="heading" i]'
+            )
+          ).find((h) => isVis(h) && Boolean(norm(h.textContent || '')))
+        : null
+
       const dialogs = activeDialog
         ? [
           {
-            title: norm(
-              activeDialog.querySelector('h1,h2,h3,h4,.modal-title,.jconfirm-title')?.textContent || 'Dialog'
-            ).slice(0, 80),
+            title: norm(dialogHeadingEl?.textContent || 'Dialog').slice(0, 80),
             closeId: closeEl?.getAttribute('data-agent-id') || undefined,
             confirmId: confirmEl?.getAttribute('data-agent-id') || undefined,
             confirmLabel: confirmEl

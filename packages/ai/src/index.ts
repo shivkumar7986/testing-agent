@@ -441,6 +441,10 @@ function clampStr(val: unknown, max: number): string {
 
 function clampStructuredOutput(raw: any): void {
   if (!raw || typeof raw !== 'object') return
+  if (typeof raw.startPath === 'string') {
+    const trimmedPath = raw.startPath.trim()
+    raw.startPath = !trimmedPath || /[{}\s]/.test(trimmedPath) ? '/' : trimmedPath
+  }
   if (typeof raw.thought === 'string') raw.thought = clampStr(raw.thought, 300)
   if (raw.expect && typeof raw.expect === 'object' && typeof raw.expect.text === 'string') {
     raw.expect.text = clampStr(raw.expect.text, 200)

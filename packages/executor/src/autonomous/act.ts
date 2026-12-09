@@ -187,10 +187,10 @@ interface ClickSubmitMeta {
 const AUTH_LOGIN_LABEL_RE = /\b(log\s*in|sign\s*in)\b/i
 
 const FINAL_SUBMIT_EXPLICIT_RE =
-  /\b(register|submit(?:\s+application)?|send\s+application|apply\s+(?:temporary\s+details|details|for\s+this\s+job|changes|and\s+submit)|create\s+(?:account|user|profile)|finish|complete\s+(?:registration|application|order)|place\s+order|checkout|save\s+(?:profile|account|changes|user|form|application))\b/i
+  /\b(register|join(?:\s+(?:epage|now|free|today|us))?|sign\s*up|get\s*started|submit(?:\s+application)?|send\s+application|apply\s+(?:temporary\s+details|details|for\s+this\s+job|changes|and\s+submit)|create\s+(?:account|user|profile)|finish|complete\s+(?:registration|application|order)|place\s+order|checkout|save\s+(?:profile|account|changes|user|form|application))\b/i
 
 const NON_FINAL_ACTION_RE =
-  /\b(add\s*image|crop|close|cancel|dismiss|preview|next|continue|back|previous|sign\s*up|apply\s*now|ok|confirm\s*crop|reset|clear)\b/i
+  /\b(add\s*image|crop|close|cancel|dismiss|preview|next|continue|back|previous|apply\s*now|ok|confirm\s*crop|reset|clear)\b/i
 
 const SEARCH_ACTION_RE = /\b(search|filter|find|go)\b/i
 
@@ -202,6 +202,7 @@ function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   if (AUTH_LOGIN_LABEL_RE.test(label)) return false
   if (SEARCH_ACTION_RE.test(label) || NON_FINAL_ACTION_RE.test(label)) return false
   if (/\b(apply\s*now|apply\s*filter|apply\s*crop)\b/i.test(label)) return false
+  if (/\bsign\s*up\b/i.test(label) && (!meta.inForm || meta.formFieldCount < 2)) return false
   if (meta.isNativeSubmit && meta.formFieldCount >= 1) return true
   if (meta.inForm && meta.formFieldCount >= 1 && /\bapply\b/i.test(label)) return true
   if (
@@ -485,10 +486,11 @@ export async function act(
   obs: Observation,
   baseUrl: string,
   vault: SecretVault,
-  onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void
+  onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void,
+  actOpts?: { afterMutation?: boolean }
 ): Promise<ActResult> {
   try {
-    return await executeAction(page, action, obs, baseUrl, vault, onStandardCheck)
+    return await executeAction(page, action, obs, baseUrl, vault, onStandardCheck, actOpts)
   } catch (err: any) {
     const rawMsg = String(err?.message || err).split('\n')[0]
     const msg = vault.scrub(rawMsg).slice(0, 220)
@@ -506,7 +508,8 @@ async function executeAction(
   obs: Observation,
   baseUrl: string,
   vault: SecretVault,
-  onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void
+  onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void,
+  actOpts?: { afterMutation?: boolean }
 ): Promise<ActResult> {
   switch (action.type) {
     case 'finish':
@@ -712,18 +715,6 @@ async function executeAction(
       const label = elInfo?.name || action.agentId
 
       if (action.type === 'click') {
-        const isDisabled = await loc.isDisabled().catch(() => false)
-        const cssDisabled = await loc
-          .evaluate((el) => el.classList.contains('disabled') || getComputedStyle(el).pointerEvents === 'none')
-          .catch(() => false)
-        if (isDisabled || cssDisabled) {
-          return {
-            stale: false,
-            error: `Button "${label}" is DISABLED — fill remaining missing_required fields in FORM_STATUS first.`,
-            summary: `Click "${label}" skipped (disabled)`,
-          }
-        }
-
         const clickMeta: ClickSubmitMeta = await loc
           .evaluate((el) => {
             const countVisibleFields = (root: Element | null, selector: string) =>
@@ -783,6 +774,35 @@ async function executeAction(
           .catch(() => ({ isNativeSubmit: false, inForm: false, formFieldCount: 0, inCropOrAlertDialog: false }))
 
         const isSubmission = isFinalSubmitClick(label, clickMeta)
+        const isSubmitOrCta =
+          isSubmission ||
+          Boolean(actOpts?.afterMutation) ||
+          clickMeta.isNativeSubmit ||
+          /\b(join(?:\s+\w+)?|sign\s*up|sign\s*in|log\s*in|register|create\s*account|submit|save|apply|continue|next|verify|confirm|get\s*started)\b/i.test(
+            label
+          )
+
+        let isDisabled = await loc.isDisabled().catch(() => false)
+        let cssDisabled = await loc
+          .evaluate((el) => el.classList.contains('disabled') || getComputedStyle(el).pointerEvents === 'none')
+          .catch(() => false)
+        if ((isDisabled || cssDisabled) && isSubmitOrCta) {
+          const enableDeadline = Date.now() + 2500
+          while (Date.now() < enableDeadline && (isDisabled || cssDisabled)) {
+            await page.waitForTimeout(150).catch(() => {})
+            isDisabled = await loc.isDisabled().catch(() => false)
+            cssDisabled = await loc
+              .evaluate((el) => el.classList.contains('disabled') || getComputedStyle(el).pointerEvents === 'none')
+              .catch(() => false)
+          }
+        }
+        if (isDisabled || cssDisabled) {
+          return {
+            stale: false,
+            error: `Button "${label}" is DISABLED — fill remaining missing_required fields in FORM_STATUS first.`,
+            summary: `Click "${label}" skipped (disabled)`,
+          }
+        }
         let sawNavEvent = false
         let resolveNav: (() => void) | null = null
         const navPromise = isSubmission

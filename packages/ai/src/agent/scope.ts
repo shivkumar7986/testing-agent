@@ -12,17 +12,23 @@ export interface DraftScopeInput {
   signal?: AbortSignal
 }
 
+export function sanitizeStartPath(rawPath?: string): string {
+  const trimmed = (rawPath || '').trim()
+  if (!trimmed || /[{}\s]/.test(trimmed)) return '/'
+  return trimmed
+}
+
 export async function draftTestScope(provider: LLMProvider, input: DraftScopeInput) {
   const userContent = [
     `<goal>${input.goal}</goal>`,
-    `<start_path>${input.startPath}</start_path>`,
+    `<start_path>${sanitizeStartPath(input.startPath)}</start_path>`,
     input.loginPath ? `<login_path>${input.loginPath}</login_path>` : '',
     `<observation>\n${input.observationText}\n</observation>`,
   ]
     .filter(Boolean)
     .join('\n\n')
 
-  return provider.generateStructured({
+  const res = await provider.generateStructured({
     purpose: 'scope',
     system: SCOPE_SYSTEM_PROMPT,
     messages: [{ role: 'user', content: userContent }],
@@ -32,5 +38,12 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
     signal: input.signal,
     temperature: 0.1,
   })
+  return {
+    ...res,
+    data: {
+      ...res.data,
+      startPath: sanitizeStartPath(res.data.startPath),
+    },
+  }
 }
 

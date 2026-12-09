@@ -64,12 +64,29 @@ export async function verifyExpectation(
         met = post.pathname !== pre.pathname || post.url !== pre.url
         detail = met ? `Navigated to ${post.pathname}` : `URL stayed at ${post.pathname}`
         break
-      case 'dialog_opens':
-        met = post.dialogs.length > pre.dialogs.length || (post.hasFloatingPopup && !pre.hasFloatingPopup)
-        detail = met
+      case 'dialog_opens': {
+        const openedNewOverlay =
+          post.dialogs.length > pre.dialogs.length || (post.hasFloatingPopup && !pre.hasFloatingPopup)
+        const dialogInputsSig = (o: Observation) =>
+          o.elements
+            .filter((e) => e.inDialog && ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role))
+            .map((e) => `${e.role}:${e.widget || ''}:${(e.name || '').trim().toLowerCase()}`)
+            .join('|')
+        const modalViewSwitched =
+          !openedNewOverlay &&
+          pre.dialogs.length > 0 &&
+          post.dialogs.length >= pre.dialogs.length &&
+          (pre.dialogs.map((d) => d.title).join('|') !== post.dialogs.map((d) => d.title).join('|') ||
+            pre.headings.join('|') !== post.headings.join('|') ||
+            dialogInputsSig(pre) !== dialogInputsSig(post))
+        met = openedNewOverlay || modalViewSwitched
+        detail = openedNewOverlay
           ? `Overlay opened (${post.dialogs[0]?.title || 'Popup'})`
-          : 'No dialog or popup opened'
+          : modalViewSwitched
+            ? `Modal view switched (${post.dialogs[0]?.title || 'updated'})`
+            : 'No dialog or popup opened'
         break
+      }
       case 'dialog_closes':
         met =
           post.dialogs.length < pre.dialogs.length ||
@@ -102,8 +119,16 @@ export async function verifyExpectation(
           .join(' ')
           .toLowerCase()
 
-        const foundNow = needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint
-        const alreadyInPre = Boolean(needle && preHaystack.includes(needle))
+        const rawAlreadyInPre = Boolean(needle && preHaystack.includes(needle))
+        const preHasForgotPwdOnly =
+          needle.trim() === 'password' &&
+          !pre.elements.some((e) => e.widget === 'password') &&
+          pre.elements.some((e) => /\bforgot\s+password\b/i.test(e.name || ''))
+        const postHasPwdInput = post.elements.some((e) => e.widget === 'password')
+        const foundNow =
+          (needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint) ||
+          (preHasForgotPwdOnly && postHasPwdInput)
+        const alreadyInPre = rawAlreadyInPre && !(preHasForgotPwdOnly && postHasPwdInput)
 
         if (foundNow && alreadyInPre) {
           const preFieldKeys = pre.formState.map((s) => s.split(':')[0]).join(',')
@@ -201,9 +226,15 @@ export async function verifyExpectation(
       ]
         .join(' ')
         .toLowerCase()
-      const wasAlreadyInPre = Boolean(needle && preTextHaystack.includes(needle))
+      const preHasForgotPwdOnly =
+        needle.trim() === 'password' &&
+        !pre.elements.some((e) => e.widget === 'password') &&
+        pre.elements.some((e) => /\bforgot\s+password\b/i.test(e.name || ''))
+      const postHasPwdInput = post.elements.some((e) => e.widget === 'password')
+      const wasAlreadyInPre =
+        Boolean(needle && preTextHaystack.includes(needle)) && !(preHasForgotPwdOnly && postHasPwdInput)
       const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
-      if (bodyText.includes(needle)) {
+      if (bodyText.includes(needle) || (preHasForgotPwdOnly && postHasPwdInput)) {
         const sameRoute = post.pathname === pre.pathname
         const noNewDialog = post.dialogs.length === pre.dialogs.length
         const noNewHeading = pre.headings.join('|') === post.headings.join('|')
