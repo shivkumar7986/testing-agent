@@ -34,7 +34,10 @@ import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
 import { emitRunEvent, registerRunOwner } from '../realtime/eventBridge'
 
-function buildStdCheckResponseSummary(stdRes: Record<string, any>) {
+function buildStdCheckResponseSummary(
+  stdRes: Record<string, any>,
+  ctx?: { autonomousStepId?: string; checklistItemId?: string }
+) {
   const payload: Record<string, any> = {}
   if (stdRes.verifiedSummary) payload.verifiedSummary = stdRes.verifiedSummary
   if (stdRes.pageName) payload.pageName = stdRes.pageName
@@ -48,6 +51,8 @@ function buildStdCheckResponseSummary(stdRes: Record<string, any>) {
     payload.testedFields = stdRes.testedFields
   }
   if (stdRes.semanticSummary) payload.semanticSummary = stdRes.semanticSummary
+  if (ctx?.autonomousStepId) payload.autonomousStepId = ctx.autonomousStepId
+  if (ctx?.checklistItemId) payload.checklistItemId = ctx.checklistItemId
   return Object.keys(payload).length > 0 ? (payload as any) : undefined
 }
 
@@ -703,7 +708,7 @@ async function executeAutonomousRun(params: {
         })
         emitRunEvent(runId, 'run.finding', row)
       },
-      onStandardCheck: async (stdRes) => {
+      onStandardCheck: async (stdRes, stdCtx) => {
         const now = new Date()
         const scrubbedStdRes = {
           ...stdRes,
@@ -720,7 +725,7 @@ async function executeAutonomousRun(params: {
             endedAt: now,
             durationMs: stdRes.ms || 0,
             checkPerformed: vault.scrub(stdRes.ruleName),
-            responseSummary: buildStdCheckResponseSummary(scrubbedStdRes),
+            responseSummary: buildStdCheckResponseSummary(scrubbedStdRes, stdCtx),
             errorCategory: stdRes.status === 'failed' ? 'assertion_failed' : undefined,
             errorMessage: scrubbedStdRes.error,
           },
@@ -728,9 +733,16 @@ async function executeAutonomousRun(params: {
         emitRunEvent(runId, 'step.finished', stepLog)
       },
       onStep: async (ev) => {
-        totalSteps++
-        const status = ev.verify.verdict === 'met' ? 'passed' : 'failed'
-        if (status === 'passed') passedSteps++
+        const isInternal = Boolean(ev.internal || ev.executedActionsCount === 0)
+        const status: 'passed' | 'failed' | 'skipped' = isInternal
+          ? 'skipped'
+          : ev.verify.verdict === 'met'
+            ? 'passed'
+            : 'failed'
+        if (!isInternal) {
+          totalSteps++
+          if (status === 'passed') passedSteps++
+        }
         const now = new Date()
         const cleanThought = vault.scrub(ev.decision.thought)
         const cleanActions = ev.actionSummaries.map((s) => vault.scrub(s))
@@ -760,6 +772,10 @@ async function executeAutonomousRun(params: {
             checkPerformed: `${ev.stepId}: ${stepSummary}`.slice(0, 240),
             requestSummary: {
               autonomousStepId: ev.stepId,
+              internal: isInternal,
+              ...(ev.decision.checklistItemId
+                ? { checklistItemId: ev.decision.checklistItemId }
+                : {}),
               thought: cleanThought,
               actions: cleanActions,
               blockedReasons: cleanBlockedReasons,

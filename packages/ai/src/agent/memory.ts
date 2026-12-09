@@ -104,6 +104,13 @@ export interface SubmissionLedgerEntry {
   label: string
 }
 
+export interface TransitionOptions {
+  stepId?: string
+  reason?: string
+  force?: boolean
+  internal?: boolean
+}
+
 export class RunMemory {
   readonly scope: TestScope
   readonly visitedFingerprints = new Set<string>()
@@ -121,6 +128,9 @@ export class RunMemory {
     { verdict: 'met' | 'not_met' | 'unclear'; detail: string; isNavOrAuth: boolean }
   >()
   private readonly zeroChangeAttempts = new Map<string, number>()
+  private readonly itemFailureCounts = new Map<string, number>()
+  private readonly blockedAtStepIdx = new Map<string, number>()
+  private maxRecordedStepIdx = 0
   private consecutiveStalls = 0
   private consecutiveNoOpSteps = 0
   private consecutiveScrolls = 0
@@ -252,6 +262,76 @@ export class RunMemory {
     this.unclearStepIds.delete(stepId)
   }
 
+  transition(
+    itemId: string,
+    to: ChecklistItem['status'],
+    opts: TransitionOptions = {}
+  ): boolean {
+    const item = this.item(itemId)
+    if (!item) return false
+    const stepIdx = stepNumericIndex(opts.stepId)
+
+    if (opts.stepId && !opts.internal && !item.evidenceStepIds.includes(opts.stepId)) {
+      item.evidenceStepIds.push(opts.stepId)
+    }
+
+    if (!opts.force) {
+      if (item.status === 'passed' && to === 'in_progress') {
+        if (opts.internal || !opts.stepId || !this.failedStepIds.has(opts.stepId)) {
+          return false
+        }
+        const itemKind = inferItemKind(item)
+        const keepPassed =
+          (itemKind === 'auth' && this.hasCompletedLogin) ||
+          (itemKind === 'form_submit' && this.hasSubmittedForm)
+        if (keepPassed) return false
+      }
+
+      if (item.status === 'blocked' && to === 'passed') {
+        const blockedIdx = this.blockedAtStepIdx.get(item.id) ?? 0
+        const hasBlockingFailureAfter = item.evidenceStepIds.some(
+          (id) =>
+            stepNumericIndex(id) >= stepIdx &&
+            (this.failedStepIds.has(id) || this.unclearStepIds.has(id))
+        )
+        if (
+          opts.internal ||
+          !opts.stepId ||
+          !this.passedStepIds.has(opts.stepId) ||
+          stepIdx <= blockedIdx ||
+          hasBlockingFailureAfter
+        ) {
+          return false
+        }
+      }
+
+      if (item.status === 'blocked' && to === 'in_progress') {
+        if (opts.internal || !opts.stepId || !this.passedStepIds.has(opts.stepId)) {
+          return false
+        }
+      }
+    }
+
+    if (item.status === to) {
+      if (opts.reason !== undefined) {
+        const clipped = opts.reason.slice(0, 200)
+        if (clipped !== item.note) item.note = clipped
+      }
+      return false
+    }
+
+    item.status = to
+    if (to === 'blocked') {
+      this.blockedAtStepIdx.set(item.id, Math.max(stepIdx, this.maxRecordedStepIdx))
+    }
+    if (opts.reason !== undefined) {
+      item.note = opts.reason.slice(0, 200)
+    } else if (to === 'in_progress') {
+      item.note = undefined
+    }
+    return true
+  }
+
   creditLoginStep(stepId: string) {
     this.hasCompletedLogin = true
     this.markStepPassed(stepId)
@@ -263,9 +343,7 @@ export class RunMemory {
     })
     for (const item of this.scope.items) {
       if ((item.status === 'pending' || item.status === 'in_progress') && inferItemKind(item) === 'auth') {
-        if (!item.evidenceStepIds.includes(stepId)) {
-          item.evidenceStepIds.push(stepId)
-        }
+        this.transition(item.id, 'in_progress', { stepId })
       }
     }
   }
@@ -289,8 +367,12 @@ export class RunMemory {
       maxFormSteps?: number
       activeFormContainerSig?: string
       isNavOrAuthStep?: boolean
+      internal?: boolean
     }
   ) {
+    const isInternal = Boolean(opts?.internal)
+    this.maxRecordedStepIdx = Math.max(this.maxRecordedStepIdx, stepNumericIndex(stepId))
+
     if (actions.length === 0) {
       this.consecutiveNoOpSteps++
     } else {
@@ -325,12 +407,14 @@ export class RunMemory {
     this.visitedFingerprints.add(preFingerprint)
     this.visitedFingerprints.add(postFingerprint)
 
-    if (verdict === 'met') {
-      this.passedStepIds.add(stepId)
-    } else if (verdict === 'not_met') {
-      this.failedStepIds.add(stepId)
-    } else if (verdict === 'unclear') {
-      this.unclearStepIds.add(stepId)
+    if (!isInternal) {
+      if (verdict === 'met') {
+        this.passedStepIds.add(stepId)
+      } else if (verdict === 'not_met') {
+        this.failedStepIds.add(stepId)
+      } else if (verdict === 'unclear') {
+        this.unclearStepIds.add(stepId)
+      }
     }
 
     const isNavOrAuth = Boolean(
@@ -342,37 +426,41 @@ export class RunMemory {
       isNavOrAuth,
     })
 
-    if (decision.checklistItemId) {
+    if (decision.checklistItemId && !isInternal) {
       this.activeItemId = decision.checklistItemId
       const item = this.item(decision.checklistItemId)
-      if (item && item.status === 'pending') item.status = 'in_progress'
-      if (verdict === 'not_met' && item && item.status === 'passed') {
-        const itemKind = inferItemKind(item)
-        const keepPassed =
-          (itemKind === 'auth' && this.hasCompletedLogin) ||
-          (itemKind === 'form_submit' && this.hasSubmittedForm)
-        if (!keepPassed) {
-          item.status = 'in_progress'
+      if (item) {
+        if (verdict === 'met') {
+          this.itemFailureCounts.set(item.id, 0)
+        } else {
+          this.itemFailureCounts.set(item.id, (this.itemFailureCounts.get(item.id) ?? 0) + 1)
         }
-      }
-      if (item && !item.evidenceStepIds.includes(stepId)) {
-        item.evidenceStepIds.push(stepId)
-      }
-      const baseLimit = maxStepsPerItem
-      const limit =
-        item?.area === 'forms'
-          ? Math.max(baseLimit, opts?.maxFormSteps ?? 20)
-          : verdict === 'met' && stateChanged && this.consecutiveStalls === 0
-            ? Math.max(baseLimit * 2, 16)
-            : baseLimit
-      if (
-        item &&
-        item.status === 'in_progress' &&
-        item.evidenceStepIds.length >= limit &&
-        (verdict !== 'met' || item.evidenceStepIds.length > limit)
-      ) {
-        item.status = 'blocked'
-        item.note = `Exceeded max ${limit} steps for this item`
+        if (item.status === 'pending') {
+          this.transition(item.id, 'in_progress', { stepId })
+        } else if (verdict === 'not_met' && item.status === 'passed') {
+          this.transition(item.id, 'in_progress', { stepId })
+        } else if (!item.evidenceStepIds.includes(stepId)) {
+          item.evidenceStepIds.push(stepId)
+        }
+
+        const baseLimit = maxStepsPerItem
+        const limit =
+          item.area === 'forms'
+            ? Math.max(baseLimit, opts?.maxFormSteps ?? 20)
+            : verdict === 'met' && stateChanged && this.consecutiveStalls === 0
+              ? Math.max(baseLimit * 2, 16)
+              : baseLimit
+        if (
+          item.status === 'in_progress' &&
+          item.evidenceStepIds.length >= limit &&
+          (verdict !== 'met' || item.evidenceStepIds.length > limit)
+        ) {
+          this.transition(item.id, 'blocked', {
+            stepId,
+            reason: `Exceeded max ${limit} steps for this item`,
+            force: true,
+          })
+        }
       }
     }
 
@@ -450,7 +538,7 @@ export class RunMemory {
         )
 
         if (!hasOwnPassingLatest) {
-          if (item.status === 'pending') item.status = 'in_progress'
+          if (item.status === 'pending') this.transition(item.id, 'in_progress')
           rejectionNotes.push(
             `Cannot mark ${item.id} ("${item.title}") passed because its latest step failed, was unclear, or has no passing evidence for this item. Either run a successful step for it OR mark it "failed" / "blocked" with a clear note.`
           )
@@ -458,7 +546,7 @@ export class RunMemory {
         }
 
         if (itemKind === 'auth' && !this.hasCompletedLogin) {
-          if (item.status === 'pending') item.status = 'in_progress'
+          if (item.status === 'pending') this.transition(item.id, 'in_progress')
           rejectionNotes.push(
             `Cannot mark ${item.id} ("${item.title}") passed yet — complete login/OTP authentication and reach the authenticated state first.`
           )
@@ -470,7 +558,7 @@ export class RunMemory {
             this.submissionLedger.length === 0 ||
             (activeFormContainerSig && this.dirtyFormContainers.has(activeFormContainerSig))
           ) {
-            if (item.status === 'pending') item.status = 'in_progress'
+            if (item.status === 'pending') this.transition(item.id, 'in_progress')
             rejectionNotes.push(
               `Cannot mark ${item.id} ("${item.title}") passed — no confirmed form submission was recorded for the current form in this run. If the item was already applied/completed earlier so no form opened, mark it "blocked" with a clear note.`
             )
@@ -482,7 +570,7 @@ export class RunMemory {
             /\b(fill|complete|update|edit|improve|better)\b/i.test(itemBlob) &&
             !this.hasMutatedNonAuthForm
           ) {
-            if (item.status === 'pending') item.status = 'in_progress'
+            if (item.status === 'pending') this.transition(item.id, 'in_progress')
             rejectionNotes.push(
               `Cannot mark ${item.id} ("${item.title}") passed yet — you clicked Submit without actually filling, editing, or uploading any profile/form fields. Update at least one field before submitting.`
             )
@@ -495,7 +583,7 @@ export class RunMemory {
             ? this.validationRuns.has(activeFormContainerSig)
             : this.validationRuns.size > 0
           if (!validatedCurrent) {
-            if (item.status === 'pending') item.status = 'in_progress'
+            if (item.status === 'pending') this.transition(item.id, 'in_progress')
             rejectionNotes.push(
               `Cannot mark ${item.id} ("${item.title}") passed yet — run standardChecks with 0 failures or verify a passing validation_error on this form first.`
             )
@@ -504,11 +592,13 @@ export class RunMemory {
         }
       }
 
-      if (item.status !== u.status) {
-        item.status = u.status
-        item.note = u.note
-        accepted++
-      }
+      const lastEvStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+      const changed = this.transition(item.id, u.status, {
+        stepId: u.status === 'passed' ? lastEvStepId : undefined,
+        reason: u.note,
+        force: u.status !== 'passed',
+      })
+      if (changed) accepted++
     }
     return accepted
   }
@@ -524,7 +614,13 @@ export class RunMemory {
     this.forcedChanges++
     if (this.activeItemId) {
       const active = this.item(this.activeItemId)
-      if (active && active.status === 'in_progress') active.status = 'blocked'
+      const failCount = this.itemFailureCounts.get(this.activeItemId) ?? 0
+      if (active && active.status === 'in_progress' && failCount >= 2) {
+        this.transition(this.activeItemId, 'blocked', {
+          reason: 'Blocked after repeated failed attempts without progress',
+          force: true,
+        })
+      }
     }
     const hasOpen = this.scope.items.some((i) => i.status === 'pending' || i.status === 'in_progress')
     if (!hasOpen || this.forcedChanges >= 4) return 'stuck'

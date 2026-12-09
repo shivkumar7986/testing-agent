@@ -6,6 +6,7 @@ export {
   type StepSummary,
   type AgentHint,
   type SubmissionLedgerEntry,
+  type TransitionOptions,
 } from './memory'
 export { FrontierCache, type CachedFrontier, type FrontierElement, type FrontierObservation } from './cache'
 export { draftTestScope, type DraftScopeInput } from './scope'

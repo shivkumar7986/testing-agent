@@ -30,6 +30,14 @@ export interface VerifyContext {
   windowRequests?: TelemetryRequestEntry[]
   preFeedback?: PageFeedback
   submitFormAgentId?: string
+  executedActionsCount?: number
+  actionSummaries?: string[]
+  blockedReasons?: string[]
+  promptResult?: { summary: string; ok: boolean }
+  standardChecks?: {
+    total: number
+    failedTitles: string[]
+  }
 }
 
 const POSITIVE_FEEDBACK_RE =
@@ -239,7 +247,48 @@ export async function verifyExpectation(
   stepId: string,
   ctx?: VerifyContext
 ): Promise<VerifyOutcome> {
+  const diffSummary = buildSemanticDiff(pre, post)
+
+  if (ctx?.promptResult) {
+    return {
+      verdict: ctx.promptResult.ok ? 'met' : 'not_met',
+      detail: ctx.promptResult.summary,
+      diffSummary: ctx.promptResult.ok ? 'interactive prompt completed' : 'interactive prompt cancelled/timed out',
+      findings: [],
+    }
+  }
+
   const findings = runDetectors(post, stepId)
+
+  if (ctx?.standardChecks && ctx.standardChecks.total > 0) {
+    const failed = ctx.standardChecks.failedTitles
+    if (failed.length > 0) {
+      return {
+        verdict: 'not_met',
+        detail: `Form standard validation checks failed (${failed.length}/${ctx.standardChecks.total} failed): ${failed
+          .slice(0, 2)
+          .join('; ')}`,
+        diffSummary,
+        findings,
+      }
+    }
+    return {
+      verdict: 'met',
+      detail: `Form standard validation checks passed (${ctx.standardChecks.total}/${ctx.standardChecks.total})`,
+      diffSummary,
+      findings,
+    }
+  }
+
+  if (ctx?.executedActionsCount === 0) {
+    return {
+      verdict: 'not_met',
+      detail: ctx.actionSummaries?.join('; ') || ctx.blockedReasons?.join('; ') || 'No action executed',
+      diffSummary,
+      findings,
+    }
+  }
+
   const baseOriginNorm = normalizeOrigin(ctx?.baseOrigin || post.url || pre.url)
   const postFeedback = await collectFeedback(page)
 
@@ -286,7 +335,6 @@ export async function verifyExpectation(
   const newSuccesses = postSuccesses.filter((s) => !preSuccessSet.has(normFeedbackMsg(s)))
 
   const pageError = newErrors[0] || postErrors[0] || null
-  const diffSummary = buildSemanticDiff(pre, post)
 
   let met = false
   let detail = ''
@@ -787,6 +835,14 @@ export async function verifyExpectation(
   ) {
     verdict = 'unclear'
     detail = `${detail} — however UI updated (${diffSummary})`
+  }
+
+  if (
+    expect.kind === 'text_appears' &&
+    /\b(success|thank|submitted|confirmed|registered)\b/i.test(expect.text || '') &&
+    verdict === 'unclear'
+  ) {
+    verdict = 'not_met'
   }
 
   return {
