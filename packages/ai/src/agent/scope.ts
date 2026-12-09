@@ -1,5 +1,6 @@
 import { TestScope, type ModelRoutingConfig } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
+import { inferItemKind } from './memory'
 import { SCOPE_SYSTEM_PROMPT } from './prompts'
 
 export interface DraftScopeInput {
@@ -51,11 +52,25 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
     candidate === fallback ||
     Boolean(input.loginPath && candidate === sanitizeStartPath(input.loginPath)) ||
     observedInObs
+
+  const valMode = input.formValidation ?? 'auto'
+  const goalWantsFormValidation =
+    /validat|register|sign\s*up|create|edit|update|contact|inquiry|apply|book|checkout|negative|error/i.test(
+      input.goal
+    )
+  const rawItems = res.data.items
+  const filteredItems =
+    valMode === 'off' || (valMode === 'auto' && !goalWantsFormValidation)
+      ? rawItems.filter((item) => inferItemKind(item) !== 'form_validation')
+      : rawItems
+  const items = filteredItems.length > 0 ? filteredItems : rawItems
+
   return {
     ...res,
     data: {
       ...res.data,
       startPath: isValidStartPath ? candidate : fallback,
+      items,
     },
   }
 }

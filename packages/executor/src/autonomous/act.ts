@@ -179,6 +179,7 @@ export async function captureRobustLocator(
 
 interface ClickSubmitMeta {
   isNativeSubmit: boolean
+  isLinkWithHref?: boolean
   inForm: boolean
   formFieldCount: number
   inCropOrAlertDialog: boolean
@@ -201,6 +202,9 @@ const MODAL_CLOSE_LABEL_RE =
 function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   if (meta.inCropOrAlertDialog) return false
   if (AUTH_LOGIN_LABEL_RE.test(label)) return false
+  if (meta.isLinkWithHref && /\b(sign\s*up|register|create\s*account|join(?:\s+\w+)?)\b/i.test(label)) {
+    return false
+  }
   if (SEARCH_ACTION_RE.test(label) || NON_FINAL_ACTION_RE.test(label)) return false
   if (/\b(apply\s*now|apply\s*filter|apply\s*crop)\b/i.test(label)) return false
   if (/\b(continue|next)\b/i.test(label)) {
@@ -814,6 +818,14 @@ async function executeAction(
             const type = ((el as HTMLInputElement).type || '').toLowerCase()
             const isNativeSubmit =
               (tag === 'button' && (!type || type === 'submit')) || (tag === 'input' && type === 'submit')
+            const anchorEl = tag === 'a' ? (el as HTMLAnchorElement) : el.closest('a')
+            const rawHref = (anchorEl?.getAttribute('href') || '').trim()
+            const isLinkWithHref = Boolean(
+              (tag === 'a' || el.getAttribute('role') === 'link') &&
+                rawHref &&
+                !rawHref.startsWith('#') &&
+                !/^(javascript|mailto|tel):/i.test(rawHref)
+            )
             const form = el.closest('form')
             let inForm = Boolean(form)
             let formFieldCount = countVisibleFields(
@@ -863,6 +875,7 @@ async function executeAction(
 
             return {
               isNativeSubmit,
+              isLinkWithHref,
               inForm,
               formFieldCount,
               inCropOrAlertDialog,
@@ -871,6 +884,7 @@ async function executeAction(
           })
           .catch(() => ({
             isNativeSubmit: false,
+            isLinkWithHref: false,
             inForm: false,
             formFieldCount: 0,
             inCropOrAlertDialog: false,
@@ -1139,7 +1153,6 @@ async function executeAction(
               const authWaitDeadline = Date.now() + 4500
               const preErrSet = new Set(preContinueErrors)
               let authAdvanced = false
-              let settledXhrTick = false
               while (Date.now() < authWaitDeadline) {
                 const probe = await page
                   .evaluate((knownErrs: string[]) => {
@@ -1179,16 +1192,6 @@ async function executeAction(
                 if (probe.hasNextAuthInput || probe.hasNewError || probe.hrefChanged !== obs.url) {
                   authAdvanced = true
                   break
-                }
-                if (
-                  sawMutatingReq &&
-                  inFlightReqs.size === 0 &&
-                  !(await hasVisibleLoader(page))
-                ) {
-                  if (settledXhrTick) break
-                  settledXhrTick = true
-                  await page.waitForTimeout(350).catch(() => {})
-                  continue
                 }
                 await page.waitForTimeout(150).catch(() => {})
               }

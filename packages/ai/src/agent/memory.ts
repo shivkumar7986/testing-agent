@@ -639,12 +639,19 @@ export class RunMemory {
           continue
         }
 
-        if (itemKind === 'auth' && !this.hasCompletedLogin) {
-          if (item.status === 'pending') this.transition(item.id, 'in_progress')
-          rejectionNotes.push(
-            `Cannot mark ${item.id} ("${item.title}") passed yet — complete login/OTP authentication and reach the authenticated state first.`
-          )
-          continue
+        if (itemKind === 'auth' && item.risk === 'mutating') {
+          const latestOutcome = lastStepId ? this.stepOutcomes.get(lastStepId) : undefined
+          const authCompleted =
+            this.hasCompletedLogin ||
+            this.submissionLedger.length > 0 ||
+            Boolean(latestOutcome?.isNavOrAuth)
+          if (!authCompleted) {
+            if (item.status === 'pending') this.transition(item.id, 'in_progress')
+            rejectionNotes.push(
+              `Cannot mark ${item.id} ("${item.title}") passed yet — complete login/registration submission and navigate or close the auth modal first.`
+            )
+            continue
+          }
         }
 
         if (itemKind === 'form_submit') {

@@ -823,7 +823,12 @@ export class AuthController {
     if (isRegRouteNow || isRegDialogNow || visiblePwdInputs >= 2 || isConfirmPwdField) {
       if (isRegRouteNow || isRegDialogNow) this.regCapture.sawRegRoute = true
       if (targetEl?.widget === 'email' || /email/i.test(elName)) {
-        this.regCapture.email = action.value.trim()
+        const freshEmail = action.value.trim()
+        this.regCapture.email = freshEmail
+        if (!action.valueRef && freshEmail.includes('@')) {
+          this.activeRegEmail = freshEmail
+          this.opts.vault.set('reg.username', freshEmail)
+        }
       } else if (/user\s*name/i.test(elName)) {
         this.regCapture.username = action.value.trim()
       }

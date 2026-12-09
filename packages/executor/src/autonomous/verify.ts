@@ -348,6 +348,24 @@ export async function verifyExpectation(
   let met = false
   let detail = ''
 
+  const isRegRoutePre = /regist|sign[-_]?up|create[-_]?account/i.test(pre.pathname || '')
+  const isAuthViewPre =
+    !isRegRoutePre &&
+    (pre.pageType === 'auth' ||
+      /(login|sign[-_]?in|auth)/i.test(pre.pathname || '') ||
+      pre.dialogs.some((d) => /\b(log\s*in|sign\s*in|login|auth)\b/i.test(d.title || '')) ||
+      pre.headings.some((h) => /\b(log\s*in|sign\s*in|login)\b/i.test(h)))
+  const isPasswordOrOtpEl = (e: Observation['elements'][number]) =>
+    e.widget === 'password' ||
+    e.widget === 'otp_group' ||
+    (e.role === 'textbox' &&
+      /\b(password|passcode|otp|one[- ]time|verification\s*code)\b/i.test(e.name || ''))
+  const newlyRevealedPasswordOrOtp =
+    !pre.elements.some(isPasswordOrOtpEl) && post.elements.some(isPasswordOrOtpEl)
+  const clickedTwoStepProgression =
+    isAuthViewPre &&
+    Boolean(ctx?.actionSummaries?.some((s) => /\bClicked\s+"(?:continue|next|proceed)"/i.test(s)))
+
   const evaluateExpect = async () => {
     switch (expect.kind) {
       case 'url_changes':
@@ -425,6 +443,11 @@ export async function verifyExpectation(
         break
       case 'text_appears': {
         const needle = (expect.text || '').toLowerCase()
+        if (newlyRevealedPasswordOrOtp && newErrors.length === 0 && clickedTwoStepProgression) {
+          met = true
+          detail = 'Password/OTP step appeared'
+          break
+        }
         const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 6000)).catch(() => '')
         const haystack = [
           post.title,
@@ -474,7 +497,8 @@ export async function verifyExpectation(
             preFieldKeys !== postFieldKeys ||
             pre.headings.join('|') !== post.headings.join('|') ||
             post.dialogs.length !== pre.dialogs.length ||
-            revealedNewControls
+            revealedNewControls ||
+            newlyRevealedPasswordOrOtp
           const newErr = newErrors[0] || null
 
           if (progressed && !newErr) {
@@ -514,8 +538,13 @@ export async function verifyExpectation(
         break
       }
       case 'state_toggles':
-        met = post.fingerprint !== pre.fingerprint
-        detail = met ? `UI state updated (${diffSummary})` : 'UI state did not change'
+        if (newlyRevealedPasswordOrOtp && newErrors.length === 0 && clickedTwoStepProgression) {
+          met = true
+          detail = 'Password/OTP step appeared'
+        } else {
+          met = post.fingerprint !== pre.fingerprint
+          detail = met ? `UI state updated (${diffSummary})` : 'UI state did not change'
+        }
         break
       case 'validation_error':
         met = newErrors.length > 0
@@ -702,7 +731,9 @@ export async function verifyExpectation(
     const modalClosed = post.dialogs.length < pre.dialogs.length
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
-    if (ctx.stillLoading) {
+    const landedOnLoadedPage = routeChangedCleanly && post.elements.length >= 2
+
+    if (ctx.stillLoading && !landedOnLoadedPage) {
       const waitedLabel = ctx.waitedMs ? `>${Math.max(1, Math.round(ctx.waitedMs / 1000))}s` : '>10s'
       met = false
       submissionVerdictOverride = 'not_met'

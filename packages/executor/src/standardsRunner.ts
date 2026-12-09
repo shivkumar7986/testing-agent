@@ -1951,6 +1951,13 @@ export async function runFormStandardChecks(
 
         for (const pf of passwordFields) {
           if (Date.now() >= runnerDeadline) break
+          if (
+            /\b(?:old|current|existing)[\s_-]*password\b/i.test(
+              `${pf.labelName} ${pf.placeholderText || ''} ${pf.fallbackSelector}`
+            )
+          ) {
+            continue
+          }
           if (!(await safeFill(page, pf.selector, 'a'))) {
             if (!(await ensureFormAlive(page, fields, restampList))) {
               formGone = true

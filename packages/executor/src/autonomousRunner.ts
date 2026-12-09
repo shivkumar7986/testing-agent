@@ -1461,6 +1461,22 @@ export async function runAutonomous(
         await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
       }
 
+      const inRegContextPost =
+        /regist|sign[-_]?up|join|create[-_]?account/i.test(post.pathname || '') ||
+        post.dialogs.some((d) => /regist|sign[-_]?up|join|create\s*account/i.test(d.title || ''))
+      if (inRegContextPost) {
+        const dupEmailRe =
+          /already\s+(?:registered|exists|taken|in\s+use)|email\s+(?:is\s+)?already|duplicate\s+email/i
+        const hasDupEmailErr =
+          post.alerts.some((a) => dupEmailRe.test(a)) ||
+          post.elements.some((e) => Boolean(e.inlineError && dupEmailRe.test(e.inlineError)))
+        if (hasDupEmailErr) {
+          pendingNotes.push(
+            'Registration showed an "already registered / already exists" email error. Do NOT reuse secret:reg.username — fill a fresh unique email (e.g. qa.user.7391@example.com) directly and resubmit.'
+          )
+        }
+      }
+
       if (ranNonSkippedStandardChecks > 0) {
         if (stdFindings.length === 0) {
           memory.recordValidationRun(
@@ -1568,6 +1584,10 @@ export async function runAutonomous(
           isNavOrAuthStep: Boolean(
             post.pathname !== obs.pathname ||
               executedActions.some((a) => a.type === 'navigate' || a.type === 'goBack') ||
+              (obs.dialogs.length > post.dialogs.length &&
+                !isLoginPromptVisible(post) &&
+                !isOtpPromptVisible(post).visible &&
+                executedActions.some((a) => a.type === 'click' || a.type === 'press')) ||
               (attemptedLoginClickInTurn &&
                 !isLoginPromptVisible(post) &&
                 !isOtpPromptVisible(post).visible) ||
@@ -1588,6 +1608,23 @@ export async function runAutonomous(
       )
       if (executedActions.length === 0 && scrubbedBlockedReasons.length > 0) {
         memory.note(scrubbedBlockedReasons.join('; '))
+      }
+
+      if (verify.verdict === 'met' && ranNonSkippedStandardChecks > 0 && stdFindings.length === 0) {
+        const targetItem = decision.checklistItemId ? memory.item(decision.checklistItemId) : undefined
+        if (
+          targetItem &&
+          (targetItem.status === 'pending' || targetItem.status === 'in_progress') &&
+          inferItemKind(targetItem) === 'form_validation'
+        ) {
+          memory.transition(targetItem.id, 'passed', {
+            stepId,
+            reason: 'Form standard validation checks passed',
+          })
+          pendingNotes.push(
+            `Checklist item ${targetItem.id} ("${targetItem.title}") passed via form standard validation checks — move on to the next open checklist item.`
+          )
+        }
       }
 
       await hooks.onStep?.({
