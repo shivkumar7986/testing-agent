@@ -404,6 +404,7 @@ export class AuthController {
               customReason ||
               'Enter email and password to register with your own account (saved after signup succeeds), or skip to use dummy details.',
             expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            ttlMs: 60_000,
           })
         )
       : { ok: false, useDummy: true }
@@ -464,6 +465,7 @@ export class AuthController {
               ? 'Select or confirm which saved credentials to use for login.'
               : 'No saved credentials found for this website. Enter login credentials to continue.'),
         expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        ttlMs: 180_000,
       })
     )
     if (await this.opts.hooks.shouldCancel?.()) {
@@ -518,6 +520,7 @@ export class AuthController {
           ? `Previous OTP failed (${this.lastOtpFailureReason}). Enter a fresh verification code.`
           : toolOpts?.reason || 'This page requires a verification code (OTP) to continue.',
         expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        ttlMs: 180_000,
       })
     )
     if (await this.opts.hooks.shouldCancel?.()) {

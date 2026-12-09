@@ -260,6 +260,7 @@ export const ApprovalPrompt = z.object({
   elementLabel: z.string(),
   reason: z.string(),
   expiresAt: z.string(),
+  ttlMs: z.number().int().positive().optional(),
 })
 export type ApprovalPrompt = z.infer<typeof ApprovalPrompt>
 
@@ -283,6 +284,7 @@ export const CredentialPrompt = z.object({
   savedCredentials: z.array(SavedCredentialOption).default([]),
   reason: z.string(),
   expiresAt: z.string(),
+  ttlMs: z.number().int().positive().optional(),
 })
 export type CredentialPrompt = z.infer<typeof CredentialPrompt>
 
@@ -307,6 +309,7 @@ export const OtpPrompt = z.object({
   hint: z.string().max(160).optional(),
   reason: z.string(),
   expiresAt: z.string(),
+  ttlMs: z.number().int().positive().optional(),
 })
 export type OtpPrompt = z.infer<typeof OtpPrompt>
 

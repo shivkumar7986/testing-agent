@@ -214,7 +214,7 @@ export function Topbar() {
 
   return (
     <header
-      className="sticky top-0 z-20 h-14 flex items-center justify-between px-6 border-b border-[var(--topbar-border)] shrink-0 gap-4"
+      className="no-print sticky top-0 z-20 h-14 flex items-center justify-between px-6 border-b border-[var(--topbar-border)] shrink-0 gap-4"
       style={{ background: 'var(--topbar-bg)' }}
     >
       {/* Left: Breadcrumbs with Links */}

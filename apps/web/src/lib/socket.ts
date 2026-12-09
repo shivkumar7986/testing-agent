@@ -25,6 +25,7 @@ export function useRunSocket(runId: string) {
     elementLabel: string
     reason: string
     expiresAt: string
+    ttlMs?: number
   } | null>(null)
   const [pendingCredentialPrompt, setPendingCredentialPrompt] = useState<CredentialPrompt | null>(null)
   const [pendingOtpPrompt, setPendingOtpPrompt] = useState<OtpPrompt | null>(null)
@@ -66,6 +67,7 @@ export function useRunSocket(runId: string) {
           elementLabel: string
           reason: string
           expiresAt: string
+          ttlMs?: number
         } | null
         pendingCredentialPrompt?: CredentialPrompt | null
         pendingOtpPrompt?: OtpPrompt | null

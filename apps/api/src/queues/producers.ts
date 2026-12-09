@@ -1392,8 +1392,9 @@ const pendingApprovals = new Map<
 export function getPendingApprovalPrompt(runId: string): ApprovalPrompt | null {
   const now = Date.now()
   for (const entry of pendingApprovals.values()) {
-    if (entry.runId === runId && new Date(entry.prompt.expiresAt).getTime() > now) {
-      return entry.prompt
+    const remainingMs = new Date(entry.prompt.expiresAt).getTime() - now
+    if (entry.runId === runId && remainingMs > 0) {
+      return { ...entry.prompt, ttlMs: remainingMs }
     }
   }
   return null
@@ -1434,8 +1435,9 @@ const pendingCredentialRequests = new Map<
 export function getPendingCredentialPrompt(runId: string): CredentialPrompt | null {
   const now = Date.now()
   for (const entry of pendingCredentialRequests.values()) {
-    if (entry.runId === runId && new Date(entry.prompt.expiresAt).getTime() > now) {
-      return entry.prompt
+    const remainingMs = new Date(entry.prompt.expiresAt).getTime() - now
+    if (entry.runId === runId && remainingMs > 0) {
+      return { ...entry.prompt, ttlMs: remainingMs }
     }
   }
   return null
@@ -1474,8 +1476,9 @@ const pendingOtpRequests = new Map<
 export function getPendingOtpPrompt(runId: string): OtpPrompt | null {
   const now = Date.now()
   for (const entry of pendingOtpRequests.values()) {
-    if (entry.runId === runId && new Date(entry.prompt.expiresAt).getTime() > now) {
-      return entry.prompt
+    const remainingMs = new Date(entry.prompt.expiresAt).getTime() - now
+    if (entry.runId === runId && remainingMs > 0) {
+      return { ...entry.prompt, ttlMs: remainingMs }
     }
   }
   return null

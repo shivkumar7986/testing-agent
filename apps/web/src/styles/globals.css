@@ -254,3 +254,48 @@ table thead th {
   }
 }
 
+@media print {
+  @page {
+    margin: 14mm 12mm;
+  }
+
+  :root,
+  .dark {
+    --bg: #ffffff !important;
+    --surface: #ffffff !important;
+    --surface-elevated: #f4f6fa !important;
+    --border: #d5dfee !important;
+    --text: #091e42 !important;
+    --text-muted: #42526e !important;
+    --primary: #0052cc !important;
+  }
+
+  html,
+  body,
+  .app-shell-root,
+  .app-shell-outer,
+  .app-shell-main {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    position: static !important;
+    background: #ffffff !important;
+    color: #091e42 !important;
+    filter: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  aside,
+  header,
+  nav,
+  .no-print {
+    display: none !important;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+

@@ -1,19 +1,15 @@
 'use client'
 
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
+  AlertTriangle,
   ArrowLeft,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
-  ChevronUp,
   RefreshCw,
   XCircle,
   Radio,
-  Monitor,
-  Terminal,
-  Sparkles,
   Lock,
   CheckCircle2,
   Loader2,
@@ -30,6 +26,16 @@ import {
   summarizeValidationCoverage,
 } from '@/components/domain/ValidationCoverageCard'
 import { MinorSuggestionsCard } from '@/components/domain/MinorSuggestionsCard'
+import { VerdictBanner } from '@/components/domain/report/VerdictBanner'
+import { Scorecard } from '@/components/domain/report/Scorecard'
+import { TestedList } from '@/components/domain/report/TestedList'
+import { IssueCard } from '@/components/domain/report/IssueCard'
+import { ActivityTimeline } from '@/components/domain/report/ActivityTimeline'
+import {
+  buildReportModel,
+  extractAutoStepId,
+  type FindingLike,
+} from '@/lib/reportModel'
 import type { Run, StepLog } from '@/mocks/data/runs.mock'
 import type {
   CredentialPrompt,
@@ -42,31 +48,8 @@ import { getApiBaseUrl } from '@/lib/apiBase'
 import { formatDuration } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-export type FindingItem = {
-  id: string
-  stepId?: string | null
-  category: string
-  severity: string
-  title: string
-  detail: string
-  evidence?: string | null
-}
+export type FindingItem = FindingLike
 
-type BugCardView = {
-  key: string
-  code: string
-  category: string
-  title: string
-  severity: string
-  expected: string
-  actual: string
-  pagePath: string
-  stepLabel: string
-  suggestedFix: string
-  jumpLogId?: string
-}
-
-const SEV_RANK: Record<string, number> = { critical: 0, major: 1, minor: 2, info: 3 }
 const BUG_CATEGORY_LABELS: Record<string, string> = {
   form_validation: 'Form Validation',
   functional: 'Functional',
@@ -79,99 +62,32 @@ function normalizeBugCategory(cat?: string): string {
   return 'other'
 }
 
-function truncateWordsUi(text: string, max: number): string {
-  const norm = text.replace(/\s+/g, ' ').trim()
-  if (norm.length <= max) return norm
-  const cut = norm.slice(0, Math.max(1, max - 3))
-  const lastSpace = cut.lastIndexOf(' ')
-  const cleanCut = lastSpace > max * 0.55 ? cut.slice(0, lastSpace) : cut
-  return `${cleanCut.replace(/[,;:\-–—([{\s]+$/, '')}...`
-}
-
-function dedupeActionableFindings(findings: FindingItem[]): FindingItem[] {
-  const nonInfo = findings.filter((f) => f.severity !== 'info')
-  const httpCodes = new Set<string>()
-  for (const f of nonInfo) {
-    const m = f.title.match(/^HTTP\s+(\d{3})\b/i)
-    if (m) httpCodes.add(m[1])
-  }
-  return nonInfo.filter((f) => {
-    const blob = `${f.title} ${f.detail || ''}`
-    const cm = blob.match(/^Console error:\s*Failed to load resource:.*status of (\d{3})/i)
-    if (cm && httpCodes.has(cm[1])) return false
-    return true
-  })
-}
 const isFinishedRun = (status: string) => ['passed', 'failed', 'error', 'cancelled'].includes(status)
 
-function extractAutoStepId(log: StepLog): string | null {
-  const fromReq = (log as any)?.requestSummary?.autonomousStepId
-  if (typeof fromReq === 'string' && fromReq) return fromReq
-  const m = (log.action || '').match(/^(step_\d+):/i)
-  return m ? m[1] : null
-}
-
-function stepNumberFromId(stepId?: string | null): number | null {
-  if (!stepId) return null
-  const m = stepId.match(/step_0*(\d+)/i)
-  return m ? Number(m[1]) : null
-}
-
-function cleanStepTitle(raw?: string): string {
-  return (raw || '')
-    .replace(/^step_\d+:\s*/i, '')
-    .replace(/\s*\((route_check|content_rule|redirect|heading)(?:,\s*healed)?\)\s*$/i, '')
-}
-
-function getStepTitle(log: StepLog): string {
-  const action = typeof log.action === 'string' ? log.action : ''
-  const requestActions = (log as any)?.requestSummary?.actions
-  const actionSummary = Array.isArray(requestActions)
-    ? requestActions.filter((item: unknown): item is string => typeof item === 'string').join('; ')
-    : ''
-  return cleanStepTitle(action || actionSummary || log.checkPerformed) || 'Agent step'
-}
-
-function describeExpectation(expect?: { kind?: string; text?: string }): string | null {
-  if (!expect?.kind) return null
-  const labels: Record<string, string> = {
-    url_changes: 'The page URL should change.',
-    dialog_opens: 'A dialog should open.',
-    dialog_closes: 'The dialog should close.',
-    text_appears: `The text "${expect.text || ''}" should appear.`,
-    text_disappears: `The text "${expect.text || ''}" should disappear.`,
-    rows_change: 'The visible rows should change.',
-    state_toggles: 'The control or UI state should update.',
-    validation_error: 'A validation message should appear.',
-    no_change: 'The page should remain unchanged.',
+function usePromptCountdown(key: string, ttlMs?: number, expiresAt?: string): number {
+  const computeDeadline = () => {
+    if (typeof ttlMs === 'number' && ttlMs > 0) return Date.now() + ttlMs
+    if (expiresAt) {
+      const parsed = new Date(expiresAt).getTime()
+      if (!Number.isNaN(parsed)) return parsed
+    }
+    return Date.now()
   }
-  return labels[expect.kind] || `Expected result: ${expect.kind.replaceAll('_', ' ')}.`
-}
 
-function inferActionKind(log: StepLog): string {
-  const s = `${getStepTitle(log)} ${((log as any)?.requestSummary?.actions || []).join(' ')}`
-  if (/^opened\b|^navigat|goto|route_check/i.test(s)) return 'Navigate'
-  if (/^filled\b|\bfill\b|\btyped\b/i.test(s)) return 'Input'
-  if (/^selected\b|\bselect\b/i.test(s)) return 'Select'
-  if (/^checked\b|\bunchecked\b/i.test(s)) return 'Toggle'
-  if (/^uploaded\b/i.test(s)) return 'Upload'
-  if (/^scrolled\b|^pressed\b/i.test(s)) return 'Scroll'
-  if (/^clicked\b|\bclick\b/i.test(s)) return 'Click'
-  if (/standard\s*checks/i.test(s)) return 'Assert'
-  return 'Action'
-}
+  const [remainingSec, setRemainingSec] = useState<number>(() =>
+    Math.max(0, Math.ceil((computeDeadline() - Date.now()) / 1000))
+  )
 
-function formatSec(ms?: number | null): string {
-  if (!ms || ms <= 0) return '—'
-  if (ms < 1000) return `${ms}ms`
-  return `${(ms / 1000).toFixed(1)}s`
-}
+  useEffect(() => {
+    const deadlineMs = computeDeadline()
+    const tick = () => Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000))
+    setRemainingSec(tick())
+    const timer = setInterval(() => setRemainingSec(tick()), 1000)
+    return () => clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, ttlMs, expiresAt])
 
-function formatClockTime(iso?: string): string {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  return remainingSec
 }
 
 function formatVideoTime(sec: number): string {
@@ -386,180 +302,6 @@ function ExecutionVideoPlayer({
   )
 }
 
-function formatStepDetailText(text: string): string {
-  return text
-    .replace(/UI state updated\s*\(DOM state updated\)/gi, 'Page updated')
-    .replace(/\bDOM state updated\b/gi, 'Page updated')
-}
-
-function formatRiskLabel(risk: string): string {
-  const r = risk.toLowerCase()
-  if (r === 'mutating') return 'Form Action'
-  if (r === 'destructive') return 'Destructive'
-  return 'Read-only'
-}
-
-function resolveScreenshotUrl(log: StepLog | null): string | null {
-  if (!log) return null
-  const rawShot = (log as any)?.responseSummary?.screenshot
-  if (typeof rawShot !== 'string' || !rawShot) return null
-  if (rawShot.startsWith('http://') || rawShot.startsWith('https://')) return rawShot
-  const apiBase = getApiBaseUrl().replace(/\/+$/, '')
-  if (rawShot.startsWith('/api/v1/screenshots/')) {
-    return `${apiBase}${rawShot.replace(/^\/api\/v1/, '')}`
-  }
-  const parts = rawShot.replace(/\\/g, '/').split('/').filter(Boolean)
-  if (parts.length === 0) return null
-  const shotRel = parts.length >= 2 ? parts.slice(-2).join('/') : parts[0]
-  return `${apiBase}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
-}
-
-function explainStepFailure(
-  log: StepLog,
-  stepFindings: FindingItem[]
-): { headline: string; explanation: string } {
-  const reqSummary = (log as any)?.requestSummary || {}
-  const respSummary = (log as any)?.responseSummary || {}
-  const actions: string[] = Array.isArray(reqSummary.actions) ? reqSummary.actions : []
-  const blocked: string[] = Array.isArray(reqSummary.blockedReasons) ? reqSummary.blockedReasons : []
-  const rawErr = log.errorMessage || (log as any).error || respSummary.detail || ''
-  const actionBlob = `${log.action || ''} ${actions.join(' ')}`
-
-  const disabledMatch = actionBlob.match(/Click "([^"]+)" skipped \(disabled\)/i)
-  if (disabledMatch) {
-    const btn = disabledMatch[1]
-    const pageMsgs = stepFindings
-      .filter((f) => f.severity !== 'info')
-      .map((f) => f.detail || f.title)
-    return {
-      headline: `"${btn}" button was disabled`,
-      explanation: pageMsgs.length
-        ? `"${btn}" remained disabled — page displayed: ${pageMsgs.join(' · ')}`
-        : `The "${btn}" button was disabled on the page (unresolved required fields or validation error).`,
-    }
-  }
-
-  if (blocked.length > 0) {
-    return {
-      headline: 'Action skipped (no change on previous attempts)',
-      explanation: blocked.join('; '),
-    }
-  }
-
-  return {
-    headline:
-      (log as any).failureSource === 'config_or_tool'
-        ? 'Setup / Configuration Issue'
-        : 'Step verification failed',
-    explanation: rawErr || 'Expected outcome was not confirmed after executing this step.',
-  }
-}
-
-function buildBugCardData(
-  f: FindingItem,
-  idx: number,
-  stepByAutoId: Map<string, StepLog>,
-  stepNumberByLogId: Map<string, number>,
-  fallbackPath: string
-): BugCardView {
-  const code = `B${idx + 1}`
-  const matchedLog = f.stepId ? stepByAutoId.get(f.stepId) : undefined
-  const stepNum = matchedLog ? stepNumberByLogId.get(matchedLog.id) : stepNumberFromId(f.stepId)
-  const reqSummary = (matchedLog as any)?.requestSummary
-  const rawPage = reqSummary?.postUrl || reqSummary?.preUrl || fallbackPath
-  let pagePath = fallbackPath
-  try {
-    pagePath = rawPage.startsWith('http') ? new URL(rawPage).pathname : rawPage
-  } catch {
-    pagePath = rawPage
-  }
-  const stepLabel =
-    stepNum !== null && stepNum !== undefined
-      ? `Step ${stepNum}`
-      : f.stepId === 'init'
-        ? 'Initial Load'
-        : f.stepId || 'During run'
-
-  if (f.title.startsWith('Console error:')) {
-    const actual = f.detail || f.title.replace(/^Console error:\s*/i, '')
-    return {
-      key: f.id,
-      code,
-      category: f.category || 'console_network',
-      title: `JavaScript error in browser console (${truncateWordsUi(actual, 75)})`,
-      severity: f.severity,
-      expected: 'No uncaught JavaScript errors when loading or interacting with the page.',
-      actual,
-      pagePath,
-      stepLabel,
-      suggestedFix: `Open DevTools Console on ${pagePath} and fix "${truncateWordsUi(actual, 80)}".`,
-      jumpLogId: matchedLog?.id,
-    }
-  }
-
-  if (f.title.startsWith('Page error after action:')) {
-    const actual = f.detail || f.title.replace(/^Page error after action:\s*/i, '')
-    const actionTried = matchedLog ? getStepTitle(matchedLog) : ''
-    return {
-      key: f.id,
-      code,
-      category: f.category || 'form_validation',
-      title: `Validation / error blocked progress: "${truncateWordsUi(actual, 65)}"`,
-      severity: f.severity,
-      expected: 'Required fields accept valid input and advance cleanly without blocking errors.',
-      actual: actionTried ? `After "${actionTried}", page displayed "${actual}".` : actual,
-      pagePath,
-      stepLabel,
-      suggestedFix: `Check the field associated with "${actual}" on ${pagePath}.`,
-      jumpLogId: matchedLog?.id,
-    }
-  }
-
-  if (f.title.startsWith('HTTP ')) {
-    let reqHint = 'network request'
-    try {
-      const parsed = f.evidence ? JSON.parse(f.evidence) : null
-      if (parsed?.request?.url) reqHint = `${parsed.request.method || 'GET'} ${parsed.request.url}`
-    } catch {
-      // ignore
-    }
-    return {
-      key: f.id,
-      code,
-      category: f.category || 'console_network',
-      title: f.title,
-      severity: f.severity,
-      expected: 'Backend API and asset requests succeed with HTTP 2xx.',
-      actual: f.detail,
-      pagePath,
-      stepLabel,
-      suggestedFix: `Inspect ${reqHint.slice(0, 70)} in Network tab and server logs.`,
-      jumpLogId: matchedLog?.id,
-    }
-  }
-
-  return {
-    key: f.id,
-    code,
-    category: f.category || 'other',
-    title: f.title,
-    severity: f.severity,
-    expected: 'Control behaves as intended without blocking the user flow.',
-    actual: f.detail,
-    pagePath,
-    stepLabel,
-    suggestedFix: `Inspect ${pagePath} at ${stepLabel} and resolve the issue described above.`,
-    jumpLogId: matchedLog?.id,
-  }
-}
-
-interface SavedCredentialNotice {
-  websiteId: string
-  roleName: string
-  username: string
-  receivedAt: number
-}
-
 function formatCountdown(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds))
   const mm = String(Math.floor(s / 60)).padStart(2, '0')
@@ -590,8 +332,10 @@ function CredentialPromptCard({
   const [roleName, setRoleName] = useState('')
   const [saveToWebsite, setSaveToWebsite] = useState(true)
   const [showPassword, setShowPassword] = useState(false)
-  const [remainingSec, setRemainingSec] = useState<number>(() =>
-    Math.max(0, Math.ceil((new Date(prompt.expiresAt).getTime() - Date.now()) / 1000))
+  const remainingSec = usePromptCountdown(
+    prompt.requestId,
+    (prompt as any).ttlMs,
+    prompt.expiresAt
   )
 
   const latestPromptRef = useRef(prompt)
@@ -608,14 +352,6 @@ function CredentialPromptCard({
     setSaveToWebsite(!reg)
     setShowPassword(false)
   }, [prompt.requestId])
-
-  useEffect(() => {
-    const compute = () =>
-      Math.max(0, Math.ceil((new Date(prompt.expiresAt).getTime() - Date.now()) / 1000))
-    setRemainingSec(compute())
-    const timer = setInterval(() => setRemainingSec(compute()), 1000)
-    return () => clearInterval(timer)
-  }, [prompt.expiresAt])
 
   useEffect(() => {
     return () => {
@@ -904,21 +640,15 @@ function OtpPromptCard({
   onSubmit: (payload: OtpResponse) => void
 }) {
   const [code, setCode] = useState('')
-  const [remainingSec, setRemainingSec] = useState<number>(() =>
-    Math.max(0, Math.ceil((new Date(prompt.expiresAt).getTime() - Date.now()) / 1000))
+  const remainingSec = usePromptCountdown(
+    prompt.requestId,
+    (prompt as any).ttlMs,
+    prompt.expiresAt
   )
 
   useEffect(() => {
     setCode('')
   }, [prompt.requestId])
-
-  useEffect(() => {
-    const compute = () =>
-      Math.max(0, Math.ceil((new Date(prompt.expiresAt).getTime() - Date.now()) / 1000))
-    setRemainingSec(compute())
-    const timer = setInterval(() => setRemainingSec(compute()), 1000)
-    return () => clearInterval(timer)
-  }, [prompt.expiresAt])
 
   useEffect(() => {
     return () => {
@@ -990,6 +720,13 @@ function OtpPromptCard({
   )
 }
 
+interface SavedCredentialNotice {
+  websiteId: string
+  roleName: string
+  username: string
+  receivedAt: number
+}
+
 interface RunExecutionViewProps {
   variant: 'run' | 'report'
   run: Run
@@ -999,6 +736,8 @@ interface RunExecutionViewProps {
     action?: { type?: string }
     elementLabel: string
     reason: string
+    expiresAt?: string
+    ttlMs?: number
   } | null
   approvalBusy?: boolean
   onApprovalDecision?: (approved: boolean) => void
@@ -1013,6 +752,8 @@ interface RunExecutionViewProps {
   onCancel?: () => void
   onRerun?: () => void
 }
+
+type ReportTab = 'summary' | 'tested' | 'validations' | 'issues' | 'activity' | 'video'
 
 export function RunExecutionView({
   variant,
@@ -1032,16 +773,13 @@ export function RunExecutionView({
   onCancel,
   onRerun,
 }: RunExecutionViewProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'cases' | 'validations' | 'bugs' | 'video'>(() =>
-    variant === 'report' || isFinishedRun(run.status) ? 'overview' : 'cases'
+  const [activeTab, setActiveTab] = useState<ReportTab>(() =>
+    variant === 'report' || isFinishedRun(run.status) ? 'summary' : 'tested'
   )
-  const [caseFilter, setCaseFilter] = useState<'all' | 'failed' | 'blocked' | 'passed'>('all')
   const [bugCategoryFilter, setBugCategoryFilter] = useState<string>('all')
-  const [expandedCaseId, setExpandedCaseId] = useState<string | null | undefined>(undefined)
+  const [expandedItemId, setExpandedItemId] = useState<string | null | undefined>(undefined)
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null)
-  const [screenshotStepId, setScreenshotStepId] = useState<string | null>(null)
-  const [caseSubTab, setCaseSubTab] = useState<'trace' | 'network'>('trace')
-  const [expandedBugKeys, setExpandedBugKeys] = useState<Record<string, boolean>>({})
+  const [showOtherObservations, setShowOtherObservations] = useState(false)
   const [showLiveStream, setShowLiveStream] = useState(true)
 
   const isLive = run.status === 'running' || run.status === 'queued'
@@ -1053,16 +791,35 @@ export function RunExecutionView({
   const valTotal = valSummary.totalChecks
   const valFormNames = valSummary.groups.map((g) => g.formName).filter(Boolean).join(', ')
 
+  const approvalRemainingSec = usePromptCountdown(
+    pendingApproval?.approvalId || 'none',
+    pendingApproval?.ttlMs,
+    pendingApproval?.expiresAt
+  )
+  const hasApprovalTimer = Boolean(
+    pendingApproval && (pendingApproval.ttlMs || pendingApproval.expiresAt)
+  )
+
   useEffect(() => {
-    if (isFinishedRun(run.status)) setActiveTab('overview')
+    if (isFinishedRun(run.status)) setActiveTab('summary')
   }, [run.status])
 
-  const sortedFindings: FindingItem[] = [...((run as any).findings || [])].sort(
-    (a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
+  const findingsList: FindingItem[] = useMemo(
+    () => ((run as any).findings || []) as FindingItem[],
+    [run]
   )
-  const actionableFindings = dedupeActionableFindings(sortedFindings)
-  const actionableFindingIds = new Set(actionableFindings.map((f) => f.id))
-  const infoFindings = sortedFindings.filter((f) => f.severity === 'info')
+
+  const reportModel = useMemo(
+    () =>
+      buildReportModel({
+        run,
+        stepLogs: run.stepLogs || [],
+        findings: findingsList,
+        scope: run.testScope,
+        overview,
+      }),
+    [run, findingsList, overview]
+  )
 
   const stepByAutoId = new Map<string, StepLog>()
   const primarySteps: StepLog[] = []
@@ -1080,39 +837,6 @@ export function RunExecutionView({
   const passedCount = blockSteps.filter((l) => l.status === 'passed').length
   const failedCount = blockSteps.filter((l) => l.status === 'failed').length
   const skippedCount = blockSteps.filter((l) => l.status === 'skipped').length
-
-  const bugCards: BugCardView[] = actionableFindings.map((f, idx) =>
-    buildBugCardData(f, idx, stepByAutoId, stepNumberByLogId, fallbackPath)
-  )
-
-  const primaryFailedLog = blockSteps.find((l) => l.status === 'failed') || null
-  if (bugCards.length === 0 && primaryFailedLog) {
-    const stepNum = stepNumberByLogId.get(primaryFailedLog.id)
-    const autoId = extractAutoStepId(primaryFailedLog)
-    const rel = autoId ? sortedFindings.filter((f) => f.stepId === autoId) : []
-    const diag = explainStepFailure(primaryFailedLog, rel)
-    const reqSummary = (primaryFailedLog as any)?.requestSummary
-    let pPath = fallbackPath
-    try {
-      const u = reqSummary?.postUrl || reqSummary?.preUrl || fallbackPath
-      pPath = u.startsWith('http') ? new URL(u).pathname : u
-    } catch {
-      pPath = fallbackPath
-    }
-    bugCards.push({
-      key: primaryFailedLog.id,
-      code: 'B1',
-      category: 'functional',
-      title: diag.headline,
-      severity: 'major',
-      expected: 'Step completes and advances the flow.',
-      actual: diag.explanation,
-      pagePath: pPath,
-      stepLabel: stepNum ? `Step ${stepNum}` : 'Failed step',
-      suggestedFix: `Inspect ${stepNum ? `Step ${stepNum}` : 'the failing step'} details and verify why the target control remained blocked or unchanged.`,
-      jumpLogId: primaryFailedLog.id,
-    })
-  }
 
   const checklistItems = run.testScope?.items ?? []
   const isDraftingScope = isLive && checklistItems.length === 0 && blockSteps.length === 0
@@ -1138,194 +862,28 @@ export function RunExecutionView({
         : `${apiBase}${rawVideoUrl.replace(/^\/api\/v1(?=\/)/, '')}`
       : null
 
-  type TestCaseGroup = {
-    id: string
-    code: string
-    title: string
-    area: string
-    risk: string
-    status: 'passed' | 'failed' | 'skipped' | 'in_progress' | 'pending'
-    rawStatus: string
-    note?: string
-    steps: StepLog[]
-    durationMs: number
-    findings: FindingItem[]
-    actionableBugCount: number
-    screenshots: Array<{ stepId: string; stepNum: number; title: string; url: string; shotUrl: string }>
-    failureInfo: { headline: string; explanation: string } | null
-    suggestedFix: string | null
-  }
-
-  const assignedStepIds = new Set<string>()
-  const rawTestCases: Array<{
-    id: string
-    title: string
-    area: string
-    risk: string
-    status: TestCaseGroup['status']
-    rawStatus: string
-    note?: string
-    steps: StepLog[]
-    includeInit?: boolean
-  }> = []
-
-  if (checklistItems.length > 0) {
-    checklistItems.forEach((item, idx) => {
-      const evIds = new Set(item.evidenceStepIds || [])
-      const matchedSteps = blockSteps.filter((l) => {
-        const aid = extractAutoStepId(l)
-        return aid ? evIds.has(aid) : false
-      })
-      matchedSteps.forEach((l) => assignedStepIds.add(l.id))
-      const mappedStatus: TestCaseGroup['status'] =
-        item.status === 'passed'
-          ? 'passed'
-          : item.status === 'failed' || item.status === 'blocked'
-            ? 'failed'
-            : item.status === 'in_progress'
-              ? 'in_progress'
-              : item.status === 'skipped'
-                ? 'skipped'
-                : 'pending'
-      rawTestCases.push({
-        id: item.id,
-        title: item.title,
-        area: item.area || 'autonomous',
-        risk: item.risk || 'safe',
-        status: mappedStatus,
-        rawStatus: item.status,
-        note: item.note,
-        steps: matchedSteps,
-        includeInit: idx === 0,
-      })
-    })
-    const unassigned = blockSteps.filter((l) => !assignedStepIds.has(l.id))
-    if (unassigned.length > 0) {
-      const hasFail = unassigned.some((l) => l.status === 'failed')
-      rawTestCases.push({
-        id: 'tc-unassigned',
-        title: 'Additional Execution Steps',
-        area: 'execution',
-        risk: 'safe',
-        status: hasFail ? 'failed' : 'passed',
-        rawStatus: hasFail ? 'failed' : 'passed',
-        steps: unassigned,
-      })
-    }
-  } else if (!isDraftingScope) {
-    const hasFail = blockSteps.some((l) => l.status === 'failed')
-    rawTestCases.push({
-      id: 'tc-default',
-      title: run.goal || run.taskTitle || 'Test Execution',
-      area: 'autonomous',
-      risk: 'safe',
-      status: isLive ? 'in_progress' : hasFail ? 'failed' : blockSteps.length > 0 ? 'passed' : 'pending',
-      rawStatus: run.status,
-      steps: blockSteps,
-      includeInit: true,
-    })
-  }
-
-  const testCasesList: TestCaseGroup[] = rawTestCases.map((tc, idx) => {
-    const autoIds = new Set(tc.steps.map((s) => extractAutoStepId(s)).filter(Boolean) as string[])
-    const matchesCaseStepOnly = (f: FindingItem) => Boolean(f.stepId && autoIds.has(f.stepId))
-    const matchesCaseStep = (f: FindingItem) =>
-      Boolean((f.stepId && autoIds.has(f.stepId)) || (tc.includeInit && f.stepId === 'init'))
-    const tcActionable = actionableFindings.filter(matchesCaseStepOnly)
-    const tcFindings = sortedFindings.filter(
-      (f) => matchesCaseStep(f) && (f.severity === 'info' || actionableFindingIds.has(f.id))
-    )
-    const tcShots = tc.steps
-      .map((s) => {
-        const shotUrl = resolveScreenshotUrl(s)
-        if (!shotUrl) return null
-        return {
-          stepId: s.id,
-          stepNum: stepNumberByLogId.get(s.id) || 1,
-          title: getStepTitle(s),
-          url: (s as any)?.requestSummary?.postUrl || (s as any)?.requestSummary?.preUrl || fallbackPath,
-          shotUrl,
-        }
-      })
-      .filter(Boolean) as TestCaseGroup['screenshots']
-
-    const failedStep = tc.steps.find((s) => s.status === 'failed') || null
-    const ignoreStaleNotAttempted =
-      tc.steps.length > 0 && Boolean(tc.note && /^not attempted before finish$/i.test(tc.note.trim()))
-    const failureInfo = failedStep
-      ? explainStepFailure(failedStep, tcActionable)
-      : tc.status === 'failed' && tc.note && !ignoreStaleNotAttempted
-        ? {
-            headline: tc.rawStatus === 'blocked' ? 'Test case blocked' : 'Test case failed',
-            explanation: tc.note,
-          }
-        : null
-
-    const matchingBug = bugCards.find((b) =>
-      tc.steps.some((s) => s.id === b.jumpLogId)
-    )
-    const suggestedFix =
-      matchingBug?.suggestedFix ||
-      (failureInfo ? `Inspect ${fallbackPath} and verify the failing control or validation rule.` : null)
-
-    return {
-      ...tc,
-      code: `TC-${idx + 1}`,
-      durationMs: tc.steps.reduce((sum, s) => sum + (s.durationMs || 0), 0),
-      findings: tcFindings,
-      actionableBugCount: tcActionable.length,
-      screenshots: tcShots,
-      failureInfo,
-      suggestedFix,
-    }
-  })
-
-  const hasBlockedFilter = testCasesList.some((tc) => tc.rawStatus === 'blocked')
-  const caseFilterOptions: Array<'all' | 'failed' | 'blocked' | 'passed'> = hasBlockedFilter
-    ? ['all', 'failed', 'blocked', 'passed']
-    : ['all', 'failed', 'passed']
-
-  const filteredCases = testCasesList.filter((tc) => {
-    if (caseFilter === 'all') return true
-    if (caseFilter === 'blocked') return tc.rawStatus === 'blocked'
-    if (caseFilter === 'failed') {
-      return tc.rawStatus === 'failed' || (tc.rawStatus === 'blocked' && !hasBlockedFilter)
-    }
-    return tc.status === 'passed'
-  })
-
-  const defaultExpandedCaseId = (
-    filteredCases.find((tc) => tc.status === 'failed' || tc.rawStatus === 'blocked') ||
-    filteredCases[0]
-  )?.id
-
   const bugCategoryCounts: Record<string, number> = {}
-  for (const b of bugCards) {
-    const cat = normalizeBugCategory(b.category)
+  for (const iss of reportModel.issues) {
+    const cat = normalizeBugCategory(iss.category)
     bugCategoryCounts[cat] = (bugCategoryCounts[cat] || 0) + 1
   }
   const presentBugCategories = (['form_validation', 'functional', 'console_network', 'other'] as const).filter(
     (cat) => (bugCategoryCounts[cat] || 0) > 0
   )
   const effectiveBugCategory =
-    bugCategoryFilter === 'all' || (bugCategoryCounts[bugCategoryFilter] || 0) > 0 ? bugCategoryFilter : 'all'
-  const filteredBugCards =
+    bugCategoryFilter === 'all' || (bugCategoryCounts[bugCategoryFilter] || 0) > 0
+      ? bugCategoryFilter
+      : 'all'
+  const filteredIssues =
     effectiveBugCategory === 'all'
-      ? bugCards
-      : bugCards.filter((b) => normalizeBugCategory(b.category) === effectiveBugCategory)
+      ? reportModel.issues
+      : reportModel.issues.filter((b) => normalizeBugCategory(b.category) === effectiveBugCategory)
 
-  function jumpToStep(logId?: string | null) {
+  function jumpToActivityStep(logId?: string | null) {
     if (logId) {
       setHighlightedStepId(logId)
-      setScreenshotStepId(null)
-      const ownerCase = testCasesList.find((tc) => tc.steps.some((s) => s.id === logId))
-      if (ownerCase) {
-        setExpandedCaseId(ownerCase.id)
-      }
     }
-    setCaseFilter('all')
-    setCaseSubTab('trace')
-    setActiveTab('cases')
+    setActiveTab('activity')
   }
 
   function findStepLogForChecklistItem(item: { evidenceStepIds?: string[] }): StepLog | undefined {
@@ -1421,9 +979,9 @@ export function RunExecutionView({
                   <Skeleton className="h-5 w-10 mt-0.5" />
                 </div>
                 <div>
-                  <div className="text-[var(--text-muted)] text-[11px]">Bugs</div>
+                  <div className="text-[var(--text-muted)] text-[11px]">Issues</div>
                   <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
-                    {bugCards.length}
+                    {reportModel.stats.actionableIssueCount}
                   </div>
                 </div>
                 <div>
@@ -1508,9 +1066,9 @@ export function RunExecutionView({
                   </>
                 )}
                 <div>
-                  <div className="text-[var(--text-muted)] text-[11px]">Bugs</div>
+                  <div className="text-[var(--text-muted)] text-[11px]">Issues</div>
                   <div className="font-semibold text-[15px] text-[var(--text)] tabular-nums">
-                    {bugCards.length}
+                    {reportModel.stats.actionableIssueCount}
                   </div>
                 </div>
                 <div>
@@ -1533,7 +1091,7 @@ export function RunExecutionView({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 no-print">
             {variant === 'run' && !isLive && (run as any)?.report?.id && (
               <Button variant="secondary" size="sm" asChild>
                 <Link href={`/reports/${run.id}`}>View Report</Link>
@@ -1752,28 +1310,31 @@ export function RunExecutionView({
       )}
 
       {/* Tab Bar */}
-      <div className="flex items-center justify-between border-b border-[var(--border)]">
-        <div className="flex items-center gap-6">
+      <div className="no-print flex items-center justify-between gap-4 border-b border-[var(--border)]">
+        <div className="flex items-center gap-5 sm:gap-6 overflow-x-auto whitespace-nowrap">
           {(
             [
-              { id: 'overview', label: 'Overview' },
+              { id: 'summary' as const, label: 'Summary' },
               {
-                id: 'cases',
-                label: isDraftingScope ? 'Test Cases' : `Test Cases (${testCasesList.length})`,
+                id: 'tested' as const,
+                label: isDraftingScope
+                  ? 'What was tested'
+                  : `What was tested (${reportModel.tested.length})`,
               },
               ...(valTotal > 0
                 ? [{ id: 'validations' as const, label: `Validations (${valPassed}/${valTotal})` }]
                 : []),
-              { id: 'bugs', label: `Bugs (${bugCards.length})` },
+              { id: 'issues' as const, label: `Issues (${reportModel.issues.length})` },
+              { id: 'activity' as const, label: `Activity (${reportModel.stats.executedStepsCount})` },
               ...(fullVideoUrl ? [{ id: 'video' as const, label: 'Video' }] : []),
-            ] satisfies Array<{ id: 'overview' | 'cases' | 'validations' | 'bugs' | 'video'; label: string }>
+            ] satisfies Array<{ id: ReportTab; label: string }>
           ).map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setActiveTab(t.id)}
               className={cn(
-                'pb-2.5 text-[13px] font-medium border-b-2 transition-colors -mb-px cursor-pointer',
+                'pb-2.5 text-[13px] font-medium border-b-2 transition-colors -mb-px shrink-0 cursor-pointer',
                 activeTab === t.id
                   ? 'border-[var(--text)] text-[var(--text)] font-semibold'
                   : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text)]'
@@ -1785,16 +1346,16 @@ export function RunExecutionView({
         </div>
         <Link
           href={variant === 'report' ? '/reports' : `/tasks/${run.taskId}`}
-          className="pb-2.5 text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] inline-flex items-center gap-1"
+          className="pb-2.5 text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] inline-flex items-center gap-1 shrink-0"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          {variant === 'report' ? 'Back to Reports' : 'Back to Task'}
+          <span className="hidden sm:inline">{variant === 'report' ? 'Back to Reports' : 'Back to Task'}</span>
         </Link>
       </div>
 
       {/* Approval Required Banner */}
       {pendingApproval && onApprovalDecision && (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-sm overflow-hidden">
+        <div className="no-print rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-sm overflow-hidden">
           <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-elevated)]/40 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
               <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />
@@ -1805,6 +1366,11 @@ export function RunExecutionView({
                 · {pendingApproval.action?.type?.toUpperCase() || 'ACTION'} on &ldquo;{pendingApproval.elementLabel}&rdquo;
               </span>
             </div>
+            {hasApprovalTimer && (
+              <span className="text-[11.5px] font-medium mono-data tabular-nums text-[var(--text-muted)] shrink-0">
+                {approvalRemainingSec > 0 ? formatCountdown(approvalRemainingSec) : '00:00'}
+              </span>
+            )}
           </div>
           <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <p className="text-[12.5px] text-[var(--text-muted)]">{pendingApproval.reason}</p>
@@ -1834,717 +1400,460 @@ export function RunExecutionView({
         </div>
       )}
 
-      {/* ==================== TAB 1: OVERVIEW ==================== */}
-      {activeTab === 'overview' && (
-        <div className="space-y-4">
-          <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6 space-y-3">
-            <div>
-              <span
-                className={cn(
-                  'inline-flex items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold',
-                  isLive
-                    ? 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)]'
-                    : overview?.goalAchieved
-                      ? 'border-emerald-700/15 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300'
-                      : overview?.verdict === 'cancelled'
-                        ? 'border-amber-700/15 bg-amber-50 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300'
-                        : 'border-rose-700/15 bg-rose-50 text-rose-800 dark:bg-rose-950/30 dark:text-rose-300'
-                )}
-              >
-                {isLive
-                  ? run.status === 'queued' ? 'Waiting to start' : 'Run in progress'
-                  : overview?.goalAchieved
-                    ? 'Goal Completed'
-                    : overview?.verdict === 'cancelled'
-                      ? 'Stopped Early'
-                      : 'Goal Not Completed'}
-              </span>
-            </div>
-            <h2 className="text-xl font-semibold tracking-tight text-[var(--text)]">
-              {isLive
-                ? run.status === 'queued' ? 'Your run is queued' : 'Your run is underway'
-                : overview?.headline || `Run ${run.status}`}
-            </h2>
-            <p className="max-w-3xl text-sm leading-6 text-[var(--text-muted)]">
-              {isLive
-                ? `The run is testing “${run.goal || run.taskTitle}”. The outcome summary will appear here when it finishes.`
-                : overview?.plainSummary || `The run ${run.status}. Review the test cases and findings below for execution details.`}
-            </p>
-          </section>
-
-          {!isLive && testCasesList.length > 0 && (
-            <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Test checks
+      <div className="print:hidden space-y-4">
+        {/* ==================== TAB: SUMMARY ==================== */}
+        {activeTab === 'summary' && (
+          <div className="space-y-4">
+            {isLive ? (
+              <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6 space-y-3">
+                <span className="inline-flex items-center rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-muted)]">
+                  {run.status === 'queued' ? 'Waiting to start' : 'Run in progress'}
                 </span>
-                <span className="text-[11.5px] text-[var(--text-muted)]">
-                  {testCasesList.filter((tc) => tc.status === 'passed').length} of {testCasesList.length} passed
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {testCasesList.map((tc) => {
-                  const pillDot =
-                    tc.rawStatus === 'passed' || tc.status === 'passed'
-                      ? 'bg-emerald-500'
-                      : tc.rawStatus === 'blocked'
-                        ? 'bg-amber-500'
-                        : tc.rawStatus === 'failed' || tc.status === 'failed'
-                          ? 'bg-rose-500'
-                          : 'bg-neutral-400'
-                  return (
-                    <button
-                      key={tc.id}
-                      type="button"
-                      onClick={() => {
-                        setExpandedCaseId(tc.id)
-                        setCaseFilter('all')
-                        setCaseSubTab('trace')
-                        setActiveTab('cases')
-                      }}
-                      className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)]/40 hover:bg-[var(--hover-row)] px-3 py-1.5 text-left text-[12px] transition-colors cursor-pointer"
-                    >
-                      <span className={cn('h-2 w-2 rounded-full shrink-0', pillDot)} />
-                      <span className="mono-data text-[11px] text-[var(--text-muted)]">{tc.code}</span>
-                      <span className="font-medium text-[var(--text)] truncate max-w-[220px]">
-                        {truncateWordsUi(tc.title, 44)}
-                      </span>
-                      {tc.actionableBugCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
-                          {tc.actionableBugCount} {tc.actionableBugCount === 1 ? 'bug' : 'bugs'}
-                        </span>
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
-            </section>
-          )}
-
-          {!isLive && overview?.goalAchieved === false && overview?.issue && (
-            <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
-              <h3 className="text-sm font-semibold text-[var(--text)]">What went wrong</h3>
-              <dl className="mt-4 grid gap-4 sm:grid-cols-3">
-                {([
-                  ['Why it failed', overview.issue.why],
-                  ['Where it happened', overview.issue.where],
-                  ['How it happened', overview.issue.how],
-                ] as const).map(([label, detail]) => (
-                  <div key={label} className="space-y-1.5">
-                    <dt className="text-xs font-medium text-[var(--text-muted)]">{label}</dt>
-                    <dd className="text-sm leading-5 text-[var(--text)]">{detail}</dd>
-                  </div>
-                ))}
-              </dl>
-            </section>
-          )}
-
-          {!isLive && Boolean(overview?.achieved.length) && (
-            <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
-              <h3 className="text-sm font-semibold text-[var(--text)]">What the run achieved</h3>
-              <ul className="mt-3 space-y-2">
-                {overview?.achieved.map((item, index) => (
-                  <li key={`${index}-${item}`} className="flex items-start gap-2.5 text-sm leading-5 text-[var(--text-muted)]">
-                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          {!isLive && valTotal > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
-              <div className="flex flex-wrap items-center gap-2.5 min-w-0 text-[13px]">
-                <span
-                  className={cn(
-                    'h-2 w-2 rounded-full shrink-0',
-                    valFailed > 0 ? 'bg-amber-500' : 'bg-emerald-500'
-                  )}
+                <h2 className="text-xl font-semibold tracking-tight text-[var(--text)]">
+                  {run.status === 'queued' ? 'Your run is queued' : 'Your run is underway'}
+                </h2>
+                <p className="max-w-3xl text-sm leading-6 text-[var(--text-muted)]">
+                  {`The run is testing “${run.goal || run.taskTitle}”. The outcome report will appear here as soon as execution completes.`}
+                </p>
+              </section>
+            ) : (
+              <>
+                {/* 1. Verdict Banner */}
+                <VerdictBanner
+                  verdict={reportModel.verdict}
+                  label={reportModel.verdictLabel}
+                  headline={reportModel.verdictHeadline}
+                  summary={reportModel.verdictSummary}
+                  websiteName={run.websiteName}
                 />
-                <span className="font-semibold text-[var(--text)]">Form Validation</span>
-                <span className="mono-data text-[12.5px] text-[var(--text)]">
-                  {valPassed}/{valTotal} checks passed
-                  {valFailed > 0 && (
-                    <span className="text-rose-600 dark:text-rose-400">
-                      {' '}
-                      · {valFailed} failed
-                    </span>
-                  )}
-                </span>
-                {valFormNames && (
-                  <span className="text-[12px] text-[var(--text-muted)] truncate max-w-[260px]">
-                    ({valFormNames})
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('validations')}
-                className="shrink-0 text-[12.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
-              >
-                View Validations →
-              </button>
-            </div>
-          )}
 
-          <footer className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)]/50 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-sm leading-5 text-[var(--text-muted)]">
-              {isLive
-                ? 'You can follow the live execution and inspect each step.'
-                : overview?.nextStep || 'Review the test cases and findings for more details.'}
-            </p>
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveTab('cases')}
-                className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)]"
-              >
-                View Test Cases
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('bugs')}
-                className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)]"
-              >
-                View Bugs ({bugCards.length})
-              </button>
-            </div>
-          </footer>
-        </div>
-      )}
+                {/* 2. Scorecard (4 KPIs) */}
+                <Scorecard stats={reportModel.stats} />
 
-      {/* ==================== TAB 1: TEST CASES ==================== */}
-      {activeTab === 'cases' && (
-        <div className="space-y-3">
-          {isDraftingScope ? (
-            <div className="space-y-3">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-[12.5px] text-[var(--text-muted)]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                  <span>Analyzing the live page and drafting test cases...</span>
-                </div>
-                <Skeleton className="h-4 w-16" />
-              </div>
-              {[0, 1, 2].map((idx) => (
-                <div
-                  key={idx}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-4 space-y-2.5"
-                >
-                  <div className="flex items-center gap-2">
-                    <Skeleton className="h-3 w-14" />
-                    <Skeleton className="h-3 w-10" />
-                    <Skeleton className="h-3 w-16" />
-                    <Skeleton className="h-3 w-20" />
-                  </div>
-                  <Skeleton className={cn('h-4', idx === 0 ? 'w-2/3' : idx === 1 ? 'w-1/2' : 'w-3/5')} />
-                </div>
-              ))}
-            </div>
-          ) : (
-            <>
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-            <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
-                {caseFilterOptions.map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => {
-                      setCaseFilter(f)
-                      setExpandedCaseId(undefined)
-                    }}
-                    className={cn(
-                      'px-2.5 py-1 rounded-md text-[12px] font-medium capitalize transition-colors cursor-pointer',
-                      caseFilter === f
-                        ? 'bg-[var(--text)] text-[var(--surface)]'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-                    )}
-                  >
-                    {f}
-                  </button>
-                ))}
-              </div>
-              <span className="text-[11.5px] text-[var(--text-muted)]">{filteredCases.length} cases</span>
-            </div>
-          </div>
-
-          {filteredCases.length === 0 ? (
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] py-10 text-center text-[12.5px] text-[var(--text-muted)]">
-              No test cases match this filter.
-            </div>
-          ) : (
-            filteredCases.map((testCase) => {
-              const selectedCase = testCase
-              const effectiveCaseSubTab: 'trace' | 'network' =
-                caseSubTab === 'network' && selectedCase.findings.length === 0 ? 'trace' : caseSubTab
-              const isExpanded =
-                expandedCaseId === undefined
-                  ? testCase.id === defaultExpandedCaseId
-                  : expandedCaseId === testCase.id
-              const dotCls =
-                testCase.status === 'passed'
-                  ? 'bg-emerald-500'
-                  : testCase.rawStatus === 'blocked'
-                    ? 'bg-amber-500'
-                    : testCase.status === 'failed'
-                      ? 'bg-rose-500'
-                      : testCase.status === 'in_progress'
-                        ? 'bg-sky-500 animate-pulse'
-                        : 'bg-neutral-400'
-
-              return (
-                <section key={testCase.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
-                  <button
-                    type="button"
-                    aria-expanded={isExpanded}
-                    onClick={() => {
-                      setExpandedCaseId(isExpanded ? null : testCase.id)
-                      setHighlightedStepId(null)
-                      setScreenshotStepId(null)
-                      setCaseSubTab('trace')
-                    }}
-                    className="w-full px-4 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                        <span className="inline-flex items-center gap-1.5 mono-data">
-                          <span className={cn('h-1.5 w-1.5 rounded-full', dotCls)} />
-                          {testCase.rawStatus}
-                        </span>
-                        <span className="mono-data">{testCase.code}</span>
-                        <span className="capitalize">{testCase.area}</span>
-                        <span>{formatRiskLabel(testCase.risk)}</span>
-                        <span className="mono-data">{testCase.steps.length} steps · {formatSec(testCase.durationMs)}</span>
-                        {testCase.actionableBugCount > 0 && (
-                          <span className="px-2 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
-                            {testCase.actionableBugCount} {testCase.actionableBugCount === 1 ? 'bug' : 'bugs'}
+                {/* 3. Preserved 1-Row Form Validation Summary Strip */}
+                {valTotal > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2.5 min-w-0 text-[13px]">
+                      <span
+                        className={cn(
+                          'h-2 w-2 rounded-full shrink-0',
+                          valFailed > 0 ? 'bg-amber-500' : 'bg-emerald-500'
+                        )}
+                      />
+                      <span className="font-semibold text-[var(--text)]">Form Validation</span>
+                      <span className="mono-data text-[12.5px] text-[var(--text)]">
+                        {valPassed}/{valTotal} checks passed
+                        {valFailed > 0 && (
+                          <span className="text-rose-600 dark:text-rose-400">
+                            {' '}
+                            · {valFailed} failed
                           </span>
                         )}
-                      </div>
-                      <div className="text-[13px] font-semibold text-[var(--text)] leading-snug">
-                        {testCase.title}
-                      </div>
+                      </span>
+                      {valFormNames && (
+                        <span className="text-[12px] text-[var(--text-muted)] truncate max-w-[260px]">
+                          ({valFormNames})
+                        </span>
+                      )}
                     </div>
-                    {isExpanded ? (
-                      <ChevronUp className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-                    ) : (
-                      <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-                    )}
-                  </button>
-
-                  {isExpanded && (
-                    <div className="border-t border-[var(--border)] p-4 sm:p-5 space-y-5">
-                      <>
-                {/* Case Detail Sub-tabs */}
-                <div className="flex items-center gap-6 border-b border-[var(--border)]">
-                  {(
-                    [
-                      {
-                        id: 'trace' as const,
-                        label: selectedCase.status === 'failed' ? 'Failure & Trace' : 'Steps & Trace',
-                      },
-                      ...(selectedCase.findings.length > 0
-                        ? [
-                            {
-                              id: 'network' as const,
-                              label: `Network & Console (${selectedCase.findings.length})`,
-                            },
-                          ]
-                        : []),
-                    ] satisfies Array<{ id: 'trace' | 'network'; label: string }>
-                  ).map((st) => (
                     <button
-                      key={st.id}
                       type="button"
-                      onClick={() => setCaseSubTab(st.id)}
-                      className={cn(
-                        'pb-2 text-[12.5px] font-medium border-b-2 transition-colors -mb-px cursor-pointer',
-                        effectiveCaseSubTab === st.id
-                          ? 'border-[var(--text)] text-[var(--text)] font-semibold'
-                          : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text)]'
-                      )}
+                      onClick={() => setActiveTab('validations')}
+                      className="shrink-0 text-[12.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
                     >
-                      {st.label}
+                      View Validations →
                     </button>
-                  ))}
-                </div>
+                  </div>
+                )}
 
-                {/* Sub-tab 1: Failure & Trace / Execution Steps */}
-                {effectiveCaseSubTab === 'trace' && (
-                  <div className="space-y-4">
-                    {/* Error Banner when Failed */}
-                    {selectedCase.status === 'failed' && selectedCase.failureInfo && (
-                      <div className="rounded-xl border border-rose-500/30 bg-rose-500/[0.04] overflow-hidden">
-                        <div className="px-4 py-2.5 border-b border-rose-500/20 flex items-center justify-between gap-3">
-                          <span className="text-[12.5px] font-semibold text-rose-600 dark:text-rose-400">
-                            {selectedCase.failureInfo.headline}
-                          </span>
-                          <span className="text-[11.5px] mono-data text-rose-500">
-                            {fallbackPath}
-                          </span>
-                        </div>
-                        <div className="px-4 py-3 text-[12.5px] mono-data text-[var(--text)] leading-relaxed">
-                          {selectedCase.failureInfo.explanation}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Root Cause & Suggested Fix */}
-                    {selectedCase.status === 'failed' && selectedCase.suggestedFix && (
-                      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)]/30 overflow-hidden">
-                        <div className="px-4 py-2.5 border-b border-[var(--border)] flex items-center gap-2 text-[12.5px] font-semibold text-[var(--text)]">
-                          <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
-                          Root Cause &amp; Suggested Fix
-                        </div>
-                        <div className="px-4 py-3 text-[12.5px] text-[var(--text-muted)] space-y-1.5">
-                          {selectedCase.note &&
-                            !(
-                              selectedCase.steps.length > 0 &&
-                              /^not attempted before finish$/i.test(selectedCase.note.trim())
-                            ) && <p className="text-[var(--text)]">{selectedCase.note}</p>}
-                          <p>{selectedCase.suggestedFix}</p>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Execution Steps */}
-                    <div className="rounded-xl border border-[var(--border)] overflow-hidden">
-                      <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-elevated)]/40 text-[12.5px] font-semibold text-[var(--text)]">
-                        Execution Steps
-                      </div>
-
-                      {selectedCase.steps.length === 0 ? (
-                        <div className="px-4 py-8 text-center text-[12.5px] text-[var(--text-muted)]">
-                          {selectedCase.note || 'No individual steps recorded for this test case yet.'}
-                        </div>
-                      ) : (
-                        <div className="divide-y divide-[var(--border)]">
-                          {selectedCase.steps.map((log, sIdx) => {
-                            const isFail = log.status === 'failed'
-                            const isHl = highlightedStepId === log.id
-                            const showScreenshot = screenshotStepId === log.id
-                            const dotCls =
-                              log.status === 'passed'
-                                ? 'bg-emerald-500'
-                                : isFail
-                                  ? 'bg-rose-500'
-                                  : 'bg-neutral-400'
-                            const stepShot = resolveScreenshotUrl(log)
-                            const errMsg =
-                              log.errorMessage ||
-                              (log as any)?.responseSummary?.detail ||
-                              ((log as any)?.requestSummary?.blockedReasons || []).join('; ')
-                            const requestSummary = (log as any)?.requestSummary || {}
-                            const responseSummary = (log as any)?.responseSummary || {}
-                            const actions = Array.isArray(requestSummary.actions)
-                              ? requestSummary.actions.filter((item: unknown): item is string => typeof item === 'string')
-                              : []
-                            const expected = describeExpectation(requestSummary.expect)
-                            const relatedFindings = selectedCase.findings.filter(
-                              (finding) => finding.stepId === extractAutoStepId(log)
-                            )
-                            return (
-                              <div
-                                key={log.id}
-                                className={cn(
-                                  'px-4 py-2.5 transition-colors',
-                                  isHl ? 'bg-indigo-500/[0.06]' : ''
-                                )}
-                              >
-                                <div className="flex items-center justify-between gap-3">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setHighlightedStepId((prev) => (prev === log.id ? null : log.id))
-                                    }
-                                    className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
-                                  >
-                                    <span className="text-[11.5px] mono-data text-[var(--text-muted)] w-5 shrink-0">
-                                      {sIdx + 1}.
-                                    </span>
-                                    <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotCls)} />
-                                    <span className="text-[12.5px] mono-data text-[var(--text)] truncate">
-                                      {getStepTitle(log)}
-                                    </span>
-                                  </button>
-                                  <div className="flex items-center gap-3 shrink-0">
-                                    {stepShot && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setScreenshotStepId((prev) => (prev === log.id ? null : log.id))
-                                        }
-                                        className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                                        aria-expanded={showScreenshot}
-                                      >
-                                        {showScreenshot ? 'Hide Screenshot' : 'Screenshot'}
-                                      </button>
-                                    )}
-                                    <span className="text-[11.5px] mono-data text-[var(--text-muted)]">
-                                      {formatSec(log.durationMs)}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setHighlightedStepId((prev) => (prev === log.id ? null : log.id))
-                                      }
-                                      className="text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-                                      aria-label={isHl ? 'Collapse step' : 'Expand step'}
-                                    >
-                                      {isHl ? (
-                                        <ChevronUp className="h-3.5 w-3.5" />
-                                      ) : (
-                                        <ChevronDown className="h-3.5 w-3.5" />
-                                      )}
-                                    </button>
-                                  </div>
+                {/* 4. What we tested */}
+                {reportModel.tested.length > 0 && (
+                  <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-[14px] font-semibold text-[var(--text)]">
+                        What we tested
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('tested')}
+                        className="text-[12px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                      >
+                        See all steps →
+                      </button>
+                    </div>
+                    <div className="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] overflow-hidden">
+                      {reportModel.tested.map((tc) => {
+                        const dotCls =
+                          tc.status === 'passed'
+                            ? 'bg-emerald-500'
+                            : tc.status === 'failed'
+                              ? 'bg-rose-500'
+                              : tc.status === 'blocked' || tc.status === 'skipped'
+                                ? 'bg-amber-500'
+                                : 'bg-neutral-400'
+                        const statusText =
+                          tc.status === 'passed'
+                            ? 'Passed'
+                            : tc.status === 'failed'
+                              ? 'Failed'
+                              : tc.status === 'blocked' || tc.status === 'skipped'
+                                ? 'Could not be tested'
+                                : 'Pending'
+                        return (
+                          <button
+                            key={tc.id}
+                            type="button"
+                            onClick={() => {
+                              setExpandedItemId(tc.id)
+                              setActiveTab('tested')
+                            }}
+                            className="w-full px-3.5 py-2.5 flex items-start justify-between gap-3 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
+                          >
+                            <div className="min-w-0 flex items-start gap-2.5 flex-1">
+                              <span className={cn('mt-1.5 h-2 w-2 rounded-full shrink-0', dotCls)} />
+                              <div className="min-w-0">
+                                <div className="text-[13px] font-medium text-[var(--text)] break-words">
+                                  {tc.title}
                                 </div>
-
-                                {isHl && (
-                                  <div className="mt-2 pl-9 space-y-2 text-[11.5px]">
-                                    {requestSummary.thought && (
-                                      <div className="text-[var(--text-muted)]">
-                                        <span className="font-semibold text-[var(--text)]">Agent intent: </span>
-                                        {requestSummary.thought}
-                                      </div>
-                                    )}
-                                    {actions.length > 0 && (
-                                      <div className="text-[var(--text-muted)]">
-                                        <span className="font-semibold text-[var(--text)]">Action: </span>
-                                        {actions.join('; ')}
-                                      </div>
-                                    )}
-                                    {expected && (
-                                      <div className="text-[var(--text-muted)]">
-                                        <span className="font-semibold text-[var(--text)]">Expected: </span>
-                                        {expected}
-                                      </div>
-                                    )}
-                                    <div className={cn('text-[var(--text-muted)]', isFail && 'text-rose-600 dark:text-rose-400')}>
-                                      <span className="font-semibold text-[var(--text)]">
-                                        {isFail ? 'Observed / error: ' : 'Result: '}
-                                      </span>
-                                      {formatStepDetailText(
-                                        responseSummary.detail ||
-                                          errMsg ||
-                                          (log as any).verifiedSummary ||
-                                          (isFail ? 'The expected result was not confirmed.' : 'Verified cleanly.')
-                                      )}
-                                    </div>
-                                    {relatedFindings.map((finding) => (
-                                      <div
-                                        key={finding.id}
-                                        className="rounded-md border border-rose-500/20 bg-rose-500/[0.04] px-2.5 py-2 text-rose-700 dark:text-rose-300"
-                                      >
-                                        <span className="font-semibold">{finding.title}: </span>
-                                        {finding.detail}
-                                      </div>
-                                    ))}
-                                    {!isFail && (
-                                      <div className="text-[var(--text-muted)]">
-                                        Page: {requestSummary.postUrl || requestSummary.preUrl || fallbackPath}
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-
-                                {stepShot && showScreenshot && (
-                                  <div className="mt-2 ml-9 rounded-lg border border-[var(--border)] bg-black/5 p-2">
-                                    <img
-                                      src={stepShot}
-                                      alt={`Step ${sIdx + 1} screenshot`}
-                                      className="w-full max-h-[380px] object-contain rounded border border-[var(--border)]"
-                                    />
-                                  </div>
-                                )}
+                                <div className="text-[12px] text-[var(--text-muted)] line-clamp-1">
+                                  {tc.plainResult}
+                                </div>
                               </div>
-                            )
-                          })}
-                        </div>
+                            </div>
+                            <span className="text-[11.5px] font-medium text-[var(--text-muted)] shrink-0 mt-0.5">
+                              {statusText}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                {/* 5. Top Issues (max 3) */}
+                {reportModel.topIssues.length > 0 && (
+                  <section className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-[14px] font-semibold text-[var(--text)]">
+                        {reportModel.issues.length > 3
+                          ? `Top issues (${reportModel.topIssues.length} of ${reportModel.issues.length})`
+                          : `Top issues (${reportModel.topIssues.length})`}
+                      </h3>
+                      {reportModel.issues.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('issues')}
+                          className="text-[12px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                        >
+                          View all issues →
+                        </button>
                       )}
                     </div>
-                  </div>
-                )}
-
-                {/* Sub-tab 2: Network & Console */}
-                {effectiveCaseSubTab === 'network' && (
-                  <div className="space-y-2.5">
-                    {selectedCase.findings.map((f) => (
-                      <div
-                        key={f.id}
-                        className="rounded-xl border border-[var(--border)] p-3.5 space-y-1 text-[12px]"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-[var(--text)]">{f.title}</span>
-                          <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-elevated)] text-[10.5px] uppercase font-medium text-[var(--text-muted)]">
-                            {f.severity}
-                          </span>
-                        </div>
-                        <div className="text-[var(--text-muted)]">{f.detail}</div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                      </>
+                    <div className="space-y-3">
+                      {reportModel.topIssues.map((iss) => (
+                        <IssueCard
+                          key={iss.key}
+                          issue={iss}
+                          onViewStep={(logId) => jumpToActivityStep(logId)}
+                        />
+                      ))}
                     </div>
-                  )}
-                </section>
-              )
-            })
-          )}
-            </>
-          )}
-        </div>
-      )}
-
-      {/* ==================== TAB 2: BUGS (1-row Accordion Stack + Minor Suggestions) ==================== */}
-      {activeTab === 'bugs' && (
-        <div className="space-y-4">
-          {bugCards.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setBugCategoryFilter('all')}
-                className={cn(
-                  'px-3 py-1 rounded-full border text-[12px] font-medium transition-colors cursor-pointer',
-                  effectiveBugCategory === 'all'
-                    ? 'border-[var(--text)] bg-[var(--text)] text-[var(--surface)]'
-                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                  </section>
                 )}
-              >
-                All ({bugCards.length})
-              </button>
-              {presentBugCategories.map((cat) => (
+
+                {/* 6. Could not be tested (amber, never framed as product bugs) */}
+                {reportModel.notTested.length > 0 && (
+                  <section className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-5 space-y-3">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <h3 className="text-[14px] font-semibold text-[var(--text)]">
+                          Could not be tested ({reportModel.notTested.length})
+                        </h3>
+                        <p className="text-[12px] text-[var(--text-muted)]">
+                          These checks did not run to completion due to a missing prerequisite or external blocker — they are not counted as website bugs.
+                        </p>
+                      </div>
+                    </div>
+                    <ul className="space-y-2">
+                      {reportModel.notTested.map((nt) => (
+                        <li
+                          key={nt.id}
+                          className="rounded-lg border border-amber-500/25 bg-[var(--surface)] px-3.5 py-2.5 text-[12.5px] space-y-0.5"
+                        >
+                          <div className="font-semibold text-[var(--text)]">{nt.title}</div>
+                          <div className="text-[var(--text-muted)]">{nt.reason}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+
+                {/* 7. Recommended next steps */}
+                <section className="rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)]/40 p-5 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <h3 className="text-[14px] font-semibold text-[var(--text)]">
+                      Recommended next steps
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('tested')}
+                        className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)] cursor-pointer"
+                      >
+                        What was tested
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('issues')}
+                        className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)] cursor-pointer"
+                      >
+                        Issues ({reportModel.issues.length})
+                      </button>
+                    </div>
+                  </div>
+                  <ul className="space-y-1.5 text-[13px] text-[var(--text-muted)] list-disc pl-5">
+                    {reportModel.nextSteps.map((step, idx) => (
+                      <li key={idx}>{step}</li>
+                    ))}
+                  </ul>
+                </section>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ==================== TAB: WHAT WAS TESTED ==================== */}
+        {activeTab === 'tested' && (
+          <div className="space-y-3">
+            {isDraftingScope ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                    <span>Analyzing the live page and drafting test checks...</span>
+                  </div>
+                  <Skeleton className="h-4 w-16" />
+                </div>
+                {[0, 1, 2].map((idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-4 space-y-2.5"
+                  >
+                    <Skeleton className="h-3 w-40" />
+                    <Skeleton className={cn('h-4', idx === 0 ? 'w-2/3' : idx === 1 ? 'w-1/2' : 'w-3/5')} />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <TestedList
+                items={reportModel.tested}
+                expandedItemId={expandedItemId}
+                onToggleItem={setExpandedItemId}
+              />
+            )}
+          </div>
+        )}
+
+        {/* ==================== TAB: VALIDATIONS ==================== */}
+        {activeTab === 'validations' && valTotal > 0 && (
+          <div className="space-y-4">
+            <ValidationCoverageCard
+              logs={run.stepLogs || []}
+              fallbackPath={fallbackPath}
+              websiteName={run.websiteName}
+              standalone
+            />
+          </div>
+        )}
+
+        {/* ==================== TAB: ISSUES ==================== */}
+        {activeTab === 'issues' && (
+          <div className="space-y-4">
+            {reportModel.issues.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
-                  key={cat}
                   type="button"
-                  onClick={() => setBugCategoryFilter(cat)}
+                  onClick={() => setBugCategoryFilter('all')}
                   className={cn(
                     'px-3 py-1 rounded-full border text-[12px] font-medium transition-colors cursor-pointer',
-                    effectiveBugCategory === cat
+                    effectiveBugCategory === 'all'
                       ? 'border-[var(--text)] bg-[var(--text)] text-[var(--surface)]'
                       : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]'
                   )}
                 >
-                  {BUG_CATEGORY_LABELS[cat]} ({bugCategoryCounts[cat]})
+                  All ({reportModel.issues.length})
                 </button>
+                {presentBugCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setBugCategoryFilter(cat)}
+                    className={cn(
+                      'px-3 py-1 rounded-full border text-[12px] font-medium transition-colors cursor-pointer',
+                      effectiveBugCategory === cat
+                        ? 'border-[var(--text)] bg-[var(--text)] text-[var(--surface)]'
+                        : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                    )}
+                  >
+                    {BUG_CATEGORY_LABELS[cat]} ({bugCategoryCounts[cat]})
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {reportModel.issues.length === 0 ? (
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center text-[13px] text-[var(--text-muted)]">
+                No critical or major issues were detected in this run.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {filteredIssues.map((iss) => (
+                  <IssueCard
+                    key={iss.key}
+                    issue={iss}
+                    onViewStep={(logId) => jumpToActivityStep(logId)}
+                  />
+                ))}
+              </div>
+            )}
+
+            {(reportModel.otherObservations.length > 0 || reportModel.infoFindings.length > 0) && (
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+                <button
+                  type="button"
+                  aria-expanded={showOtherObservations}
+                  onClick={() => setShowOtherObservations((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text)]">
+                    {showOtherObservations ? (
+                      <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
+                    )}
+                    <span>
+                      Other observations (
+                      {reportModel.otherObservations.length + reportModel.infoFindings.length})
+                    </span>
+                    <span className="text-[11.5px] font-normal text-[var(--text-muted)]">
+                      minor notices &amp; accessibility suggestions
+                    </span>
+                  </div>
+                </button>
+
+                {showOtherObservations && (
+                  <div className="border-t border-[var(--border)] p-4 space-y-4">
+                    {reportModel.otherObservations.length > 0 && (
+                      <div className="space-y-3">
+                        {reportModel.otherObservations.map((obsItem) => (
+                          <IssueCard
+                            key={obsItem.key}
+                            issue={obsItem}
+                            onViewStep={(logId) => jumpToActivityStep(logId)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    {reportModel.infoFindings.length > 0 && (
+                      <MinorSuggestionsCard
+                        findings={reportModel.infoFindings}
+                        logs={run.stepLogs || []}
+                        fallbackPath={fallbackPath}
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ==================== TAB: ACTIVITY ==================== */}
+        {activeTab === 'activity' && (
+          <ActivityTimeline
+            steps={reportModel.timeline}
+            highlightedLogId={highlightedStepId}
+          />
+        )}
+
+        {/* ==================== TAB: VIDEO ==================== */}
+        {activeTab === 'video' && fullVideoUrl && (
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[14px] font-semibold text-[var(--text)]">Execution Recording</h2>
+              <a
+                href={`${fullVideoUrl}?download=1`}
+                className="text-[12px] font-medium text-[var(--primary)] hover:underline"
+              >
+                Download .webm
+              </a>
+            </div>
+            <ExecutionVideoPlayer videoUrl={fullVideoUrl} fallbackDurationMs={run.durationMs} />
+          </div>
+        )}
+      </div>
+
+      {/* ==================== PRINT / SAVE AS PDF EXPANDED VIEW ==================== */}
+      {!isLive && (
+        <div className="hidden print:block space-y-6">
+          <VerdictBanner
+            verdict={reportModel.verdict}
+            label={reportModel.verdictLabel}
+            headline={reportModel.verdictHeadline}
+            summary={reportModel.verdictSummary}
+            websiteName={run.websiteName}
+            showPrintButton={false}
+          />
+          <Scorecard stats={reportModel.stats} />
+          {valTotal > 0 && (
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-[13px] print-avoid-break">
+              <span className="font-semibold">Form Validation: </span>
+              <span>
+                {valPassed}/{valTotal} checks passed
+                {valFailed > 0 ? ` (${valFailed} failed)` : ''}
+                {valFormNames ? ` — ${valFormNames}` : ''}
+              </span>
+            </div>
+          )}
+          {reportModel.tested.length > 0 && (
+            <div className="space-y-3">
+              <h3 className="text-[15px] font-semibold text-[var(--text)]">What was tested</h3>
+              <TestedList items={reportModel.tested} forceExpandAll />
+            </div>
+          )}
+          {reportModel.issues.length > 0 && (
+            <div className="space-y-3">
+              <h3 className="text-[15px] font-semibold text-[var(--text)]">
+                Issues found ({reportModel.issues.length})
+              </h3>
+              {reportModel.issues.map((iss) => (
+                <IssueCard key={iss.key} issue={iss} forceExpandScreenshots />
               ))}
             </div>
           )}
-
-          {bugCards.length === 0 ? (
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center text-[13px] text-[var(--text-muted)]">
-              No critical, major, or minor bugs were detected in this run.
+          {reportModel.notTested.length > 0 && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-4 space-y-2 print-avoid-break">
+              <h3 className="text-[14px] font-semibold text-[var(--text)]">
+                Could not be tested ({reportModel.notTested.length})
+              </h3>
+              <ul className="space-y-1.5 text-[12.5px]">
+                {reportModel.notTested.map((nt) => (
+                  <li key={nt.id}>
+                    <strong>{nt.title}:</strong> {nt.reason}
+                  </li>
+                ))}
+              </ul>
             </div>
-          ) : (
-            filteredBugCards.map((b, idx) => {
-              const isExpanded = expandedBugKeys[b.key] ?? idx === 0
-              const sevDot =
-                b.severity === 'critical' || b.severity === 'major' ? 'bg-rose-500' : 'bg-amber-500'
-              const badgeCls =
-                b.severity === 'critical'
-                  ? 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                  : 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)]'
-              return (
-                <div
-                  key={b.key}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden"
-                >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedBugKeys((prev) => ({ ...prev, [b.key]: !isExpanded }))
-                    }
-                    className="w-full px-5 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                      <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', sevDot)} />
-                      <span className="text-[12px] mono-data text-[var(--text-muted)]">{b.code}</span>
-                      <span className="text-[13px] font-semibold text-[var(--text)] truncate">
-                        {b.title}
-                      </span>
-                      <span className={cn('px-2 py-0.5 rounded border text-[11px] font-medium capitalize', badgeCls)}>
-                        {b.severity} · {b.stepLabel}
-                      </span>
-                    </div>
-                    <span className="text-[12px] text-[var(--text-muted)] inline-flex items-center gap-1 shrink-0">
-                      {isExpanded ? 'Hide' : 'Show'}
-                      {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                    </span>
-                  </button>
-
-                  {isExpanded && (
-                    <div className="border-t border-[var(--border)] px-5 py-4 space-y-4">
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-[12.5px]">
-                        <div className="space-y-1">
-                          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                            Expected
-                          </div>
-                          <p className="text-[var(--text)] leading-relaxed">{b.expected}</p>
-                        </div>
-                        <div className="space-y-1">
-                          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400">
-                            Actual
-                          </div>
-                          <p className="text-[var(--text)] leading-relaxed">{b.actual}</p>
-                        </div>
-                      </div>
-
-                      <div className="pt-3 border-t border-[var(--border)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12px]">
-                        <div className="text-[var(--text-muted)]">
-                          <strong className="text-[var(--text)]">Suggested Fix:</strong> {b.suggestedFix}
-                        </div>
-                        {b.jumpLogId && (
-                          <button
-                            type="button"
-                            onClick={() => jumpToStep(b.jumpLogId)}
-                            className="text-[12px] font-semibold text-[var(--text)] hover:underline shrink-0 cursor-pointer"
-                          >
-                            View {b.stepLabel} →
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )
-            })
           )}
-
-          <MinorSuggestionsCard
-            findings={infoFindings}
-            logs={run.stepLogs || []}
-            fallbackPath={fallbackPath}
-          />
-        </div>
-      )}
-
-      {/* ==================== TAB: VALIDATIONS ==================== */}
-      {activeTab === 'validations' && valTotal > 0 && (
-        <div className="space-y-4">
-          <ValidationCoverageCard
-            logs={run.stepLogs || []}
-            fallbackPath={fallbackPath}
-            websiteName={run.websiteName}
-            standalone
-          />
-        </div>
-      )}
-
-      {/* ==================== TAB 4: VIDEO ==================== */}
-      {activeTab === 'video' && fullVideoUrl && (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-[14px] font-semibold text-[var(--text)]">Execution Recording</h2>
-            <a
-              href={`${fullVideoUrl}?download=1`}
-              className="text-[12px] font-medium text-[var(--primary)] hover:underline"
-            >
-              Download .webm
-            </a>
+          <div className="rounded-xl border border-[var(--border)] p-4 space-y-2 print-avoid-break">
+            <h3 className="text-[14px] font-semibold text-[var(--text)]">Recommended next steps</h3>
+            <ul className="list-disc pl-5 space-y-1 text-[12.5px]">
+              {reportModel.nextSteps.map((s, idx) => (
+                <li key={idx}>{s}</li>
+              ))}
+            </ul>
           </div>
-          <ExecutionVideoPlayer videoUrl={fullVideoUrl} fallbackDurationMs={run.durationMs} />
         </div>
       )}
     </div>

@@ -18,18 +18,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const isBlurred = commandMenuOpen || Boolean(formDrawer) || Boolean(deleteUserModal)
 
   return (
-    <div className="relative flex h-screen bg-[var(--bg)] overflow-hidden">
+    <div className="app-shell-root relative flex h-screen bg-[var(--bg)] overflow-hidden">
       {/* Underlying layout: heavily blurred when Command Menu (Jump To) OR any Form Drawer is open */}
       <div
         className={cn(
-          'flex flex-1 h-full overflow-hidden transition-all duration-200 ease-out',
+          'app-shell-outer flex flex-1 h-full overflow-hidden transition-all duration-200 ease-out',
           isBlurred && 'filter blur-[7px] pointer-events-none select-none opacity-90'
         )}
       >
         <Sidebar />
         <div className="flex flex-col flex-1 overflow-hidden min-w-0">
           <Topbar />
-          <main className="flex-1 overflow-y-auto">
+          <main className="app-shell-main flex-1 overflow-y-auto">
             {/* Fluid full-width layout without huge artificial margins */}
             <div className="w-full px-6 py-5">
               {children}

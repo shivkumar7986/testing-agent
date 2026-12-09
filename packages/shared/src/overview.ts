@@ -25,6 +25,7 @@ export const RunOverviewSummary = z.object({
   achieved: z.array(z.string().max(200)).max(6).default([]),
   issue: RunOverviewIssue.optional(),
   nextStep: z.string().max(240),
+  nextSteps: z.array(z.string().max(200)).max(4).default([]),
   generatedBy: z.enum(['ai', 'fallback']).default('fallback'),
 })
 export type RunOverviewSummary = z.infer<typeof RunOverviewSummary>

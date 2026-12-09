@@ -43,7 +43,7 @@ export function Sidebar() {
   return (
     <aside
       className={cn(
-        'flex flex-col border-r border-[var(--sidebar-border)] bg-[var(--sidebar-bg)]',
+        'no-print flex flex-col border-r border-[var(--sidebar-border)] bg-[var(--sidebar-bg)]',
         'h-screen sticky top-0 z-30 transition-[width] duration-200 ease-out shrink-0 select-none',
         sidebarCollapsed ? 'w-14' : 'w-56'
       )}

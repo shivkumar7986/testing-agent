@@ -56,15 +56,16 @@ Return ONE JSON object matching the RunOverviewSummary schema:
     "how": "Simple 1-2 sentence sequence of what happened right before it failed"
   },
   "nextStep": "One clear actionable next step",
+  "nextSteps": ["1-4 short plain-English next steps for the user or team"],
   "generatedBy": "ai"
 }
 
 Rules:
 1. Use simple, everyday English. NEVER mention internal IDs like e12, chk-2, DOM fingerprints, Zod, or Playwright internals.
 2. Base verdict and goalAchieved STRICTLY on the Test Checks (<checklist>) and executed step outcomes — NEVER flip a run where all Test Checks passed to failed because of passive/audit Bugs-tab findings or init console errors.
-3. If the run PASSED (goalAchieved=true): omit "issue" (leave undefined), write a concise positive headline and plainSummary focused purely on the user's goal and the actions that succeeded, list 2-4 concrete things verified in "achieved", and keep "nextStep" focused on the task outcome (never tell the user to fix an unrelated init console error as if the goal failed).
+3. If the run PASSED (goalAchieved=true): omit "issue" (leave undefined), write a concise positive headline and plainSummary focused purely on the user's goal and the actions that succeeded, list 2-4 concrete things verified in "achieved", and keep "nextStep" / "nextSteps" focused on the task outcome (or reviewing any critical/major bugs logged).
 4. If the run FAILED / BLOCKED / PARTIAL / ERROR (goalAchieved=false): ALWAYS include "issue" with clear "why", "where", and "how" grounded strictly in the actual failed/blocked checklist item(s) and their failing step error(s). Do NOT blame unrelated init console errors or passive Bugs-tab findings unless that error directly caused the failing step. Still include any steps that succeeded in "achieved".
-5. Distinguish clearly between a real website bug (e.g. broken button, 500 error on submit, missing validation, login failure) vs a blocked/skipped flow (e.g. already applied/completed earlier, account/auth required, budget reached).
+5. Distinguish clearly between a real website bug (e.g. broken button, 500 error on submit, missing validation, login failure) vs an unverified check (missing credentials, OTP verification, CAPTCHA, budget reached). Always describe blocked, skipped, or pending checks explicitly as "could not be tested" + the reason — NEVER frame them as product failures.
 6. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending.`
 
 function shortPath(rawUrl?: string): string {
@@ -203,8 +204,15 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
     ).length
     const criticalSuffix =
       criticalCount > 0
-        ? ` (${criticalCount} critical background error${criticalCount > 1 ? 's' : ''} also logged in Bugs.)`
+        ? ` (${criticalCount} critical background error${criticalCount > 1 ? 's' : ''} also logged in Issues.)`
         : ''
+    const nextSteps =
+      criticalCount > 0
+        ? [
+            'Review the critical background issue(s) under the Issues tab before shipping.',
+            'Re-run this flow once the critical error is fixed to confirm a clean pass.',
+          ]
+        : ['No blocking issues were found — review tested checks or share this report anytime.']
     return {
       verdict: 'passed',
       goalAchieved: true,
@@ -220,8 +228,9 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       achieved: achieved.length ? achieved : ['Completed the requested flow successfully.'],
       nextStep:
         criticalCount > 0
-          ? 'All test checks passed — review the Bugs tab for critical background errors logged during the run.'
+          ? 'All test checks passed — review the Issues tab for critical background errors logged during the run.'
           : 'All test checks passed — you can review the step trace or re-run anytime.',
+      nextSteps,
       generatedBy: 'fallback',
     }
   }
@@ -289,8 +298,8 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
         ? lastFailedStep?.blockedReasons?.[0] || reasonToPlainText(input.terminationReason)
         : undefined) ||
       usableItemNote ||
-      (firstProblemItem?.status === 'skipped'
-        ? `"${firstProblemItem.title}" was skipped without verification.`
+      (firstProblemItem?.status === 'skipped' || firstProblemItem?.status === 'blocked'
+        ? `"${firstProblemItem.title}" could not be tested during this run.`
         : undefined) ||
       lastFailedStep?.blockedReasons?.[0] ||
       lastFailedStep?.errorMessage ||
@@ -327,11 +336,12 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
     : cleanText(reasonToPlainText(input.terminationReason), 380)
 
   const statusVerb =
-    firstProblemItem?.status === 'blocked'
-      ? 'was blocked'
-      : firstProblemItem?.status === 'skipped'
-        ? 'was skipped'
-        : 'failed'
+    firstProblemItem?.status === 'blocked' || firstProblemItem?.status === 'skipped'
+      ? 'could not be tested'
+      : 'failed'
+
+  const notTestedItems = [...blockedItems, ...skippedItems]
+  const isPartialOrBlockedOnly = failedItems.length === 0 && notTestedItems.length > 0
 
   const headline = cleanText(
     isCancelled
@@ -339,23 +349,56 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       : isError
         ? `Test run stopped due to an error: ${cleanText(why, 100)}`
         : firstProblemItem
-          ? `Goal not fully verified — ${cleanText(firstProblemItem.title, 90)} ${statusVerb}.`
+          ? isPartialOrBlockedOnly
+            ? `Partially tested — "${cleanText(firstProblemItem.title, 85)}" could not be tested.`
+            : `Test failed — "${cleanText(firstProblemItem.title, 90)}" ${statusVerb}.`
           : 'Goal not completed — the test ran into a blocking issue.',
     160
   )
 
   const plainSummary = cleanText(
     `${
-      passedItems.length > 0
-        ? `${passedItems.length} of ${items.length} check(s) passed, but not every required check was verified.`
-        : 'The test could not complete the requested goal.'
-    } ${why}`,
+      isPartialOrBlockedOnly
+        ? `${passedItems.length} of ${items.length} check(s) passed; ${notTestedItems.length} check(s) could not be tested (${cleanText(why, 180)}).`
+        : passedItems.length > 0
+          ? `${passedItems.length} of ${items.length} check(s) passed, and ${failedItems.length} check(s) failed.`
+          : 'The test could not complete the requested goal.'
+    }${isPartialOrBlockedOnly ? '' : ` ${why}`}`,
     480
   )
 
   const nextStep = isCancelled
     ? 'Re-run the test when ready to get a complete result.'
-    : `Inspect "${cleanText(firstProblemItem?.title || 'the incomplete check', 70)}" on ${shortPath(whereUrl)} under Test Cases, resolve the issue, and re-run.`
+    : isPartialOrBlockedOnly
+      ? `Address the blocker on "${cleanText(firstProblemItem?.title || 'the unverified check', 70)}" (${cleanText(why, 90)}) and re-run to complete testing.`
+      : `Inspect "${cleanText(firstProblemItem?.title || 'the failed check', 70)}" on ${shortPath(whereUrl)}, fix the underlying issue, and re-run.`
+
+  const nextSteps: string[] = []
+  if (isCancelled) {
+    nextSteps.push('Re-run this task when you are ready for a complete result.')
+  } else {
+    if (failedItems.length > 0 || topDirectFinding) {
+      nextSteps.push(
+        cleanText(
+          `Fix the issue causing "${cleanText(firstProblemItem?.title || topDirectFinding?.title || 'the failure', 70)}" on ${shortPath(whereUrl)}.`,
+          190
+        )
+      )
+    }
+    if (notTestedItems.length > 0) {
+      nextSteps.push(
+        cleanText(
+          `${notTestedItems.length} check(s) could not be tested (${cleanText(notTestedItems[0]?.note || why, 90)}); resolve the prerequisite and re-run.`,
+          190
+        )
+      )
+    }
+    if (nextSteps.length === 0) {
+      nextSteps.push(cleanText(nextStep, 190))
+    } else {
+      nextSteps.push('Re-run the task after changes to verify every check passes.')
+    }
+  }
 
   return {
     verdict,
@@ -365,6 +408,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
     achieved,
     issue: { why, where, how },
     nextStep,
+    nextSteps: nextSteps.slice(0, 4),
     generatedBy: 'fallback',
   }
 }
@@ -472,13 +516,24 @@ export async function summarizeRun(
       temperature: 0.1,
     })
 
+    const normalizeNextSteps = (raw: unknown, fb: string[]): string[] => {
+      if (Array.isArray(raw)) {
+        const cleaned = raw
+          .map((x) => cleanText(String(x || ''), 195))
+          .filter(Boolean)
+          .slice(0, 4)
+        if (cleaned.length > 0) return cleaned
+      }
+      return fb
+    }
+
     if (passedRun) {
       const criticalCount = dedupeActionableFindings(input.findings).filter(
         (f) => f.severity === 'critical'
       ).length
       const criticalSuffix =
         criticalCount > 0 && !/critical background error/i.test(res.data.plainSummary || '')
-          ? ` (${criticalCount} critical background error${criticalCount > 1 ? 's' : ''} also logged in Bugs.)`
+          ? ` (${criticalCount} critical background error${criticalCount > 1 ? 's' : ''} also logged in Issues.)`
           : ''
       return {
         ...res.data,
@@ -491,8 +546,9 @@ export async function summarizeRun(
         achieved: res.data.achieved?.length ? res.data.achieved : fallback.achieved,
         nextStep:
           criticalCount > 0
-            ? 'All test checks passed — check the Bugs tab to review the critical background error(s) logged during the run.'
+            ? 'All test checks passed — check the Issues tab to review the critical background error(s) logged during the run.'
             : res.data.nextStep || fallback.nextStep,
+        nextSteps: normalizeNextSteps(res.data.nextSteps, fallback.nextSteps),
         generatedBy: 'ai',
       }
     }
@@ -503,6 +559,7 @@ export async function summarizeRun(
       achieved: res.data.achieved ?? [],
       goalAchieved: false,
       issue: res.data.issue || fallback.issue,
+      nextSteps: normalizeNextSteps(res.data.nextSteps, fallback.nextSteps),
       generatedBy: 'ai',
     }
   } catch {

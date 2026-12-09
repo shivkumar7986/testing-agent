@@ -987,6 +987,7 @@ export async function runAutonomous(
                 elementLabel: targetEl?.name || targetEl?.actionHint || targetId || action.type,
                 reason: verdict.reason,
                 expiresAt: new Date(Date.now() + 60_000).toISOString(),
+                ttlMs: 60_000,
               })
             } finally {
               budget.resume()
