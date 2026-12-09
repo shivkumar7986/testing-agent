@@ -18,7 +18,13 @@ export interface FormDrawerData {
   [key: string]: any
 }
 
-const VALID_PRESETS: ThemePresetId[] = ['azure', 'white', 'black', 'emerald', 'slate', 'indigo']
+const VALID_PRESETS: ThemePresetId[] = [
+  'azure',
+  'white',
+  'deep-twilight',
+  'royal-blue',
+  'bright-indigo',
+]
 
 interface UIState {
   theme: Theme

@@ -1,7 +1,7 @@
 'use client'
 
 import React from 'react'
-import { Check, Moon, Sun } from 'lucide-react'
+import { Check } from 'lucide-react'
 import { toast } from 'sonner'
 import { SettingsNav } from '@/components/layout/SettingsNav'
 import { cn } from '@/lib/utils'
@@ -14,18 +14,17 @@ import {
 } from '@/lib/themes'
 
 const SHORT_LABELS: Record<string, string> = {
-  azure: 'Blue sidebar, header & buttons',
+  azure: 'Cobalt sidebar, header & buttons',
   white: 'Clean white sidebar & header',
-  black: 'Black sidebar, header & buttons',
-  emerald: 'Pine chrome & emerald buttons',
-  slate: 'Graphite chrome & steel buttons',
-  indigo: 'Indigo chrome & accent buttons',
+  'deep-twilight': 'Midnight navy chrome (#03045e)',
+  'royal-blue': 'Royal blue chrome & buttons (#0c63e7)',
+  'bright-indigo': 'Electric indigo chrome (#0d41e1)',
 }
 
 export default function ThemesSettingsPage() {
-  const { theme, setTheme, themePreset, setThemePreset } = useUIStore()
+  const { themePreset, setThemePreset } = useUIStore()
   const activeDef = getThemeDefinition(themePreset)
-  const activePalette = theme === 'dark' ? activeDef.dark : activeDef.light
+  const activePalette = activeDef.palette
 
   function handleSelectTheme(def: ThemeDefinition) {
     setThemePreset(def.id)
@@ -36,7 +35,7 @@ export default function ThemesSettingsPage() {
     <div className="space-y-5 animate-enter">
       <SettingsNav />
 
-      {/* Compact Selected Theme + Mode Bar */}
+      {/* Compact Selected Theme Bar */}
       <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3 min-w-0">
           <div className="flex items-center gap-1" aria-hidden="true">
@@ -80,51 +79,13 @@ export default function ThemesSettingsPage() {
             </button>
           )}
         </div>
-
-        {/* Light / Dark Toggle */}
-        <div
-          role="radiogroup"
-          aria-label="Appearance Mode"
-          className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--surface-elevated)] p-0.5"
-        >
-          <button
-            type="button"
-            role="radio"
-            aria-checked={theme === 'light'}
-            onClick={() => setTheme('light')}
-            className={cn(
-              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] text-[12px] font-medium transition-colors cursor-pointer',
-              theme === 'light'
-                ? 'bg-[var(--primary)] text-[var(--primary-text)]'
-                : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-            )}
-          >
-            <Sun className="h-3.5 w-3.5" />
-            <span>Light</span>
-          </button>
-          <button
-            type="button"
-            role="radio"
-            aria-checked={theme === 'dark'}
-            onClick={() => setTheme('dark')}
-            className={cn(
-              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] text-[12px] font-medium transition-colors cursor-pointer',
-              theme === 'dark'
-                ? 'bg-[var(--primary)] text-[var(--primary-text)]'
-                : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-            )}
-          >
-            <Moon className="h-3.5 w-3.5" />
-            <span>Dark</span>
-          </button>
-        </div>
       </div>
 
       {/* Simple Theme Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
         {THEME_DEFINITIONS.map((def) => {
           const isSelected = def.id === themePreset
-          const palette = theme === 'dark' ? def.dark : def.light
+          const palette = def.palette
 
           return (
             <button

@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: 'AI Autonomous Web Testing & QA Platform',
 }
 
-const themeScript = `(function(){try{var s=localStorage.getItem('testing-agent-ui')||localStorage.getItem('sentinel-ui');var st=s?JSON.parse(s).state:null;var t=st?st.theme:null;var p=st?st.themePreset:null;if(t==='dark'){document.documentElement.classList.add('dark')}else{document.documentElement.classList.remove('dark')}document.documentElement.dataset.theme=(p&&['azure','white','black','emerald','slate','indigo'].indexOf(p)!==-1)?p:'azure'}catch(e){document.documentElement.dataset.theme='azure'}})();`
+const themeScript = `(function(){try{var s=localStorage.getItem('testing-agent-ui')||localStorage.getItem('sentinel-ui');var st=s?JSON.parse(s).state:null;var t=st?st.theme:null;var p=st?st.themePreset:null;if(t==='dark'){document.documentElement.classList.add('dark')}else{document.documentElement.classList.remove('dark')}document.documentElement.dataset.theme=(p&&['azure','white','deep-twilight','royal-blue','bright-indigo'].indexOf(p)!==-1)?p:'azure'}catch(e){document.documentElement.dataset.theme='azure'}})();`
 
 export default function RootLayout({
   children,

@@ -42,7 +42,10 @@ function ThemeSync() {
     root.dataset.theme = themePreset || "azure";
 
     const def = getThemeDefinition(themePreset);
-    const palette = theme === "dark" ? def.dark : def.light;
+    const palette =
+      theme === "dark"
+        ? { topbarBg: "#000000", primary: "#4C9AFF", primaryText: "#010B13" }
+        : def.palette;
 
     // Sync browser theme-color (supported in Safari, PWA titlebars, mobile Chrome)
     let meta = document.querySelector('meta[name="theme-color"]') as HTMLMetaElement | null;
