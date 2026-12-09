@@ -9,7 +9,6 @@ import {
   ChevronRight,
   RefreshCw,
   XCircle,
-  Radio,
   Lock,
   CheckCircle2,
   Loader2,
@@ -896,27 +895,6 @@ export function RunExecutionView({
     return undefined
   }
 
-  const statusDotColor =
-    run.status === 'passed'
-      ? 'bg-emerald-500'
-      : run.status === 'running' || run.status === 'queued'
-        ? 'bg-sky-500 animate-pulse'
-        : 'bg-rose-500'
-  const statusLabelColor =
-    run.status === 'passed'
-      ? 'text-emerald-600 dark:text-emerald-400'
-      : run.status === 'running' || run.status === 'queued'
-        ? 'text-sky-600 dark:text-sky-400'
-        : 'text-rose-600 dark:text-rose-400'
-  const statusLabel =
-    run.status === 'passed'
-      ? 'Passed'
-      : run.status === 'running' || run.status === 'queued'
-        ? 'Running'
-        : run.status === 'cancelled'
-          ? 'Cancelled'
-          : 'Failed'
-
   const latestLiveStep = blockSteps.length > 0 ? blockSteps[blockSteps.length - 1] : null
   const latestLiveUrl =
     (latestLiveStep as any)?.requestSummary?.postUrl ||
@@ -943,10 +921,6 @@ export function RunExecutionView({
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2 text-[12px]">
-            <span className={cn('inline-flex items-center gap-1.5 font-semibold', statusLabelColor)}>
-              <span className={cn('h-1.5 w-1.5 rounded-full', statusDotColor)} />
-              {statusLabel}
-            </span>
             <span className="mono-data text-[var(--text-muted)]">#run-{run.runNumber}</span>
             <span className="mono-data text-[var(--text-muted)]">· {fallbackPath}</span>
             {run.websiteName && (
@@ -954,15 +928,16 @@ export function RunExecutionView({
                 {run.websiteName}
               </span>
             )}
-            {isLive && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400 text-[11px] font-semibold mono-data uppercase">
-                <Radio className="h-3 w-3 animate-pulse" /> Live
-              </span>
-            )}
           </div>
           <h1 className="text-[20px] font-bold text-[var(--text)] tracking-tight">
             Run #{run.runNumber} — {run.taskTitle || run.taskId}
           </h1>
+          {(run.goal || run.testScope?.goal) && (
+            <p className="text-[13px] text-[var(--text-muted)] max-w-2xl leading-relaxed">
+              <span className="font-medium text-[var(--text)]">Goal: </span>
+              {run.goal || run.testScope?.goal}
+            </p>
+          )}
         </div>
 
         {/* Right Inline Metrics + Action Buttons */}
@@ -1311,7 +1286,7 @@ export function RunExecutionView({
 
       {/* Tab Bar */}
       <div className="no-print flex items-center justify-between gap-4 border-b border-[var(--border)]">
-        <div className="flex items-center gap-5 sm:gap-6 overflow-x-auto whitespace-nowrap">
+        <div className="flex items-center gap-5 sm:gap-6 overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {(
             [
               { id: 'summary' as const, label: 'Summary' },
@@ -1334,7 +1309,7 @@ export function RunExecutionView({
               type="button"
               onClick={() => setActiveTab(t.id)}
               className={cn(
-                'pb-2.5 text-[13px] font-medium border-b-2 transition-colors -mb-px shrink-0 cursor-pointer',
+                'pb-2.5 text-[13px] font-medium border-b-2 transition-colors shrink-0 cursor-pointer',
                 activeTab === t.id
                   ? 'border-[var(--text)] text-[var(--text)] font-semibold'
                   : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text)]'
@@ -1757,6 +1732,7 @@ export function RunExecutionView({
                     )}
                     {reportModel.infoFindings.length > 0 && (
                       <MinorSuggestionsCard
+                        embedded
                         findings={reportModel.infoFindings}
                         logs={run.stepLogs || []}
                         fallbackPath={fallbackPath}

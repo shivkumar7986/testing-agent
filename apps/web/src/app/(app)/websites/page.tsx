@@ -138,7 +138,7 @@ function WebsitesPageContent() {
                   <th className="text-left py-3.5 px-4 font-semibold">NAME</th>
                   <th className="text-left py-3.5 px-4 font-semibold">URL</th>
                   <th className="text-left py-3.5 px-4 font-semibold w-36">STATUS</th>
-                  <th className="text-right py-3.5 px-6 font-semibold w-44">ACTIONS</th>
+                  <th className="text-right py-3.5 px-6 font-semibold w-64">ACTIONS</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]">
@@ -188,6 +188,11 @@ function WebsitesPageContent() {
 
                     <td className="py-3.5 px-6 text-right">
                       <div className="flex items-center justify-end gap-2">
+                        <Button variant="secondary" size="sm" asChild>
+                          <Link href={`/tasks?website=${encodeURIComponent(site.name)}`}>
+                            Tasks
+                          </Link>
+                        </Button>
                         {canManage && (
                           <Button
                             variant="secondary"

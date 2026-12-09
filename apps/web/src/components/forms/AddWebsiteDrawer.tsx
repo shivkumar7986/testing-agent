@@ -188,7 +188,7 @@ export function AddWebsiteDrawer({
             {/* Field 1: Website Name */}
             <div className="space-y-1.5 pt-1">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Website name
+                Website name <span className="text-rose-500">*</span>
               </label>
               <input
                 type="text"
@@ -204,18 +204,14 @@ export function AddWebsiteDrawer({
             {/* Field 2: Base URL */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Base URL
+                Base URL <span className="text-rose-500">*</span>
               </label>
               <input
                 type="url"
                 required
-                placeholder="https://staging.logistics.internal"
+                placeholder="https://example.com (must start with http:// or https://)"
                 value={baseUrl}
-                onChange={(e) => {
-                  const url = e.target.value
-                  setBaseUrl(url)
-                  if (!loginUrl) setLoginUrl(url ? `${url.replace(/\/$/, '')}/login` : '')
-                }}
+                onChange={(e) => setBaseUrl(e.target.value)}
                 className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"
               />
             </div>
@@ -227,7 +223,7 @@ export function AddWebsiteDrawer({
               </label>
               <input
                 type="url"
-                placeholder="https://staging.logistics.internal/login"
+                placeholder="https://example.com/login (optional)"
                 value={loginUrl}
                 onChange={(e) => setLoginUrl(e.target.value)}
                 className="w-full h-11 px-3.5 text-[14px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all"

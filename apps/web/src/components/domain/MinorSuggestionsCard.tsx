@@ -71,6 +71,7 @@ interface MinorSuggestionsCardProps {
   logs?: StepLog[]
   fallbackPath?: string
   defaultOpen?: boolean
+  embedded?: boolean
 }
 
 export function MinorSuggestionsCard({
@@ -78,6 +79,7 @@ export function MinorSuggestionsCard({
   logs = [],
   fallbackPath = '/',
   defaultOpen = false,
+  embedded = false,
 }: MinorSuggestionsCardProps) {
   const [open, setOpen] = useState(defaultOpen)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
@@ -148,6 +150,101 @@ export function MinorSuggestionsCard({
 
   const totalGroups = pageGroups.reduce((acc, pg) => acc + pg.suggestions.length, 0)
 
+  const bodyContent = (
+    <div
+      className={
+        embedded
+          ? 'rounded-lg border border-[var(--border)] divide-y divide-[var(--border)] overflow-hidden'
+          : 'border-t border-[var(--border)] divide-y divide-[var(--border)]'
+      }
+    >
+      {pageGroups.map((pg) => (
+        <div key={pg.pagePath} className="divide-y divide-[var(--border)]">
+          <div className="px-4 py-2 bg-[var(--surface-elevated)]/40 flex items-center justify-between gap-2 text-[12px]">
+            <span>
+              <span className="text-[var(--text-muted)]">Page: </span>
+              <code className="mono-data font-semibold text-[var(--text)]">{pg.pagePath}</code>
+            </span>
+            <span className="text-[11.5px] mono-data text-[var(--text-muted)]">
+              {pg.rawCount} {pg.rawCount === 1 ? 'observation' : 'observations'}
+            </span>
+          </div>
+
+          {pg.suggestions.map((sg) => {
+            const isAllShown = Boolean(expandedGroups[sg.key])
+            const visibleItems = isAllShown ? sg.items : sg.items.slice(0, 6)
+            const hiddenCount = sg.items.length - visibleItems.length
+
+            return (
+              <div key={sg.key} className="px-4 py-3 space-y-2 text-[12.5px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--text)]">{sg.title}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {sg.items.length > 0 && (
+                      <span className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] mono-data text-[var(--text)]">
+                        {sg.items.length} elements
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] text-[var(--text-muted)]">
+                      {sg.categoryTag}
+                    </span>
+                  </div>
+                </div>
+
+                {sg.items.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {visibleItems.map((el) => (
+                      <span
+                        key={el}
+                        className="inline-flex items-center px-2 py-0.5 rounded text-[11.5px] bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text)]"
+                      >
+                        {el}
+                      </span>
+                    ))}
+                    {hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedGroups((prev) => ({ ...prev, [sg.key]: true }))
+                        }
+                        className="px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                      >
+                        +{hiddenCount} more
+                      </button>
+                    )}
+                    {isAllShown && sg.items.length > 6 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedGroups((prev) => ({ ...prev, [sg.key]: false }))
+                        }
+                        className="px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--text-muted)] hover:underline cursor-pointer"
+                      >
+                        Show less
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="text-[11.5px] text-[var(--text-muted)] space-y-0.5">
+                  <p>{sg.impact}</p>
+                  <p className="text-[var(--text)]">
+                    <span className="font-semibold text-[var(--text-muted)]">Suggested fix: </span>
+                    {sg.fix}
+                  </p>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      ))}
+    </div>
+  )
+
+  if (embedded) {
+    return bodyContent
+  }
+
   return (
     <Card className="overflow-hidden">
       <button
@@ -177,90 +274,7 @@ export function MinorSuggestionsCard({
         </span>
       </button>
 
-      {open && (
-        <div className="border-t border-[var(--border)] divide-y divide-[var(--border)]">
-          {pageGroups.map((pg) => (
-            <div key={pg.pagePath} className="divide-y divide-[var(--border)]">
-              <div className="px-4 py-2 bg-[var(--surface-elevated)]/40 flex items-center justify-between gap-2 text-[12px]">
-                <span>
-                  <span className="text-[var(--text-muted)]">Page: </span>
-                  <code className="mono-data font-semibold text-[var(--text)]">{pg.pagePath}</code>
-                </span>
-                <span className="text-[11.5px] mono-data text-[var(--text-muted)]">
-                  {pg.rawCount} {pg.rawCount === 1 ? 'observation' : 'observations'}
-                </span>
-              </div>
-
-              {pg.suggestions.map((sg) => {
-                const isAllShown = Boolean(expandedGroups[sg.key])
-                const visibleItems = isAllShown ? sg.items : sg.items.slice(0, 6)
-                const hiddenCount = sg.items.length - visibleItems.length
-
-                return (
-                  <div key={sg.key} className="px-4 py-3 space-y-2 text-[12.5px]">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--text)]">{sg.title}</span>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {sg.items.length > 0 && (
-                          <span className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] mono-data text-[var(--text)]">
-                            {sg.items.length} elements
-                          </span>
-                        )}
-                        <span className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] text-[var(--text-muted)]">
-                          {sg.categoryTag}
-                        </span>
-                      </div>
-                    </div>
-
-                    {sg.items.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {visibleItems.map((el) => (
-                          <span
-                            key={el}
-                            className="inline-flex items-center px-2 py-0.5 rounded text-[11.5px] bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text)]"
-                          >
-                            {el}
-                          </span>
-                        ))}
-                        {hiddenCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedGroups((prev) => ({ ...prev, [sg.key]: true }))
-                            }
-                            className="px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
-                          >
-                            +{hiddenCount} more
-                          </button>
-                        )}
-                        {isAllShown && sg.items.length > 6 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedGroups((prev) => ({ ...prev, [sg.key]: false }))
-                            }
-                            className="px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--text-muted)] hover:underline cursor-pointer"
-                          >
-                            Show less
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="text-[11.5px] text-[var(--text-muted)] space-y-0.5">
-                      <p>{sg.impact}</p>
-                      <p className="text-[var(--text)]">
-                        <span className="font-semibold text-[var(--text-muted)]">Suggested fix: </span>
-                        {sg.fix}
-                      </p>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          ))}
-        </div>
-      )}
+      {open && bodyContent}
     </Card>
   )
 }

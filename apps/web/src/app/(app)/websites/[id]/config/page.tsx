@@ -716,6 +716,22 @@ export default function WebsiteConfigPage({
             <Link href="/websites">← Websites</Link>
           </Button>
           <Button
+            variant="secondary"
+            size="md"
+            asChild
+            className="h-9 px-3.5 text-[13px] font-medium border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--hover-subtle)] hover:border-[var(--border-hover)] text-[var(--text)] rounded-lg transition-colors"
+          >
+            <Link
+              href={
+                website?.name
+                  ? `/tasks?website=${encodeURIComponent(website.name)}`
+                  : `/tasks?websiteId=${encodeURIComponent(params.id)}`
+              }
+            >
+              View tasks
+            </Link>
+          </Button>
+          <Button
             variant="primary"
             size="md"
             type="button"

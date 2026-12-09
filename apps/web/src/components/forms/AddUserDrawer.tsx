@@ -156,7 +156,7 @@ export function AddUserDrawer({
             {/* Field 1: Full name */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Full name
+                Full name <span className="text-rose-500">*</span>
               </label>
               <input
                 type="text"
@@ -172,7 +172,7 @@ export function AddUserDrawer({
             {/* Field 2: Work email */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Work email
+                Work email <span className="text-rose-500">*</span>
               </label>
               <input
                 type="email"
@@ -188,7 +188,7 @@ export function AddUserDrawer({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label className="block text-[13px] font-medium text-[var(--text)]">
-                  Password
+                  Password <span className="text-rose-500">*</span>
                 </label>
                 <span className="text-[11px] text-[var(--text-muted)]">
                   Default: <code className="text-[var(--primary)] font-mono">password123</code>
@@ -210,7 +210,7 @@ export function AddUserDrawer({
             {/* Field 4: Platform role */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Platform role
+                Platform role <span className="text-rose-500">*</span>
               </label>
               <div className="relative">
                 <select

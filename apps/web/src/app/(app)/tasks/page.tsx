@@ -42,7 +42,9 @@ function TasksPageContent() {
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
-  const [selectedWebsite, setSelectedWebsite] = useState('all')
+  const [selectedWebsite, setSelectedWebsite] = useState(
+    () => searchParams.get('website') || 'all'
+  )
   const [selectedStatus, setSelectedStatus] = useState('all')
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -72,6 +74,24 @@ function TasksPageContent() {
     }, 250)
     return () => clearTimeout(t)
   }, [search])
+
+  useEffect(() => {
+    const websiteParam = searchParams.get('website')
+    if (websiteParam) {
+      setSelectedWebsite(websiteParam)
+      setPage(1)
+    }
+  }, [searchParams])
+
+  useEffect(() => {
+    const websiteIdParam = searchParams.get('websiteId')
+    if (!websiteIdParam || searchParams.get('new') === 'true' || websites.length === 0) return
+    const matched = websites.find((w) => w.id === websiteIdParam)
+    if (matched) {
+      setSelectedWebsite(matched.name)
+      setPage(1)
+    }
+  }, [searchParams, websites])
 
   useEffect(() => {
     loadWebsites()

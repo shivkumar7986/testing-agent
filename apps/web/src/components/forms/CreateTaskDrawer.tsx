@@ -288,7 +288,7 @@ export function CreateTaskDrawer({
             <div className="space-y-1.5 pt-1">
               <div className="flex items-center justify-between">
                 <label className="block text-[13px] font-medium text-[var(--text)]">
-                  Website
+                  Website <span className="text-rose-500">*</span>
                 </label>
                 {isWebsiteLocked && (
                   <span className="inline-flex items-center gap-1 text-[11px] font-mono font-medium text-amber-500 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
@@ -318,7 +318,7 @@ export function CreateTaskDrawer({
             {/* Title */}
             <div className="space-y-1.5">
               <label className="block text-[13px] font-medium text-[var(--text)]">
-                Title
+                Title <span className="text-rose-500">*</span>
               </label>
               <input
                 type="text"
@@ -393,7 +393,7 @@ export function CreateTaskDrawer({
 
             <div className="space-y-1.5">
                 <label className="block text-[13px] font-medium text-[var(--text)]">
-                  Start Path (optional)
+                  Start Path
                 </label>
                 <input
                   type="text"
