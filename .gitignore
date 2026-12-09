@@ -8,3 +8,5 @@ logs
 .env*.local
 dist
 *.ods
+*.tsbuildinfo
+apps/web/tsconfig.tsbuildinfo

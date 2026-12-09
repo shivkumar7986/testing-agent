@@ -98,6 +98,8 @@ function reasonToPlainText(reason?: string | null): string {
   switch (reason) {
     case 'goal_complete':
       return 'All test checks finished.'
+    case 'finished_with_open_items':
+      return 'The run finished before all planned test checks could be completed.'
     case 'budget_steps':
       return 'The run reached its maximum step limit before finishing every check.'
     case 'budget_time':

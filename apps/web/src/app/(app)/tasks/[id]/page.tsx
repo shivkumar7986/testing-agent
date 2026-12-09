@@ -17,6 +17,8 @@ function formatTerminationReason(reason?: string | null, status?: string): strin
   switch (reason) {
     case 'goal_complete':
       return status === 'passed' ? 'Completed' : 'Finished (incomplete checks)'
+    case 'finished_with_open_items':
+      return 'Finished (incomplete checks)'
     case 'llm_failure':
       return 'AI response error'
     case 'budget_steps':

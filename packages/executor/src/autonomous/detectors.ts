@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import type { Finding } from '@testing-agent/shared'
 import type { Observation } from './observe'
+import { normalizeOrigin } from './telemetry'
 
 function makeFp(category: string, url: string, msg: string): string {
   const cleanUrl = url.split('?')[0]
@@ -27,12 +28,20 @@ export function runDetectors(obs: Observation, stepId?: string): Finding[] {
 
   for (const req of obs.telemetry.failedRequests) {
     const isStaticAsset = /\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(req.url)
+    const obsOrigin = normalizeOrigin(obs.url)
+    const reqOrigin = normalizeOrigin(req.url)
+    const isThirdParty =
+      req.sameOrigin !== undefined
+        ? !req.sameOrigin
+        : Boolean(obsOrigin && reqOrigin && reqOrigin !== obsOrigin)
     const severity =
       req.status >= 500
         ? 'critical'
-        : isStaticAsset || req.status === 400 || req.status === 409 || req.status === 422 || req.status === 0
-          ? 'minor'
-          : 'major'
+        : isThirdParty && req.status >= 400 && req.status < 500
+          ? 'info'
+          : isStaticAsset || req.status === 400 || req.status === 409 || req.status === 422 || req.status === 0
+            ? 'minor'
+            : 'major'
     findings.push({
       id: crypto.randomUUID(),
       category: 'console_network',

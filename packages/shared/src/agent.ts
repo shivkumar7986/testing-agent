@@ -50,6 +50,17 @@ export const AgentExpect = z.object({
 })
 export type AgentExpect = z.infer<typeof AgentExpect>
 
+export const ChecklistItemKind = z.enum([
+  'navigation',
+  'content',
+  'form_validation',
+  'form_submit',
+  'auth',
+  'destructive',
+  'other',
+])
+export type ChecklistItemKind = z.infer<typeof ChecklistItemKind>
+
 export const ChecklistItem = z.object({
   id: z.string(),
   area: z.enum([
@@ -62,6 +73,7 @@ export const ChecklistItem = z.object({
     'forms',
     'other',
   ]),
+  kind: ChecklistItemKind.default('other'),
   title: z.string().max(120),
   scenarios: z.array(z.string().max(160)).max(8),
   risk: z.enum(['safe', 'mutating', 'destructive']),
@@ -317,6 +329,7 @@ export interface EmptySectionGap {
 
 export const TerminationReason = z.enum([
   'goal_complete',
+  'finished_with_open_items',
   'budget_steps',
   'budget_time',
   'budget_tokens',

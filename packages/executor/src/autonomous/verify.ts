@@ -1,15 +1,23 @@
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
 import type { AgentExpect, Finding } from '@testing-agent/shared'
-import { readVisiblePageError } from '../standardsRunner'
 import { runDetectors } from './detectors'
 import type { Observation } from './observe'
+import { normalizeOrigin, type TelemetryRequestEntry } from './telemetry'
+
+export interface PageFeedback {
+  errors: string[]
+  successes: string[]
+  statuses: string[]
+}
 
 export interface VerifyOutcome {
   verdict: 'met' | 'not_met' | 'unclear'
   detail: string
   diffSummary?: string
   findings: Finding[]
+  submissionVerified?: boolean
+  hasNewPositiveFeedback?: boolean
 }
 
 export interface VerifyContext {
@@ -18,6 +26,186 @@ export interface VerifyContext {
   stillLoading?: boolean
   waitedMs?: number
   submitLabel?: string
+  baseOrigin?: string
+  windowRequests?: TelemetryRequestEntry[]
+  preFeedback?: PageFeedback
+  submitFormAgentId?: string
+}
+
+const POSITIVE_FEEDBACK_RE =
+  /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
+
+const ERROR_FEEDBACK_RE =
+  /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
+
+function normFeedbackMsg(s: string): string {
+  return s.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+export async function collectFeedback(page: Page): Promise<PageFeedback> {
+  return page
+    .evaluate(() => {
+      const explicitErrorSelectors = [
+        '.alert-danger',
+        '.alert-error',
+        '.invalid-feedback',
+        '.error-message',
+        '.form-error',
+        'label.error',
+        'span.error',
+        'p.error',
+        'div.error',
+        'small.text-danger',
+        'p.text-danger',
+        'span.text-danger',
+        'div.text-danger',
+        '[class*="text-red-"]',
+        '[class*="error-text"]',
+        '[id$="-error"]',
+        '.Toastify__toast--error',
+        '[data-sonner-toast][data-type="error"]',
+        '.ant-message-error',
+        '.el-message--error',
+        '.swal2-icon-error',
+      ]
+      const explicitSuccessSelectors = [
+        '.alert-success',
+        '.text-success',
+        '.Toastify__toast--success',
+        '[data-sonner-toast][data-type="success"]',
+        '.ant-message-success',
+        '.el-message--success',
+        '.swal2-icon-success',
+      ]
+      const neutralSemanticSelectors = [
+        '[role="alert"]',
+        '[role="status"]',
+        '[data-sonner-toast]',
+        '.Toastify__toast',
+        '.swal2-html-container',
+        '.swal2-title',
+        '.ant-message-notice',
+        '.el-message__content',
+        '.alert',
+        '[class*="toast"]',
+      ]
+      const semanticAlertSel =
+        '[role="alert"], [role="status"], [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .alert-danger, .alert-error, .alert-success, .alert, [class*="toast"]'
+
+      const positiveRe =
+        /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
+      const errorHintRe =
+        /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
+
+      const errors: string[] = []
+      const successes: string[] = []
+      const statuses: string[] = []
+      const seenErrors = new Set<string>()
+      const seenSuccesses = new Set<string>()
+      const seenStatuses = new Set<string>()
+      const processedNodes = new Set<Element>()
+
+      const inspectGroup = (
+        selectors: string[],
+        bucketHint: 'error' | 'success' | 'neutral'
+      ) => {
+        for (const sel of selectors) {
+          const nodes = Array.from(document.querySelectorAll(sel))
+          for (const node of nodes) {
+            if (processedNodes.has(node)) continue
+            const el = node as HTMLElement
+            if (el.closest('button, a')) continue
+            const isSemanticAlert = el.matches(semanticAlertSel)
+            if (!isSemanticAlert && el.children.length > 2) continue
+            const rect = el.getBoundingClientRect()
+            const style = window.getComputedStyle(el)
+            if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) {
+              continue
+            }
+            processedNodes.add(node)
+
+            let txt: string
+            if (isSemanticAlert) {
+              const clone = el.cloneNode(true) as HTMLElement
+              clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
+              txt = (clone.textContent || '').replace(/\s+/g, ' ').trim()
+            } else {
+              txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+            }
+            if (/^[*\s]+$/.test(txt)) continue
+            if (txt.length < 4 || txt.length > 240) continue
+
+            const cls = `${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('data-type') || ''}`
+            const swalPopup = el.closest('.swal2-popup')
+            const isSuccessStyled =
+              bucketHint === 'success' ||
+              /\b(alert-success|text-success|toast--success|message-success|message--success)\b|\bsuccess\b/i.test(
+                el.getAttribute('data-type') || ''
+              ) ||
+              el.classList.contains('alert-success') ||
+              el.classList.contains('text-success') ||
+              Boolean(swalPopup?.querySelector('.swal2-success, .swal2-icon-success'))
+            const isErrorStyled =
+              bucketHint === 'error' ||
+              /\b(alert-danger|alert-error|text-danger|invalid-feedback|error-message|form-error|toast--error|message-error|message--error)\b/i.test(
+                cls
+              ) ||
+              (el.getAttribute('data-type') || '').toLowerCase() === 'error' ||
+              el.getAttribute('aria-invalid') === 'true' ||
+              Boolean(swalPopup?.querySelector('.swal2-error, .swal2-icon-error'))
+
+            const hasPositiveText = positiveRe.test(txt)
+            const hasErrorHint = errorHintRe.test(txt)
+            const roleAttr = (el.getAttribute('role') || '').toLowerCase()
+
+            let target: 'error' | 'success' | 'status'
+            if (isSuccessStyled && !hasErrorHint) {
+              target = 'success'
+            } else if (isErrorStyled && !(hasPositiveText && !hasErrorHint)) {
+              target = 'error'
+            } else if (hasPositiveText && !hasErrorHint) {
+              target = 'success'
+            } else if (roleAttr === 'status' && !hasErrorHint) {
+              target = 'status'
+            } else if (hasErrorHint || roleAttr === 'alert') {
+              target = 'error'
+            } else {
+              target = 'status'
+            }
+
+            if (target === 'error' && !seenErrors.has(txt) && errors.length < 12) {
+              seenErrors.add(txt)
+              errors.push(txt)
+            } else if (target === 'success' && !seenSuccesses.has(txt) && successes.length < 12) {
+              seenSuccesses.add(txt)
+              successes.push(txt)
+            } else if (target === 'status' && !seenStatuses.has(txt) && statuses.length < 12) {
+              seenStatuses.add(txt)
+              statuses.push(txt)
+            }
+          }
+        }
+      }
+
+      inspectGroup(explicitErrorSelectors, 'error')
+      inspectGroup(explicitSuccessSelectors, 'success')
+      inspectGroup(neutralSemanticSelectors, 'neutral')
+
+      return { errors, successes, statuses }
+    })
+    .catch(() => ({ errors: [], successes: [], statuses: [] }))
+}
+
+function isSameOriginFailedReq(
+  req: { url: string; status: number; sameOrigin?: boolean },
+  baseOriginNorm: string
+): boolean {
+  if (/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(req.url)) return false
+  if (req.status !== 0 && req.status < 400) return false
+  if (req.sameOrigin !== undefined) return req.sameOrigin
+  if (!baseOriginNorm) return true
+  const reqOrigin = normalizeOrigin(req.url)
+  return !reqOrigin || reqOrigin === baseOriginNorm
 }
 
 function makeFindingFp(tag: string, pathname: string, msg: string): string {
@@ -52,7 +240,52 @@ export async function verifyExpectation(
   ctx?: VerifyContext
 ): Promise<VerifyOutcome> {
   const findings = runDetectors(post, stepId)
-  const pageError = await readVisiblePageError(page)
+  const baseOriginNorm = normalizeOrigin(ctx?.baseOrigin || post.url || pre.url)
+  const postFeedback = await collectFeedback(page)
+
+  const preInlineErrors = pre.elements
+    .map((e) => e.inlineError || '')
+    .filter((s) => s.trim().length > 0)
+  const preAlertErrors = pre.alerts.filter(
+    (a) => !(POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a))
+  )
+  const preErrorSet = new Set(
+    [...(ctx?.preFeedback?.errors ?? preAlertErrors), ...preInlineErrors].map(normFeedbackMsg)
+  )
+
+  const postInlineErrors = post.elements
+    .map((e) => e.inlineError || '')
+    .filter((s) => s.trim().length > 0)
+  const postErrors: string[] = []
+  const seenPostErrNorm = new Set<string>()
+  for (const e of [...postFeedback.errors, ...postInlineErrors]) {
+    const n = normFeedbackMsg(e)
+    if (!n || seenPostErrNorm.has(n)) continue
+    seenPostErrNorm.add(n)
+    postErrors.push(e)
+  }
+  const newErrors = postErrors.filter((e) => !preErrorSet.has(normFeedbackMsg(e)))
+
+  const preAlertSuccesses = pre.alerts.filter(
+    (a) => POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)
+  )
+  const preSuccessSet = new Set(
+    (ctx?.preFeedback?.successes ?? preAlertSuccesses).map(normFeedbackMsg)
+  )
+  const postDialogSuccesses = post.telemetry.dialogMessages.filter(
+    (m) => POSITIVE_FEEDBACK_RE.test(m) && !ERROR_FEEDBACK_RE.test(m)
+  )
+  const postSuccesses: string[] = []
+  const seenPostSuccNorm = new Set<string>()
+  for (const s of [...postFeedback.successes, ...postDialogSuccesses]) {
+    const n = normFeedbackMsg(s)
+    if (!n || seenPostSuccNorm.has(n)) continue
+    seenPostSuccNorm.add(n)
+    postSuccesses.push(s)
+  }
+  const newSuccesses = postSuccesses.filter((s) => !preSuccessSet.has(normFeedbackMsg(s)))
+
+  const pageError = newErrors[0] || postErrors[0] || null
   const diffSummary = buildSemanticDiff(pre, post)
 
   let met = false
@@ -185,10 +418,7 @@ export async function verifyExpectation(
             pre.headings.join('|') !== post.headings.join('|') ||
             post.dialogs.length !== pre.dialogs.length ||
             revealedNewControls
-          const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
-          const newErr =
-            newAlerts.find((a) => /\b(error|required|invalid|missing|please|fail)\b/i.test(a)) ||
-            (pageError && !pre.alerts.includes(pageError) ? pageError : null)
+          const newErr = newErrors[0] || null
 
           if (progressed && !newErr) {
             met = true
@@ -231,12 +461,8 @@ export async function verifyExpectation(
         detail = met ? `UI state updated (${diffSummary})` : 'UI state did not change'
         break
       case 'validation_error':
-        met = Boolean(
-          pageError || post.alerts.length > pre.alerts.length || post.elements.some((e) => e.inlineError)
-        )
-        detail = met
-          ? `Validation feedback shown: ${pageError || post.alerts[0] || 'inline field error'}`
-          : 'No validation error shown'
+        met = newErrors.length > 0
+        detail = met ? `Validation feedback shown: ${newErrors[0]}` : 'No validation error shown'
         break
       case 'no_change':
         met = post.pathname === pre.pathname
@@ -289,17 +515,12 @@ export async function verifyExpectation(
     }
   }
 
+  const sameOriginFailedReqs = post.telemetry.failedRequests.filter((r) =>
+    isSameOriginFailedReq(r, baseOriginNorm)
+  )
+
   // Recognize clean in-page AJAX login / overlay completion when URL stays on the same route
   if (!met && !ctx?.isSubmission && expect.kind === 'url_changes') {
-    const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
-    const hasNewErrorAlert = newAlerts.some((a) =>
-      /\b(error|failed|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable)\b/i.test(a)
-    )
-    const nonStaticFailedReqs = post.telemetry.failedRequests.filter(
-      (r) =>
-        !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) &&
-        (r.status === 0 || r.status >= 400)
-    )
     const nonDialogSig = (o: Observation) =>
       o.elements
         .filter((e) => !e.inDialog && (e.region === 'header' || e.region === 'main'))
@@ -313,53 +534,55 @@ export async function verifyExpectation(
       hadLoginPasswordInDialog &&
       !hasPasswordAfterClose &&
       pageChromeChanged &&
-      !hasNewErrorAlert &&
-      !pageError &&
-      nonStaticFailedReqs.length === 0
+      newErrors.length === 0 &&
+      sameOriginFailedReqs.length === 0
     ) {
       met = true
       detail = `Overlay closed cleanly after action (in-page login/update on ${post.pathname})`
     }
   }
 
-  // Factual in-place verification when URL/dialog counters didn't change on SPAs or custom drawers/modals
+  // Tightened in-place fallback: ONLY pass when structural auth/form/dialog/heading controls newly appeared
   if (
     !met &&
     !ctx?.isSubmission &&
     (expect.kind === 'url_changes' || expect.kind === 'dialog_opens') &&
-    post.fingerprint !== pre.fingerprint &&
-    !pageError &&
+    newErrors.length === 0 &&
+    sameOriginFailedReqs.length === 0 &&
     post.telemetry.consoleErrors.length === 0
   ) {
-    const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
-    const hasNewErrorAlert = newAlerts.some((a) =>
-      /\b(error|failed|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable)\b/i.test(a)
+    const preFormCtrlKeys = new Set(
+      pre.elements
+        .filter((e) =>
+          ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) ||
+          e.widget === 'password' ||
+          e.widget === 'otp_group' ||
+          e.inDialog
+        )
+        .map((e) => `${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
     )
-    const nonStaticFailedReqs = post.telemetry.failedRequests.filter(
-      (r) =>
-        !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) &&
-        (r.status === 0 || r.status >= 400)
-    )
-    const preElKeys = new Set(pre.elements.map((e) => `${e.region}|${e.role}|${e.widget || ''}|${e.name}`))
-    const revealedControls = post.elements.some(
+    const revealedStructuralControls = post.elements.some(
       (e) =>
         (e.region === 'main' || e.region === 'modal' || e.region === 'popup') &&
-        !preElKeys.has(`${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
+        (['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) ||
+          e.widget === 'password' ||
+          e.widget === 'otp_group' ||
+          e.inDialog) &&
+        !preFormCtrlKeys.has(`${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
     )
     const preHeadSet = new Set(pre.headings.map((h) => h.trim().toLowerCase()))
-    const revealedHeadingOrAlert =
-      post.headings.some((h) => !preHeadSet.has(h.trim().toLowerCase())) ||
-      newAlerts.some((a) => !/\b(error|failed|invalid)\b/i.test(a))
-    const revealedSectionOrForm =
-      post.forms.length > pre.forms.length ||
-      post.dialogs.length > pre.dialogs.length ||
-      (post.bodyTextSample || '').slice(0, 1200) !== (pre.bodyTextSample || '').slice(0, 1200)
+    const revealedNewHeading = post.headings.some((h) => {
+      const clean = h.trim()
+      return (
+        clean.length >= 3 &&
+        !/^\d+$/.test(clean) &&
+        !preHeadSet.has(clean.toLowerCase())
+      )
+    })
+    const openedStructOverlay =
+      post.dialogs.length > pre.dialogs.length || post.forms.length > pre.forms.length
 
-    if (
-      !hasNewErrorAlert &&
-      nonStaticFailedReqs.length === 0 &&
-      (revealedControls || revealedHeadingOrAlert || revealedSectionOrForm)
-    ) {
+    if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
       met = true
       detail = `UI updated in-place (${diffSummary})`
     }
@@ -369,14 +592,11 @@ export async function verifyExpectation(
   if (!met && !ctx?.isSubmission && expect.kind === 'text_appears') {
     const preBase = pre.pathname.split('?')[0]
     const postBase = post.pathname.split('?')[0]
-    const nonStaticFailedReqs = post.telemetry.failedRequests.filter(
-      (r) => !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url)
-    )
     if (
       postBase !== preBase &&
-      !pageError &&
+      newErrors.length === 0 &&
       post.telemetry.consoleErrors.length === 0 &&
-      nonStaticFailedReqs.length === 0
+      sameOriginFailedReqs.length === 0
     ) {
       met = true
       detail = `Navigated cleanly to ${post.pathname}`
@@ -384,40 +604,46 @@ export async function verifyExpectation(
   }
 
   let emittedSubmissionFinding = false
+  let submissionVerified = false
+  let submissionVerdictOverride: 'met' | 'not_met' | 'unclear' | null = null
+
   if (ctx?.isSubmission) {
     const label = ctx.submitLabel || 'Submit'
-    const urlChanged = post.pathname !== pre.pathname || post.url !== pre.url
-    const modalClosed = post.dialogs.length < pre.dialogs.length
-    const uiChanged = post.fingerprint !== pre.fingerprint || post.dialogs.length !== pre.dialogs.length
-    const failedApiRequests = post.telemetry.failedRequests.filter(
-      (r) => !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) && (r.status === 0 || r.status >= 400)
+    const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+    const windowReqs = ctx.windowRequests ?? []
+    const sameOriginMutatingReqs = windowReqs.filter(
+      (r) => r.sameOrigin && MUTATING_METHODS.has(r.method.toUpperCase())
     )
-    const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
-    const pageErrorIsPositive =
-      Boolean(pageError) &&
-      /\b(success|registered|saved|created|thank|welcome|submitted|verified|completed|done)\b/i.test(pageError!)
-    const newPageError = pageError && !pre.alerts.includes(pageError) && !pageErrorIsPositive ? pageError : null
-    const hasErrorAlert =
-      (Boolean(newPageError) &&
-        (/\b(error|fail|invalid|required|missing|please enter|unable|already|taken|must be|denied|exception)\b/i.test(
-          newPageError!
-        ) ||
-          (!urlChanged && !uiChanged))) ||
-      newAlerts.some((a) =>
-        /\b(error|failed|invalid|required|missing|please enter|unable|already exists|taken|must be)\b/i.test(a)
+    const sameOriginMutatingSuccess = sameOriginMutatingReqs.filter(
+      (r) => r.status !== null && r.status >= 200 && r.status < 400
+    )
+    const failedSubmissionReqs = ctx.windowRequests
+      ? windowReqs
+          .filter(
+            (r) =>
+              r.sameOrigin &&
+              (MUTATING_METHODS.has(r.method.toUpperCase()) ||
+                r.resourceType === 'xhr' ||
+                r.resourceType === 'fetch') &&
+              r.status !== null &&
+              (r.status === 0 || r.status >= 400)
+          )
+          .map((r) => ({ method: r.method, url: r.url, status: r.status ?? 0 }))
+      : sameOriginFailedReqs
+
+    const urlChanged = post.pathname !== pre.pathname || post.url !== pre.url
+    const isErrorPage =
+      /\b(404|403|500|502|503|not\s+found|server\s+error|something\s+went\s+wrong|access\s+denied)\b/i.test(
+        `${post.title} ${post.headings.slice(0, 2).join(' ')}`
       )
-    const hasPositiveDialog =
-      pageErrorIsPositive ||
-      newAlerts.some((a) =>
-        /\b(success|registered|saved|created|thank|welcome|submitted|verified|completed)\b/i.test(a)
-      ) ||
-      post.telemetry.dialogMessages.some((m) =>
-        /\b(success|registered|saved|created|thank|welcome|submitted|done|complete)\b/i.test(m)
-      )
+    const routeChangedCleanly = urlChanged && !isErrorPage
+    const modalClosed = post.dialogs.length < pre.dialogs.length
+    const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
     if (ctx.stillLoading) {
       const waitedLabel = ctx.waitedMs ? `>${Math.max(1, Math.round(ctx.waitedMs / 1000))}s` : '>10s'
       met = false
+      submissionVerdictOverride = 'not_met'
       detail = `Loading screen stayed active after clicking "${label}" (${waitedLabel})`
       emittedSubmissionFinding = true
       findings.push({
@@ -432,14 +658,12 @@ export async function verifyExpectation(
         fingerprint: makeFindingFp('stuck-loader', post.pathname, label),
         evidence: {},
       })
-    } else if (failedApiRequests.length > 0 || hasErrorAlert) {
+    } else if (failedSubmissionReqs.length > 0 || newErrors.length > 0) {
       const errReason =
-        newPageError ||
-        newAlerts[0] ||
-        (failedApiRequests[0]
-          ? `${failedApiRequests[0].method} ${failedApiRequests[0].url} returned HTTP ${failedApiRequests[0].status || 'network failure'}`
-          : 'Submission error')
+        newErrors[0] ||
+        `${failedSubmissionReqs[0].method} ${failedSubmissionReqs[0].url} returned HTTP ${failedSubmissionReqs[0].status || 'network failure'}`
       met = false
+      submissionVerdictOverride = 'not_met'
       detail = `Submission failed after clicking "${label}": ${errReason}`
       emittedSubmissionFinding = true
       findings.push({
@@ -454,50 +678,90 @@ export async function verifyExpectation(
         fingerprint: makeFindingFp('submit-err', post.pathname, errReason),
         evidence: {},
       })
-    } else if (!urlChanged && !uiChanged && !hasPositiveDialog && !ctx.sawLoader) {
-      met = false
-      detail = `No navigation, confirmation, or error occurred after clicking "${label}"`
-      emittedSubmissionFinding = true
-      findings.push({
-        id: crypto.randomUUID(),
-        category: 'functional',
-        severity: 'major',
-        title: `No response or completion after clicking "${label}"`,
-        detail,
-        source: 'verifier',
-        stepId,
-        url: post.url,
-        fingerprint: makeFindingFp('submit-nochange', post.pathname, label),
-        evidence: {},
-      })
-    } else if (!met && (urlChanged || uiChanged || hasPositiveDialog || ctx.sawLoader)) {
-      const expectedText = expect.kind === 'text_appears' ? (expect.text || '').trim() : ''
-      if (expectedText && !urlChanged && !modalClosed && !hasPositiveDialog) {
-        met = false
-        detail = `Clicked "${label}" — UI updated (${diffSummary}) but expected confirmation "${expectedText}" did not appear`
-      } else {
-        met = true
-        const submitDetail =
-          diffSummary && diffSummary !== 'no visible UI change'
-            ? diffSummary
-            : 'loader completed and page refreshed cleanly'
-        detail = `Submitted "${label}" (${submitDetail})`
+    } else if (
+      sameOriginMutatingSuccess.length > 0 ||
+      routeChangedCleanly ||
+      modalClosedWithPositive
+    ) {
+      met = true
+      submissionVerdictOverride = 'met'
+      submissionVerified = true
+      const evParts: string[] = []
+      if (sameOriginMutatingSuccess.length > 0) {
+        const req = sameOriginMutatingSuccess[0]
+        evParts.push(`${req.method} HTTP ${req.status}`)
       }
+      if (routeChangedCleanly) evParts.push(`navigated to ${post.pathname}`)
+      if (modalClosedWithPositive) evParts.push(`modal closed: "${newSuccesses[0]}"`)
+      detail = `Submitted "${label}" (${evParts.join('; ')})`
+    } else if (sameOriginMutatingReqs.length === 0) {
+      const nativeValidity = await page
+        .evaluate((formElAgentId) => {
+          const isVis = (el: Element | null): el is HTMLElement => {
+            if (!el) return false
+            const s = window.getComputedStyle(el)
+            const r = el.getBoundingClientRect()
+            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+          }
+          let targetForm: HTMLFormElement | null = null
+          if (formElAgentId) {
+            const btn = document.querySelector(`[data-agent-id="${CSS.escape(formElAgentId)}"]`)
+            targetForm = btn?.closest('form') || null
+          }
+          if (!targetForm) {
+            const forms = Array.from(document.querySelectorAll('form')).filter((f) => isVis(f))
+            targetForm =
+              forms.find((f) => f.closest('[role="dialog"], .modal.show, dialog[open]')) ||
+              forms.find((f) =>
+                Array.from(f.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(
+                  isVis
+                )
+              ) ||
+              null
+          }
+          if (!targetForm) return { hasForm: false, valid: true, message: '' }
+          const valid = targetForm.checkValidity()
+          if (valid) return { hasForm: true, valid: true, message: '' }
+          const firstInvalid = Array.from(
+            targetForm.querySelectorAll('input, select, textarea')
+          ).find((el) => !(el as HTMLInputElement).validity?.valid) as HTMLInputElement | undefined
+          const labelTxt =
+            firstInvalid?.getAttribute('aria-label') ||
+            firstInvalid?.getAttribute('name') ||
+            firstInvalid?.getAttribute('placeholder') ||
+            ''
+          const msg = firstInvalid?.validationMessage || ''
+          return {
+            hasForm: true,
+            valid: false,
+            message: [labelTxt, msg].filter(Boolean).join(': ').slice(0, 120),
+          }
+        }, ctx.submitFormAgentId || '')
+        .catch(() => ({ hasForm: false, valid: true, message: '' }))
+
+      if (nativeValidity.hasForm && !nativeValidity.valid) {
+        met = false
+        submissionVerdictOverride = 'not_met'
+        detail = `Blocked by native browser validation${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
+      } else {
+        met = false
+        submissionVerdictOverride = 'unclear'
+        detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`
+      }
+    } else {
+      met = false
+      submissionVerdictOverride = 'unclear'
+      detail = `Clicked "${label}" — submission request did not confirm completion (${diffSummary})`
     }
   }
 
   let forcedServerError = false
   if (met && !ctx?.isSubmission && expect.kind === 'state_toggles') {
     const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
-    const serverFailedReq = post.telemetry.failedRequests.find(
-      (r) =>
-        !/\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(r.url) &&
-        r.status >= 500
-    )
-    const newAlerts = post.alerts.filter((a) => !pre.alerts.includes(a))
+    const serverFailedReq = sameOriginFailedReqs.find((r) => r.status >= 500)
     const serverErrAlert =
       post.telemetry.dialogMessages.find((m) => serverErrRe.test(m)) ||
-      newAlerts.find((a) => serverErrRe.test(a))
+      newErrors.find((a) => serverErrRe.test(a))
     if (serverFailedReq || serverErrAlert) {
       met = false
       forcedServerError = true
@@ -508,8 +772,9 @@ export async function verifyExpectation(
     }
   }
 
-  let verdict: 'met' | 'not_met' | 'unclear' = met ? 'met' : 'not_met'
+  let verdict: 'met' | 'not_met' | 'unclear' = submissionVerdictOverride ?? (met ? 'met' : 'not_met')
   if (
+    !submissionVerdictOverride &&
     !met &&
     !ctx?.isSubmission &&
     !emittedSubmissionFinding &&
@@ -518,11 +783,18 @@ export async function verifyExpectation(
     !detail.includes('already on page') &&
     post.fingerprint !== pre.fingerprint &&
     post.telemetry.consoleErrors.length === 0 &&
-    post.telemetry.failedRequests.length === 0
+    sameOriginFailedReqs.length === 0
   ) {
     verdict = 'unclear'
     detail = `${detail} — however UI updated (${diffSummary})`
   }
 
-  return { verdict, detail, diffSummary, findings }
+  return {
+    verdict,
+    detail,
+    diffSummary,
+    findings,
+    submissionVerified,
+    hasNewPositiveFeedback: newSuccesses.length > 0,
+  }
 }

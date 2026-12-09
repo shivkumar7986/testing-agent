@@ -5,6 +5,7 @@ import {
   OllamaProvider,
   GeminiProvider,
   draftTestScope,
+  inferItemKind,
   summarizeRun,
   buildFallbackRunOverview,
   type LLMProvider,
@@ -314,6 +315,7 @@ async function executeAutonomousRun(params: {
       assumptions: scopeRes.data.assumptions ?? [],
       items: scopeRes.data.items.map((item) => ({
         ...item,
+        kind: item.kind && item.kind !== 'other' ? item.kind : inferItemKind(item),
         status: item.status ?? 'pending',
         evidenceStepIds: item.evidenceStepIds ?? [],
       })),
@@ -804,10 +806,7 @@ async function executeAutonomousRun(params: {
     .every(
       (i) =>
         config.formValidation === 'off' ||
-        (i.risk === 'safe' &&
-          /\b(validat|error|required|empty|format|form)\b/i.test(
-            `${i.title} ${(i.scenarios || []).join(' ')}`
-          ))
+        (i.risk === 'safe' && inferItemKind(i) === 'form_validation')
     )
 
   const allChecklistPassed =

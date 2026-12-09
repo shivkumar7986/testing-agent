@@ -1,5 +1,6 @@
 import type { Page, Route } from 'playwright'
 import { EXPLICIT_MODAL_SELECTOR, FALLBACK_MODAL_SELECTOR } from './autonomous/observe'
+import { collectFeedback } from './autonomous/verify'
 
 export interface StandardCheckResult {
   ruleId: string
@@ -177,66 +178,7 @@ async function isSubmitControlDisabled(page: Page, submitSelector: string): Prom
 }
 
 export async function readVisiblePageErrors(page: Page): Promise<string[]> {
-  return page
-    .evaluate(() => {
-      const selectors = [
-        '[role="alert"]',
-        '[data-sonner-toast]',
-        '.Toastify__toast',
-        '.swal2-html-container',
-        '.swal2-title',
-        '.ant-message-notice',
-        '.el-message__content',
-        '.alert-danger',
-        '.alert-error',
-        '.invalid-feedback',
-        '.error-message',
-        '.form-error',
-        'label.error',
-        'span.error',
-        'p.error',
-        'div.error',
-        'small.text-danger',
-        'p.text-danger',
-        'span.text-danger',
-        'div.text-danger',
-        '[class*="text-red-"]',
-        '[class*="error-text"]',
-        '[id$="-error"]',
-        '[class*="toast"]',
-      ]
-      const semanticAlertSel =
-        '[role="alert"], [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .alert-danger, .alert-error, [class*="toast"]'
-      const seen = new Set<string>()
-      const candidates: string[] = []
-      for (const sel of selectors) {
-        const nodes = Array.from(document.querySelectorAll(sel))
-        for (const node of nodes) {
-          const el = node as HTMLElement
-          if (el.closest('button, a')) continue
-          const isSemanticAlert = el.matches(semanticAlertSel)
-          if (!isSemanticAlert && el.children.length > 2) continue
-          const rect = el.getBoundingClientRect()
-          const style = window.getComputedStyle(el)
-          if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) continue
-          let txt: string
-          if (isSemanticAlert) {
-            const clone = el.cloneNode(true) as HTMLElement
-            clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
-            txt = (clone.textContent || '').replace(/\s+/g, ' ').trim()
-          } else {
-            txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
-          }
-          if (/^[*\s]+$/.test(txt)) continue
-          if (txt.length >= 4 && txt.length <= 240 && !seen.has(txt)) {
-            seen.add(txt)
-            candidates.push(txt)
-          }
-        }
-      }
-      return candidates.slice(0, 12)
-    })
-    .catch(() => [])
+  return (await collectFeedback(page)).errors
 }
 
 export async function readVisiblePageError(page: Page): Promise<string | null> {

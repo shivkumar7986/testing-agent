@@ -1,4 +1,11 @@
-import type { AgentAction, AgentDecision, ChecklistItem, Finding, TestScope } from '@testing-agent/shared'
+import type {
+  AgentAction,
+  AgentDecision,
+  ChecklistItem,
+  ChecklistItemKind,
+  Finding,
+  TestScope,
+} from '@testing-agent/shared'
 
 export interface StepSummary {
   stepId: string
@@ -12,29 +19,77 @@ export interface StepSummary {
 
 export type AgentHint = 'stuck' | 'stale_handle' | 'policy_block'
 
-const VALIDATION_ITEM_RE = /\bvalidat|\berror|\binvalid\s*format|\bempty\s*submit|\brequired\s*field/i
-const PURE_VALIDATION_TITLE_RE =
-  /\b(empty|invalid|error|required\s*field|negative\s+validat|form\s+validat)\b/i
-const FINAL_SUBMIT_ITEM_RE =
-  /\b(submit|submission|register|registration|confirm|success\s+message|confirmation)\b/i
+const LEGACY_FORM_VALIDATION_RE =
+  /\b(validat\w*|invalid\s+(?:format|input|email|password|data|creds?|credentials)|empty\s+(?:form|field|submit|submission)|required\s+field|negative\s+(?:test|check|case|validat\w*)|form\s+error|validation\s+error|shows?\s+(?:validation\s+)?errors?)\b/i
+const LEGACY_FORM_SUBMIT_RE =
+  /\b(submit|submission|register|registration|sign\s*up|create\s+account|confirm|confirmation|save\s+changes|apply|application)\b/i
 
-function isPureValidationItem(item: ChecklistItem): boolean {
-  const blob = `${item.title} ${item.scenarios.join(' ')}`
-  if (!VALIDATION_ITEM_RE.test(blob)) return false
-  if (!FINAL_SUBMIT_ITEM_RE.test(blob)) return true
-  return PURE_VALIDATION_TITLE_RE.test(item.title) && !FINAL_SUBMIT_ITEM_RE.test(item.title)
+export function buildContainerSig(
+  pathname: string,
+  dialogTitle?: string | null,
+  formId?: string | null
+): string {
+  const p = (pathname || '/').trim() || '/'
+  const scope = (dialogTitle || '').trim() || (formId || '').trim() || 'main'
+  return `${p}|${scope}`
 }
 
-function isFinalSubmitItem(item: ChecklistItem): boolean {
-  const blob = `${item.title} ${item.scenarios.join(' ')}`
-  return FINAL_SUBMIT_ITEM_RE.test(blob) && !isPureValidationItem(item)
-}
-
-function isLoginOnlyItem(item: ChecklistItem): boolean {
-  return (
-    /\b(log\s*in|sign\s*in|authenticat\w*)\b/i.test(item.title) &&
-    !/\b(profile|form|edit|update|complete|improve|regist|sign\s*up)\b/i.test(item.title)
-  )
+export function inferItemKind(
+  item: Pick<ChecklistItem, 'title' | 'scenarios' | 'risk' | 'area'> & {
+    kind?: ChecklistItemKind
+  }
+): ChecklistItemKind {
+  if (item.kind && item.kind !== 'other') {
+    return item.kind
+  }
+  const title = item.title || ''
+  const blob = `${title} ${(item.scenarios || []).join(' ')}`
+  if (item.risk === 'destructive') return 'destructive'
+  if (/\b(404|403|500|not\s+found|error\s+page|page\s+not\s+found)\b/i.test(blob)) {
+    return 'content'
+  }
+  if (
+    /\b(log\s*in|sign\s*in|authenticat\w*|otp|2fa|two[- ]factor|session\s+expir\w*)\b/i.test(title) &&
+    !/\b(profile|form|edit|update|complete|improve|regist\w*|sign\s*up)\b/i.test(title)
+  ) {
+    return 'auth'
+  }
+  if (LEGACY_FORM_VALIDATION_RE.test(blob)) {
+    if (
+      item.risk === 'mutating' &&
+      LEGACY_FORM_SUBMIT_RE.test(title) &&
+      !/\b(empty|invalid|required|negative|validat\w*|error)\b/i.test(title)
+    ) {
+      return 'form_submit'
+    }
+    return 'form_validation'
+  }
+  if (
+    item.risk === 'mutating' &&
+    (item.area === 'forms' ||
+      LEGACY_FORM_SUBMIT_RE.test(blob) ||
+      /\b(fill|create|add|edit|update|upload|complete)\b/i.test(title))
+  ) {
+    return 'form_submit'
+  }
+  if (
+    /\b(navigat\w*|open\s+(?:the\s+)?(?:page|tab|modal|drawer|menu)|redirect|route|go\s+to|visit|click\s+link|pagination|switch\s+tab)\b/i.test(
+      title
+    )
+  ) {
+    return 'navigation'
+  }
+  if (
+    item.risk === 'safe' &&
+    (item.area === 'layout' ||
+      item.area === 'media_links' ||
+      /\b(verify|check|display|visible|render|content|dashboard|profile|heading|list|table|search|filter|sort)\b/i.test(
+        title
+      ))
+  ) {
+    return 'content'
+  }
+  return 'other'
 }
 
 function stepNumericIndex(stepId?: string): number {
@@ -43,15 +98,28 @@ function stepNumericIndex(stepId?: string): number {
   return m ? Number(m[1]) : 0
 }
 
+export interface SubmissionLedgerEntry {
+  stepId: string
+  containerSig: string
+  label: string
+}
+
 export class RunMemory {
   readonly scope: TestScope
   readonly visitedFingerprints = new Set<string>()
   readonly triedActionKeys = new Set<string>()
   readonly findingTitles: string[] = []
   readonly recentSteps: StepSummary[] = []
+  readonly validationRuns = new Set<string>()
+  readonly submissionLedger: SubmissionLedgerEntry[] = []
+  private readonly dirtyFormContainers = new Set<string>()
   private readonly passedStepIds = new Set<string>()
   private readonly failedStepIds = new Set<string>()
   private readonly unclearStepIds = new Set<string>()
+  private readonly stepOutcomes = new Map<
+    string,
+    { verdict: 'met' | 'not_met' | 'unclear'; detail: string; isNavOrAuth: boolean }
+  >()
   private readonly zeroChangeAttempts = new Map<string, number>()
   private consecutiveStalls = 0
   private consecutiveNoOpSteps = 0
@@ -59,8 +127,6 @@ export class RunMemory {
   private forcedChanges = 0
   private activeItemId: string | undefined
   hasUploadedImage = false
-  hasRanValidationChecks = false
-  hasSubmittedForm = false
   hasCompletedLogin = false
   hasMutatedNonAuthForm = false
 
@@ -68,17 +134,67 @@ export class RunMemory {
     this.scope = structuredClone(scope)
   }
 
+  get hasRanValidationChecks(): boolean {
+    return this.validationRuns.size > 0
+  }
+
+  get hasSubmittedForm(): boolean {
+    return this.submissionLedger.length > 0 && this.dirtyFormContainers.size === 0
+  }
+
+  recordValidationRun(containerSig: string): void {
+    if (containerSig) {
+      this.validationRuns.add(containerSig)
+    }
+  }
+
+  hasValidatedContainer(containerSig?: string): boolean {
+    return containerSig ? this.validationRuns.has(containerSig) : this.validationRuns.size > 0
+  }
+
+  recordFormSubmission(entry: SubmissionLedgerEntry): void {
+    this.submissionLedger.push(entry)
+    this.dirtyFormContainers.delete(entry.containerSig)
+  }
+
+  invalidateFormSubmission(containerSig?: string): void {
+    this.dirtyFormContainers.add(containerSig || 'main')
+  }
+
+  hasSubmittedContainer(containerSig?: string): boolean {
+    if (containerSig) {
+      return (
+        this.submissionLedger.some((e) => e.containerSig === containerSig) &&
+        !this.dirtyFormContainers.has(containerSig)
+      )
+    }
+    return this.hasSubmittedForm
+  }
+
+  getLastNonMetDetailForItem(item: ChecklistItem): string | undefined {
+    const ids = item.evidenceStepIds || []
+    for (let idx = ids.length - 1; idx >= 0; idx--) {
+      const outcome = this.stepOutcomes.get(ids[idx])
+      if (outcome && outcome.verdict !== 'met' && outcome.detail) {
+        return outcome.detail
+      }
+    }
+    return undefined
+  }
+
   item(id?: string): ChecklistItem | undefined {
     if (!id) return undefined
     return this.scope.items.find((i) => i.id === id)
   }
 
-  getOpenValidationItem(): ChecklistItem | undefined {
-    if (this.hasRanValidationChecks) return undefined
+  getOpenValidationItem(containerSig?: string): ChecklistItem | undefined {
+    if (containerSig ? this.validationRuns.has(containerSig) : this.validationRuns.size > 0) {
+      return undefined
+    }
     return this.scope.items.find(
       (i) =>
         (i.status === 'pending' || i.status === 'in_progress') &&
-        VALIDATION_ITEM_RE.test(`${i.title} ${i.scenarios.join(' ')}`)
+        inferItemKind(i) === 'form_validation'
     )
   }
 
@@ -139,8 +255,14 @@ export class RunMemory {
   creditLoginStep(stepId: string) {
     this.hasCompletedLogin = true
     this.markStepPassed(stepId)
+    const existingOutcome = this.stepOutcomes.get(stepId)
+    this.stepOutcomes.set(stepId, {
+      verdict: 'met',
+      detail: existingOutcome?.detail || 'Login completed',
+      isNavOrAuth: true,
+    })
     for (const item of this.scope.items) {
-      if ((item.status === 'pending' || item.status === 'in_progress') && isLoginOnlyItem(item)) {
+      if ((item.status === 'pending' || item.status === 'in_progress') && inferItemKind(item) === 'auth') {
         if (!item.evidenceStepIds.includes(stepId)) {
           item.evidenceStepIds.push(stepId)
         }
@@ -165,6 +287,8 @@ export class RunMemory {
       actionSummaries?: string[]
       detail?: string
       maxFormSteps?: number
+      activeFormContainerSig?: string
+      isNavOrAuthStep?: boolean
     }
   ) {
     if (actions.length === 0) {
@@ -173,8 +297,6 @@ export class RunMemory {
       this.consecutiveNoOpSteps = 0
     }
 
-    // Only lock an action on preFingerprint if it was standardChecks, or after 2 zero-change/failed attempts.
-    // On attempt 1 of a zero-change/failed action, record a count so the caller can issue a soft warning before hard-blocking on attempt 2.
     const stateChanged = postFingerprint !== preFingerprint
     const actionsToTrack = verdict !== 'met' && actions.length > 1 ? [actions[0]] : actions
     for (const a of actionsToTrack) {
@@ -210,17 +332,28 @@ export class RunMemory {
     } else if (verdict === 'unclear') {
       this.unclearStepIds.add(stepId)
     }
+
+    const isNavOrAuth = Boolean(
+      opts?.isNavOrAuthStep || actions.some((a) => a.type === 'navigate' || a.type === 'goBack')
+    )
+    this.stepOutcomes.set(stepId, {
+      verdict,
+      detail: opts?.detail || opts?.diff || decision.thought,
+      isNavOrAuth,
+    })
+
     if (decision.checklistItemId) {
       this.activeItemId = decision.checklistItemId
       const item = this.item(decision.checklistItemId)
       if (item && item.status === 'pending') item.status = 'in_progress'
-      if (
-        verdict === 'not_met' &&
-        item &&
-        item.status === 'passed' &&
-        !(isFinalSubmitItem(item) && (isLoginOnlyItem(item) ? this.hasCompletedLogin : this.hasSubmittedForm))
-      ) {
-        item.status = 'in_progress'
+      if (verdict === 'not_met' && item && item.status === 'passed') {
+        const itemKind = inferItemKind(item)
+        const keepPassed =
+          (itemKind === 'auth' && this.hasCompletedLogin) ||
+          (itemKind === 'form_submit' && this.hasSubmittedForm)
+        if (!keepPassed) {
+          item.status = 'in_progress'
+        }
       }
       if (item && !item.evidenceStepIds.includes(stepId)) {
         item.evidenceStepIds.push(stepId)
@@ -245,7 +378,7 @@ export class RunMemory {
 
     const accepted = opts?.skipItemUpdates
       ? 0
-      : this.applyItemUpdates(decision.itemUpdates, opts?.rejectionNotes)
+      : this.applyItemUpdates(decision.itemUpdates, opts?.rejectionNotes, opts?.activeFormContainerSig)
     const metAction =
       verdict === 'met' && actions.some((a) => a.type !== 'scroll' && a.type !== 'hover')
     const madeProgress = isNewState || accepted > 0 || metAction
@@ -272,97 +405,105 @@ export class RunMemory {
     }
   }
 
-  applyItemUpdates(updates: AgentDecision['itemUpdates'], rejectionNotes: string[] = []): number {
+  applyItemUpdates(
+    updates: AgentDecision['itemUpdates'],
+    rejectionNotes: string[] = [],
+    activeFormContainerSig?: string
+  ): number {
     let accepted = 0
     for (const u of updates) {
       const item = this.item(u.itemId)
       if (!item) continue
-      let lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
-      const maxPassedIdx = Array.from(this.passedStepIds).reduce(
-        (max, id) => Math.max(max, stepNumericIndex(id)),
-        0
-      )
-      const latestPassedId = Array.from(this.passedStepIds).reduce<string | undefined>(
-        (best, id) => (!best || stepNumericIndex(id) >= stepNumericIndex(best) ? id : best),
-        undefined
-      )
-      if (
-        u.status === 'passed' &&
-        !lastStepId &&
-        this.passedStepIds.size > 0 &&
-        latestPassedId &&
-        ((item.risk === 'safe' && !VALIDATION_ITEM_RE.test(`${item.title} ${item.scenarios.join(' ')}`)) ||
-          (isLoginOnlyItem(item) && this.hasCompletedLogin))
-      ) {
-        item.evidenceStepIds.push(latestPassedId)
-        lastStepId = latestPassedId
-      }
-      const isLastFailedOrUnclear = Boolean(
-        lastStepId && (this.failedStepIds.has(lastStepId) || this.unclearStepIds.has(lastStepId))
-      )
-      const canRecoverFailedOrUnclear =
-        isLastFailedOrUnclear &&
-        ((isLoginOnlyItem(item) && this.hasCompletedLogin) ||
-          (item.risk === 'safe' && this.passedStepIds.size > 0) ||
-          maxPassedIdx > stepNumericIndex(lastStepId))
-      if (canRecoverFailedOrUnclear && latestPassedId && !item.evidenceStepIds.includes(latestPassedId)) {
-        item.evidenceStepIds.push(latestPassedId)
-        lastStepId = latestPassedId
-      }
-      if (
-        u.status === 'passed' &&
-        (!lastStepId || (isLastFailedOrUnclear && !canRecoverFailedOrUnclear))
-      ) {
-        if (item.status === 'pending') item.status = 'in_progress'
-        rejectionNotes.push(
-          `Cannot mark ${item.id} ("${item.title}") passed because its latest step failed, was unclear, or has no passing evidence. Either run a successful step for it OR mark it "failed" / "blocked" with a clear note.`
-        )
-        continue
-      }
-      // Enforce submission evidence regardless of item.area (covers both 'forms' and 'overlays' modals)
-      if (u.status === 'passed' && item.risk === 'mutating' && isFinalSubmitItem(item)) {
-        if (isLoginOnlyItem(item)) {
-          if (!this.hasCompletedLogin) {
-            if (item.status === 'pending') item.status = 'in_progress'
-            rejectionNotes.push(
-              `Cannot mark ${item.id} ("${item.title}") passed yet — complete login authentication and reach the authenticated state first.`
-            )
-            continue
+      const itemKind = inferItemKind(item)
+
+      if (u.status === 'passed') {
+        let lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+
+        // Only read-only content/navigation items with no recorded step yet may adopt the latest passing nav/login step
+        if (!lastStepId && (itemKind === 'content' || itemKind === 'navigation')) {
+          const latestNavOrAuthId = Array.from(this.passedStepIds).reduce<string | undefined>(
+            (best, id) => {
+              const outcome = this.stepOutcomes.get(id)
+              if (!outcome?.isNavOrAuth) return best
+              return !best || stepNumericIndex(id) >= stepNumericIndex(best) ? id : best
+            },
+            undefined
+          )
+          if (latestNavOrAuthId) {
+            item.evidenceStepIds.push(latestNavOrAuthId)
+            lastStepId = latestNavOrAuthId
           }
-        } else if (!this.hasSubmittedForm) {
+        }
+
+        const lastStepIdx = stepNumericIndex(lastStepId)
+        const hasNewerOrSameFailure = item.evidenceStepIds.some(
+          (id) =>
+            stepNumericIndex(id) >= lastStepIdx &&
+            (this.failedStepIds.has(id) || this.unclearStepIds.has(id))
+        )
+        const hasOwnPassingLatest = Boolean(
+          lastStepId &&
+            this.passedStepIds.has(lastStepId) &&
+            !this.failedStepIds.has(lastStepId) &&
+            !this.unclearStepIds.has(lastStepId) &&
+            !hasNewerOrSameFailure
+        )
+
+        if (!hasOwnPassingLatest) {
           if (item.status === 'pending') item.status = 'in_progress'
           rejectionNotes.push(
-            `Cannot mark ${item.id} ("${item.title}") passed — no form submission was performed in this run. If the item was already applied/completed for this account (so no form opened), mark it "blocked" with a clear note stating that it was already applied/completed before this run.`
+            `Cannot mark ${item.id} ("${item.title}") passed because its latest step failed, was unclear, or has no passing evidence for this item. Either run a successful step for it OR mark it "failed" / "blocked" with a clear note.`
           )
           continue
         }
+
+        if (itemKind === 'auth' && !this.hasCompletedLogin) {
+          if (item.status === 'pending') item.status = 'in_progress'
+          rejectionNotes.push(
+            `Cannot mark ${item.id} ("${item.title}") passed yet — complete login/OTP authentication and reach the authenticated state first.`
+          )
+          continue
+        }
+
+        if (itemKind === 'form_submit') {
+          if (
+            this.submissionLedger.length === 0 ||
+            (activeFormContainerSig && this.dirtyFormContainers.has(activeFormContainerSig))
+          ) {
+            if (item.status === 'pending') item.status = 'in_progress'
+            rejectionNotes.push(
+              `Cannot mark ${item.id} ("${item.title}") passed — no confirmed form submission was recorded for the current form in this run. If the item was already applied/completed earlier so no form opened, mark it "blocked" with a clear note.`
+            )
+            continue
+          }
+          const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
+          if (
+            item.risk === 'mutating' &&
+            /\b(fill|complete|update|edit|improve|better)\b/i.test(itemBlob) &&
+            !this.hasMutatedNonAuthForm
+          ) {
+            if (item.status === 'pending') item.status = 'in_progress'
+            rejectionNotes.push(
+              `Cannot mark ${item.id} ("${item.title}") passed yet — you clicked Submit without actually filling, editing, or uploading any profile/form fields. Update at least one field before submitting.`
+            )
+            continue
+          }
+        }
+
+        if (itemKind === 'form_validation') {
+          const validatedCurrent = activeFormContainerSig
+            ? this.validationRuns.has(activeFormContainerSig)
+            : this.validationRuns.size > 0
+          if (!validatedCurrent) {
+            if (item.status === 'pending') item.status = 'in_progress'
+            rejectionNotes.push(
+              `Cannot mark ${item.id} ("${item.title}") passed yet — run standardChecks with 0 failures or verify a passing validation_error on this form first.`
+            )
+            continue
+          }
+        }
       }
-      const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
-      if (
-        u.status === 'passed' &&
-        item.risk === 'mutating' &&
-        !isLoginOnlyItem(item) &&
-        /\b(fill|complete|update|edit|improve|better)\b/i.test(itemBlob) &&
-        !this.hasMutatedNonAuthForm
-      ) {
-        if (item.status === 'pending') item.status = 'in_progress'
-        rejectionNotes.push(
-          `Cannot mark ${item.id} ("${item.title}") passed yet — you clicked Submit without actually filling, editing, or uploading any profile/form fields. Inspect empty or improvable fields/sections (e.g. bio, skills, uploads, awards) and update at least one field before submitting.`
-        )
-        continue
-      }
-      if (
-        u.status === 'passed' &&
-        !this.hasRanValidationChecks &&
-        VALIDATION_ITEM_RE.test(`${item.title} ${item.scenarios.join(' ')}`) &&
-        !(this.hasSubmittedForm && isFinalSubmitItem(item))
-      ) {
-        if (item.status === 'pending') item.status = 'in_progress'
-        rejectionNotes.push(
-          `Cannot mark ${item.id} ("${item.title}") passed yet — run standardChecks or trigger a validation_error check first.`
-        )
-        continue
-      }
+
       if (item.status !== u.status) {
         item.status = u.status
         item.note = u.note

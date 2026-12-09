@@ -18,8 +18,10 @@ import type {
   TestScope,
 } from '@testing-agent/shared'
 import {
+  buildContainerSig,
   decideStep,
   FrontierCache,
+  inferItemKind,
   RunMemory,
   type AgentHint,
   type LLMProvider,
@@ -45,7 +47,13 @@ import {
 } from './autonomous/observe'
 import { ActionPolicy } from './autonomous/policy'
 import { attachTelemetry } from './autonomous/telemetry'
-import { verifyExpectation, type VerifyContext, type VerifyOutcome } from './autonomous/verify'
+import {
+  collectFeedback,
+  verifyExpectation,
+  type PageFeedback,
+  type VerifyContext,
+  type VerifyOutcome,
+} from './autonomous/verify'
 
 export interface AutonomousStepEvent {
   stepId: string
@@ -429,7 +437,7 @@ export async function openSessionForScope(
     viewport: opts.viewport,
   })
   try {
-    const telemetry = attachTelemetry(session.page)
+    const telemetry = attachTelemetry(session.page, new URL(policy.baseUrl).origin)
     const target = resolveTargetUrl(startUrl, policy.baseUrl)
     await gotoWithFallback(session.page, target, 30_000)
     await session.page.waitForTimeout(400)
@@ -518,7 +526,7 @@ export async function runAutonomous(
       if (allowed) {
         newPage.setDefaultTimeout(session.stepTimeout)
         activePage = newPage
-        activeTelemetry = attachTelemetry(newPage)
+        activeTelemetry = attachTelemetry(newPage, origin)
       } else {
         await newPage.close().catch(() => {})
       }
@@ -543,7 +551,7 @@ export async function runAutonomous(
         memory.hasCompletedLogin = true
       }
     } else {
-      activeTelemetry = attachTelemetry(activePage)
+      activeTelemetry = attachTelemetry(activePage, origin)
       const target = resolveTargetUrl(opts.startUrl, opts.policy.baseUrl)
       await gotoWithFallback(activePage, target, 30_000)
       await activePage.waitForTimeout(400)
@@ -679,7 +687,7 @@ export async function runAutonomous(
         const openPages = session.context.pages().filter((p) => !p.isClosed())
         activePage = openPages[openPages.length - 1] || session.page
         if (!activePage.isClosed()) {
-          activeTelemetry = attachTelemetry(activePage)
+          activeTelemetry = attachTelemetry(activePage, origin)
         }
       }
 
@@ -706,6 +714,10 @@ export async function runAutonomous(
 
       const stepStart = Date.now()
       const stepId = `step_${String(stepIndex + 1).padStart(3, '0')}`
+      const currentFormContainerSig =
+        obs.forms.length > 0
+          ? buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id)
+          : undefined
       const cachedFrontier = frontier.update(obs, memory.triedActionKeys, stepIndex)
       if (prevObs && memory.visitedFingerprints.has(obs.fingerprint) && cachedFrontier.untriedElementIds.length > 0) {
         pendingNotes.push(
@@ -715,11 +727,12 @@ export async function runAutonomous(
 
       // Auto-nudge when a form's Submit button becomes visible while a validation checklist item is still open
       if (opts.config.formValidation !== 'off') {
-        const openValItem = memory.getOpenValidationItem()
-        if (openValItem) {
-          const readyForm = obs.forms.find((f) => Boolean(f.submitId))
-          if (readyForm?.submitId) {
-            const formKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}|${readyForm.id}`
+        const readyForm = obs.forms.find((f) => Boolean(f.submitId))
+        if (readyForm?.submitId) {
+          const formSig = buildContainerSig(obs.pathname, obs.dialogs[0]?.title, readyForm.id)
+          const openValItem = memory.getOpenValidationItem(formSig)
+          if (openValItem) {
+            const formKey = `${formSig}|${readyForm.id}`
             if (nudgedValidationFormKey !== formKey) {
               nudgedValidationFormKey = formKey
               const btnLabel = readyForm.nextBtn?.name ? ` "${readyForm.nextBtn.name}"` : ''
@@ -1056,7 +1069,7 @@ export async function runAutonomous(
             obs.alerts.some((a) => /\balready\s+applied\b/i.test(a)))
 
         const updateRejections: string[] = []
-        memory.applyItemUpdates(decision.itemUpdates, updateRejections)
+        memory.applyItemUpdates(decision.itemUpdates, updateRejections, currentFormContainerSig)
         if (updateRejections.length) pendingNotes.push(...updateRejections)
 
         const open = memory.scope.items.filter(
@@ -1073,24 +1086,16 @@ export async function runAutonomous(
           stepIndex--
           continue
         }
-        const lastFailureNote =
-          memory.recentSteps
-            .slice()
-            .reverse()
-            .find((s) => s.verdict !== 'met')?.diff ||
-          'Submission or verification could not be confirmed before finish.'
-        const finalSubmitOpenRe =
-          /\b(submit|submission|register|registration|confirm|success\s+message|confirmation|apply|application)\b/i
+        const hadForcedOpenItems = open.length > 0
         for (const i of open) {
           i.status = 'blocked'
-          const isMutatingSubmission =
-            i.risk === 'mutating' && finalSubmitOpenRe.test(`${i.title} ${i.scenarios.join(' ')}`)
+          const isMutatingSubmission = inferItemKind(i) === 'form_submit'
           i.note =
             alreadyAppliedVisible && isMutatingSubmission
               ? 'Already applied/completed for this account before submission (status already showed "Applied" after login), so the application form did not open in this run.'
               : !i.evidenceStepIds || i.evidenceStepIds.length === 0
-                ? 'not attempted before finish'
-                : lastFailureNote
+                ? 'Not attempted before finish'
+                : memory.getLastNonMetDetailForItem(i) || 'Not confirmed passed before finish'
         }
         const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
           detectEmptySections: isCompleteProfileGoal,
@@ -1149,7 +1154,7 @@ export async function runAutonomous(
         })
         await hooks.onChecklist?.(memory.scope)
         await hooks.onBudget?.(budget.snapshot())
-        reason = 'goal_complete'
+        reason = hadForcedOpenItems ? 'finished_with_open_items' : 'goal_complete'
         break
       }
 
@@ -1178,6 +1183,7 @@ export async function runAutonomous(
       const skippedLabels: string[] = []
       const stdFindings: Finding[] = []
       let ranStandardChecksCount = 0
+      let standardChecksContainerSig = ''
       let submissionCtx: VerifyContext | undefined
       const currentObs = obs
       let mutatedInTurn = false
@@ -1190,6 +1196,14 @@ export async function runAutonomous(
       let attemptedOtpSubmitInTurn = false
       let lastActionSettled = false
       let requestedPromptResult: { summary: string } | null = null
+      let turnPreFeedback: PageFeedback | undefined
+      let submissionPreFeedback: PageFeedback | undefined
+      let lastActionStartedAt = 0
+      let lastActionEndedAt = 0
+      let submissionActionStartedAt = 0
+      let submissionActionEndedAt = 0
+      let submissionAgentId: string | undefined
+      let preActionDrained = false
 
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath = currentObs.pathname.split('?')[0].replace(/\/+$/, '').toLowerCase()
@@ -1516,6 +1530,28 @@ export async function runAutonomous(
           }
         }
 
+        if (
+          !preActionDrained ||
+          action.type === 'click' ||
+          action.type === 'press' ||
+          action.type === 'navigate' ||
+          action.type === 'goBack'
+        ) {
+          activeTelemetry.drain()
+          preActionDrained = true
+        }
+        let preActionFeedback: PageFeedback | undefined
+        if (
+          !turnPreFeedback ||
+          action.type === 'click' ||
+          action.type === 'press' ||
+          action.type === 'navigate' ||
+          action.type === 'goBack'
+        ) {
+          preActionFeedback = await collectFeedback(activePage)
+          if (!turnPreFeedback) turnPreFeedback = preActionFeedback
+        }
+        const actionStartedAt = Date.now()
         const res = await act(
           activePage,
           action,
@@ -1525,9 +1561,22 @@ export async function runAutonomous(
           hooks.onStandardCheck,
           { afterMutation: mutatedInTurn }
         )
+        const actionEndedAt = Date.now()
+        lastActionStartedAt = actionStartedAt
+        lastActionEndedAt = actionEndedAt
         lastActionSettled = Boolean(res.alreadySettled)
 
         actionSummaries.push(res.summary)
+
+        if (action.type === 'standardChecks') {
+          const stdForm =
+            currentObs.forms.find((f) => f.submitId === action.formAgentId) || currentObs.forms[0]
+          standardChecksContainerSig = buildContainerSig(
+            currentObs.pathname,
+            currentObs.dialogs[0]?.title,
+            stdForm?.id
+          )
+        }
 
         if (action.type === 'standardChecks' && (!res.standardChecks || res.standardChecks.length === 0)) {
           pendingNotes.push(
@@ -1597,7 +1646,13 @@ export async function runAutonomous(
                 !isSearchOrFilterControl &&
                 (currentObs.forms.length > 0 || currentObs.dialogs.length > 0)
               ) {
-                memory.hasSubmittedForm = false
+                memory.invalidateFormSubmission(
+                  buildContainerSig(
+                    currentObs.pathname,
+                    currentObs.dialogs[0]?.title,
+                    currentObs.forms[0]?.id
+                  )
+                )
                 attemptedSubmitClick = false
               }
             }
@@ -1703,7 +1758,13 @@ export async function runAutonomous(
           if (!isLoginActionClick && (res.isSubmission || isNamedSubmitClick || isDialogFormActionClick)) {
             attemptedSubmitClick = true
           }
-          if (res.isSubmission) {
+          const isTwoStepLoginStepOne =
+            isLoginActionClick && currentObs.elements.filter(isPasswordInputElement).length === 0
+          if (res.isSubmission && !isTwoStepLoginStepOne) {
+            submissionActionStartedAt = actionStartedAt
+            submissionActionEndedAt = actionEndedAt
+            submissionPreFeedback = preActionFeedback || turnPreFeedback
+            submissionAgentId = action.type === 'click' ? action.agentId : undefined
             submissionCtx = {
               isSubmission: true,
               sawLoader: res.sawLoader,
@@ -1798,6 +1859,19 @@ export async function runAutonomous(
           ? { kind: 'state_toggles' as const }
           : decision.expect
 
+      const windowStart = submissionActionStartedAt || lastActionStartedAt
+      const windowEnd = submissionActionEndedAt || lastActionEndedAt
+      const windowRequests =
+        windowStart > 0 && windowEnd >= windowStart
+          ? activeTelemetry.window(windowStart, windowEnd, origin)
+          : []
+      const verifyCtx: VerifyContext = {
+        ...(submissionCtx || {}),
+        baseOrigin: origin,
+        windowRequests,
+        preFeedback: submissionPreFeedback || turnPreFeedback,
+        submitFormAgentId: submissionAgentId,
+      }
       const verify: VerifyOutcome = requestedPromptResult
         ? {
             verdict: 'met',
@@ -1805,7 +1879,7 @@ export async function runAutonomous(
             diffSummary: 'interactive prompt completed',
             findings: [],
           }
-        : await verifyExpectation(activePage, effectiveExpect, obs, post, stepId, submissionCtx)
+        : await verifyExpectation(activePage, effectiveExpect, obs, post, stepId, verifyCtx)
 
       // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
       if (verify.verdict === 'met' && executedActions.some((a) => a.type === 'navigate')) {
@@ -1864,7 +1938,11 @@ export async function runAutonomous(
       }
 
       if (attemptedLoginClickInTurn) {
-        if (!isLoginPromptVisible(post) && (verify.verdict === 'met' || post.pathname !== obs.pathname)) {
+        if (
+          !isLoginPromptVisible(post) &&
+          !isOtpPromptVisible(post).visible &&
+          (verify.verdict === 'met' || post.pathname !== obs.pathname)
+        ) {
           memory.creditLoginStep(stepId)
           if (authPromptState.login === 'ready') {
             hasCompletedLiveLogin = true
@@ -1917,16 +1995,47 @@ export async function runAutonomous(
             `OTP verification failed (${lastOtpFailureReason}). Re-prompting the user for a fresh verification code on the next turn.`
           )
         }
+      } else if (
+        attemptedOtpSubmitInTurn &&
+        !isOtpPromptVisible(post).visible &&
+        !isLoginPromptVisible(post) &&
+        (verify.verdict === 'met' || post.pathname !== obs.pathname)
+      ) {
+        memory.creditLoginStep(stepId)
+        if (authPromptState.login === 'ready') {
+          hasCompletedLiveLogin = true
+        }
       }
 
+      const hasVerifiedMutatingReq = windowRequests.some(
+        (r) =>
+          r.sameOrigin &&
+          ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method.toUpperCase()) &&
+          r.status !== null &&
+          r.status >= 200 &&
+          r.status < 400
+      )
+      const hasVerifiedSubmitEvidence = submissionCtx?.isSubmission
+        ? Boolean(verify.submissionVerified)
+        : Boolean(
+            hasVerifiedMutatingReq ||
+              post.pathname !== obs.pathname ||
+              (post.dialogs.length < obs.dialogs.length && verify.hasNewPositiveFeedback)
+          )
       if (
+        !attemptedLoginClickInTurn &&
         (submissionCtx?.isSubmission ||
           (attemptedSubmitClick &&
             effectiveExpect.kind === 'text_appears' &&
             /\b(success|thank|submitted|confirmed|registered|applied)\b/i.test(effectiveExpect.text || ''))) &&
-        verify.verdict === 'met'
+        verify.verdict === 'met' &&
+        hasVerifiedSubmitEvidence
       ) {
-        memory.hasSubmittedForm = true
+        memory.recordFormSubmission({
+          stepId,
+          containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+          label: submissionCtx?.submitLabel || 'Submit',
+        })
         await maybeEmitCapturedRegistration(obs.url, obs.title)
       }
 
@@ -1939,43 +2048,27 @@ export async function runAutonomous(
       }
 
       if (ranStandardChecksCount > 0) {
-        const openVal = memory.getOpenValidationItem()
-        memory.hasRanValidationChecks = true
-        if (stdFindings.length === 0 && effectiveExpect.kind === 'validation_error') {
-          verify.verdict = 'met'
-          verify.detail = `Form standard validation checks passed (${ranStandardChecksCount}/${ranStandardChecksCount})`
-        }
-        if (openVal && openVal.id !== decision.checklistItemId) {
-          if (!openVal.evidenceStepIds.includes(stepId)) {
-            openVal.evidenceStepIds.push(stepId)
-          }
-          if (stdFindings.length === 0) {
-            openVal.status = 'passed'
-            openVal.note = `Verified form validation checks (${ranStandardChecksCount}/${ranStandardChecksCount} passed)`
-            pendingNotes.push(
-              `Checklist item ${openVal.id} ("${openVal.title}") is already passed based on standardChecks (${ranStandardChecksCount}/${ranStandardChecksCount}); move directly to the next open item.`
-            )
+        if (stdFindings.length > 0) {
+          verify.verdict = 'not_met'
+          verify.detail = `Form standard validation checks failed (${stdFindings.length}/${ranStandardChecksCount} failed): ${stdFindings
+            .map((f) => f.title)
+            .slice(0, 2)
+            .join('; ')}`
+        } else {
+          memory.recordValidationRun(
+            standardChecksContainerSig ||
+              currentFormContainerSig ||
+              buildContainerSig(obs.pathname, obs.dialogs[0]?.title)
+          )
+          if (effectiveExpect.kind === 'validation_error' || verify.verdict !== 'met') {
+            verify.verdict = 'met'
+            verify.detail = `Form standard validation checks passed (${ranStandardChecksCount}/${ranStandardChecksCount})`
           }
         }
       } else if (effectiveExpect.kind === 'validation_error' && verify.verdict === 'met') {
-        memory.hasRanValidationChecks = true
-      }
-
-      if (!memory.hasRanValidationChecks) {
-        const actedInFormOrLogin =
-          (obs.forms.length > 0 || obs.dialogs.length > 0 || isLoginPromptVisible(obs)) &&
-          executedActions.some((a) => ['click', 'fill', 'select', 'check', 'press'].includes(a.type))
-        const valErrRe =
-          /\b(invalid|incorrect|required|please\s+enter|must\s+be|not\s+found|unregistered)\b/i
-        const newValidationAlert = post.alerts.some(
-          (a) => !obs.alerts.includes(a) && valErrRe.test(a)
+        memory.recordValidationRun(
+          currentFormContainerSig || buildContainerSig(obs.pathname, obs.dialogs[0]?.title)
         )
-        const inlineValidationErr = post.elements.some(
-          (e) => Boolean(e.inlineError && valErrRe.test(e.inlineError))
-        )
-        if (actedInFormOrLogin && (newValidationAlert || inlineValidationErr)) {
-          memory.hasRanValidationChecks = true
-        }
       }
 
       if (executedActions.length === 0 && verify.verdict !== 'not_met') {
@@ -2067,6 +2160,18 @@ export async function runAutonomous(
           diff: verify.diffSummary,
           actionSummaries: scrubbedActionSummaries,
           detail: verify.detail,
+          activeFormContainerSig:
+            post.forms.length > 0
+              ? buildContainerSig(post.pathname, post.dialogs[0]?.title, post.forms[0]?.id)
+              : currentFormContainerSig,
+          isNavOrAuthStep: Boolean(
+            post.pathname !== obs.pathname ||
+              executedActions.some((a) => a.type === 'navigate' || a.type === 'goBack') ||
+              (attemptedLoginClickInTurn &&
+                !isLoginPromptVisible(post) &&
+                !isOtpPromptVisible(post).visible) ||
+              (attemptedOtpSubmitInTurn && !isOtpPromptVisible(post).visible)
+          ),
           ...(isMultiStepFormRun
             ? {
                 maxFormSteps: Math.max(

@@ -182,6 +182,7 @@ interface ClickSubmitMeta {
   inForm: boolean
   formFieldCount: number
   inCropOrAlertDialog: boolean
+  hasWizardIndicator: boolean
 }
 
 const AUTH_LOGIN_LABEL_RE = /\b(log\s*in|sign\s*in)\b/i
@@ -190,7 +191,7 @@ const FINAL_SUBMIT_EXPLICIT_RE =
   /\b(register|join(?:\s+(?:epage|now|free|today|us))?|sign\s*up|get\s*started|submit(?:\s+application)?|send\s+application|apply\s+(?:temporary\s+details|details|for\s+this\s+job|changes|and\s+submit)|create\s+(?:account|user|profile)|finish|complete\s+(?:registration|application|order)|place\s+order|checkout|save\s+(?:profile|account|changes|user|form|application))\b/i
 
 const NON_FINAL_ACTION_RE =
-  /\b(add\s*image|crop|close|cancel|dismiss|preview|next|continue|back|previous|apply\s*now|ok|confirm\s*crop|reset|clear)\b/i
+  /\b(add\s*image|crop|close|cancel|dismiss|preview|back|previous|apply\s*now|ok|confirm\s*crop|reset|clear)\b/i
 
 const SEARCH_ACTION_RE = /\b(search|filter|find|go)\b/i
 
@@ -202,6 +203,9 @@ function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   if (AUTH_LOGIN_LABEL_RE.test(label)) return false
   if (SEARCH_ACTION_RE.test(label) || NON_FINAL_ACTION_RE.test(label)) return false
   if (/\b(apply\s*now|apply\s*filter|apply\s*crop)\b/i.test(label)) return false
+  if (/\b(continue|next)\b/i.test(label)) {
+    return Boolean(meta.isNativeSubmit && meta.formFieldCount >= 1 && !meta.hasWizardIndicator)
+  }
   if (/\bsign\s*up\b/i.test(label) && (!meta.inForm || meta.formFieldCount < 2)) return false
   if (meta.isNativeSubmit && meta.formFieldCount >= 1) return true
   if (meta.inForm && meta.formFieldCount >= 1 && /\bapply\b/i.test(label)) return true
@@ -473,11 +477,67 @@ async function waitForPostSubmitSettled(
 
 function normalizeDateInput(val: string): string {
   const trimmed = val.trim()
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed
-  const dmy = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/)
-  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`
+  const ymd = trimmed.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:$|T|\s)/)
+  if (ymd) {
+    return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`
+  }
+  const dmyOrMdy = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/)
+  if (dmyOrMdy) {
+    const first = Number(dmyOrMdy[1])
+    const second = Number(dmyOrMdy[2])
+    const year = dmyOrMdy[3]
+    const [month, day] =
+      second > 12 && first <= 12
+        ? [dmyOrMdy[1], dmyOrMdy[2]]
+        : [dmyOrMdy[2], dmyOrMdy[1]]
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`
+  }
   const parsed = new Date(trimmed)
-  return !Number.isNaN(parsed.getTime()) ? parsed.toISOString().slice(0, 10) : trimmed
+  if (!Number.isNaN(parsed.getTime())) {
+    const y = String(parsed.getFullYear()).padStart(4, '0')
+    const m = String(parsed.getMonth() + 1).padStart(2, '0')
+    const d = String(parsed.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
+  }
+  return trimmed
+}
+
+type OptionMatchResult<T extends { text: string; value?: string }> =
+  | { kind: 'match'; item: T }
+  | { kind: 'ambiguous'; matches: T[] }
+  | { kind: 'none' }
+
+function normOptStr(s: string): string {
+  return s.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+function matchOptionTiered<T extends { text: string; value?: string }>(
+  candidates: T[],
+  query: string
+): OptionMatchResult<T> {
+  const qRaw = query.trim()
+  const qNorm = normOptStr(query)
+  if (!qNorm) return { kind: 'none' }
+
+  const t1 = candidates.filter(
+    (c) => c.text.trim() === qRaw || (c.value !== undefined && c.value.trim() === qRaw)
+  )
+  if (t1.length >= 1) return { kind: 'match', item: t1[0] }
+
+  const t2 = candidates.filter(
+    (c) => normOptStr(c.text) === qNorm || (c.value !== undefined && normOptStr(c.value) === qNorm)
+  )
+  if (t2.length >= 1) return { kind: 'match', item: t2[0] }
+
+  const t3 = candidates.filter((c) => normOptStr(c.text).startsWith(qNorm))
+  if (t3.length === 1) return { kind: 'match', item: t3[0] }
+  if (t3.length > 1) return { kind: 'ambiguous', matches: t3 }
+
+  const t4 = candidates.filter((c) => normOptStr(c.text).includes(qNorm))
+  if (t4.length === 1) return { kind: 'match', item: t4[0] }
+  if (t4.length > 1) return { kind: 'ambiguous', matches: t4 }
+
+  return { kind: 'none' }
 }
 
 export async function act(
@@ -521,10 +581,21 @@ async function executeAction(
     case 'request_otp':
       return { stale: false, summary: 'Requested OTP verification code' }
 
-    case 'goBack':
+    case 'goBack': {
+      const preUrl = page.url()
       await page.goBack({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {})
       await waitForActionSettled(page)
-      return { stale: false, alreadySettled: true, summary: 'Navigated back' }
+      const postUrl = page.url()
+      if (postUrl === preUrl) {
+        return {
+          stale: false,
+          alreadySettled: true,
+          error: `goBack did not change URL (stayed at ${preUrl})`,
+          summary: 'goBack failed — URL unchanged',
+        }
+      }
+      return { stale: false, alreadySettled: true, summary: `Navigated back to ${postUrl}` }
+    }
 
     case 'navigate': {
       const targetUrl = resolveTargetUrl(action.path, baseUrl)
@@ -775,9 +846,33 @@ async function executeAction(
               }
             }
 
-            return { isNativeSubmit, inForm, formFieldCount, inCropOrAlertDialog }
+            const scopeRoot = form || el.closest('.modal, [role="dialog"], dialog[open]') || el.parentElement
+            const hasDomWizardIndicator = Boolean(
+              scopeRoot?.querySelector(
+                '[class*="stepper" i], [class*="wizard" i], [class*="progress-step" i], [aria-current="step"], .step-indicator, .steps-nav, .nav-wizard'
+              ) ||
+                /\bstep\s+\d+\s*(?:of|\/)\s*\d+\b/i.test((scopeRoot?.textContent || '').slice(0, 1500))
+            )
+
+            return {
+              isNativeSubmit,
+              inForm,
+              formFieldCount,
+              inCropOrAlertDialog,
+              hasWizardIndicator: hasDomWizardIndicator,
+            }
           })
-          .catch(() => ({ isNativeSubmit: false, inForm: false, formFieldCount: 0, inCropOrAlertDialog: false }))
+          .catch(() => ({
+            isNativeSubmit: false,
+            inForm: false,
+            formFieldCount: 0,
+            inCropOrAlertDialog: false,
+            hasWizardIndicator: false,
+          }))
+
+        if (obs.pageType === 'form_wizard' || Boolean(obs.wizardStep)) {
+          clickMeta.hasWizardIndicator = true
+        }
 
         const isSubmission = isFinalSubmitClick(label, clickMeta)
         const isSubmitOrCta =
@@ -1598,34 +1693,159 @@ async function executeAction(
           .catch(() => false)
 
         let selected = false
+        let selectFailure: { error: string; summary: string } | null = null
+        let selectedText = opt
+
         if (isNativeSelect) {
-          selected = await loc
-            .selectOption({ label: opt }, { timeout: 4000 })
-            .then(() => true)
-            .catch(() =>
-              loc
-                .selectOption(opt, { timeout: 3000 })
-                .then(() => true)
-                .catch(() =>
-                  loc.evaluate((el, target) => {
-                    const sel = el as HTMLSelectElement
-                    if (!sel || !sel.options) return false
-                    const q = String(target).trim().toLowerCase()
-                    const idx = Array.from(sel.options).findIndex(
-                      (o) =>
-                        o.value.trim().toLowerCase() === q ||
-                        o.text.trim().toLowerCase() === q ||
-                        o.text.trim().toLowerCase().includes(q)
-                    )
-                    if (idx < 0) return false
-                    sel.selectedIndex = idx
-                    sel.dispatchEvent(new Event('input', { bubbles: true }))
-                    sel.dispatchEvent(new Event('change', { bubbles: true }))
-                    return true
-                  }, opt)
-                )
-            )
+          const nativeOptions = await loc
+            .evaluate((el) => {
+              const sel = el as HTMLSelectElement
+              return Array.from(sel.options || [])
+                .map((o, index) => ({
+                  index,
+                  text: (o.text || '').replace(/\s+/g, ' ').trim(),
+                  value: (o.value || '').trim(),
+                  disabled: o.disabled,
+                }))
+                .filter((o) => !o.disabled)
+            })
+            .catch(() => [] as Array<{ index: number; text: string; value: string }>)
+
+          const matchRes = matchOptionTiered(nativeOptions, opt)
+          if (matchRes.kind === 'ambiguous') {
+            const candList = matchRes.matches
+              .slice(0, 8)
+              .map((m) => `"${m.text}"`)
+              .join(', ')
+            return {
+              stale: false,
+              error: `Ambiguous option "${opt}" in "${label}" — multiple matches: [${candList}]. Pick an exact option.`,
+              summary: `Ambiguous option "${opt}" in "${label}"`,
+            }
+          }
+          if (matchRes.kind === 'match') {
+            const targetOpt = matchRes.item
+            selectedText = targetOpt.text || opt
+            selected = await loc
+              .selectOption({ index: targetOpt.index }, { timeout: 4000 })
+              .then(() => true)
+              .catch(() =>
+                loc.evaluate((el, idx) => {
+                  const sel = el as HTMLSelectElement
+                  if (!sel || !sel.options || idx < 0 || idx >= sel.options.length) return false
+                  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
+                  if (setter) setter.call(sel, sel.options[idx].value)
+                  else sel.selectedIndex = idx
+                  sel.dispatchEvent(new Event('input', { bubbles: true }))
+                  sel.dispatchEvent(new Event('change', { bubbles: true }))
+                  return true
+                }, targetOpt.index)
+              )
+          }
         } else {
+          const readComboboxDisplay = async () =>
+            loc
+              .evaluate((el) => {
+                const target =
+                  (el.matches('input, textarea')
+                    ? el
+                    : el.closest('[role="combobox"]') || el) as HTMLElement
+                if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+                  return (target.value || '').replace(/\s+/g, ' ').trim()
+                }
+                const innerInput = target.querySelector('input, textarea') as HTMLInputElement | null
+                if (innerInput && innerInput.value) {
+                  return innerInput.value.replace(/\s+/g, ' ').trim()
+                }
+                return (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim()
+              })
+              .catch(() => '')
+
+          const collectVisiblePopupOptions = async () =>
+            loc
+              .evaluate((triggerEl) => {
+                for (const prev of Array.from(document.querySelectorAll('[data-agent-opt-idx]'))) {
+                  prev.removeAttribute('data-agent-opt-idx')
+                }
+                const isVis = (n: Element | null): n is HTMLElement => {
+                  if (!n) return false
+                  const s = window.getComputedStyle(n)
+                  if (
+                    s.display === 'none' ||
+                    s.visibility === 'hidden' ||
+                    parseFloat(s.opacity || '1') <= 0.05
+                  ) {
+                    return false
+                  }
+                  const r = n.getBoundingClientRect()
+                  return r.width > 1 && r.height > 1
+                }
+                const active = document.activeElement
+                const combo = triggerEl.closest('[role="combobox"]') || triggerEl
+                const refIds = new Set<string>()
+                for (const node of [triggerEl, combo, active]) {
+                  if (!node) continue
+                  for (const attr of ['aria-controls', 'aria-owns']) {
+                    const raw = node.getAttribute(attr) || ''
+                    for (const part of raw.split(/\s+/)) {
+                      if (part.trim()) refIds.add(part.trim())
+                    }
+                  }
+                }
+                const scopedContainers: Element[] = []
+                for (const id of refIds) {
+                  const found = document.getElementById(id)
+                  if (found && isVis(found)) scopedContainers.push(found)
+                }
+                if (scopedContainers.length === 0) {
+                  const fallbackPopupSel =
+                    '[role="listbox"], [role="menu"], .select2-results__options, .ant-select-dropdown:not(.ant-select-dropdown-hidden), [data-radix-popper-content-wrapper], .MuiPopover-root, .MuiAutocomplete-popper, [cmdk-list]'
+                  for (const pop of Array.from(document.querySelectorAll(fallbackPopupSel))) {
+                    if (isVis(pop)) scopedContainers.push(pop)
+                  }
+                }
+
+                const optItemSel =
+                  '[role="option"], [role="menuitem"], .select2-results__option, .ant-select-item-option, [data-radix-collection-item], .MuiMenuItem-root, li[data-value], [cmdk-item], [data-option-index], .rc-virtual-list-holder [role="option"]'
+                const candidateSet = new Set<Element>()
+                if (scopedContainers.length > 0) {
+                  for (const root of scopedContainers) {
+                    const items = Array.from(root.querySelectorAll(optItemSel))
+                    if (items.length > 0) {
+                      for (const it of items) candidateSet.add(it)
+                    } else if (root.getAttribute('role') === 'listbox') {
+                      for (const child of Array.from(root.children)) candidateSet.add(child)
+                    }
+                  }
+                }
+                if (candidateSet.size === 0) {
+                  for (const it of Array.from(document.querySelectorAll(optItemSel))) {
+                    candidateSet.add(it)
+                  }
+                }
+
+                const results: Array<{ idx: number; text: string; value?: string }> = []
+                let idx = 0
+                for (const node of candidateSet) {
+                  if (!isVis(node)) continue
+                  if (
+                    node.getAttribute('aria-disabled') === 'true' ||
+                    (node as HTMLButtonElement).disabled
+                  ) {
+                    continue
+                  }
+                  const text = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim()
+                  if (!text) continue
+                  const curIdx = idx++
+                  node.setAttribute('data-agent-opt-idx', String(curIdx))
+                  const val = node.getAttribute('data-value') || undefined
+                  results.push({ idx: curIdx, text, ...(val ? { value: val } : {}) })
+                }
+                return results
+              })
+              .catch(() => [] as Array<{ idx: number; text: string; value?: string }>)
+
+          const preDisplayVal = await readComboboxDisplay()
           await loc.click({ timeout: 4000 }).catch(() => {})
           await page.waitForTimeout(250)
 
@@ -1636,22 +1856,99 @@ async function executeAction(
             })
             .catch(() => false)
 
-          const optionSelectors =
-            '[role="option"]:visible, [role="menuitem"]:visible, .select2-results__option:visible, .ant-select-item-option:visible, [data-radix-collection-item]:visible, .MuiMenuItem-root:visible, li[data-value]:visible, [cmdk-item]:visible, [data-option-index]:visible, .rc-virtual-list-holder [role="option"]:visible'
+          let popupOptions = await collectVisiblePopupOptions()
+          let matchRes = matchOptionTiered(popupOptions, opt)
 
-          let optLoc = page.locator(optionSelectors).filter({ hasText: opt }).first()
-          if ((await optLoc.count().catch(() => 0)) === 0 && focusedIsInput) {
+          if (matchRes.kind === 'none' && focusedIsInput) {
             await page.keyboard.type(opt, { delay: 25 }).catch(() => {})
             const pollDeadline = Date.now() + 1500
             while (Date.now() < pollDeadline) {
               await page.waitForTimeout(150).catch(() => {})
-              optLoc = page.locator(optionSelectors).filter({ hasText: opt }).first()
-              if ((await optLoc.count().catch(() => 0)) > 0) break
+              popupOptions = await collectVisiblePopupOptions()
+              matchRes = matchOptionTiered(popupOptions, opt)
+              if (matchRes.kind !== 'none') break
             }
           }
-          if ((await optLoc.count().catch(() => 0)) > 0) {
-            await optLoc.click({ timeout: 4000 })
-            selected = true
+
+          if (matchRes.kind === 'ambiguous') {
+            await page
+              .evaluate(() => {
+                for (const prev of Array.from(document.querySelectorAll('[data-agent-opt-idx]'))) {
+                  prev.removeAttribute('data-agent-opt-idx')
+                }
+              })
+              .catch(() => {})
+            await page.keyboard.press('Escape').catch(() => {})
+            const candList = matchRes.matches
+              .slice(0, 8)
+              .map((m) => `"${m.text}"`)
+              .join(', ')
+            return {
+              stale: false,
+              error: `Ambiguous option "${opt}" in "${label}" — multiple matches: [${candList}]. Pick an exact option.`,
+              summary: `Ambiguous option "${opt}" in "${label}"`,
+            }
+          }
+
+          if (matchRes.kind === 'match') {
+            const targetOpt = matchRes.item
+            selectedText = targetOpt.text
+            const optLoc = page.locator(`[data-agent-opt-idx="${targetOpt.idx}"]`).first()
+            if ((await optLoc.count().catch(() => 0)) > 0) {
+              await optLoc.click({ timeout: 4000 })
+              await page.waitForTimeout(180).catch(() => {})
+              const postDisplayVal = await readComboboxDisplay()
+              const optionSelectedAttr = await page
+                .evaluate((idx) => {
+                  const node = document.querySelector(`[data-agent-opt-idx="${idx}"]`)
+                  const ariaSel = node?.getAttribute('aria-selected') === 'true'
+                  for (const prev of Array.from(document.querySelectorAll('[data-agent-opt-idx]'))) {
+                    prev.removeAttribute('data-agent-opt-idx')
+                  }
+                  return ariaSel
+                }, targetOpt.idx)
+                .catch(() => false)
+
+              const changedDisplay =
+                normOptStr(postDisplayVal) !== normOptStr(preDisplayVal) ||
+                normOptStr(postDisplayVal) === normOptStr(targetOpt.text) ||
+                normOptStr(postDisplayVal).includes(normOptStr(targetOpt.text))
+              if (!changedDisplay && !optionSelectedAttr) {
+                selectFailure = {
+                  error: `Clicked option "${targetOpt.text}" in "${label}" but displayed value did not change (remained "${postDisplayVal || '(empty)'}")`,
+                  summary: `Selection "${targetOpt.text}" did not stick in "${label}"`,
+                }
+              } else {
+                selected = true
+              }
+            }
+          }
+
+          await page
+            .evaluate(() => {
+              for (const prev of Array.from(document.querySelectorAll('[data-agent-opt-idx]'))) {
+                prev.removeAttribute('data-agent-opt-idx')
+              }
+            })
+            .catch(() => {})
+
+          if (!selected && !selectFailure && popupOptions.length > 0) {
+            const avail = popupOptions
+              .slice(0, 20)
+              .map((o) => o.text)
+              .join(', ')
+            selectFailure = {
+              error: `Option "${opt}" not found in "${label}". Available options: [${avail}]. Pick an EXACT option from this list.`,
+              summary: `Could not select "${opt}" in "${label}"`,
+            }
+          }
+        }
+
+        if (selectFailure) {
+          return {
+            stale: false,
+            error: selectFailure.error,
+            summary: selectFailure.summary,
           }
         }
 
@@ -1686,7 +1983,7 @@ async function executeAction(
           locator: captured,
           framePath: elInfo?.framePath,
           alreadySettled: true,
-          summary: `Selected "${opt}" in "${label}"`,
+          summary: `Selected "${selectedText}" in "${label}"`,
         }
       }
 

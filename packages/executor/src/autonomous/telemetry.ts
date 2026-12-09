@@ -1,22 +1,68 @@
-import type { Page } from 'playwright'
+import type { Page, Request } from 'playwright'
+
+export interface TelemetryRequestEntry {
+  method: string
+  url: string
+  resourceType: string
+  sameOrigin: boolean
+  status: number | null
+  startedAt: number
+}
 
 export interface TelemetrySnapshot {
   consoleErrors: string[]
-  failedRequests: Array<{ method: string; url: string; status: number }>
+  failedRequests: Array<{
+    method: string
+    url: string
+    status: number
+    resourceType?: string
+    sameOrigin?: boolean
+    startedAt?: number
+  }>
   dialogMessages: string[]
 }
 
 export interface TelemetryCollector {
   drain(): TelemetrySnapshot
+  window(startMs: number, endMs: number, baseOrigin?: string): TelemetryRequestEntry[]
+}
+
+export function normalizeOrigin(urlStr: string): string {
+  try {
+    const u = new URL(urlStr)
+    if (!/^https?:$/i.test(u.protocol)) return ''
+    const host = u.host
+      .toLowerCase()
+      .replace(/^www\./, '')
+      .replace(/^127\.0\.0\.1(?=:|$)/, 'localhost')
+    return `${u.protocol.toLowerCase()}//${host}`
+  } catch {
+    return ''
+  }
 }
 
 const DESTRUCTIVE_DIALOG_RE =
   /\b(delete|remove|destroy|deactivate|archive|revoke|purge|terminate|log ?out|sign ?out|permanently)\b/i
 
-export function attachTelemetry(page: Page): TelemetryCollector {
+const MAX_REQUEST_LOG = 300
+
+export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryCollector {
   let consoleErrors: string[] = []
-  let failedRequests: Array<{ method: string; url: string; status: number }> = []
+  let failedRequests: TelemetrySnapshot['failedRequests'] = []
   let dialogMessages: string[] = []
+  const requestLog: TelemetryRequestEntry[] = []
+  const reqMap = new WeakMap<Request, TelemetryRequestEntry>()
+
+  const resolveOrigin = (override?: string): string => {
+    return normalizeOrigin(override || baseOrigin || page.url())
+  }
+
+  const pushRequestEntry = (entry: TelemetryRequestEntry) => {
+    requestLog.push(entry)
+    if (requestLog.length > MAX_REQUEST_LOG) {
+      requestLog.shift()
+    }
+  }
 
   page.on('dialog', (dialog) => {
     const txt = dialog.message().replace(/\s+/g, ' ').trim().slice(0, 240)
@@ -49,25 +95,87 @@ export function attachTelemetry(page: Page): TelemetryCollector {
     if (txt) consoleErrors.push(`Uncaught: ${txt}`)
   })
 
+  page.on('request', (req) => {
+    const url = req.url().slice(0, 240)
+    const baseNorm = resolveOrigin()
+    const entry: TelemetryRequestEntry = {
+      method: req.method().toUpperCase(),
+      url,
+      resourceType: req.resourceType(),
+      sameOrigin: Boolean(baseNorm && normalizeOrigin(url) === baseNorm),
+      status: null,
+      startedAt: Date.now(),
+    }
+    pushRequestEntry(entry)
+    reqMap.set(req, entry)
+  })
+
   page.on('response', (res) => {
     const status = res.status()
-    if (status >= 400) {
-      const req = res.request()
-      failedRequests.push({
-        method: req.method(),
-        url: res.url().slice(0, 240),
+    const req = res.request()
+    const url = res.url().slice(0, 240)
+    let entry = reqMap.get(req)
+    if (!entry) {
+      const baseNorm = resolveOrigin()
+      entry = {
+        method: req.method().toUpperCase(),
+        url,
+        resourceType: req.resourceType(),
+        sameOrigin: Boolean(baseNorm && normalizeOrigin(url) === baseNorm),
         status,
+        startedAt: Date.now(),
+      }
+      pushRequestEntry(entry)
+      reqMap.set(req, entry)
+    } else {
+      entry.status = status
+    }
+    if (status >= 400) {
+      failedRequests.push({
+        method: entry.method,
+        url,
+        status,
+        resourceType: entry.resourceType,
+        sameOrigin: entry.sameOrigin,
+        startedAt: entry.startedAt,
       })
     }
   })
 
   page.on('requestfailed', (req) => {
     const failure = req.failure()?.errorText || 'failed'
-    if (failure.includes('net::ERR_BLOCKED_BY_CLIENT') || failure.includes('net::ERR_ABORTED')) return
+    const existing = reqMap.get(req)
+    if (failure.includes('net::ERR_BLOCKED_BY_CLIENT') || failure.includes('net::ERR_ABORTED')) {
+      if (existing) {
+        const idx = requestLog.indexOf(existing)
+        if (idx !== -1) requestLog.splice(idx, 1)
+      }
+      return
+    }
+    const url = req.url().slice(0, 240)
+    let entry = existing
+    if (!entry) {
+      const baseNorm = resolveOrigin()
+      entry = {
+        method: req.method().toUpperCase(),
+        url,
+        resourceType: req.resourceType(),
+        sameOrigin: Boolean(baseNorm && normalizeOrigin(url) === baseNorm),
+        status: 0,
+        startedAt: Date.now(),
+      }
+      pushRequestEntry(entry)
+      reqMap.set(req, entry)
+    } else {
+      entry.status = 0
+    }
     failedRequests.push({
-      method: req.method(),
-      url: req.url().slice(0, 240),
+      method: entry.method,
+      url,
       status: 0,
+      resourceType: entry.resourceType,
+      sameOrigin: entry.sameOrigin,
+      startedAt: entry.startedAt,
     })
   })
 
@@ -78,6 +186,22 @@ export function attachTelemetry(page: Page): TelemetryCollector {
       failedRequests = []
       dialogMessages = []
       return snap
+    },
+    window(startMs: number, endMs: number, overrideOrigin?: string): TelemetryRequestEntry[] {
+      const targetOrigin = resolveOrigin(overrideOrigin)
+      return requestLog
+        .filter((entry) => {
+          if (entry.startedAt < startMs || entry.startedAt > endMs) return false
+          if (
+            entry.resourceType !== 'fetch' &&
+            entry.resourceType !== 'xhr' &&
+            entry.resourceType !== 'document'
+          ) {
+            return false
+          }
+          return targetOrigin ? normalizeOrigin(entry.url) === targetOrigin : entry.sameOrigin
+        })
+        .map((entry) => ({ ...entry }))
     },
   }
 }

@@ -8,6 +8,7 @@ Given a goal and a region-grouped live observation (with PAGE_TYPE, [HEADER], [S
     {
       "id": "chk-1",
       "area": "layout" | "media_links" | "search_filter_sort" | "pagination" | "tabs_accordions" | "overlays" | "forms" | "other",
+      "kind": "navigation" | "content" | "form_validation" | "form_submit" | "auth" | "destructive" | "other",
       "title": "Short clear check title",
       "scenarios": ["Scenario 1", "Scenario 2"],
       "risk": "safe" | "mutating" | "destructive",
@@ -28,7 +29,15 @@ Rules:
 4. Mark read-only checks as risk="safe", creates/updates as risk="mutating", and deletes/deactivations/logouts as risk="destructive".
 5. If <login_path> is provided, always use it for authentication steps.
 6. Phrase form submission scenarios neutrally (verify UI transition, confirmation, or redirect; report a bug if it errors or stalls).
-7. startPath MUST match <start_path> unless an exact same-origin link exists in the observation — NEVER invent /login or /register when authentication opens in a modal on /.`
+7. startPath MUST match <start_path> unless an exact same-origin link exists in the observation — NEVER invent /login or /register when authentication opens in a modal on /.
+8. Always set "kind" accurately on every checklist item:
+   - "navigation": navigating routes, tabs, menus, links, pagination, or verifying redirects.
+   - "content": read-only verification of page content, HTTP error pages (e.g. 404/empty state), dashboard/profile data, search/filter results, or layout.
+   - "form_validation": negative/empty/invalid-format/required-field validation checks (only when allowed by <form_validation_mode>).
+   - "form_submit": filling and submitting a non-auth form (registration, create, edit, apply, contact, upload).
+   - "auth": login, sign-in, OTP/2FA verification, or authentication checks.
+   - "destructive": delete, remove, deactivate, revoke, or logout checks (risk="destructive").
+   - "other": only if none of the above fit.`
 
 export const CORE_DECIDE_PROMPT = `You are an autonomous QA browser testing agent operating in an Observe -> Think -> Act -> Verify loop.
 Return ONE JSON object matching AgentDecision:
