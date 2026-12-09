@@ -34,6 +34,7 @@ export class ActionPolicy {
       a.type === 'finish' ||
       a.type === 'goBack' ||
       a.type === 'scroll' ||
+      a.type === 'listMore' ||
       a.type === 'request_credentials' ||
       a.type === 'request_otp'
     ) {

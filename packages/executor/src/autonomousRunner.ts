@@ -147,7 +147,7 @@ async function safeObserve(
   page: Page,
   telemetry: ReturnType<typeof attachTelemetry>,
   vault?: SecretVault,
-  opts?: { detectEmptySections?: boolean; skipSettle?: boolean }
+  opts?: { detectEmptySections?: boolean; skipSettle?: boolean; expandRegion?: 'main' | 'sidebar' }
 ): Promise<Observation> {
   try {
     return await observe(page, telemetry, vault, opts)
@@ -172,12 +172,12 @@ async function gotoWithFallback(page: Page, target: string, timeoutMs = 30_000):
   }
 }
 
-function clearClickLocks(keys: Set<string>, fingerprints: string[], clearAllClicks = false): void {
-  const prefixes = fingerprints.map((fp) => `${fp}|click|`)
-  for (const key of Array.from(keys)) {
-    if ((clearAllClicks && key.includes('|click|')) || prefixes.some((p) => key.startsWith(p))) {
-      keys.delete(key)
-    }
+function normalizeRoutePath(rawHref: string, currentUrl: string): string {
+  try {
+    const u = new URL(rawHref, currentUrl)
+    return u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+  } catch {
+    return rawHref.split('?')[0].split('#')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
   }
 }
 
@@ -408,6 +408,7 @@ export async function runAutonomous(
     const attemptedSectionTriggers = new Set<string>()
     let activeEmptySectionKey = ''
     let emptySectionFinishNudges = 0
+    let expandRegionForNextObs: 'main' | 'sidebar' | undefined
 
     while (true) {
       if (await hooks.shouldCancel?.()) {
@@ -446,7 +447,7 @@ export async function runAutonomous(
           ? buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id)
           : undefined
       const cachedFrontier = frontier.update(obs, memory.triedActionKeys, stepIndex)
-      if (prevObs && memory.visitedFingerprints.has(obs.fingerprint) && cachedFrontier.untriedElementIds.length > 0) {
+      if (prevObs && memory.visitedFingerprints.has(obs.structuralFp) && cachedFrontier.untriedElementIds.length > 0) {
         pendingNotes.push(
           `Known state (${cachedFrontier.untriedElementIds.length} untried controls: ${cachedFrontier.untriedElementIds.slice(0, 6).join(', ')}).`
         )
@@ -473,7 +474,14 @@ export async function runAutonomous(
 
       const lockedClickIds = new Set<string>()
       for (const el of obs.elements) {
-        if (memory.alreadyTried(obs.fingerprint, { type: 'click', agentId: el.id }, el.sig)) {
+        if (
+          memory.alreadyTried(
+            obs.structuralFp,
+            { type: 'click', agentId: el.id },
+            el.sig,
+            currentFormContainerSig
+          )
+        ) {
           lockedClickIds.add(el.id)
         }
       }
@@ -706,12 +714,14 @@ export async function runAutonomous(
       const skippedLabels: string[] = []
       const stdFindings: Finding[] = []
       let ranStandardChecksCount = 0
+      let ranNonSkippedStandardChecks = 0
       let standardChecksContainerSig = ''
       let submissionCtx: VerifyContext | undefined
       const currentObs = obs
       let mutatedInTurn = false
       let actedInsideDialog = false
       let batchTruncated = false
+      let lastFailedAction: AgentAction | undefined
       let uploadedDirectlyInTurn = false
       let uploadedTargetKeyInTurn = ''
       let clickedCropConfirmInTurn = false
@@ -729,7 +739,20 @@ export async function runAutonomous(
       let preActionDrained = false
 
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
-      const currentBasePath = currentObs.pathname.split('?')[0].replace(/\/+$/, '').toLowerCase()
+      const currentBasePath =
+        currentObs.pathname.split('?')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+      const barrierNote = (idx: number, why: string) => {
+        if (idx < decision.actions.length - 1) {
+          batchTruncated = true
+          const deferred = decision.actions
+            .slice(idx + 1)
+            .map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`)
+            .join(', ')
+          pendingNotes.push(
+            `Stopped batch because ${why}; skipped remaining dependent action(s): ${deferred}.`
+          )
+        }
+      }
 
       for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
         let action = decision.actions[actionIdx]
@@ -777,26 +800,32 @@ export async function runAutonomous(
 
         action = auth.rewriteFillAction(currentObs, action, targetEl)
 
-        // Mid-form reload guardrail: prevent clicking a link that reloads the current form route (regardless of region)
+        // Mid-form reload guardrail: compare exact normalized pathname + non-dialog link identity
         if (
           action.type === 'click' &&
           targetEl &&
           targetEl.role === 'link' &&
+          !targetEl.inDialog &&
           currentObs.forms.length > 0 &&
           filledFormCount >= 2
         ) {
-          const hint = (targetEl.actionHint || '').toLowerCase()
-          const pointsToCurrentRoute = Boolean(
-            currentBasePath && currentBasePath !== '/' && hint.includes(currentBasePath)
+          const hintUrlMatch = (targetEl.actionHint || '').match(/https?:\/\/[^\s"'<>]+/i)
+          const rawLinkTarget = targetEl.hrefPath || hintUrlMatch?.[0] || ''
+          const linkNormPath = rawLinkTarget
+            ? normalizeRoutePath(rawLinkTarget, currentObs.url)
+            : ''
+          const pointsToExactCurrentRoute = Boolean(
+            linkNormPath && currentBasePath && currentBasePath !== '/' && linkNormPath === currentBasePath
           )
           const looksLikeSelfRegNav =
             /regist|sign[-_]?up|join/i.test(currentBasePath) &&
             /\b(join(?:\s+as\s+pro)?|register\s+now|sign\s*up)\b/i.test(targetEl.name)
-          if (pointsToCurrentRoute || looksLikeSelfRegNav) {
+          if (pointsToExactCurrentRoute || looksLikeSelfRegNav) {
             const reasonMsg = `Blocked clicking link "${targetEl.name}" because it reloads ${currentBasePath} and wipes your filled form fields. Use the form's own Preview/Submit button inside [MAIN] (and fill any missing_required / empty_fields first).`
             blockedReasons.push(`Blocked mid-form reload link "${targetEl.name}"`)
             pendingNotes.push(reasonMsg)
-            continue
+            barrierNote(actionIdx, `reload link "${targetEl.name}" was blocked`)
+            break
           }
         }
 
@@ -828,7 +857,8 @@ export async function runAutonomous(
             pendingNotes.push(
               `Upload on "${targetLabel}" is ALREADY confirmed on this page — do NOT re-upload the same control again. Move on to other fields or upload controls.`
             )
-            continue
+            barrierNote(actionIdx, `duplicate upload "${targetLabel}" was skipped`)
+            break
           }
         }
 
@@ -848,11 +878,21 @@ export async function runAutonomous(
             pendingNotes.push(
               `Skipped "${btnLabel}" — clicking it already navigated to ${prevDest} twice. Pick a DIFFERENT control on ${currentObs.pathname} (such as "Apply Now" or a specific link).`
             )
-            continue
+            barrierNote(actionIdx, `repeated navigation "${btnLabel}" was skipped`)
+            break
           }
         }
 
-        if (!mutatedInTurn && memory.alreadyTried(currentObs.fingerprint, action, targetSig)) {
+        const actionContainerSig =
+          action.type === 'standardChecks'
+            ? buildContainerSig(
+                currentObs.pathname,
+                currentObs.dialogs[0]?.title,
+                (currentObs.forms.find((f) => f.submitId === action.formAgentId) || currentObs.forms[0])?.id
+              )
+            : currentFormContainerSig
+
+        if (!mutatedInTurn && memory.alreadyTried(currentObs.structuralFp, action, targetSig, actionContainerSig)) {
           const humanTarget =
             targetEl?.name?.trim() ||
             targetEl?.actionHint?.trim() ||
@@ -864,13 +904,14 @@ export async function runAutonomous(
           pendingNotes.push(
             `Skipped duplicate ${action.type} on "${humanTarget}". Pick a DIFFERENT element${altIds.length ? ` (untried: ${altIds.join(', ')})` : ''} or move to the next checklist item.`
           )
-          continue
+          barrierNote(actionIdx, `already-tried ${action.type} on "${humanTarget}" was skipped`)
+          break
         }
 
         if (
           !mutatedInTurn &&
-          !memory.alreadyTried(currentObs.fingerprint, action, targetSig) &&
-          memory.getZeroChangeAttempts(currentObs.fingerprint, action, targetSig) === 1
+          !memory.alreadyTried(currentObs.structuralFp, action, targetSig, actionContainerSig) &&
+          memory.getZeroChangeAttempts(currentObs.structuralFp, action, targetSig, actionContainerSig) === 1
         ) {
           const label =
             targetEl?.name?.trim() ||
@@ -899,7 +940,8 @@ export async function runAutonomous(
           blockedReasons.push(verdict.reason)
           pendingHints.push('policy_block')
           pendingNotes.push(`Policy blocked ${action.type}: ${verdict.reason}`)
-          continue
+          barrierNote(actionIdx, `policy blocked ${action.type}`)
+          break
         }
         if (verdict.kind === 'needs_approval') {
           let approved = false
@@ -922,7 +964,8 @@ export async function runAutonomous(
             blockedReasons.push(`Approval denied/timed out: ${verdict.reason}`)
             pendingHints.push('policy_block')
             pendingNotes.push(`Skipped destructive ${action.type}: approval denied or timed out.`)
-            continue
+            barrierNote(actionIdx, `destructive approval for ${action.type} was denied`)
+            break
           }
         }
 
@@ -986,8 +1029,13 @@ export async function runAutonomous(
           )
         }
 
+        if (action.type === 'listMore') {
+          expandRegionForNextObs = action.region || 'main'
+        }
+
         if (res.standardChecks?.length) {
           ranStandardChecksCount = res.standardChecks.length
+          ranNonSkippedStandardChecks = res.standardChecks.filter((c) => c.status !== 'skipped').length
           for (const chk of res.standardChecks) {
             if (chk.status === 'failed') {
               stdFindings.push({
@@ -1008,6 +1056,7 @@ export async function runAutonomous(
         }
 
         if (res.stale) {
+          lastFailedAction = action
           pendingHints.push('stale_handle')
           pendingNotes.push(`Handle for ${action.type} became stale; re-observe and pick the fresh element ID.`)
           if (actionIdx < decision.actions.length - 1) batchTruncated = true
@@ -1015,13 +1064,14 @@ export async function runAutonomous(
         }
 
         if (res.error) {
+          lastFailedAction = action
           const scrubbedErr = opts.vault.scrub(res.error)
           const isStalePostMutationDisable = mutatedInTurn && /\bDISABLED\b/.test(scrubbedErr)
           if (
             !isStalePostMutationDisable &&
             /DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)
           ) {
-            memory.markHardBlocked(currentObs.fingerprint, action, targetSig)
+            memory.markHardBlocked(currentObs.structuralFp, action, targetSig, actionContainerSig)
           }
           pendingNotes.push(`Action error: ${scrubbedErr}. Try another element, value, or mark item blocked/failed.`)
           if (actionIdx < decision.actions.length - 1) {
@@ -1178,7 +1228,9 @@ export async function runAutonomous(
       const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
         detectEmptySections: isCompleteProfileGoal,
         skipSettle: lastActionSettled,
+        expandRegion: expandRegionForNextObs,
       })
+      expandRegionForNextObs = undefined
       if (post.dialogs.length < obs.dialogs.length && activeEmptySectionKey) {
         attemptedSectionTriggers.add(activeEmptySectionKey)
         activeEmptySectionKey = ''
@@ -1202,19 +1254,12 @@ export async function runAutonomous(
         nudgedValidationFormKey = ''
       }
 
-      // Unlock Next/Submit/Preview click keys after form mutation, UI state change, or modal open/close
-      if (
-        mutatedInTurn ||
-        post.fingerprint !== obs.fingerprint ||
-        obs.dialogs.length !== post.dialogs.length ||
-        actedInsideDialog
-      ) {
-        clearClickLocks(
-          memory.triedActionKeys,
-          [obs.fingerprint, post.fingerprint],
-          obs.dialogs.length > post.dialogs.length
-        )
-      }
+      memory.invalidateClickLocks({
+        preStructuralFp: obs.structuralFp,
+        postStructuralFp: post.structuralFp,
+        dialogChanged: obs.dialogs.length !== post.dialogs.length,
+        mutatedContainerSig: mutatedInTurn ? currentFormContainerSig : undefined,
+      })
 
       // When a batch was truncated early OR a pure fill/upload/select/check step mistakenly paired a post-submit "Success" expect,
       // verify that the executed input action actually updated UI state instead of falsely failing for missing final confirmation.
@@ -1252,6 +1297,7 @@ export async function runAutonomous(
           ranStandardChecksCount > 0
             ? {
                 total: ranStandardChecksCount,
+                nonSkipped: ranNonSkippedStandardChecks,
                 failedTitles: stdFindings.map((f) => f.title),
               }
             : undefined,
@@ -1365,7 +1411,7 @@ export async function runAutonomous(
         await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
       }
 
-      if (ranStandardChecksCount > 0) {
+      if (ranNonSkippedStandardChecks > 0) {
         if (stdFindings.length === 0) {
           memory.recordValidationRun(
             standardChecksContainerSig ||
@@ -1450,9 +1496,9 @@ export async function runAutonomous(
       const loggedDecision: AgentDecision = { ...decision, expect: effectiveExpect }
 
       memory.record(
-        obs.fingerprint,
+        obs.structuralFp,
         executedActions,
-        post.fingerprint,
+        post.structuralFp,
         verify.verdict,
         loggedDecision,
         stepId,
@@ -1463,6 +1509,8 @@ export async function runAutonomous(
           diff: verify.diffSummary,
           actionSummaries: scrubbedActionSummaries,
           detail: verify.detail,
+          containerSig: standardChecksContainerSig || currentFormContainerSig,
+          ...(lastFailedAction ? { failedAction: lastFailedAction } : {}),
           activeFormContainerSig:
             post.forms.length > 0
               ? buildContainerSig(post.pathname, post.dialogs[0]?.title, post.forms[0]?.id)

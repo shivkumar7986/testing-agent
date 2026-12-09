@@ -36,6 +36,7 @@ export interface VerifyContext {
   promptResult?: { summary: string; ok: boolean }
   standardChecks?: {
     total: number
+    nonSkipped?: number
     failedTitles: string[]
   }
 }
@@ -268,6 +269,14 @@ export async function verifyExpectation(
         detail: `Form standard validation checks failed (${failed.length}/${ctx.standardChecks.total} failed): ${failed
           .slice(0, 2)
           .join('; ')}`,
+        diffSummary,
+        findings,
+      }
+    }
+    if (ctx.standardChecks.nonSkipped === 0) {
+      return {
+        verdict: 'unclear',
+        detail: `Form standard validation checks were inconclusive (${ctx.standardChecks.total} skipped)`,
         diffSummary,
         findings,
       }

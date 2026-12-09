@@ -44,6 +44,7 @@ export type PageType =
 export type ElementRegion =
   | 'popup'
   | 'modal'
+  | 'overlay'
   | 'main'
   | 'tabs'
   | 'sidebar'
@@ -162,7 +163,9 @@ export interface Observation {
     footerInView: boolean
   }
   crossOriginFrames: string[]
+  truncatedRegions?: Partial<Record<ElementRegion, number>>
   fingerprint: string
+  structuralFp: string
   telemetry: TelemetrySnapshot
 }
 
@@ -256,7 +259,8 @@ async function observeFrameElements(
   startIdx: number,
   framePath: string[],
   includeSummary: boolean,
-  detectEmptySections = false
+  detectEmptySections = false,
+  expandRegion?: 'main' | 'sidebar'
 ) {
   return frame.evaluate(
     ({
@@ -264,6 +268,7 @@ async function observeFrameElements(
       framePath: fPath,
       includeSummary: withSummary,
       detectEmptySections: scanEmptySections,
+      expandRegion: expRegion,
       explicitSel,
       fallbackSel,
     }) => {
@@ -301,10 +306,21 @@ async function observeFrameElements(
         return /(^|\s)(error|invalid-feedback|form-error|text-danger)(\s|$)/i.test(cls) || /-error$/i.test(id)
       }
 
+      const collapsedCache = new WeakMap<Element, boolean>()
+      const visCache = new WeakMap<Element, boolean>()
+
       const isCollapsedAncestor = (el: Element): boolean => {
+        const chain: Element[] = []
         let cur: Element | null = el.parentElement
         let hops = 0
+        let collapsed = false
         while (cur && cur !== document.body && hops < 8) {
+          const cached = collapsedCache.get(cur)
+          if (cached !== undefined) {
+            collapsed = cached
+            break
+          }
+          chain.push(cur)
           const s = window.getComputedStyle(cur)
           const r = cur.getBoundingClientRect()
           if (
@@ -313,23 +329,37 @@ async function observeFrameElements(
             parseFloat(s.opacity || '1') <= 0.05 ||
             ((s.overflow === 'hidden' || s.overflowY === 'hidden') && (r.height <= 1 || r.width <= 1))
           ) {
-            return true
+            collapsed = true
+            break
           }
           cur = cur.parentElement
           hops++
         }
-        return false
+        for (const ancestor of chain) {
+          collapsedCache.set(ancestor, collapsed)
+        }
+        return collapsed
       }
 
       const isVis = (el: Element): boolean => {
-        if (el.matches('select.select2-hidden-accessible')) return true
-        const s = window.getComputedStyle(el)
-        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
-          return false
+        const cached = visCache.get(el)
+        if (cached !== undefined) return cached
+        let res = false
+        if (el.matches('select.select2-hidden-accessible')) {
+          res = true
+        } else {
+          const s = window.getComputedStyle(el)
+          if (
+            s.display !== 'none' &&
+            s.visibility !== 'hidden' &&
+            parseFloat(s.opacity || '1') > 0.05
+          ) {
+            const r = el.getBoundingClientRect()
+            res = r.width > 1 && r.height > 1 && !isCollapsedAncestor(el)
+          }
         }
-        const r = el.getBoundingClientRect()
-        if (r.width <= 1 || r.height <= 1) return false
-        return !isCollapsedAncestor(el)
+        visCache.set(el, res)
+        return res
       }
 
       const isDialogVis = (el: Element): boolean => {
@@ -355,6 +385,50 @@ async function observeFrameElements(
         return best
       }
 
+      const isBackdropWrapperRect = (rect: DOMRect) =>
+        rect.width >= window.innerWidth * 0.85 && rect.height >= window.innerHeight * 0.85
+
+      const authOrFormHeadingRe =
+        /\b(sign\s*in|log\s*in|sign\s*up|register|join(?:\s+\w+)?|otp|verif(?:y|ication)|forgot\s+password|create\s+account)\b/i
+
+      const isNonModalWidget = (el: Element): boolean => {
+        if (
+          el.getAttribute('aria-modal') === 'true' ||
+          el.getAttribute('role') === 'alertdialog' ||
+          el.matches('dialog[open], .jconfirm.jconfirm-open, .swal2-container')
+        ) {
+          return false
+        }
+        const r = el.getBoundingClientRect()
+        if (isBackdropWrapperRect(r)) return false
+        const meta = [
+          el.id || '',
+          typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : '',
+          el.getAttribute('aria-label') || '',
+          el.getAttribute('title') || '',
+        ].join(' ')
+        const hasAuthOrPwd =
+          Boolean(el.querySelector('input[type="password"], input[type="email"]')) ||
+          Array.from(el.querySelectorAll('h1, h2, h3, h4, h5, [class*="title" i], [class*="heading" i]')).some(
+            (h) => isVis(h) && authOrFormHeadingRe.test(norm(h.textContent || ''))
+          )
+        if (hasAuthOrPwd) return false
+        if (
+          /\b(cookie|consent|gdpr|privacy[-_]?banner|chat|intercom|crisp|drift|tawk|hubspot|zendesk|livechat|support[-_]?widget|feedback[-_]?widget|help[-_]?widget)\b/i.test(
+            meta
+          )
+        ) {
+          return true
+        }
+        const s = window.getComputedStyle(el)
+        if (s.position !== 'fixed') return false
+        const isSmallCorner =
+          r.width <= 420 && r.height <= 260 && r.bottom >= window.innerHeight - 24
+        const isBottomCookieBar =
+          r.height <= 160 && r.bottom >= window.innerHeight - 12 && r.top >= window.innerHeight * 0.65
+        return (isSmallCorner || isBottomCookieBar) && !el.querySelector('form')
+      }
+
       const findActiveDialog = (): Element | null => {
         if (!withSummary) return null
 
@@ -370,7 +444,7 @@ async function observeFrameElements(
         }
 
         const fixedDialogs = Array.from(document.querySelectorAll(fallbackSel)).filter((el) => {
-          if (!isDialogVis(el)) return false
+          if (!isDialogVis(el) || isNonModalWidget(el)) return false
           if (el.matches('header, nav, footer, main') || el.closest('header, nav, footer')) return false
           const s = window.getComputedStyle(el)
           const r = el.getBoundingClientRect()
@@ -392,10 +466,7 @@ async function observeFrameElements(
         })
         if (fixedDialogs.length > 0) return pickTopDialog(fixedDialogs)
 
-        // Fallback for custom modal overlays without role="dialog" or ".modal" class names
-        const isBackdropWrapperRect = (rect: DOMRect) =>
-          rect.width >= window.innerWidth * 0.85 && rect.height >= window.innerHeight * 0.85
-
+        // Preserve full-viewport dimmed backdrop modal card unwrapping (e.g. EpagePlus Sign In)
         const unwrapModalCard = (overlay: Element): Element => {
           const or = overlay.getBoundingClientRect()
           if (!isBackdropWrapperRect(or)) return overlay
@@ -425,8 +496,6 @@ async function observeFrameElements(
           return cards[0] || overlay
         }
 
-        const authOrFormHeadingRe =
-          /\b(sign\s*in|log\s*in|sign\s*up|register|join(?:\s+\w+)?|otp|verif(?:y|ication)|forgot\s+password|create\s+account)\b/i
         const closeTriggerMetaRe =
           /(?:close|dismiss|fa-times|fa-close|modal[-_]?close|popup[-_]?close|btn[-_]?close|icon[-_]?close|\btimes\b|\bcancel\b)/i
 
@@ -436,7 +505,7 @@ async function observeFrameElements(
           )
         )
           .filter((el) => {
-            if (!isDialogVis(el)) return false
+            if (!isDialogVis(el) || isNonModalWidget(el)) return false
             if (['HTML', 'BODY', 'MAIN', 'HEADER', 'NAV', 'FOOTER'].includes(el.tagName)) return false
             if (['root', '__next', 'app'].includes(el.id)) return false
             if (el.closest('header, nav, footer')) return false
@@ -528,6 +597,20 @@ async function observeFrameElements(
       }
 
       const activeDialog = findActiveDialog()
+      const nonModalOverlays = activeDialog || !withSummary
+        ? []
+        : Array.from(
+            document.querySelectorAll(
+              'body > div, body > section, #__next > div, #root > div, [role="dialog"]:not([aria-modal="true"]), [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [class*="chat" i], [id*="chat" i], [class*="widget" i], [style*="z-index"]'
+            )
+          ).filter((el) => {
+            if (!isVis(el)) return false
+            if (['HTML', 'BODY', 'MAIN', 'HEADER', 'NAV', 'FOOTER'].includes(el.tagName)) return false
+            if (el.matches('[role="menu"], [role="listbox"], [data-sonner-toast], .Toastify__toast')) {
+              return false
+            }
+            return isNonModalWidget(el)
+          })
 
       const floatingPopupSelector = [
         '[role="listbox"]',
@@ -590,40 +673,59 @@ async function observeFrameElements(
           seen.add(root)
           candidates.push({ el: root, fromPopup })
         }
-        for (const el of Array.from(root.querySelectorAll('*'))) {
-          if (el.shadowRoot) collect(el.shadowRoot, fromPopup)
-          if (seen.has(el)) continue
-          if (!isVis(el)) continue
-          const style = window.getComputedStyle(el)
+
+        const pushIfCandidate = (el: Element, fromMatch: boolean) => {
+          if (seen.has(el)) return
+          if (!isVis(el)) return
           const hasVisibleNestedControl = Array.from(
             el.querySelectorAll('a, button, select, textarea, input:not([type="hidden"])')
           ).some(isVis)
           const editableRoot = isEditableRoot(el)
-          const matchesInteractive =
-            (editableRoot || el.matches(interactiveSelector)) &&
-            !(!editableRoot && ['DIV', 'SPAN', 'SECTION', 'FORM'].includes(el.tagName) && hasVisibleNestedControl)
+          if (fromMatch) {
+            const matchesInteractive =
+              (editableRoot || el.matches(interactiveSelector)) &&
+              !(!editableRoot && ['DIV', 'SPAN', 'SECTION', 'FORM'].includes(el.tagName) && hasVisibleNestedControl)
+            if (matchesInteractive) {
+              seen.add(el)
+              candidates.push({ el, fromPopup })
+              return
+            }
+          }
+          if (hasVisibleNestedControl) return
           const shortPointerText = norm(el.textContent || '')
-          const hasBtnClass = typeof el.className === 'string' && /\bbtn\b/i.test(el.className)
           const maxPointerChildren = shortPointerText.length > 0 && shortPointerText.length <= 40 ? 5 : 3
+          if (el.children.length > maxPointerChildren) return
+          const hasBtnClass = typeof el.className === 'string' && /\bbtn\b/i.test(el.className)
+          const isPointerLabel =
+            el.tagName === 'LABEL' &&
+            !isErrorLabelNode(el) &&
+            (Boolean(el.getAttribute('for')) ||
+              Boolean(el.querySelector('input[type="checkbox"], input[type="radio"], input[type="file"]')))
+          const style = window.getComputedStyle(el)
           const isPointerControl =
-            !matchesInteractive &&
-            (el.tagName === 'DIV' ||
-              el.tagName === 'SPAN' ||
-              el.tagName === 'A' ||
-              el.tagName === 'LABEL' ||
-              el.tagName === 'LI') &&
-            (style.cursor === 'pointer' ||
-              (el.tagName === 'A' && hasBtnClass) ||
-              (el.tagName === 'LABEL' &&
-                !isErrorLabelNode(el) &&
-                (Boolean(el.getAttribute('for')) ||
-                  Boolean(el.querySelector('input[type="checkbox"], input[type="radio"], input[type="file"]'))))) &&
-            el.children.length <= maxPointerChildren &&
-            !hasVisibleNestedControl
-          if (matchesInteractive || isPointerControl) {
+            style.cursor === 'pointer' || (el.tagName === 'A' && hasBtnClass) || isPointerLabel
+          if (isPointerControl) {
             seen.add(el)
             candidates.push({ el, fromPopup })
           }
+        }
+
+        // Fast targeted pass over interactive/editable selectors before generic wrapper scan
+        const directInteractive = Array.from(
+          root.querySelectorAll(`${interactiveSelector}, [contenteditable], [contenteditable="true"], [contenteditable="plaintext-only"]`)
+        )
+        for (const el of directInteractive) {
+          pushIfCandidate(el, true)
+        }
+
+        const pointerCandidates = Array.from(root.querySelectorAll('div, span, a, label, li'))
+        for (const el of pointerCandidates) {
+          pushIfCandidate(el, false)
+        }
+
+        // Recurse into any open Shadow DOM hosts inside root
+        for (const el of Array.from(root.querySelectorAll('*'))) {
+          if (el.shadowRoot) collect(el.shadowRoot, fromPopup)
         }
       }
 
@@ -767,6 +869,7 @@ async function observeFrameElements(
       const detectRegion = (el: Element, fromPopup: boolean): ElementRegion => {
         if (fromPopup || el.closest(floatingPopupSelector)) return 'popup'
         if (activeDialog && activeDialog.contains(el)) return 'modal'
+        if (nonModalOverlays.some((ov) => ov === el || ov.contains(el))) return 'overlay'
         if (el.closest('[role="tablist"], .nav-tabs, .nav-pills')) return 'tabs'
         if (el.closest('footer, [role="contentinfo"], #footer, .footer')) return 'footer'
         if (el.closest('aside, [role="complementary"], .sidebar, #sidebar, [class*="sidebar" i]')) {
@@ -791,6 +894,7 @@ async function observeFrameElements(
       const buckets: Record<ElementRegion, Element[]> = {
         popup: [],
         modal: [],
+        overlay: [],
         main: [],
         tabs: [],
         sidebar: [],
@@ -802,9 +906,13 @@ async function observeFrameElements(
         buckets[detectRegion(el, fromPopup)].push(el)
       }
 
-      // Cap repetitive checkboxes/radios inside the same table/grid so 100-row tables never push CTA/pagination buttons past the 100-element main limit
+      // Collapse repetitive checkboxes/radios and table/grid row controls beyond 10 rows per table
       const tableChoiceCounts = new Map<Element, number>()
+      const tableSeenRows = new Map<Element, Set<Element>>()
+      let collapsedMainCount = 0
       buckets.main = buckets.main.filter((el) => {
+        const tableHost = el.closest('table, [role="grid"]')
+        if (!tableHost) return true
         const tag = el.tagName.toLowerCase()
         const type = (el.getAttribute('type') || '').toLowerCase()
         const role = el.getAttribute('role') || ''
@@ -812,12 +920,29 @@ async function observeFrameElements(
           (tag === 'input' && (type === 'checkbox' || type === 'radio')) ||
           role === 'checkbox' ||
           role === 'radio'
-        if (!isChoice) return true
-        const tableHost = el.closest('table, [role="grid"]')
-        if (!tableHost) return true
-        const next = (tableChoiceCounts.get(tableHost) || 0) + 1
-        tableChoiceCounts.set(tableHost, next)
-        return next <= 10
+        if (isChoice) {
+          const next = (tableChoiceCounts.get(tableHost) || 0) + 1
+          tableChoiceCounts.set(tableHost, next)
+          if (next > 10) {
+            collapsedMainCount++
+            return false
+          }
+          return true
+        }
+        const rowHost = el.closest('tr, [role="row"]')
+        if (rowHost && !rowHost.querySelector('th, [role="columnheader"]')) {
+          let rowSet = tableSeenRows.get(tableHost)
+          if (!rowSet) {
+            rowSet = new Set<Element>()
+            tableSeenRows.set(tableHost, rowSet)
+          }
+          if (!rowSet.has(rowHost) && rowSet.size >= 10) {
+            collapsedMainCount++
+            return false
+          }
+          rowSet.add(rowHost)
+        }
+        return true
       })
 
       const isPriorityFormControl = (el: Element): boolean => {
@@ -906,24 +1031,35 @@ async function observeFrameElements(
         })
 
       const orderedWithRegion: Array<{ el: Element; region: ElementRegion }> = []
+      const truncatedRegions: Partial<Record<ElementRegion, number>> = {}
       const pushBucket = (reg: ElementRegion, limit: number, smart = false) => {
         const sorted = smart ? sortMainSmart(buckets[reg]) : sortInViewFirst(buckets[reg])
+        if (sorted.length > limit) {
+          truncatedRegions[reg] = (truncatedRegions[reg] || 0) + (sorted.length - limit)
+        }
         for (const el of sorted.slice(0, limit)) {
           orderedWithRegion.push({ el, region: reg })
         }
       }
+      if (collapsedMainCount > 0) {
+        truncatedRegions.main = (truncatedRegions.main || 0) + collapsedMainCount
+      }
 
       pushBucket('popup', 40)
       if (activeDialog) {
+        if (buckets.modal.length > 110) {
+          truncatedRegions.modal = (truncatedRegions.modal || 0) + (buckets.modal.length - 110)
+        }
         const modalList =
           buckets.modal.length > 110 ? sortMainSmart(buckets.modal).slice(0, 110) : buckets.modal
         for (const el of modalList) {
           orderedWithRegion.push({ el, region: 'modal' })
         }
       } else {
+        pushBucket('overlay', 15)
         pushBucket('tabs', 20)
-        pushBucket('main', 100, true)
-        pushBucket('sidebar', 20)
+        pushBucket('main', expRegion === 'main' ? 180 : 80, true)
+        pushBucket('sidebar', expRegion === 'sidebar' ? 60 : 20)
         pushBucket('header', 15)
         pushBucket('footer', 15)
       }
@@ -2710,6 +2846,7 @@ async function observeFrameElements(
         brokenImages,
         uploadedPreviewSig,
         elements,
+        truncatedRegions,
         nextIdx: idx,
         formState,
         pager,
@@ -2722,6 +2859,7 @@ async function observeFrameElements(
       framePath,
       includeSummary,
       detectEmptySections,
+      expandRegion,
       explicitSel: EXPLICIT_MODAL_SELECTOR,
       fallbackSel: FALLBACK_MODAL_SELECTOR,
     }
@@ -2732,7 +2870,7 @@ export async function observe(
   page: Page,
   telemetry: TelemetryCollector,
   vault?: SecretVault,
-  opts?: { detectEmptySections?: boolean; skipSettle?: boolean }
+  opts?: { detectEmptySections?: boolean; skipSettle?: boolean; expandRegion?: 'main' | 'sidebar' }
 ): Promise<Observation> {
   await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => { })
   await page.waitForSelector('body', { timeout: 5000 }).catch(() => { })
@@ -2753,8 +2891,10 @@ export async function observe(
     1,
     [],
     true,
-    Boolean(opts?.detectEmptySections)
+    Boolean(opts?.detectEmptySections),
+    opts?.expandRegion
   )
+  const elementCap = opts?.expandRegion ? 240 : 150
   const allElements: ObservedElement[] = [...mainRaw.elements]
   const crossOriginFrames: string[] = []
   let nextIdx = mainRaw.nextIdx
@@ -2776,11 +2916,11 @@ export async function observe(
       if (origin && !crossOriginFrames.includes(origin)) crossOriginFrames.push(origin)
       continue
     }
-    if (allElements.length >= 150) break
+    if (allElements.length >= elementCap) break
     try {
       const fPath = await computeFramePath(frame)
       const sub = await observeFrameElements(frame, nextIdx, fPath, false, false)
-      allElements.push(...sub.elements.slice(0, 150 - allElements.length))
+      allElements.push(...sub.elements.slice(0, elementCap - allElements.length))
       nextIdx = sub.nextIdx
     } catch {
       // ignore transient detached or sandboxed child frame
@@ -2816,6 +2956,22 @@ export async function observe(
       .join(';'),
   })
   const fingerprint = crypto.createHash('sha1').update(fpSource).digest('hex').slice(0, 12)
+  const structuralFpSource = JSON.stringify({
+    path: mainRaw.pathname,
+    wizardStep: mainRaw.wizardStep || '',
+    dialogs: mainRaw.dialogs.map((d) => d.title),
+    headings: mainRaw.headings.slice(0, 6),
+    formFields: mainRaw.formState.map((s) => s.split(':')[0]),
+    tableRows: mainRaw.tables.map((t) => t.rowCount),
+  })
+  const structuralFp = crypto.createHash('sha1').update(structuralFpSource).digest('hex').slice(0, 12)
+
+  const truncatedEntries = Object.entries(mainRaw.truncatedRegions || {}).filter(
+    ([, count]) => typeof count === 'number' && count > 0
+  )
+  const truncatedRegions = truncatedEntries.length
+    ? (Object.fromEntries(truncatedEntries) as Partial<Record<ElementRegion, number>>)
+    : undefined
 
   const bodyTextSample = vault ? vault.scrub(mainRaw.bodyTextSample || '') : (mainRaw.bodyTextSample || '')
   const sectionSummaries = mainRaw.sectionSummaries?.length
@@ -2845,13 +3001,15 @@ export async function observe(
     ...(sectionSummaries?.length ? { sectionSummaries } : {}),
     tables: mainRaw.tables,
     brokenImages: mainRaw.brokenImages,
-    elements: allElements.slice(0, 150),
+    elements: allElements.slice(0, elementCap),
     formState: mainRaw.formState,
     pager: mainRaw.pager,
     hasCanvasOrSvgChart: mainRaw.hasCanvasOrSvgChart,
     scroll: mainRaw.scroll,
     crossOriginFrames,
+    ...(truncatedRegions ? { truncatedRegions } : {}),
     fingerprint,
+    structuralFp,
     telemetry: telemetrySnap,
   }
 }
@@ -2940,9 +3098,16 @@ export function serializeObservation(
     .filter(Boolean)
     .join(' · ')
 
+  const pageTextCombined = [obs.bodyTextSample || '', ...obs.alerts]
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 600)
+
   const lines: string[] = [
     metaBits,
     `HEADINGS: ${obs.headings.map(esc).join(' | ') || 'none'}${obs.breadcrumbs.length ? ` · BREADCRUMBS: ${obs.breadcrumbs.map(esc).join(' > ')}` : ''}`,
+    ...(pageTextCombined ? [`PAGE_TEXT: ${esc(pageTextCombined)}`] : []),
     ...(obs.sectionSummaries?.length && obs.dialogs.length === 0
       ? [
           'PAGE_SECTIONS:',
@@ -3021,7 +3186,25 @@ export function serializeObservation(
     lines.push(`EMPTY_SECTIONS: ${gapText}`)
   }
 
-  const regionOrder: ElementRegion[] = ['popup', 'modal', 'tabs', 'main', 'sidebar', 'header', 'footer']
+  const truncEntries = Object.entries(obs.truncatedRegions || {}).filter(
+    ([, count]) => typeof count === 'number' && count > 0
+  )
+  if (truncEntries.length > 0) {
+    lines.push(
+      `TRUNCATED: ${truncEntries.map(([r, c]) => `${r} +${c}`).join(', ')} (use { "type": "listMore", "region": "main" | "sidebar" } to view more controls)`
+    )
+  }
+
+  const regionOrder: ElementRegion[] = [
+    'popup',
+    'modal',
+    'overlay',
+    'tabs',
+    'main',
+    'sidebar',
+    'header',
+    'footer',
+  ]
   for (const reg of regionOrder) {
     const group = obs.elements.filter((e) => e.region === reg)
     if (!group.length) continue

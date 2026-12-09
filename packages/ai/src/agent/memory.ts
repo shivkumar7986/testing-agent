@@ -6,6 +6,7 @@ import type {
   Finding,
   TestScope,
 } from '@testing-agent/shared'
+import { formatActionKey } from './cache'
 
 export interface StepSummary {
   stepId: string
@@ -130,7 +131,12 @@ export class RunMemory {
   private readonly zeroChangeAttempts = new Map<string, number>()
   private readonly itemFailureCounts = new Map<string, number>()
   private readonly blockedAtStepIdx = new Map<string, number>()
+  private readonly clickLockMeta = new Map<
+    string,
+    { fp: string; target: string; lockedAtStep: number; ttlSteps: number; containerSig: string }
+  >()
   private maxRecordedStepIdx = 0
+  private recordedStepCounter = 0
   private consecutiveStalls = 0
   private consecutiveNoOpSteps = 0
   private consecutiveScrolls = 0
@@ -208,40 +214,106 @@ export class RunMemory {
     )
   }
 
-  actionKey(fingerprint: string, a: AgentAction, elementSig?: string): string {
-    if (a.type === 'standardChecks') return `${fingerprint}|standardChecks`
-    const target = elementSig || ('agentId' in a ? a.agentId : 'path' in a ? a.path : '')
+  actionKey(fingerprint: string, a: AgentAction, elementSig?: string, containerSig?: string): string {
+    if (a.type === 'standardChecks') {
+      const sig = containerSig || fingerprint
+      return formatActionKey({ fp: sig, type: 'standardChecks', target: sig })
+    }
+    const target =
+      elementSig ||
+      ('agentId' in a && a.agentId
+        ? a.agentId
+        : 'path' in a
+          ? a.path
+          : 'region' in a && a.region
+            ? a.region
+            : '')
     const val =
       'value' in a && a.value !== undefined
-        ? `=${a.value}`
+        ? `v=${a.value}`
         : 'option' in a
-          ? `=${a.option}`
+          ? `o=${a.option}`
           : 'checked' in a
-            ? `=${a.checked}`
+            ? `c=${a.checked}`
             : ''
-    const extra = 'key' in a ? `:${a.key}` : 'valueRef' in a && a.valueRef ? `=${a.valueRef}` : ''
-    return `${fingerprint}|${a.type}|${target}${val}${extra}`
+    const refOrKey =
+      'key' in a ? `k=${a.key}` : 'valueRef' in a && a.valueRef ? `r=${a.valueRef}` : ''
+    const extra = [val, refOrKey].filter(Boolean).join('&')
+    return formatActionKey({ fp: fingerprint, type: a.type, target, extra })
   }
 
-  alreadyTried(fingerprint: string, a: AgentAction, elementSig?: string): boolean {
+  private pruneExpiredClickLocks(): void {
+    for (const [key, meta] of this.clickLockMeta.entries()) {
+      if (this.recordedStepCounter - meta.lockedAtStep >= meta.ttlSteps) {
+        this.clickLockMeta.delete(key)
+        this.triedActionKeys.delete(key)
+        this.zeroChangeAttempts.delete(key)
+      }
+    }
+  }
+
+  alreadyTried(fingerprint: string, a: AgentAction, elementSig?: string, containerSig?: string): boolean {
     if (a.type === 'scroll') return this.consecutiveScrolls >= 8
     if (
       a.type === 'finish' ||
       a.type === 'goBack' ||
       a.type === 'request_credentials' ||
-      a.type === 'request_otp'
+      a.type === 'request_otp' ||
+      a.type === 'listMore'
     ) {
       return false
     }
-    return this.triedActionKeys.has(this.actionKey(fingerprint, a, elementSig))
+    if (a.type === 'click') {
+      this.pruneExpiredClickLocks()
+    }
+    return this.triedActionKeys.has(this.actionKey(fingerprint, a, elementSig, containerSig))
   }
 
-  markHardBlocked(fingerprint: string, a: AgentAction, elementSig?: string): void {
-    this.triedActionKeys.add(this.actionKey(fingerprint, a, elementSig))
+  markHardBlocked(fingerprint: string, a: AgentAction, elementSig?: string, containerSig?: string): void {
+    const key = this.actionKey(fingerprint, a, elementSig, containerSig)
+    this.triedActionKeys.add(key)
+    if (a.type === 'click') {
+      this.clickLockMeta.set(key, {
+        fp: fingerprint,
+        target: elementSig || a.agentId,
+        lockedAtStep: this.recordedStepCounter,
+        ttlSteps: 3,
+        containerSig: containerSig || '',
+      })
+    }
   }
 
-  getZeroChangeAttempts(fingerprint: string, a: AgentAction, elementSig?: string): number {
-    return this.zeroChangeAttempts.get(this.actionKey(fingerprint, a, elementSig)) ?? 0
+  invalidateClickLocks(opts: {
+    preStructuralFp: string
+    postStructuralFp: string
+    dialogChanged: boolean
+    mutatedContainerSig?: string
+  }): void {
+    this.pruneExpiredClickLocks()
+    const structChanged = opts.postStructuralFp !== opts.preStructuralFp
+    for (const [key, meta] of this.clickLockMeta.entries()) {
+      const sameContainerMutated = Boolean(
+        opts.mutatedContainerSig && meta.containerSig && meta.containerSig === opts.mutatedContainerSig
+      )
+      if (
+        opts.dialogChanged ||
+        (structChanged && meta.fp === opts.preStructuralFp) ||
+        sameContainerMutated
+      ) {
+        this.clickLockMeta.delete(key)
+        this.triedActionKeys.delete(key)
+        this.zeroChangeAttempts.delete(key)
+      }
+    }
+  }
+
+  getZeroChangeAttempts(
+    fingerprint: string,
+    a: AgentAction,
+    elementSig?: string,
+    containerSig?: string
+  ): number {
+    return this.zeroChangeAttempts.get(this.actionKey(fingerprint, a, elementSig, containerSig)) ?? 0
   }
 
   note(msg: string) {
@@ -366,11 +438,15 @@ export class RunMemory {
       detail?: string
       maxFormSteps?: number
       activeFormContainerSig?: string
+      containerSig?: string
+      failedAction?: AgentAction
       isNavOrAuthStep?: boolean
       internal?: boolean
     }
   ) {
     const isInternal = Boolean(opts?.internal)
+    this.recordedStepCounter++
+    this.pruneExpiredClickLocks()
     this.maxRecordedStepIdx = Math.max(this.maxRecordedStepIdx, stepNumericIndex(stepId))
 
     if (actions.length === 0) {
@@ -379,11 +455,19 @@ export class RunMemory {
       this.consecutiveNoOpSteps = 0
     }
 
+    const effectiveContainerSig = opts?.containerSig || opts?.activeFormContainerSig
     const stateChanged = postFingerprint !== preFingerprint
-    const actionsToTrack = verdict !== 'met' && actions.length > 1 ? [actions[0]] : actions
+    const actionsToTrack = opts?.failedAction
+      ? [opts.failedAction]
+      : verdict !== 'met' && actions.length > 1
+        ? [actions[actions.length - 1]]
+        : actions
     for (const a of actionsToTrack) {
-      if (a.type === 'request_credentials' || a.type === 'request_otp') continue
-      const key = this.actionKey(preFingerprint, a, opts?.sigLookup?.(a))
+      if (a.type === 'request_credentials' || a.type === 'request_otp' || a.type === 'listMore') {
+        continue
+      }
+      const elSig = opts?.sigLookup?.(a)
+      const key = this.actionKey(preFingerprint, a, elSig, effectiveContainerSig)
       if (a.type === 'standardChecks') {
         this.triedActionKeys.add(key)
       } else if (!stateChanged || verdict !== 'met') {
@@ -391,10 +475,20 @@ export class RunMemory {
         this.zeroChangeAttempts.set(key, nextCount)
         if (nextCount >= 2) {
           this.triedActionKeys.add(key)
+          if (a.type === 'click') {
+            this.clickLockMeta.set(key, {
+              fp: preFingerprint,
+              target: elSig || a.agentId,
+              lockedAtStep: this.recordedStepCounter,
+              ttlSteps: 3,
+              containerSig: effectiveContainerSig || '',
+            })
+          }
         }
       } else {
         this.zeroChangeAttempts.delete(key)
         this.triedActionKeys.delete(key)
+        this.clickLockMeta.delete(key)
       }
     }
 

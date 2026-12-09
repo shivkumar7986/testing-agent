@@ -6,7 +6,7 @@ export interface StandardCheckResult {
   ruleId: string
   ruleName: string
   category?: string
-  status: 'passed' | 'failed'
+  status: 'passed' | 'failed' | 'skipped'
   ms: number
   pageName?: string
   formName?: string
@@ -200,6 +200,7 @@ async function detectForm(
   submitStdId: string | null
   submitFallbackSelector: string | null
   inModal: boolean
+  isLoginContainer: boolean
   inventory: SemanticInventory
 }> {
   return page.evaluate(
@@ -471,6 +472,7 @@ async function detectForm(
           submitStdId: null,
           submitFallbackSelector: null,
           inModal: Boolean(activeModal),
+          isLoginContainer: false,
           inventory: emptyInventory,
         }
       }
@@ -855,10 +857,16 @@ async function detectForm(
         )
       }
 
+      const isDraftBtn = (b: Element) =>
+        /\b(save\s+as\s+draft|draft|cancel|close|dismiss|back|previous)\b/i.test(
+          getSubmitControlText(b)
+        )
+
+      const nativeSubmitCandidates = Array.from(
+        targetForm.querySelectorAll('button[type="submit"], input[type="submit"]')
+      ).filter((b) => isVisibleEl(b) && isAllowedInTarget(b) && !isDisallowedAuthAnchor(b))
       const nativeSubmitBtn =
-        Array.from(targetForm.querySelectorAll('button[type="submit"], input[type="submit"]')).find(
-          (b) => isVisibleEl(b) && isAllowedInTarget(b) && !isDisallowedAuthAnchor(b)
-        ) || null
+        nativeSubmitCandidates.find((b) => !isDraftBtn(b)) || nativeSubmitCandidates[0] || null
 
       const loginSubmitBtn = isLoginFormOrModal
         ? Array.from(targetForm.querySelectorAll('button, input[type="button"], [role="button"]')).find(
@@ -870,29 +878,31 @@ async function detectForm(
           ) || null
         : null
 
+      const primaryBtnCandidates = Array.from(
+        targetForm.querySelectorAll('button, input[type="button"], [role="button"]')
+      ).filter((b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b))
       const primaryButtonSubmit =
-        Array.from(targetForm.querySelectorAll('button, input[type="button"], [role="button"]')).find(
-          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)
-        ) || null
+        primaryBtnCandidates.find((b) => !isDraftBtn(b)) || primaryBtnCandidates[0] || null
 
       const validHintEl =
         hintEl &&
         (!activeModal || activeModal.contains(hintEl)) &&
+        (!targetForm || targetForm.contains(hintEl)) &&
         isVisibleEl(hintEl) &&
         isAllowedInTarget(hintEl) &&
         !isDisallowedAuthAnchor(hintEl) &&
+        !isDraftBtn(hintEl) &&
         (hintEl.tagName.toLowerCase() === 'button' ||
-          (hintEl.tagName.toLowerCase() === 'a' && !isLoginFormOrModal && !nativeSubmitBtn && !primaryButtonSubmit) ||
+          hintEl.tagName.toLowerCase() === 'a' ||
           hintEl.getAttribute('role') === 'button' ||
           (hintEl.tagName.toLowerCase() === 'input' &&
-            ['submit', 'button'].includes((hintEl as HTMLInputElement).type.toLowerCase()))) &&
-        isSubmitText(hintEl)
+            ['submit', 'button'].includes((hintEl as HTMLInputElement).type.toLowerCase())))
           ? hintEl
           : null
 
       const styledAnchorSubmit =
         Array.from(targetForm.querySelectorAll('a.btn, a[class*="btn"], a[role="button"]')).find(
-          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)
+          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b) && !isDraftBtn(b)
         ) || null
 
       const submitEl =
@@ -902,7 +912,7 @@ async function detectForm(
         primaryButtonSubmit ||
         styledAnchorSubmit ||
         Array.from(targetForm.querySelectorAll('a')).find(
-          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b)
+          (b) => isVisibleEl(b) && isAllowedInTarget(b) && isSubmitText(b) && !isDraftBtn(b)
         ) ||
         null
 
@@ -918,6 +928,7 @@ async function detectForm(
           submitStdId: null,
           submitFallbackSelector: null,
           inModal: true,
+          isLoginContainer: isLoginFormOrModal,
           inventory: emptyInventory,
         }
       }
@@ -949,6 +960,7 @@ async function detectForm(
         submitStdId,
         submitFallbackSelector,
         inModal: Boolean(activeModal),
+        isLoginContainer: isLoginFormOrModal,
         inventory,
       }
     },
@@ -1002,10 +1014,20 @@ async function ensureFormAlive(
 }
 
 async function dismissAlertPopup(page: Page): Promise<void> {
-  await page
+  const safeCancelLoc = page
     .locator(
-      '.swal2-confirm, .swal2-close, .jconfirm-open .btn, [role="alertdialog"] button'
+      '.swal2-cancel, .swal2-close, [aria-label*="close" i], [aria-label*="dismiss" i], [aria-label*="cancel" i], .jconfirm-open button:has-text("Cancel"), .jconfirm-open button:has-text("Close"), [role="alertdialog"] button:has-text("Cancel"), [role="alertdialog"] button:has-text("Close")'
     )
+    .locator('visible=true')
+    .first()
+  if ((await safeCancelLoc.count().catch(() => 0)) > 0) {
+    await safeCancelLoc.click({ timeout: 900 }).catch(() => {})
+    await page.waitForTimeout(150).catch(() => {})
+    return
+  }
+  await page
+    .locator('.swal2-confirm, .jconfirm-open .btn, [role="alertdialog"] button')
+    .locator('visible=true')
     .first()
     .click({ timeout: 900 })
     .catch(() => {})
@@ -1284,6 +1306,33 @@ async function checkSubmissionBlocked(
         reloaded: false,
       }
     }
+    if (fieldState.confirmModalOpen) {
+      await dismissAlertPopup(page)
+    }
+    if (!fieldState.elStillVisible) {
+      const backBtn = page
+        .locator(
+          'button:has-text("Back"), button:has-text("Previous"), a:has-text("Back"), a:has-text("Previous"), [role="button"]:has-text("Back"), [role="button"]:has-text("Previous")'
+        )
+        .locator('visible=true')
+        .first()
+      if ((await backBtn.count().catch(() => 0)) > 0) {
+        await backBtn.click({ timeout: 1500 }).catch(() => {})
+        await page.waitForTimeout(250).catch(() => {})
+        const restored = await visibleLocator(page, targetSelector)
+          .isVisible({ timeout: 700 })
+          .catch(() => false)
+        if (restored) {
+          return {
+            ok: false,
+            reason: 'Form advanced or opened a confirmation dialog despite invalid input',
+            pageError: pageErrors[0] || null,
+            advancedOrModal: true,
+            reloaded: false,
+          }
+        }
+      }
+    }
     await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
     return {
       ok: false,
@@ -1444,6 +1493,7 @@ export async function runFormStandardChecks(
       submitStdId,
       submitFallbackSelector,
       inModal,
+      isLoginContainer,
       inventory,
     } = await detectForm(page, formAgentId)
     if ((fields.length === 0 && selects.length === 0) || !submitSelector) return []
@@ -1611,7 +1661,22 @@ export async function runFormStandardChecks(
                 submitSelector
               )
             : undefined
-        if (baseline && !baseline.formAlive) break stdChecks
+        if (baseline && !baseline.formAlive) {
+          await emit({
+            ruleId: 'STD-EMPTY',
+            ruleName: 'Empty / Required field validation',
+            category: 'Empty Fields',
+            status: emptyAll.ok ? 'skipped' : 'failed',
+            ms: Date.now() - t0,
+            inputName: 'All Required Fields',
+            testedFields: fields.map((f) => f.labelName),
+            verifiedSummary: emptyAll.ok
+              ? 'Inconclusive — skipped because baseline form fields could not be populated'
+              : undefined,
+            error: emptyAll.ok ? undefined : `Required validation failed on: ${failedEmpty.slice(0, 4).join('; ')}`,
+          })
+          break stdChecks
+        }
 
         for (const rf of perFieldTargets) {
           if (Date.now() >= runnerDeadline) break
@@ -1753,7 +1818,19 @@ export async function runFormStandardChecks(
           touchedCheckboxes,
           submitSelector
         )
-        if (!baseline.formAlive) break stdChecks
+        if (!baseline.formAlive) {
+          await emit({
+            ruleId: 'STD-CASE-POLICY',
+            ruleName: 'Lowercase & uppercase input validation',
+            category: 'Input Handling',
+            status: 'skipped',
+            ms: Date.now() - t0,
+            inputName: 'Text & Password Fields',
+            testedFields: fields.map((f) => f.labelName),
+            verifiedSummary: 'Inconclusive — skipped because baseline form fields could not be populated',
+          })
+          break stdChecks
+        }
 
         if (passwordFields.length >= 2) {
           const p0Ok = await safeFill(page, passwordFields[0].selector, 'QaPass@123')
@@ -1858,7 +1935,19 @@ export async function runFormStandardChecks(
           touchedCheckboxes,
           submitSelector
         )
-        if (!baseline.formAlive) break stdChecks
+        if (!baseline.formAlive) {
+          await emit({
+            ruleId: 'STD-MIN-MAX',
+            ruleName: 'Min & max length validation',
+            category: 'Min & Max Length',
+            status: 'skipped',
+            ms: Date.now() - t0,
+            inputName: fields.map((f) => f.labelName).slice(0, 4).join(', '),
+            testedFields: fields.map((f) => f.labelName),
+            verifiedSummary: 'Inconclusive — skipped because baseline form fields could not be populated',
+          })
+          break stdChecks
+        }
 
         for (const pf of passwordFields) {
           if (Date.now() >= runnerDeadline) break
@@ -1993,7 +2082,19 @@ export async function runFormStandardChecks(
           touchedCheckboxes,
           submitSelector
         )
-        if (!baseline.formAlive) break stdChecks
+        if (!baseline.formAlive) {
+          await emit({
+            ruleId: 'STD-EMAIL',
+            ruleName: 'Email, contact & URL format validation',
+            category: 'Format Validation',
+            status: 'skipped',
+            ms: Date.now() - t0,
+            inputName: [...emailFields, ...phoneFields, ...urlFields].map((f) => f.labelName).join(', '),
+            testedFields: [...emailFields, ...phoneFields, ...urlFields].map((f) => f.labelName),
+            verifiedSummary: 'Inconclusive — skipped because baseline form fields could not be populated',
+          })
+          break stdChecks
+        }
 
         for (const ef of emailFields) {
           if (Date.now() >= runnerDeadline) break
@@ -2122,7 +2223,19 @@ export async function runFormStandardChecks(
           touchedCheckboxes,
           submitSelector
         )
-        if (!baseline.formAlive) break stdChecks
+        if (!baseline.formAlive) {
+          await emit({
+            ruleId: 'STD-NUMBER-DATE',
+            ruleName: 'Number & date boundary validation',
+            category: 'Range Validation',
+            status: 'skipped',
+            ms: Date.now() - t0,
+            inputName: [...numberFields, ...dateFields].map((f) => f.labelName).join(', '),
+            testedFields: [...numberFields, ...dateFields].map((f) => f.labelName),
+            verifiedSummary: 'Inconclusive — skipped because baseline form fields could not be populated',
+          })
+          break stdChecks
+        }
 
         for (const nf of numberFields.slice(0, 4)) {
           if (Date.now() >= runnerDeadline || formGone) break
@@ -2241,7 +2354,19 @@ export async function runFormStandardChecks(
           touchedCheckboxes,
           submitSelector
         )
-        if (!baseline.formAlive) break stdChecks
+        if (!baseline.formAlive) {
+          await emit({
+            ruleId: 'STD-SPACES',
+            ruleName: 'Whitespace-only input rejected',
+            category: 'Whitespace',
+            status: 'skipped',
+            ms: Date.now() - t0,
+            inputName: spaceTargets.map((f) => f.labelName).join(', '),
+            testedFields: spaceTargets.map((f) => f.labelName),
+            verifiedSummary: 'Inconclusive — skipped because baseline form fields could not be populated',
+          })
+          break stdChecks
+        }
 
         for (const sf of spaceTargets) {
           if (Date.now() >= runnerDeadline) break
@@ -2405,11 +2530,19 @@ export async function runFormStandardChecks(
         })
       }
 
-      // 10. Wrong credentials rejected (compact login forms)
-      if (textOrEmail && passwordFields.length === 1 && fields.length <= 4) {
+      // 10. Wrong credentials rejected (ONLY on dedicated login forms with empty non-prefilled inputs)
+      if (
+        isLoginContainer &&
+        textOrEmail &&
+        passwordFields.length === 1 &&
+        fields.length <= 4 &&
+        !textOrEmail.initialValue.trim() &&
+        !passwordFields[0].initialValue.trim()
+      ) {
         if (Date.now() >= runnerDeadline || !(await ensureFormAlive(page, fields, restampList))) {
           break stdChecks
         }
+        guardMutations = false
         const t0 = Date.now()
         await safeFill(page, textOrEmail.selector, 'wrong.user@example.com')
         await safeFill(page, passwordFields[0].selector, 'WrongPass@999')

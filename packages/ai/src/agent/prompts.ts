@@ -64,10 +64,11 @@ Core Rules:
    - { "type": "navigate", "path": "/path" }
    - { "type": "goBack" }
    - { "type": "standardChecks", "formAgentId": "e9" }
+   - { "type": "listMore", "region": "main" | "sidebar" }
    - { "type": "request_credentials", "purpose": "login" | "registration", "reason": "..." }
    - { "type": "request_otp", "hint": "...", "length": 6 }
    - { "type": "finish", "summary": "Completed ..." }
-3. Read PAGE_TYPE, PROGRESSIVE_GATE, FORM_STATUS, and regions ([POPUP], [MODAL], [TABS], [MAIN], [SIDEBAR], [HEADER], [FOOTER]) before acting.
+3. Read PAGE_TYPE, PAGE_TEXT, PROGRESSIVE_GATE, FORM_STATUS, TRUNCATED, and regions ([POPUP], [MODAL], [OVERLAY], [TABS], [MAIN], [SIDEBAR], [HEADER], [FOOTER]) before acting.
 4. NEW USER / REGISTRATION RULE: When the goal asks to test with a "new user", "sign up", or "register", NEVER attempt to log in using a made-up/unregistered email in a Login form. Click "Sign up" / "Register" and complete registration first. If clicking Sign up opens a registration page (especially with a redirect_url/returnUrl), DO NOT press goBack or abandon it just because the site labels accounts as "Pro", "Member", "Candidate", etc.
 5. NEVER click third-party OAuth buttons ("Sign in with Google / Facebook / Apple") unless the goal explicitly requests social login.
 6. NEVER mark an item "passed" without observed post-action evidence, or if the action failed (not_met). Only call "finish" when all checklist items are passed, failed, blocked, or skipped.
@@ -117,7 +118,6 @@ export function buildDecideSystemPrompt(opts: {
   pageType?: string
 }): string {
   const parts = [CORE_DECIDE_PROMPT]
-  if (opts.hasOverlay) parts.push(MODAL_MODULE_PROMPT)
   if (
     opts.hasForm ||
     opts.pageType === 'form_progressive' ||
@@ -129,5 +129,6 @@ export function buildDecideSystemPrompt(opts: {
   } else {
     parts.push(LIST_NAV_MODULE_PROMPT)
   }
+  if (opts.hasOverlay) parts.push(MODAL_MODULE_PROMPT)
   return parts.join('\n')
 }

@@ -737,6 +737,13 @@ async function executeAction(
       return { stale: false, standardChecks: checks, summary: `Ran ${checks.length} form standard checks` }
     }
 
+    case 'listMore':
+      return {
+        stale: false,
+        alreadySettled: true,
+        summary: `Expanded ${action.region || 'main'} controls list`,
+      }
+
     case 'press': {
       if (action.agentId) {
         const elInfo = obs.elements.find((e) => e.id === action.agentId)
