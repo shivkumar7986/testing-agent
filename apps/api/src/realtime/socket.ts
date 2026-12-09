@@ -1,9 +1,9 @@
 import type http from 'node:http'
 import { Server } from 'socket.io'
 import jwt from 'jsonwebtoken'
-import { prisma } from '@testing-agent/db'
 import { env } from '../config/env'
 import { isAllowedWebOrigin } from '../config/cors'
+import { assertRunAccess } from '../middleware/runAccess'
 import { getLatestRunFrame } from './eventBridge'
 import {
   getPendingApprovalPrompt,
@@ -33,18 +33,15 @@ export function initSocket(server: http.Server) {
   })
 
   io.on('connection', (socket) => {
-    socket.join('alerts:global')
     if (socket.data.user?.sub) {
       socket.join(`user:${socket.data.user.sub}`)
     }
     socket.on('join:run', async (runId: string) => {
-      if (typeof runId !== 'string' || !runId || runId.length > 64 || !socket.data.user) {
+      try {
+        await assertRunAccess(socket.data.user as AuthPayload | undefined, runId, 'read')
+      } catch {
         return
       }
-      const exists = await prisma.run
-        .findUnique({ where: { id: runId }, select: { id: true } })
-        .catch(() => null)
-      if (!exists) return
       socket.join(`run:${runId}`)
       const frame = getLatestRunFrame(runId)
       if (frame) {

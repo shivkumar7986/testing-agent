@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { requireAuth } from '../../middleware/auth'
+import { assertReportAccess, assertRunAccess } from '../../middleware/runAccess'
 import { reportsService } from './reports.service'
 
 export const reportsRouter = Router()
@@ -15,6 +16,7 @@ reportsRouter.get('/reports', async (_req, res, next) => {
 
 reportsRouter.get('/runs/:id/report', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'read')
     res.json({ data: await reportsService.getByRunId(req.params.id) })
   } catch (err) {
     next(err)
@@ -23,6 +25,8 @@ reportsRouter.get('/runs/:id/report', async (req, res, next) => {
 
 reportsRouter.post('/reports/compare', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.body?.runAId || ''), 'read')
+    await assertRunAccess(req.user, String(req.body?.runBId || ''), 'read')
     res.json({ data: await reportsService.compareRuns(req.body.runAId, req.body.runBId) })
   } catch (err) {
     next(err)
@@ -31,6 +35,7 @@ reportsRouter.post('/reports/compare', async (req, res, next) => {
 
 reportsRouter.post('/reports/:id/share', async (req, res, next) => {
   try {
+    await assertReportAccess(req.user, String(req.params.id), 'mutate')
     res.json({ data: await reportsService.createShareLink(req.params.id, req.body?.expiresInHours) })
   } catch (err) {
     next(err)
@@ -39,6 +44,7 @@ reportsRouter.post('/reports/:id/share', async (req, res, next) => {
 
 reportsRouter.get('/reports/:id/export', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'read')
     const format = (req.query.format as string) || 'json'
     const report = await reportsService.getByRunId(req.params.id)
     if (format === 'csv') {

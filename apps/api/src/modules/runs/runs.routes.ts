@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { CredentialResponse, OtpResponse } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
 import { requireRole } from '../../middleware/requireRole'
+import { assertRunAccess, assertStepLogAccess } from '../../middleware/runAccess'
 import { validateBody } from '../../middleware/validate'
 import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { runsService } from './runs.service'
@@ -33,6 +34,7 @@ runsRouter.get('/runs', async (req, res, next) => {
 
 runsRouter.get('/runs/:id', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'read')
     res.json({ data: await runsService.getById(req.params.id) })
   } catch (err) {
     next(err)
@@ -41,6 +43,7 @@ runsRouter.get('/runs/:id', async (req, res, next) => {
 
 runsRouter.get('/runs/:id/steps', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'read')
     const run = await runsService.getById(req.params.id)
     res.json({ data: run.stepLogs })
   } catch (err) {
@@ -60,6 +63,7 @@ runsRouter.post('/tasks/:id/autonomous-runs', async (req, res, next) => {
 
 runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'mutate')
     const prev = await runsService.getById(req.params.id)
     const prevTaskCfg = ((prev.task as any)?.autonomousConfig as Record<string, any> | null) || {}
     const prevBudget = (prev.budgetState as Record<string, any> | null) || {}
@@ -90,6 +94,7 @@ runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
 
 runsRouter.post('/runs/:id/cancel', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'mutate')
     res.json({ data: await runsService.cancelRun(req.params.id) })
   } catch (err) {
     next(err)
@@ -98,6 +103,7 @@ runsRouter.post('/runs/:id/cancel', async (req, res, next) => {
 
 runsRouter.post('/runs/:id/approvals/:approvalId', async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'mutate')
     const approved = Boolean(req.body?.approved)
     res.json({ data: await runsService.respondToApproval(req.params.id, req.params.approvalId, approved) })
   } catch (err) {
@@ -110,6 +116,7 @@ runsRouter.post(
   validateBody(CredentialResponse),
   async (req, res, next) => {
     try {
+      await assertRunAccess(req.user, String(req.params.id), 'mutate')
       res.json({
         data: await runsService.respondToCredentialRequest(
           String(req.params.id),
@@ -128,6 +135,7 @@ runsRouter.post(
   validateBody(OtpResponse),
   async (req, res, next) => {
     try {
+      await assertRunAccess(req.user, String(req.params.id), 'mutate')
       res.json({
         data: await runsService.respondToOtpRequest(
           String(req.params.id),
@@ -143,6 +151,7 @@ runsRouter.post(
 
 runsRouter.post('/step-logs/:id/notes', async (req, res, next) => {
   try {
+    await assertStepLogAccess(req.user, String(req.params.id), 'mutate')
     res.status(201).json({ data: await runsService.addQaNote(req.params.id, req.body.note, req.user!.sub) })
   } catch (err) {
     next(err)
@@ -151,6 +160,7 @@ runsRouter.post('/step-logs/:id/notes', async (req, res, next) => {
 
 runsRouter.delete('/runs/:id', requireRole('admin', 'qa_lead', 'qa_engineer'), async (req, res, next) => {
   try {
+    await assertRunAccess(req.user, String(req.params.id), 'mutate')
     res.json({ data: await runsService.deleteRun(String(req.params.id), req.user!) })
   } catch (err) {
     next(err)

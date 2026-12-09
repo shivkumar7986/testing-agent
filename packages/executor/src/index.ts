@@ -160,6 +160,18 @@ export async function launchSession(
     await context.addInitScript('window.__name = window.__name || function(t){ return t; };')
     await context.addInitScript("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
     await context.addInitScript(DOM_HELPERS_INIT_SCRIPT)
+    await context.addInitScript(`(() => {
+      const CSS_TEXT = 'input[type="password"], input[autocomplete="one-time-code"], [data-secret-masked="true"] { -webkit-text-security: disc !important; }';
+      const applyMask = () => {
+        if (document.getElementById('__sentinel-secret-mask')) return;
+        const style = document.createElement('style');
+        style.id = '__sentinel-secret-mask';
+        style.textContent = CSS_TEXT;
+        (document.head || document.documentElement).appendChild(style);
+      };
+      if (document.documentElement) applyMask();
+      else document.addEventListener('DOMContentLoaded', applyMask, { once: true });
+    })();`)
     await installGuard(context, policy, blocked)
     const page = await context.newPage()
     page.setDefaultTimeout(stepTimeout)

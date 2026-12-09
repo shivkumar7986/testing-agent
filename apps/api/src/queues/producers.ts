@@ -31,7 +31,7 @@ import { env } from '../config/env'
 import { decryptSecret, encryptSecret } from '../utils/crypto'
 import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
-import { emitRunEvent } from '../realtime/eventBridge'
+import { emitRunEvent, registerRunOwner } from '../realtime/eventBridge'
 
 function buildStdCheckResponseSummary(stdRes: Record<string, any>) {
   const payload: Record<string, any> = {}
@@ -221,6 +221,8 @@ async function executeAutonomousRun(params: {
     availableCredentials,
   } = params
   const runId: string = run.id
+  const ownerUserId: string | undefined = run.triggeredById || undefined
+  registerRunOwner(runId, ownerUserId)
 
   const [defaultRow, taskRow] = await Promise.all([
     prisma.aiProvider.findFirst({ where: { isDefault: true, isEnabled: true } }).then(
@@ -392,13 +394,14 @@ async function executeAutonomousRun(params: {
             runNumber: run.runNumber,
             taskTitle: run.task.title,
           }
-          emitRunEvent(runId, 'run.credential_required', livePrompt)
+          emitRunEvent(runId, 'run.credential_required', livePrompt, ownerUserId)
           const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
           const response = await new Promise<CredentialResponse | null>((resolve) => {
             let settled = false
             const done = (val: CredentialResponse | null) => {
               if (settled) return
               settled = true
+              markRequestResolved(runId, livePrompt.requestId)
               pendingCredentialRequests.delete(livePrompt.requestId)
               clearTimeout(timer)
               signal.removeEventListener('abort', onAbort)
@@ -419,22 +422,32 @@ async function executeAutonomousRun(params: {
             const p = response.password
             vault.set('reg.username', u)
             vault.set('reg.password', p)
-            emitRunEvent(runId, 'run.credential_resolved', {
-              requestId: livePrompt.requestId,
+            emitRunEvent(
               runId,
-              status: 'provided',
-              purpose: 'registration',
-              username: u,
-            })
+              'run.credential_resolved',
+              {
+                requestId: livePrompt.requestId,
+                runId,
+                status: 'provided',
+                purpose: 'registration',
+                username: u,
+              },
+              ownerUserId
+            )
             return { ok: true, username: u, password: p }
           }
 
-          emitRunEvent(runId, 'run.credential_resolved', {
-            requestId: livePrompt.requestId,
+          emitRunEvent(
             runId,
-            status: 'skipped_dummy',
-            purpose: 'registration',
-          })
+            'run.credential_resolved',
+            {
+              requestId: livePrompt.requestId,
+              runId,
+              status: 'skipped_dummy',
+              purpose: 'registration',
+            },
+            ownerUserId
+          )
           return { ok: false, useDummy: true, cancelled: false }
         }
 
@@ -469,13 +482,14 @@ async function executeAutonomousRun(params: {
               : 'No saved credentials found for this website. Enter login credentials to continue.',
         }
 
-        emitRunEvent(runId, 'run.credential_required', livePrompt)
+        emitRunEvent(runId, 'run.credential_required', livePrompt, ownerUserId)
         const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
         const response = await new Promise<CredentialResponse | null>((resolve) => {
           let settled = false
           const done = (val: CredentialResponse | null) => {
             if (settled) return
             settled = true
+            markRequestResolved(runId, livePrompt.requestId)
             pendingCredentialRequests.delete(livePrompt.requestId)
             clearTimeout(timer)
             signal.removeEventListener('abort', onAbort)
@@ -546,12 +560,17 @@ async function executeAutonomousRun(params: {
           }
         }
 
-        emitRunEvent(runId, 'run.credential_resolved', {
-          requestId: livePrompt.requestId,
+        emitRunEvent(
           runId,
-          status: ok ? 'provided' : 'cancelled',
-          ...(chosenUsername ? { username: chosenUsername } : {}),
-        })
+          'run.credential_resolved',
+          {
+            requestId: livePrompt.requestId,
+            runId,
+            status: ok ? 'provided' : 'cancelled',
+            ...(chosenUsername ? { username: chosenUsername } : {}),
+          },
+          ownerUserId
+        )
 
         return {
           ok,
@@ -566,13 +585,14 @@ async function executeAutonomousRun(params: {
           runNumber: run.runNumber,
           taskTitle: run.task.title,
         }
-        emitRunEvent(runId, 'run.otp_required', livePrompt)
+        emitRunEvent(runId, 'run.otp_required', livePrompt, ownerUserId)
         const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
         const response = await new Promise<OtpResponse | null>((resolve) => {
           let settled = false
           const done = (val: OtpResponse | null) => {
             if (settled) return
             settled = true
+            markRequestResolved(runId, livePrompt.requestId)
             pendingOtpRequests.delete(livePrompt.requestId)
             clearTimeout(timer)
             signal.removeEventListener('abort', onAbort)
@@ -591,18 +611,28 @@ async function executeAutonomousRun(params: {
         const code = response?.action === 'submit' ? response.code?.trim() : undefined
         if (code) {
           vault.set('otp.code', code)
-          emitRunEvent(runId, 'run.otp_resolved', {
-            requestId: livePrompt.requestId,
+          emitRunEvent(
             runId,
-            status: 'provided',
-          })
+            'run.otp_resolved',
+            {
+              requestId: livePrompt.requestId,
+              runId,
+              status: 'provided',
+            },
+            ownerUserId
+          )
           return { ok: true, code }
         }
-        emitRunEvent(runId, 'run.otp_resolved', {
-          requestId: livePrompt.requestId,
+        emitRunEvent(
           runId,
-          status: 'cancelled',
-        })
+          'run.otp_resolved',
+          {
+            requestId: livePrompt.requestId,
+            runId,
+            status: 'cancelled',
+          },
+          ownerUserId
+        )
         return { ok: false, cancelled: true }
       },
       onApprovalNeeded: async (prompt: ApprovalPrompt) => {
@@ -613,7 +643,7 @@ async function executeAutonomousRun(params: {
           taskTitle: run.task.title,
           websiteName: run.task.website.name,
         }
-        emitRunEvent(runId, 'run.approval_required', enrichedPrompt)
+        emitRunEvent(runId, 'run.approval_required', enrichedPrompt, ownerUserId)
         const timeoutMs = Math.max(5_000, new Date(enrichedPrompt.expiresAt).getTime() - Date.now())
         const approved = await new Promise<boolean>((resolve) => {
           let settled = false
@@ -634,11 +664,16 @@ async function executeAutonomousRun(params: {
             resolve: done,
           })
         })
-        emitRunEvent(runId, 'run.approval_resolved', {
-          approvalId: enrichedPrompt.approvalId,
+        emitRunEvent(
           runId,
-          approved,
-        })
+          'run.approval_resolved',
+          {
+            approvalId: enrichedPrompt.approvalId,
+            runId,
+            approved,
+          },
+          ownerUserId
+        )
         return approved
       },
       onChecklist: async (updatedScope) => {
@@ -650,21 +685,29 @@ async function executeAutonomousRun(params: {
         emitRunEvent(runId, 'run.budget', snap)
       },
       onFinding: async (f) => {
+        const cleanTitle = vault.scrub(f.title).slice(0, 200)
+        const cleanDetail = vault.scrub(f.detail)
+        const cleanEvidence = f.evidence ? vault.scrub(JSON.stringify(f.evidence)) : null
         const row = await prisma.runFinding.create({
           data: {
             runId,
             stepId: f.stepId,
             category: f.category,
             severity: f.severity,
-            title: f.title.slice(0, 200),
-            detail: f.detail,
-            evidence: f.evidence ? JSON.stringify(f.evidence) : null,
+            title: cleanTitle,
+            detail: cleanDetail,
+            evidence: cleanEvidence,
           },
         })
         emitRunEvent(runId, 'run.finding', row)
       },
       onStandardCheck: async (stdRes) => {
         const now = new Date()
+        const scrubbedStdRes = {
+          ...stdRes,
+          ...(stdRes.verifiedSummary ? { verifiedSummary: vault.scrub(stdRes.verifiedSummary) } : {}),
+          ...(stdRes.error ? { error: vault.scrub(stdRes.error) } : {}),
+        }
         const stepLog = await prisma.stepLog.create({
           data: {
             runId,
@@ -674,10 +717,10 @@ async function executeAutonomousRun(params: {
             startedAt: new Date(now.getTime() - (stdRes.ms || 0)),
             endedAt: now,
             durationMs: stdRes.ms || 0,
-            checkPerformed: stdRes.ruleName,
-            responseSummary: buildStdCheckResponseSummary(stdRes),
+            checkPerformed: vault.scrub(stdRes.ruleName),
+            responseSummary: buildStdCheckResponseSummary(scrubbedStdRes),
             errorCategory: stdRes.status === 'failed' ? 'assertion_failed' : undefined,
-            errorMessage: stdRes.error,
+            errorMessage: scrubbedStdRes.error,
           },
         })
         emitRunEvent(runId, 'step.finished', stepLog)
@@ -687,8 +730,22 @@ async function executeAutonomousRun(params: {
         const status = ev.verify.verdict === 'met' ? 'passed' : 'failed'
         if (status === 'passed') passedSteps++
         const now = new Date()
+        const cleanThought = vault.scrub(ev.decision.thought)
+        const cleanActions = ev.actionSummaries.map((s) => vault.scrub(s))
+        const cleanBlockedReasons = ev.blockedReasons.map((s) => vault.scrub(s))
+        const cleanVerifyDetail = vault.scrub(ev.verify.detail)
+        const cleanPreUrl = vault.scrub(ev.preUrl)
+        const cleanPostUrl = vault.scrub(ev.postUrl)
+        let cleanExpect = ev.decision.expect
+        try {
+          if (cleanExpect !== undefined) {
+            cleanExpect = JSON.parse(vault.scrub(JSON.stringify(cleanExpect)))
+          }
+        } catch {
+          // keep original expect object if JSON parse fails
+        }
         const stepSummary =
-          ev.actionSummaries.join('; ') || ev.blockedReasons[0] || ev.decision.thought
+          cleanActions.join('; ') || cleanBlockedReasons[0] || cleanThought
         const stepLog = await prisma.stepLog.create({
           data: {
             runId,
@@ -701,20 +758,20 @@ async function executeAutonomousRun(params: {
             checkPerformed: `${ev.stepId}: ${stepSummary}`.slice(0, 240),
             requestSummary: {
               autonomousStepId: ev.stepId,
-              thought: ev.decision.thought,
-              actions: ev.actionSummaries,
-              blockedReasons: ev.blockedReasons,
-              expect: ev.decision.expect,
-              preUrl: ev.preUrl,
-              postUrl: ev.postUrl,
+              thought: cleanThought,
+              actions: cleanActions,
+              blockedReasons: cleanBlockedReasons,
+              expect: cleanExpect,
+              preUrl: cleanPreUrl,
+              postUrl: cleanPostUrl,
             } as any,
             responseSummary: {
               verdict: ev.verify.verdict,
-              detail: ev.verify.detail,
+              detail: cleanVerifyDetail,
               ...(ev.screenshotPath ? { screenshot: ev.screenshotPath } : {}),
             } as any,
             errorCategory: status === 'failed' ? 'assertion_failed' : undefined,
-            errorMessage: status === 'failed' ? ev.verify.detail.slice(0, 140) : undefined,
+            errorMessage: status === 'failed' ? cleanVerifyDetail.slice(0, 140) : undefined,
           },
         })
         emitRunEvent(runId, 'step.finished', stepLog)
@@ -875,16 +932,21 @@ async function executeAutonomousRun(params: {
     data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
   })
 
-  emitRunEvent(runId, 'run.finished', {
-    ...finishedRun,
-    taskTitle: run.task.title,
-    websiteName: run.task.website.name,
-    environment: run.task.website.environment,
-    passRate,
-    overview,
-    report: { id: createdReport.id },
-    ...(videoUrl ? { videoUrl } : {}),
-  })
+  emitRunEvent(
+    runId,
+    'run.finished',
+    {
+      ...finishedRun,
+      taskTitle: run.task.title,
+      websiteName: run.task.website.name,
+      environment: run.task.website.environment,
+      passRate,
+      overview,
+      report: { id: createdReport.id },
+      ...(videoUrl ? { videoUrl } : {}),
+    },
+    ownerUserId
+  )
 
   return { ok: true, mode: 'autonomous', reason: wasCancelled ? 'cancelled' : result.reason }
 }
@@ -1108,15 +1170,19 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   }
 
   const startedAt = new Date()
+  const ownerUserId: string | undefined = run.triggeredById || undefined
+  registerRunOwner(runId, ownerUserId)
   await prisma.run.update({ where: { id: runId }, data: { status: 'running', executor: 'playwright', startedAt } })
-  emitRunEvent(runId, 'run.started', { runId })
+  emitRunEvent(runId, 'run.started', { runId }, ownerUserId)
 
+  let activeVault: SecretVault | undefined
   try {
     const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
     const { policy, vault, savedStorageState, primaryCred, runRoleSlug, availableCredentials } =
       await buildWebsiteExecutionContext(run.task.website, run.task.roleId, {
         skipSavedSession: authGoal,
       })
+    activeVault = vault
 
     return await executeAutonomousRun({
       run,
@@ -1142,14 +1208,18 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       return { cancelled: true }
     }
     const finishedAt = new Date()
-    const errMsg = publicErrorMessage(err)
+    const rawErrMsg = publicErrorMessage(err)
+    const errMsg = activeVault ? activeVault.scrub(rawErrMsg) : rawErrMsg
+    const rawExtraMsg =
+      err?.message && err.message !== rawErrMsg ? String(err.message).slice(0, 300) : ''
+    const cleanExtraMsg = rawExtraMsg ? (activeVault ? activeVault.scrub(rawExtraMsg) : rawExtraMsg) : ''
     await prisma.runFinding.create({
       data: {
         runId,
         category: 'console_network',
         severity: 'critical',
         title: 'Autonomous Run Error',
-        detail: `${errMsg}${err?.message && err.message !== errMsg ? ` (${String(err.message).slice(0, 300)})` : ''}`,
+        detail: `${errMsg}${cleanExtraMsg ? ` (${cleanExtraMsg})` : ''}`,
       },
     }).catch(() => {})
     const [stepLogs, findings] = await Promise.all([
@@ -1220,15 +1290,23 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       },
     })
     await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
-    emitRunEvent(runId, 'run.finished', {
-      ...erroredRun,
-      taskTitle: run.task.title,
-      websiteName: run.task.website.name,
-      environment: run.task.website.environment,
-      overview,
-      report: { id: report.id },
-    })
+    emitRunEvent(
+      runId,
+      'run.finished',
+      {
+        ...erroredRun,
+        taskTitle: run.task.title,
+        websiteName: run.task.website.name,
+        environment: run.task.website.environment,
+        overview,
+        report: { id: report.id },
+      },
+      ownerUserId
+    )
     throw err
+  } finally {
+    runPromptSubmissionCounts.delete(runId)
+    resolvedPromptRequestIds.delete(runId)
   }
 }
 
@@ -1277,6 +1355,25 @@ export function resolveRunApproval(runId: string, approvalId: string, approved: 
   return true
 }
 
+const MAX_PROMPT_SUBMISSIONS_PER_RUN = 5
+export type PromptResolveResult = 'ok' | 'rate_limited' | 'ignored'
+
+const runPromptSubmissionCounts = new Map<string, number>()
+const resolvedPromptRequestIds = new Map<string, Set<string>>()
+
+function isRequestResolved(runId: string, requestId: string): boolean {
+  return resolvedPromptRequestIds.get(runId)?.has(requestId) ?? false
+}
+
+function markRequestResolved(runId: string, requestId: string) {
+  let set = resolvedPromptRequestIds.get(runId)
+  if (!set) {
+    set = new Set<string>()
+    resolvedPromptRequestIds.set(runId, set)
+  }
+  set.add(requestId)
+}
+
 const pendingCredentialRequests = new Map<
   string,
   { runId: string; prompt: CredentialPrompt; resolve: (res: CredentialResponse | null) => void }
@@ -1296,12 +1393,25 @@ export function resolveRunCredentialRequest(
   runId: string,
   requestId: string,
   response: CredentialResponse
-): boolean {
+): PromptResolveResult {
+  if (isRequestResolved(runId, requestId)) return 'ignored'
   const entry = pendingCredentialRequests.get(requestId)
-  if (!entry || entry.runId !== runId) return false
+  if (!entry || entry.runId !== runId) return 'ignored'
+  if (new Date(entry.prompt.expiresAt).getTime() <= Date.now()) {
+    pendingCredentialRequests.delete(requestId)
+    markRequestResolved(runId, requestId)
+    entry.resolve(null)
+    return 'ignored'
+  }
+  const used = runPromptSubmissionCounts.get(runId) ?? 0
+  if (used >= MAX_PROMPT_SUBMISSIONS_PER_RUN) {
+    return 'rate_limited'
+  }
+  runPromptSubmissionCounts.set(runId, used + 1)
+  markRequestResolved(runId, requestId)
   pendingCredentialRequests.delete(requestId)
   entry.resolve(response)
-  return true
+  return 'ok'
 }
 
 const pendingOtpRequests = new Map<
@@ -1323,10 +1433,23 @@ export function resolveRunOtpRequest(
   runId: string,
   requestId: string,
   response: OtpResponse
-): boolean {
+): PromptResolveResult {
+  if (isRequestResolved(runId, requestId)) return 'ignored'
   const entry = pendingOtpRequests.get(requestId)
-  if (!entry || entry.runId !== runId) return false
+  if (!entry || entry.runId !== runId) return 'ignored'
+  if (new Date(entry.prompt.expiresAt).getTime() <= Date.now()) {
+    pendingOtpRequests.delete(requestId)
+    markRequestResolved(runId, requestId)
+    entry.resolve(null)
+    return 'ignored'
+  }
+  const used = runPromptSubmissionCounts.get(runId) ?? 0
+  if (used >= MAX_PROMPT_SUBMISSIONS_PER_RUN) {
+    return 'rate_limited'
+  }
+  runPromptSubmissionCounts.set(runId, used + 1)
+  markRequestResolved(runId, requestId)
   pendingOtpRequests.delete(requestId)
   entry.resolve(response)
-  return true
+  return 'ok'
 }

@@ -305,7 +305,7 @@ export const runsService = {
       update: { passRate: 0, summary: { stoppedByUser: true } },
       create: { runId, passRate: 0, summary: { stoppedByUser: true } },
     })
-    emitRunEvent(runId, 'run.cancelled', updated)
+    emitRunEvent(runId, 'run.cancelled', updated, run.triggeredById)
     return updated
   },
 
@@ -326,8 +326,39 @@ export const runsService = {
     requestId: string,
     payload: CredentialResponse
   ) {
-    const ok = resolveRunCredentialRequest(runId, requestId, payload)
-    if (!ok) {
+    if (payload.action === 'use_saved') {
+      if (!payload.credentialId) {
+        throw new AppError(400, 'INVALID_CREDENTIAL', 'credentialId is required for use_saved')
+      }
+      const run = await prisma.run.findUnique({
+        where: { id: runId },
+        select: { task: { select: { websiteId: true } } },
+      })
+      if (!run) {
+        throw new AppError(404, 'NOT_FOUND', 'Run not found')
+      }
+      const ownedCred = await prisma.credential.findFirst({
+        where: { id: payload.credentialId, websiteId: run.task.websiteId },
+        select: { id: true },
+      })
+      if (!ownedCred) {
+        throw new AppError(
+          404,
+          'CREDENTIAL_NOT_FOUND',
+          'Credential does not belong to this website'
+        )
+      }
+    }
+
+    const result = resolveRunCredentialRequest(runId, requestId, payload)
+    if (result === 'rate_limited') {
+      throw new AppError(
+        429,
+        'TOO_MANY_REQUESTS',
+        'Maximum credential/OTP submissions (5) reached for this run'
+      )
+    }
+    if (result !== 'ok') {
       throw new AppError(
         404,
         'CREDENTIAL_REQUEST_NOT_FOUND',
@@ -338,8 +369,15 @@ export const runsService = {
   },
 
   async respondToOtpRequest(runId: string, requestId: string, payload: OtpResponse) {
-    const ok = resolveRunOtpRequest(runId, requestId, payload)
-    if (!ok) {
+    const result = resolveRunOtpRequest(runId, requestId, payload)
+    if (result === 'rate_limited') {
+      throw new AppError(
+        429,
+        'TOO_MANY_REQUESTS',
+        'Maximum credential/OTP submissions (5) reached for this run'
+      )
+    }
+    if (result !== 'ok') {
       throw new AppError(
         404,
         'OTP_REQUEST_NOT_FOUND',
