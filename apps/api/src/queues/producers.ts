@@ -212,6 +212,7 @@ async function executeAutonomousRun(params: {
   vault: SecretVault
   savedStorageState: any
   primaryCred?: { loginUrl: string; username: string; password: string }
+  primaryCredId?: string
   runRoleSlug: string
   availableCredentials: SavedCredentialOption[]
 }) {
@@ -223,6 +224,7 @@ async function executeAutonomousRun(params: {
     vault,
     savedStorageState,
     primaryCred,
+    primaryCredId,
     runRoleSlug,
     availableCredentials,
   } = params
@@ -337,6 +339,9 @@ async function executeAutonomousRun(params: {
   let totalSteps = 0
   let passedSteps = 0
   let activeRoleSlug = runRoleSlug
+  let activeCredentialId: string | undefined = primaryCredId
+  let ephemeralCustomSession = false
+  let pendingCustomLoginCred: { roleName: string; username: string; password: string } | null = null
 
   const result = await runAutonomous(
     {
@@ -364,11 +369,39 @@ async function executeAutonomousRun(params: {
         telemetry: prepared.telemetry,
         initialObservation: prepared.observation,
       },
-      onSaveStorageState: (st) => saveSessionState(run.task.websiteId, activeRoleSlug, st),
+      onSaveStorageState: (st) => {
+        if (ephemeralCustomSession) return
+        saveSessionState(run.task.websiteId, activeCredentialId || activeRoleSlug, st)
+      },
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
     },
     {
       shouldCancel: () => signal.aborted,
+      onLoginVerified: async () => {
+        if (!pendingCustomLoginCred) return
+        const credToSave = pendingCustomLoginCred
+        pendingCustomLoginCred = null
+        try {
+          const saved = await upsertWebsiteCredential(run.task.websiteId, {
+            roleName: credToSave.roleName,
+            username: credToSave.username,
+            password: credToSave.password,
+          })
+          activeCredentialId = saved.id
+          activeRoleSlug = secretKey(saved.roleName || 'user')
+          ephemeralCustomSession = false
+          emitRunEvent(runId, 'run.credential_saved', {
+            websiteId: run.task.websiteId,
+            roleName: saved.roleName,
+            username: saved.username,
+          })
+        } catch (err) {
+          logger.warn(
+            { err, runId, websiteId: run.task.websiteId },
+            'Failed to persist verified custom credentials to website config'
+          )
+        }
+      },
       onRegistrationCredentialsCaptured: async (cred) => {
         try {
           const saved = await upsertWebsiteCredential(run.task.websiteId, {
@@ -376,6 +409,9 @@ async function executeAutonomousRun(params: {
             username: cred.username,
             password: cred.password,
           })
+          activeCredentialId = saved.id
+          activeRoleSlug = secretKey(saved.roleName || 'user')
+          ephemeralCustomSession = false
           emitRunEvent(runId, 'run.credential_saved', {
             websiteId: run.task.websiteId,
             roleName: saved.roleName,
@@ -528,6 +564,9 @@ async function executeAutonomousRun(params: {
             vault.set('user.username', u)
             vault.set('user.password', p)
             activeRoleSlug = secretKey(row.role?.name || 'user')
+            activeCredentialId = row.id
+            ephemeralCustomSession = false
+            pendingCustomLoginCred = null
             chosenUsername = u
             ok = true
           }
@@ -543,28 +582,16 @@ async function executeAutonomousRun(params: {
           vault.set('user.username', u)
           vault.set('user.password', p)
           activeRoleSlug = secretKey(response.roleName || 'user')
+          activeCredentialId = undefined
+          ephemeralCustomSession = response.saveToWebsite === false
           chosenUsername = u
           ok = true
 
-          if (response.saveToWebsite !== false) {
-            try {
-              const saved = await upsertWebsiteCredential(run.task.websiteId, {
-                roleName: response.roleName || 'User',
-                username: u,
-                password: p,
-              })
-              emitRunEvent(runId, 'run.credential_saved', {
-                websiteId: run.task.websiteId,
-                roleName: saved.roleName,
-                username: saved.username,
-              })
-            } catch (err) {
-              logger.warn(
-                { err, runId, websiteId: run.task.websiteId },
-                'Failed to persist custom credentials to website config'
-              )
-            }
-          }
+          // Defer persistence until AuthController verifies post-login authentication
+          pendingCustomLoginCred =
+            response.saveToWebsite !== false
+              ? { roleName: response.roleName || 'User', username: u, password: p }
+              : null
         }
 
         emitRunEvent(
@@ -1014,8 +1041,10 @@ export async function buildWebsiteExecutionContext(
 
   const loginPath = new URL(website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')
   const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
+  const primaryCredId = roleId && creds[0] ? creds[0].id : undefined
   const savedStorageState = !options.skipSavedSession
-    ? loadSavedSession(website.id, runRoleSlug)
+    ? (primaryCredId ? loadSavedSession(website.id, primaryCredId) : undefined) ||
+      loadSavedSession(website.id, runRoleSlug)
     : undefined
   const primaryCred =
     roleId && creds[0]
@@ -1033,7 +1062,7 @@ export async function buildWebsiteExecutionContext(
     allowedMutations: [{ method: 'POST', path: loginPath }],
   }
 
-  return { policy, vault, savedStorageState, primaryCred, runRoleSlug, availableCredentials }
+  return { policy, vault, savedStorageState, primaryCred, primaryCredId, runRoleSlug, availableCredentials }
 }
 
 async function upsertWebsiteCredential(
@@ -1193,10 +1222,17 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   let activeVault: SecretVault | undefined
   try {
     const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
-    const { policy, vault, savedStorageState, primaryCred, runRoleSlug, availableCredentials } =
-      await buildWebsiteExecutionContext(run.task.website, run.task.roleId, {
-        skipSavedSession: authGoal,
-      })
+    const {
+      policy,
+      vault,
+      savedStorageState,
+      primaryCred,
+      primaryCredId,
+      runRoleSlug,
+      availableCredentials,
+    } = await buildWebsiteExecutionContext(run.task.website, run.task.roleId, {
+      skipSavedSession: authGoal,
+    })
     activeVault = vault
 
     return await executeAutonomousRun({
@@ -1207,6 +1243,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       vault,
       savedStorageState,
       primaryCred: !authGoal ? primaryCred : undefined,
+      primaryCredId: !authGoal ? primaryCredId : undefined,
       runRoleSlug,
       availableCredentials,
     })

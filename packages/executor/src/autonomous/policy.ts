@@ -7,9 +7,10 @@ export type PolicyVerdict =
   | { kind: 'needs_approval'; reason: string }
 
 const DESTRUCTIVE =
-  /\b(delete|remove|destroy|deactivate|deactive|archive|revoke|reset|purge|terminate|log ?out|sign ?out)\b/i
+  /\b(delete|remove|destroy|deactivate|deactive|archive|revoke|reset|purge|terminate|log\s*out|sign\s*out|cancel\s+(?:subscription|order|plan|membership)|trash|discard|unsubscribe|close\s+account|unlink|disconnect|clear\s+all|empty\s+cart|place\s+order|pay\s+now|publish|send\s+(?:campaign|email|broadcast))\b/i
+
 const BENIGN_RESET_RE =
-  /\breset\s+(?:filters?|search|form|view|sorting|sort|selection|fields?|table|zoom|layout|password)\b/i
+  /\b(?:reset|remove)\s+(?:filters?|search|form|view|sorting|sort|selection|fields?|table|zoom|layout|password)\b/i
 
 function isDestructiveText(s: string): boolean {
   return DESTRUCTIVE.test(s.replace(BENIGN_RESET_RE, ''))
@@ -28,6 +29,23 @@ export class ActionPolicy {
     private loginPath?: string,
     private formValidation: 'auto' | 'always' | 'off' = 'auto'
   ) {}
+
+  private gateDestructive(label: string, item?: ChecklistItem): PolicyVerdict {
+    const mode = this.cfg.allowDestructive ? 'allow' : (this.cfg.destructiveMode ?? 'ask_approval')
+    if (mode === 'allow') return { kind: 'allow' }
+    const explicitlyAllowed = Boolean(item && this.cfg.allowedDestructive.includes(item.id))
+    if (explicitlyAllowed) return { kind: 'allow' }
+    if (mode === 'ask_approval') {
+      return {
+        kind: 'needs_approval',
+        reason: `Destructive action "${label}" requires approval`,
+      }
+    }
+    return {
+      kind: 'block',
+      reason: `Destructive action "${label}" blocked (destructiveMode=block)`,
+    }
+  }
 
   check(a: AgentAction, obs: Observation, item?: ChecklistItem): PolicyVerdict {
     if (
@@ -54,16 +72,18 @@ export class ActionPolicy {
         if (normOrigin(u.origin) !== normOrigin(this.origin)) {
           return { kind: 'block', reason: `Off-origin navigation blocked (${u.origin})` }
         }
-        const normTarget = u.pathname.replace(/\/+$/, '') || '/'
-        const normLogin = this.loginPath ? this.loginPath.replace(/\/+$/, '') : undefined
+        const normTarget = u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+        const normLogin = this.loginPath
+          ? this.loginPath.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+          : undefined
         const isLoginRoute = Boolean(normLogin && normTarget === normLogin)
         const allowsAll = this.scope.pathPrefixes.some((p) => p.trim() === '/')
         const inScope =
           allowsAll ||
           isLoginRoute ||
           this.scope.pathPrefixes.some((p) => {
-            const clean = p.replace(/\/+$/, '')
-            return clean ? normTarget.startsWith(clean) || normTarget.includes(clean) : true
+            const clean = p.replace(/\/{2,}/g, '/').replace(/\/+$/, '')
+            return clean ? normTarget === clean || normTarget.startsWith(`${clean}/`) : true
           })
         if (!inScope) {
           return { kind: 'block', reason: `Navigation "${u.pathname}" left allowed scope` }
@@ -74,10 +94,21 @@ export class ActionPolicy {
       return { kind: 'allow' }
     }
 
-    const targetId = a.type === 'standardChecks' ? a.formAgentId : a.agentId
+    const itemIsDestructive = Boolean(item && (item.risk === 'destructive' || item.kind === 'destructive'))
+
+    if (a.type === 'standardChecks') {
+      const submitEl = obs.elements.find((e) => e.id === a.formAgentId)
+      const submitLabel = submitEl?.name || a.formAgentId
+      if ((submitEl && isDestructiveText(submitEl.name)) || itemIsDestructive) {
+        return this.gateDestructive(submitLabel, item)
+      }
+      return { kind: 'allow' }
+    }
+
+    const targetId = a.agentId
     if (targetId) {
       const el = obs.elements.find((e) => e.id === targetId)
-      if (!el && a.type !== 'standardChecks') {
+      if (!el) {
         return { kind: 'block', reason: `Unknown agentId "${targetId}"` }
       }
       if (a.type === 'fill') {
@@ -87,7 +118,7 @@ export class ActionPolicy {
           return { kind: 'block', reason: 'fill action must provide exactly one of value or valueRef' }
         }
       }
-      if (el && a.type === 'click') {
+      if (a.type === 'click') {
         if (el.role === 'link') {
           const urlMatch = (el.actionHint || '').match(/https?:\/\/[^\s"'<>]+/i)
           if (urlMatch) {
@@ -104,28 +135,27 @@ export class ActionPolicy {
             }
           }
         }
-        const isDestructiveLabel =
-          isDestructiveText(el.name) || isDestructiveText(el.actionHint || '')
+        const isDestructiveLabel = isDestructiveText(el.name)
         const inDestructiveDialog =
           obs.dialogs.some((d) => isDestructiveText(d.title)) &&
           /\b(yes|confirm|ok|proceed|continue)\b/i.test(el.name)
+        const destructiveByItem =
+          itemIsDestructive && ['button', 'submit', 'link'].includes(el.role)
 
-        const mode = this.cfg.allowDestructive ? 'allow' : (this.cfg.destructiveMode ?? 'ask_approval')
-        if ((isDestructiveLabel || inDestructiveDialog) && mode !== 'allow') {
-          const explicitlyAllowed = Boolean(item && this.cfg.allowedDestructive.includes(item.id))
-          if (!explicitlyAllowed) {
-            const label = el.name || el.actionHint || targetId
-            if (mode === 'ask_approval') {
-              return {
-                kind: 'needs_approval',
-                reason: `Destructive action "${label}" requires approval`,
-              }
-            }
-            return {
-              kind: 'block',
-              reason: `Destructive action "${label}" blocked (destructiveMode=block)`,
-            }
-          }
+        if (isDestructiveLabel || inDestructiveDialog || destructiveByItem) {
+          return this.gateDestructive(el.name || targetId, item)
+        }
+      } else if (a.type === 'select') {
+        if (isDestructiveText(a.option) || isDestructiveText(el.name)) {
+          return this.gateDestructive(a.option || el.name || targetId, item)
+        }
+      } else if (a.type === 'check') {
+        if (isDestructiveText(el.name)) {
+          return this.gateDestructive(el.name || targetId, item)
+        }
+      } else if (a.type === 'press' && a.key.toLowerCase() === 'enter') {
+        if (isDestructiveText(el.name) || itemIsDestructive) {
+          return this.gateDestructive(el.name || targetId, item)
         }
       }
     }

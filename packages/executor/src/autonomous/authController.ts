@@ -34,6 +34,7 @@ export interface AuthPromptHooks {
     roleName: string
     sourceUrl: string
   }) => Promise<void> | void
+  onLoginVerified?: () => Promise<void> | void
   shouldCancel?: () => Promise<boolean> | boolean
 }
 
@@ -305,6 +306,8 @@ export class AuthController {
   private otpPromptKey = ''
   private otpRetries = 0
   private lastOtpFailureReason = ''
+  private loggedOutInRun = false
+  private usedDummyRegistration = false
   private readonly hasRegistrationGoal: boolean
   readonly regCapture = {
     email: '',
@@ -320,6 +323,15 @@ export class AuthController {
       /\b(new\s+user|fresh\s+user|sign\s*up|register|registration|create\s+account)\b/i.test(
         opts.goal
       )
+  }
+
+  markLoggedOut(): void {
+    this.loggedOutInRun = true
+    this.loginState = 'unknown'
+  }
+
+  get isVerifiedAuthenticated(): boolean {
+    return this.loginState === 'verified' && !this.loggedOutInRun && !this.usedDummyRegistration
   }
 
   syncPreparedAutoLogin(autoLoggedIn: boolean, hadAutoAuth: boolean): void {
@@ -411,6 +423,7 @@ export class AuthController {
       return 'provided'
     }
     this.regState = 'dummy'
+    this.usedDummyRegistration = true
     pendingNotes.push(
       'User skipped custom registration credentials. Proceed with a unique dummy email (e.g. qa_user4821@example.com) and strong password (e.g. QaPass123!).'
     )
@@ -834,6 +847,9 @@ export class AuthController {
     ) {
       return
     }
+    if (this.regState !== 'provided') {
+      this.usedDummyRegistration = true
+    }
     this.regCapture.saved = true
     this.regState = 'completed'
     const capturedUsername = this.regCapture.email || this.regCapture.username
@@ -853,7 +869,7 @@ export class AuthController {
     }
   }
 
-  evaluatePostAction(
+  async evaluatePostAction(
     obs: Observation,
     post: Observation,
     stepId: string,
@@ -861,7 +877,7 @@ export class AuthController {
     flags: { attemptedLoginClickInTurn: boolean; attemptedOtpSubmitInTurn: boolean },
     memory: RunMemory,
     pendingNotes: string[]
-  ): 'ok' | 'auth_lost' {
+  ): Promise<'ok' | 'auth_lost'> {
     if (flags.attemptedLoginClickInTurn) {
       if (
         !isLoginPromptVisible(post) &&
@@ -870,9 +886,11 @@ export class AuthController {
       ) {
         memory.creditLoginStep(stepId)
         this.loginState = 'verified'
+        this.loggedOutInRun = false
         if (this.userSelectedCredentials) {
           this.hasCompletedLiveLogin = true
         }
+        await this.opts.hooks.onLoginVerified?.()
       } else if (this.loginState === 'attempting' || this.userSelectedCredentials) {
         if (this.hasCompletedLiveLogin) {
           this.liveAutoReloginCount++
@@ -929,9 +947,11 @@ export class AuthController {
     ) {
       memory.creditLoginStep(stepId)
       this.loginState = 'verified'
+      this.loggedOutInRun = false
       if (this.userSelectedCredentials) {
         this.hasCompletedLiveLogin = true
       }
+      await this.opts.hooks.onLoginVerified?.()
     }
 
     return 'ok'

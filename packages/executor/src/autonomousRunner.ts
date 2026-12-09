@@ -99,6 +99,7 @@ export interface AutonomousHooks {
     cancelled?: boolean
   }>
   onRegistrationCredentialsCaptured?: (cred: CapturedRegistrationCredential) => Promise<void> | void
+  onLoginVerified?: () => Promise<void> | void
   shouldCancel?: () => Promise<boolean> | boolean
 }
 
@@ -338,6 +339,8 @@ export async function runAutonomous(
     onFrame: opts.onFrame,
   })
 
+  let latestObs: Observation | undefined
+
   try {
     let obs: Observation
 
@@ -409,8 +412,10 @@ export async function runAutonomous(
     let activeEmptySectionKey = ''
     let emptySectionFinishNudges = 0
     let expandRegionForNextObs: 'main' | 'sidebar' | undefined
+    let consecutiveChallengeTurns = 0
 
     while (true) {
+      latestObs = obs
       if (await hooks.shouldCancel?.()) {
         reason = 'cancelled'
         break
@@ -428,6 +433,32 @@ export async function runAutonomous(
         if (!activePage.isClosed()) {
           activeTelemetry = attachTelemetry(activePage, origin)
         }
+      }
+
+      if (obs.challenge?.detected) {
+        consecutiveChallengeTurns++
+        const isInterstitial =
+          obs.challenge.kind === 'cloudflare' || obs.challenge.kind === 'bot_challenge'
+        const hasInteractiveMainCtrls = obs.elements.some(
+          (e) =>
+            (e.region === 'main' || e.region === 'modal') &&
+            ['textbox', 'combobox', 'checkbox', 'radio', 'button', 'submit'].includes(e.role) &&
+            e.state.enabled
+        )
+        if (isInterstitial || consecutiveChallengeTurns >= 2 || !hasInteractiveMainCtrls) {
+          reason = 'blocked_by_challenge'
+          llmError = `Blocked by ${obs.challenge.kind} challenge: ${obs.challenge.detail}`
+          for (const item of memory.scope.items) {
+            if (item.status === 'pending' || item.status === 'in_progress') {
+              memory.transition(item.id, 'blocked', { reason: llmError, force: true })
+            }
+          }
+          await hooks.onChecklist?.(memory.scope)
+          await hooks.onBudget?.(budget.snapshot())
+          break
+        }
+      } else {
+        consecutiveChallengeTurns = 0
       }
 
       const passiveAuth = await auth.handlePassiveObservation(activePage, obs, pendingNotes)
@@ -935,6 +966,7 @@ export async function runAutonomous(
           break
         }
 
+        let approvedDestructiveForAction = false
         const verdict = actionPolicy.check(action, currentObs, memory.item(decision.checklistItemId))
         if (verdict.kind === 'block') {
           blockedReasons.push(verdict.reason)
@@ -967,6 +999,7 @@ export async function runAutonomous(
             barrierNote(actionIdx, `destructive approval for ${action.type} was denied`)
             break
           }
+          approvedDestructiveForAction = true
         }
 
         if (
@@ -991,21 +1024,31 @@ export async function runAutonomous(
           if (!turnPreFeedback) turnPreFeedback = preActionFeedback
         }
         const actionStartedAt = Date.now()
-        const res = await act(
-          activePage,
-          action,
-          currentObs,
-          opts.policy.baseUrl,
-          opts.vault,
-          hooks.onStandardCheck
-            ? (stdRes) =>
-                hooks.onStandardCheck!(stdRes, {
-                  autonomousStepId: stepId,
-                  checklistItemId: decision.checklistItemId,
-                })
-            : undefined,
-          { afterMutation: mutatedInTurn }
-        )
+        if (approvedDestructiveForAction) {
+          activeTelemetry.setApprovedDestructiveWindow(true)
+        }
+        let res: Awaited<ReturnType<typeof act>>
+        try {
+          res = await act(
+            activePage,
+            action,
+            currentObs,
+            opts.policy.baseUrl,
+            opts.vault,
+            hooks.onStandardCheck
+              ? (stdRes) =>
+                  hooks.onStandardCheck!(stdRes, {
+                    autonomousStepId: stepId,
+                    checklistItemId: decision.checklistItemId,
+                  })
+              : undefined,
+            { afterMutation: mutatedInTurn }
+          )
+        } finally {
+          if (approvedDestructiveForAction) {
+            activeTelemetry.setApprovedDestructiveWindow(false)
+          }
+        }
         const actionEndedAt = Date.now()
         lastActionStartedAt = actionStartedAt
         lastActionEndedAt = actionEndedAt
@@ -1145,6 +1188,12 @@ export async function runAutonomous(
             clickedCropConfirmInTurn = true
           }
           const clickedLabel = targetEl?.name || ''
+          if (
+            (action.type === 'click' || (action.type === 'press' && action.key.toLowerCase() === 'enter')) &&
+            /\b(log\s*out|sign\s*out)\b/i.test(clickedLabel)
+          ) {
+            auth.markLoggedOut()
+          }
           const isLoginActionClick =
             isLoginPromptVisible(currentObs) || /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel)
           if (action.type === 'click' && isLoginActionClick) {
@@ -1365,7 +1414,7 @@ export async function runAutonomous(
         lastUploadTargetKey = ''
       }
 
-      const postAuthRes = auth.evaluatePostAction(
+      const postAuthRes = await auth.evaluatePostAction(
         obs,
         post,
         stepId,
@@ -1559,6 +1608,7 @@ export async function runAutonomous(
 
       prevObs = obs
       obs = post
+      latestObs = post
 
       const stall = memory.checkStall()
       if (stall === 'stuck') {
@@ -1572,8 +1622,19 @@ export async function runAutonomous(
     }
   } finally {
     session.context.off('page', onNewPage)
+    const nonSaveReasons = new Set<string>([
+      'auth_lost',
+      'llm_failure',
+      'cancelled',
+      'fatal_error',
+      'blocked_by_challenge',
+    ])
+    const canSaveSession =
+      auth.isVerifiedAuthenticated &&
+      !nonSaveReasons.has(reason) &&
+      (!latestObs || (!isLoginPromptVisible(latestObs) && !isOtpPromptVisible(latestObs).visible))
     videoPath = await session.close({
-      saveStorageState: reason !== 'cancelled',
+      saveStorageState: canSaveSession,
       onSaveStorageState: opts.onSaveStorageState,
     })
   }

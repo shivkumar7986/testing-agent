@@ -130,6 +130,12 @@ export interface ObservedFormSummary {
   nextBtn?: { id: string; name: string; enabled: boolean }
 }
 
+export interface ChallengeInfo {
+  detected: boolean
+  kind: 'recaptcha' | 'hcaptcha' | 'turnstile' | 'cloudflare' | 'bot_challenge'
+  detail: string
+}
+
 export interface Observation {
   url: string
   pathname: string
@@ -164,6 +170,7 @@ export interface Observation {
   }
   crossOriginFrames: string[]
   truncatedRegions?: Partial<Record<ElementRegion, number>>
+  challenge?: ChallengeInfo
   fingerprint: string
   structuralFp: string
   telemetry: TelemetrySnapshot
@@ -2824,6 +2831,78 @@ async function observeFrameElements(
           ? fullBodyText
           : `${fullBodyText.slice(0, 14000)} ... ${fullBodyText.slice(-10000)}`
 
+      let challenge: ChallengeInfo | undefined
+      if (withSummary) {
+        const titleStr = norm(document.title || '')
+        const bodyLead = norm(document.body?.innerText || '').slice(0, 1200)
+        const cfEl = document.querySelector('#cf-challenge-running, #challenge-form, .cf-browser-verification')
+        const cfMatch =
+          /\b(just\s+a\s+moment|attention\s+required)\b/i.test(titleStr) ||
+          /\b(checking\s+your\s+browser|checking\s+if\s+the\s+site\s+connection\s+is\s+secure)\b/i.test(
+            bodyLead
+          )
+        const genericBotMatch =
+          /\b(verify\s+you\s+are\s+human|please\s+complete\s+the\s+security\s+check|prove\s+you\s+are\s+not\s+a\s+robot)\b/i.test(
+            `${titleStr} ${bodyLead}`
+          )
+        if (cfEl && isVis(cfEl)) {
+          challenge = {
+            detected: true,
+            kind: 'cloudflare',
+            detail: norm(cfEl.textContent || titleStr || 'Cloudflare browser challenge').slice(0, 180),
+          }
+        } else if (cfMatch) {
+          challenge = {
+            detected: true,
+            kind: 'cloudflare',
+            detail: (titleStr || bodyLead.slice(0, 120) || 'Cloudflare security check').slice(0, 180),
+          }
+        } else if (genericBotMatch) {
+          challenge = {
+            detected: true,
+            kind: 'bot_challenge',
+            detail: (titleStr || bodyLead.slice(0, 120) || 'Bot verification challenge').slice(0, 180),
+          }
+        } else {
+          const turnstileNode = Array.from(
+            document.querySelectorAll(
+              'iframe[src*="challenges.cloudflare.com" i], .cf-turnstile, [data-turnstile-callback]'
+            )
+          ).find((n) => isVis(n))
+          const hcaptchaNode = Array.from(
+            document.querySelectorAll('iframe[src*="hcaptcha" i], .h-captcha')
+          ).find((n) => isVis(n))
+          const recaptchaNode = Array.from(
+            document.querySelectorAll('iframe[src*="recaptcha" i], .g-recaptcha')
+          ).find((n) => {
+            if (!isVis(n)) return false
+            const src = n.getAttribute('src') || ''
+            if (/recaptcha\/(?:api2|enterprise)\/bframe/i.test(src)) return true
+            const r = n.getBoundingClientRect()
+            return r.width >= 100 && r.height >= 40
+          })
+          if (turnstileNode) {
+            challenge = {
+              detected: true,
+              kind: 'turnstile',
+              detail: 'Visible Cloudflare Turnstile challenge widget',
+            }
+          } else if (hcaptchaNode) {
+            challenge = {
+              detected: true,
+              kind: 'hcaptcha',
+              detail: 'Visible hCaptcha challenge widget',
+            }
+          } else if (recaptchaNode) {
+            challenge = {
+              detected: true,
+              kind: 'recaptcha',
+              detail: 'Visible reCAPTCHA challenge widget',
+            }
+          }
+        }
+      }
+
       return {
         url: window.location.href,
         pathname: `${window.location.pathname}${window.location.search}`,
@@ -2847,6 +2926,7 @@ async function observeFrameElements(
         uploadedPreviewSig,
         elements,
         truncatedRegions,
+        challenge,
         nextIdx: idx,
         formState,
         pager,
@@ -3008,6 +3088,7 @@ export async function observe(
     scroll: mainRaw.scroll,
     crossOriginFrames,
     ...(truncatedRegions ? { truncatedRegions } : {}),
+    ...(mainRaw.challenge?.detected ? { challenge: mainRaw.challenge } : {}),
     fingerprint,
     structuralFp,
     telemetry: telemetrySnap,
@@ -3113,6 +3194,9 @@ export function serializeObservation(
           'PAGE_SECTIONS:',
           ...obs.sectionSummaries.slice(0, 6).map((s) => `  - [${esc(s.heading)}]: ${esc(s.snippet)}`),
         ]
+      : []),
+    ...(obs.challenge?.detected
+      ? [`CHALLENGE: [${obs.challenge.kind}] ${esc(obs.challenge.detail)}`]
       : []),
     ...(obs.pageType === 'form_progressive'
       ? [

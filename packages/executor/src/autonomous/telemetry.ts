@@ -25,6 +25,7 @@ export interface TelemetrySnapshot {
 export interface TelemetryCollector {
   drain(): TelemetrySnapshot
   window(startMs: number, endMs: number, baseOrigin?: string): TelemetryRequestEntry[]
+  setApprovedDestructiveWindow(active: boolean): void
 }
 
 export function normalizeOrigin(urlStr: string): string {
@@ -50,6 +51,7 @@ export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryColle
   let consoleErrors: string[] = []
   let failedRequests: TelemetrySnapshot['failedRequests'] = []
   let dialogMessages: string[] = []
+  let approvedDestructiveWindow = false
   const requestLog: TelemetryRequestEntry[] = []
   const reqMap = new WeakMap<Request, TelemetryRequestEntry>()
 
@@ -68,12 +70,14 @@ export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryColle
     const txt = dialog.message().replace(/\s+/g, ' ').trim().slice(0, 240)
     const dtype = dialog.type()
     const isDestructive = DESTRUCTIVE_DIALOG_RE.test(txt)
+    const shouldAccept =
+      dtype === 'alert' || (dtype === 'confirm' && (!isDestructive || approvedDestructiveWindow))
     if (txt) {
       dialogMessages.push(
-        `Browser ${dtype} (${isDestructive ? 'dismissed' : 'accepted'}): ${txt}`
+        `Browser ${dtype} (${shouldAccept ? 'accepted' : 'dismissed'}): ${txt}`
       )
     }
-    if (dtype === 'alert' || (dtype === 'confirm' && !isDestructive)) {
+    if (shouldAccept) {
       void dialog.accept().catch(() => {})
     } else {
       void dialog.dismiss().catch(() => {})
@@ -202,6 +206,9 @@ export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryColle
           return targetOrigin ? normalizeOrigin(entry.url) === targetOrigin : entry.sameOrigin
         })
         .map((entry) => ({ ...entry }))
+    },
+    setApprovedDestructiveWindow(active: boolean): void {
+      approvedDestructiveWindow = active
     },
   }
 }

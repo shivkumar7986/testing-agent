@@ -236,7 +236,7 @@ export async function launchSession(
         if (cdp) {
           await cdp.send('Page.stopScreencast').catch(() => { })
         }
-        if (closeOpts?.saveStorageState && closeOpts.onSaveStorageState) {
+        if (closeOpts?.saveStorageState && closeOpts.onSaveStorageState && !page.isClosed()) {
           const stillOnLogin = await page
             .locator('input[type="password"]')
             .first()
