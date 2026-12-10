@@ -24,6 +24,7 @@ export interface VerifyOutcome {
 export interface VerifyContext {
   isSubmission?: boolean
   isPostRegLoginVerify?: boolean
+  isRegistrationGoal?: boolean
   sawLoader?: boolean
   stillLoading?: boolean
   waitedMs?: number
@@ -816,7 +817,18 @@ export async function verifyExpectation(
     const modalClosed = post.dialogs.length < pre.dialogs.length
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
-    if (ctx.isPostRegLoginVerify) {
+    const hasLoginDialogPre = pre.dialogs.some(
+      (d) =>
+        /\b(log\s*in|sign\s*in|login|auth)\b/i.test(d.title || '') &&
+        !/\b(regist\w*|sign[\s-]*up|create\s+account)\b/i.test(d.title || '')
+    )
+    const isLoginFormPre =
+      Boolean(ctx.isPostRegLoginVerify) ||
+      hasLoginDialogPre ||
+      isAuthViewPre ||
+      /\b(log\s*in|sign\s*in)\b/i.test(label)
+
+    if (ctx.isPostRegLoginVerify || (ctx.isRegistrationGoal && isLoginFormPre)) {
       const has5xxServerError =
         failedSubmissionReqs.some((r) => r.status >= 500) ||
         sameOriginFailedReqs.some((r) => r.status >= 500)

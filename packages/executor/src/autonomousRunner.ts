@@ -325,6 +325,9 @@ export async function runAutonomous(
     /\b(complete|better|improve|fill\s+out\s+(?:the\s+)?profile|all\s+sections)\b/i.test(
       opts.config.goal
     )
+  const isRegistrationGoal = /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+)?account|join)\b/i.test(
+    opts.config.goal
+  )
 
   const auth = new AuthController({
     runId: opts.runId,
@@ -957,9 +960,121 @@ export async function runAutonomous(
           if (actionIdx < decision.actions.length - 1) batchTruncated = true
           break
         }
-        const targetId = 'agentId' in action && action.agentId ? action.agentId : ''
-        const targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
-        const targetSig = targetEl?.sig
+        let targetId = 'agentId' in action && action.agentId ? action.agentId : ''
+        let targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
+        let targetSig = targetEl?.sig
+
+        // Preview-screen guard: redirect accidental "Edit Profile" click to enabled "Register"/"Submit"/"Confirm"
+        const isRegRouteForPreview = /\/(?:register|registration)(?:\/|$|\?)/i.test(
+          currentObs.pathname || ''
+        )
+        if (
+          isRegRouteForPreview &&
+          action.type === 'click' &&
+          targetEl &&
+          targetEl.region !== 'header' &&
+          targetEl.region !== 'footer' &&
+          targetEl.region !== 'sidebar' &&
+          !targetEl.rowContext &&
+          /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i.test(
+            (targetEl.name || '').trim()
+          )
+        ) {
+          const hasVisibleErrors =
+            currentObs.elements.some((e) =>
+              Boolean(e.inlineError || e.constraints?.validationMessage)
+            ) ||
+            currentObs.forms.some(
+              (f) => (f.invalidFields?.length ?? 0) > 0 || Boolean(f.passwordMismatch)
+            ) ||
+            currentObs.alerts.some(
+              (a) =>
+                /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|already\s+(?:exists?|taken|registered)|must\s+be|cannot|unable|denied)\b/i.test(
+                  a
+                ) &&
+                !/\b(success(?:fully)?|registered|created|welcome|verified|confirmed)\b/i.test(a)
+            )
+          const forwardSubmitBtn = currentObs.elements.find(
+            (e) =>
+              e.region !== 'header' &&
+              e.region !== 'footer' &&
+              e.region !== 'sidebar' &&
+              !e.rowContext &&
+              e.state.enabled &&
+              (e.role === 'button' ||
+                e.role === 'submit' ||
+                (e.role === 'link' && /\bbtn\b/i.test(e.actionHint || ''))) &&
+              /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i.test(
+                (e.name || '').trim()
+              )
+          )
+          if (!hasVisibleErrors && forwardSubmitBtn) {
+            pendingNotes.push(
+              `Redirected "${targetEl.name.trim()}" click to enabled "${forwardSubmitBtn.name.trim()}" button to submit the registration form.`
+            )
+            action = { type: 'click', agentId: forwardSubmitBtn.id }
+            targetId = forwardSubmitBtn.id
+            targetEl = forwardSubmitBtn
+            targetSig = forwardSubmitBtn.sig
+          }
+        }
+
+        // Premature Login guard: block clicking Login/Sign In while registration has not been submitted yet
+        if (
+          isRegistrationGoal &&
+          !registrationSubmitted &&
+          action.type === 'click' &&
+          targetEl &&
+          (targetEl.role === 'link' ||
+            targetEl.role === 'button' ||
+            targetEl.role === 'submit' ||
+            /\bbtn\b/i.test(targetEl.actionHint || '')) &&
+          /\b(log\s*in|sign\s*in)\b/i.test((targetEl.name || '').trim()) &&
+          !/\b(already\s+have.*register|forgot)\b/i.test((targetEl.name || '').trim())
+        ) {
+          const inRegContextPre =
+            isRegistrationPromptVisible(currentObs) ||
+            /\/[^/]*(?:register|registration|sign[-_]?up|join|create[-_]?account)[^/]*(?:\/|$|\?)/i.test(
+              currentObs.pathname || ''
+            ) ||
+            currentObs.dialogs.some((d) =>
+              /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|join)\b/i.test(
+                d.title || ''
+              )
+            )
+          const hasRegFormInputsOnScreen =
+            inRegContextPre &&
+            !isLoginPromptVisible(currentObs) &&
+            currentObs.elements.some(
+              (e) =>
+                (e.region === 'main' || e.region === 'modal') &&
+                ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) &&
+                e.widget !== 'search' &&
+                !/\b(search|filter|query|find)\b/i.test(e.name || '')
+            )
+          const hasPreviewOrRegisterBtnOnScreen = currentObs.elements.some(
+            (e) =>
+              (e.region === 'main' || e.region === 'modal') &&
+              (e.role === 'button' ||
+                e.role === 'submit' ||
+                (e.role === 'link' && /\bbtn\b/i.test(e.actionHint || '')) ||
+                /\bpreview\b/i.test((e.name || '').trim())) &&
+              /\b(preview|register|complete\s+registration|create\s+account)\b/i.test(
+                (e.name || '').trim()
+              ) &&
+              !/\b(already\s+have|edit|back|cancel|close)\b/i.test(e.name || '')
+          )
+          if (hasRegFormInputsOnScreen || hasPreviewOrRegisterBtnOnScreen) {
+            blockedReasons.push(
+              `Blocked premature Login click "${targetEl.name.trim()}" before registration submission`
+            )
+            pendingNotes.push(
+              'Do NOT click Login yet — you have not clicked "Register" to submit the registration form. Click "Preview" / "Register" first.'
+            )
+            barrierNote(actionIdx, `premature Login click "${targetEl.name.trim()}" was blocked`)
+            break
+          }
+        }
 
         action = auth.rewriteFillAction(currentObs, action, targetEl)
 
@@ -1423,23 +1538,39 @@ export async function runAutonomous(
           if (!isLoginActionClick && (res.isSubmission || isNamedSubmitClick || isDialogFormActionClick)) {
             attemptedSubmitClick = true
           }
-          if (
+          const isFinalSubmitClick =
             action.type === 'click' &&
             !isLoginActionClick &&
-            /^(?:register|submit|confirm|complete registration)$/i.test(clickedLabel.trim())
-          ) {
+            !isNonSubmitDialogBtn &&
+            targetEl?.region !== 'header' &&
+            targetEl?.region !== 'footer' &&
+            targetEl?.region !== 'sidebar' &&
+            !targetEl?.rowContext &&
+            (targetEl?.role === 'button' ||
+              targetEl?.role === 'submit' ||
+              targetEl?.role === 'link' ||
+              /\bbtn\b/i.test(targetEl?.actionHint || '')) &&
+            /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i.test(
+              clickedLabel.trim()
+            )
+          if (isFinalSubmitClick) {
             clickedFinalSubmitInRun = true
           }
           const isRegPageCtx =
             isRegistrationPromptVisible(currentObs) ||
-            /\/(register|registration|sign[-_]?up|join(?:[-_a-z0-9]*)?|create[-_]?account)(?:\/|$|\?)/i.test(
+            /\/[^/]*(?:register|registration|sign[-_]?up|join|create[-_]?account)[^/]*(?:\/|$|\?)/i.test(
               currentObs.pathname || ''
             ) ||
             currentObs.dialogs.some((d) =>
               /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|join)\b/i.test(
                 d.title || ''
               )
-            )
+            ) ||
+            (isRegistrationGoal && clickedPreviewInRun)
+          const isExplicitRegSubmitName =
+            /\b(register|sign\s*up|create\s+account|complete\s+registration)\b/i.test(
+              clickedLabel
+            ) && !/\b(already\s+have|edit|back|cancel|close)\b/i.test(clickedLabel)
           const isFinalRegSubmitBtn =
             action.type === 'click' &&
             !isLoginActionClick &&
@@ -1447,21 +1578,27 @@ export async function runAutonomous(
             targetEl?.region !== 'header' &&
             targetEl?.region !== 'footer' &&
             targetEl?.region !== 'sidebar' &&
-            /\b(register|sign\s*up|create\s+account|complete\s+registration)\b/i.test(clickedLabel) &&
-            !/\b(already\s+have|edit|back|cancel|close)\b/i.test(clickedLabel)
+            !targetEl?.rowContext &&
+            (isExplicitRegSubmitName ||
+              (isFinalSubmitClick && (clickedPreviewInRun || isRegPageCtx)))
           const hadFilledRegInputs =
             filledFormCount >= 1 ||
             memory.hasMutatedNonAuthForm ||
             clickedPreviewInRun ||
             Boolean(auth.regCapture.email || auth.regCapture.password)
-          if (isRegPageCtx && isFinalRegSubmitBtn && hadFilledRegInputs) {
+          if (
+            isRegPageCtx &&
+            isFinalRegSubmitBtn &&
+            (hadFilledRegInputs ||
+              /\b(register|complete\s+registration|create\s+account)\b/i.test(clickedLabel))
+          ) {
             registrationSubmitted = true
             clickedFinalRegSubmitInTurn = true
           }
           const isTwoStepLoginStepOne =
             isLoginActionClick && currentObs.elements.filter(isPasswordInputElement).length === 0
           const isPostRegLoginSubmit =
-            auth.isPostRegLoginVerify &&
+            (auth.isPostRegLoginVerify || isRegistrationGoal) &&
             isLoginPromptVisible(currentObs) &&
             !isTwoStepLoginStepOne &&
             !isNonSubmitDialogBtn &&
@@ -1581,6 +1718,7 @@ export async function runAutonomous(
       const verifyCtx: VerifyContext = {
         ...(submissionCtx || {}),
         isPostRegLoginVerify: auth.isPostRegLoginVerify,
+        isRegistrationGoal,
         baseOrigin: origin,
         windowRequests,
         preFeedback: submissionPreFeedback || turnPreFeedback,
@@ -1746,7 +1884,8 @@ export async function runAutonomous(
       }
 
       const confirmedPostRegLoginInTurn =
-        auth.isPostRegLoginVerify &&
+        (auth.isPostRegLoginVerify ||
+          /^Account creation confirmed via login check/i.test(verify.detail)) &&
         (attemptedPostRegLoginSubmitInTurn ||
           (attemptedLoginClickInTurn && Boolean(submissionCtx?.isSubmission))) &&
         verify.verdict === 'met'

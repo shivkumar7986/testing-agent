@@ -956,23 +956,72 @@ async function observeFrameElements(
 
       const finalSubmitNameRe =
         /^(?:register|submit|confirm|create account|complete registration|finish|apply now)$/i
-      const isFinalSubmitButton = (el: Element): boolean => {
+      const getBtnLabel = (el: Element): string => {
         const tag = el.tagName.toLowerCase()
         const typeAttr = (el.getAttribute('type') || '').toLowerCase()
         const isInputBtn = tag === 'input' && ['submit', 'button'].includes(typeAttr)
-        const isButtonLike =
-          tag === 'button' ||
-          isInputBtn ||
-          el.getAttribute('role') === 'button' ||
-          el.matches('a.btn, a[class*="btn" i]')
-        if (!isButtonLike) return false
-        const accessibleName = firstNonEmpty(
+        return firstNonEmpty(
           el.getAttribute('aria-label'),
           el.getAttribute('title'),
           isInputBtn ? (el as HTMLInputElement).value : '',
           el.textContent
         )
-        return finalSubmitNameRe.test(accessibleName)
+      }
+      const isBtnControl = (el: Element): boolean => {
+        const tag = el.tagName.toLowerCase()
+        const typeAttr = (el.getAttribute('type') || '').toLowerCase()
+        const isInputBtn = tag === 'input' && ['submit', 'button'].includes(typeAttr)
+        return (
+          tag === 'button' ||
+          isInputBtn ||
+          el.getAttribute('role') === 'button' ||
+          el.matches('a.btn, a[class*="btn" i]')
+        )
+      }
+      const isCtrlEnabled = (el: Element): boolean =>
+        !(el as HTMLInputElement).disabled &&
+        el.getAttribute('aria-disabled') !== 'true' &&
+        !el.classList.contains('disabled') &&
+        window.getComputedStyle(el).pointerEvents !== 'none'
+      const isInNavOrTable = (el: Element): boolean =>
+        Boolean(
+          el.closest(
+            'header, nav, footer, aside, table, [role="grid"], [role="banner"], [role="navigation"], [role="contentinfo"]'
+          )
+        )
+      const forwardProgressBtnRe =
+        /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i
+      const editProfileBtnRe = /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i
+
+      const isEnabledForwardBtn = (el: Element): boolean =>
+        !isInNavOrTable(el) &&
+        isBtnControl(el) &&
+        isCtrlEnabled(el) &&
+        forwardProgressBtnRe.test(getBtnLabel(el))
+
+      const isEditProfileBtn = (el: Element): boolean => {
+        if (isInNavOrTable(el)) return false
+        const tag = el.tagName.toLowerCase()
+        if (!isBtnControl(el) && tag !== 'a') return false
+        return editProfileBtnRe.test(getBtnLabel(el))
+      }
+
+      const prioritizeForwardOverEdit = (list: Element[]): Element[] => {
+        if (!list.some(isEnabledForwardBtn) || !list.some(isEditProfileBtn)) return list
+        const forward: Element[] = []
+        const middle: Element[] = []
+        const edit: Element[] = []
+        for (const el of list) {
+          if (isEnabledForwardBtn(el)) forward.push(el)
+          else if (isEditProfileBtn(el)) edit.push(el)
+          else middle.push(el)
+        }
+        return [...forward, ...middle, ...edit]
+      }
+
+      const isFinalSubmitButton = (el: Element): boolean => {
+        if (!isBtnControl(el)) return false
+        return finalSubmitNameRe.test(getBtnLabel(el))
       }
 
       const isPriorityFormControl = (el: Element): boolean => {
@@ -1063,7 +1112,9 @@ async function observeFrameElements(
       const orderedWithRegion: Array<{ el: Element; region: ElementRegion }> = []
       const truncatedRegions: Partial<Record<ElementRegion, number>> = {}
       const pushBucket = (reg: ElementRegion, limit: number, smart = false) => {
-        const sorted = smart ? sortMainSmart(buckets[reg]) : sortInViewFirst(buckets[reg])
+        const baseSorted = smart ? sortMainSmart(buckets[reg]) : sortInViewFirst(buckets[reg])
+        const sorted =
+          reg === 'main' || reg === 'modal' ? prioritizeForwardOverEdit(baseSorted) : baseSorted
         let kept = sorted
         if (sorted.length > limit) {
           const finalSubmits = sorted.filter(isFinalSubmitButton)
@@ -1083,9 +1134,9 @@ async function observeFrameElements(
 
       pushBucket('popup', 40)
       if (activeDialog) {
-        let modalList = buckets.modal
+        let modalList = prioritizeForwardOverEdit(buckets.modal)
         if (buckets.modal.length > 110) {
-          const sortedModal = sortMainSmart(buckets.modal)
+          const sortedModal = prioritizeForwardOverEdit(sortMainSmart(buckets.modal))
           const finalSubmits = sortedModal.filter(isFinalSubmitButton)
           const nonFinal = sortedModal.filter((el) => !isFinalSubmitButton(el))
           const keptNonFinal = new Set(nonFinal.slice(0, Math.max(0, 110 - finalSubmits.length)))
@@ -3391,8 +3442,30 @@ export function serializeObservation(
     'footer',
   ]
   for (const reg of regionOrder) {
-    const group = obs.elements.filter((e) => e.region === reg)
+    let group = obs.elements.filter((e) => e.region === reg)
     if (!group.length) continue
+    if (reg === 'main' || reg === 'modal') {
+      const isObsForwardBtn = (e: ObservedElement) =>
+        !e.rowContext &&
+        e.state.enabled &&
+        (e.role === 'button' ||
+          e.role === 'submit' ||
+          (e.role === 'link' && /\bbtn\b/i.test(e.actionHint || ''))) &&
+        /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i.test(
+          (e.name || '').trim()
+        )
+      const isObsEditBtn = (e: ObservedElement) =>
+        !e.rowContext &&
+        (e.role === 'button' || e.role === 'submit' || e.role === 'link') &&
+        /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i.test((e.name || '').trim())
+      if (group.some(isObsForwardBtn) && group.some(isObsEditBtn)) {
+        group = [
+          ...group.filter(isObsForwardBtn),
+          ...group.filter((e) => !isObsForwardBtn(e) && !isObsEditBtn(e)),
+          ...group.filter(isObsEditBtn),
+        ]
+      }
+    }
     lines.push(`[${reg.toUpperCase()}]`)
     for (const e of group) lines.push(formatElementLine(e, opts?.lockedClickIds))
   }
