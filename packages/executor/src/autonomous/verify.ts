@@ -47,6 +47,9 @@ const POSITIVE_FEEDBACK_RE =
 const ERROR_FEEDBACK_RE =
   /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
 
+const REG_EMAIL_VERIFICATION_RE =
+  /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
+
 function normFeedbackMsg(s: string): string {
   return s.replace(/\s+/g, ' ').trim().toLowerCase()
 }
@@ -105,6 +108,8 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
         /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
       const errorHintRe =
         /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
+      const regEmailVerifyRe =
+        /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
 
       const errors: string[] = []
       const successes: string[] = []
@@ -165,10 +170,18 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
 
             const hasPositiveText = positiveRe.test(txt)
             const hasErrorHint = errorHintRe.test(txt)
+            const isRegEmailVerify =
+              regEmailVerifyRe.test(txt) &&
+              !isErrorStyled &&
+              !/\b(error|fail(?:ed|ure)?|invalid|already\s+(?:exists?|taken|registered|in\s+use)|denied|unauthorized)\b/i.test(
+                txt
+              )
             const roleAttr = (el.getAttribute('role') || '').toLowerCase()
 
             let target: 'error' | 'success' | 'status'
-            if (isSuccessStyled && !hasErrorHint) {
+            if (isRegEmailVerify) {
+              target = 'success'
+            } else if (isSuccessStyled && !hasErrorHint) {
               target = 'success'
             } else if (isErrorStyled && !(hasPositiveText && !hasErrorHint)) {
               target = 'error'
@@ -767,7 +780,41 @@ export async function verifyExpectation(
     const modalClosed = post.dialogs.length < pre.dialogs.length
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
-    const landedOnLoadedPage = routeChangedCleanly && post.elements.length >= 2
+    const isRegSubmitContext =
+      isRegRoutePre ||
+      /\/(register|registration|sign[-_]?up|confirm|verify|activate|thank)/i.test(
+        post.pathname || ''
+      ) ||
+      /\b(register|sign\s*up|create\s+account|join)\b/i.test(label)
+    const postVisibleText = [
+      post.title,
+      ...post.headings,
+      ...post.alerts,
+      ...postFeedback.successes,
+      ...postFeedback.statuses,
+      ...post.telemetry.dialogMessages,
+      post.bodyTextSample || '',
+    ].join(' ')
+    let hasEmailVerificationMsg = REG_EMAIL_VERIFICATION_RE.test(postVisibleText)
+    if (
+      !hasEmailVerificationMsg &&
+      isRegSubmitContext &&
+      failedSubmissionReqs.length === 0 &&
+      newErrors.length === 0
+    ) {
+      const liveBodyText = await page
+        .evaluate(() => (document.body?.innerText || '').slice(0, 4000))
+        .catch(() => '')
+      hasEmailVerificationMsg = REG_EMAIL_VERIFICATION_RE.test(liveBodyText)
+    }
+
+    const landedOnLoadedPage =
+      routeChangedCleanly && (post.elements.length >= 2 || hasEmailVerificationMsg)
+    const regSubmitSucceeded =
+      isRegSubmitContext &&
+      failedSubmissionReqs.length === 0 &&
+      newErrors.length === 0 &&
+      (sameOriginMutatingSuccess.length > 0 || routeChangedCleanly)
 
     if (ctx.stillLoading && !landedOnLoadedPage) {
       const waitedLabel = ctx.waitedMs ? `>${Math.max(1, Math.round(ctx.waitedMs / 1000))}s` : '>10s'
@@ -807,6 +854,15 @@ export async function verifyExpectation(
         fingerprint: makeFindingFp('submit-err', post.pathname, errReason),
         evidence: {},
       })
+    } else if (regSubmitSucceeded && hasEmailVerificationMsg) {
+      return {
+        verdict: 'met',
+        detail: 'Registration submitted — email verification required',
+        diffSummary,
+        findings,
+        submissionVerified: true,
+        hasNewPositiveFeedback: true,
+      }
     } else if (
       sameOriginMutatingSuccess.length > 0 ||
       routeChangedCleanly ||

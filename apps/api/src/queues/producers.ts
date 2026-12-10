@@ -66,9 +66,18 @@ function buildAllowedHosts(host: string): string[] {
   return Array.from(hosts)
 }
 
-function isAuthTaskGoal(title: string, prompt: string): boolean {
-  return /\b(new\s+user|fresh\s+user|new\s+account|create\s+account|guest\s+user|without\s+login|logged\s*out|unauthenticated|sign[\s-]*up|register|registration|login|log[\s-]*in|sign[\s-]*in|logout|log[\s-]*out|unauthori[sz]ed|invalid\s+credentials)\b/i.test(
+function isRegistrationTaskGoal(title: string, prompt: string): boolean {
+  return /\b(new\s+user|fresh\s+user|new\s+account|create\s+(?:an?\s+|new\s+)?account|sign[\s-]*up|regist\w*|join\s+(?:as|us|now))\b/i.test(
     `${title} ${prompt}`
+  )
+}
+
+function isAuthTaskGoal(title: string, prompt: string): boolean {
+  return (
+    isRegistrationTaskGoal(title, prompt) ||
+    /\b(guest\s+user|without\s+login|logged\s*out|unauthenticated|login|log[\s-]*in|sign[\s-]*in|logout|log[\s-]*out|unauthori[sz]ed|invalid\s+credentials)\b/i.test(
+      `${title} ${prompt}`
+    )
   )
 }
 
@@ -283,6 +292,7 @@ async function executeAutonomousRun(params: {
     }
   }
   const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
+  const regGoal = isRegistrationTaskGoal(run.task.title, run.goal || run.task.prompt)
   const goalTarget = !config.startPath
     ? extractSameOriginGoalTarget(config.goal, policy.baseUrl)
     : undefined
@@ -295,7 +305,7 @@ async function executeAutonomousRun(params: {
   const prepared = await openSessionForScope(policy, startUrl, {
     runId,
     storageState: savedStorageState,
-    autoAuth: primaryCred,
+    autoAuth: regGoal ? undefined : primaryCred,
     vault,
     stepTimeoutMs: env.STEP_TIMEOUT_MS,
     shotDir,
@@ -360,7 +370,7 @@ async function executeAutonomousRun(params: {
       startUrl,
       loginPath,
       storageState: savedStorageState,
-      autoAuth: primaryCred,
+      autoAuth: regGoal ? undefined : primaryCred,
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir,
       signal,
@@ -370,7 +380,7 @@ async function executeAutonomousRun(params: {
         initialObservation: prepared.observation,
       },
       onSaveStorageState: (st) => {
-        if (ephemeralCustomSession) return
+        if (ephemeralCustomSession || !activeCredentialId) return
         saveSessionState(run.task.websiteId, activeCredentialId || activeRoleSlug, st)
       },
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
@@ -996,7 +1006,7 @@ async function executeAutonomousRun(params: {
 export async function buildWebsiteExecutionContext(
   website: { id: string; baseUrl: string; loginUrl?: string | null; isInternal?: boolean | null },
   roleId?: string | null,
-  options: { skipSavedSession?: boolean } = {}
+  options: { skipSavedSession?: boolean; skipPreloadedLoginSecrets?: boolean } = {}
 ) {
   const allowPrivate = process.env.ALLOW_PRIVATE_TARGETS === 'true' || Boolean(website.isInternal)
   const baseParsed = await assertSafeTarget(website.baseUrl, { allowPrivate })
@@ -1016,21 +1026,28 @@ export async function buildWebsiteExecutionContext(
         secretKey(c.role?.name || '') === secretKey(taskRole.name)
     )
     : allCreds
-  let hasUserKey = false
-  for (const c of creds) {
-    const u = decryptSecret(c.usernameEncrypted)
-    const p = decryptSecret(c.passwordEncrypted)
-    const name = c.role?.name || 'user'
-    const slug = secretKey(name)
-    if (name === 'user' || slug === 'user') hasUserKey = true
-    vault.set(`${name}.username`, u)
-    vault.set(`${name}.password`, p)
-    vault.set(`${slug}.username`, u)
-    vault.set(`${slug}.password`, p)
-  }
-  if (creds.length > 0 && !hasUserKey) {
-    vault.set('user.username', decryptSecret(creds[0].usernameEncrypted))
-    vault.set('user.password', decryptSecret(creds[0].passwordEncrypted))
+  if (!options.skipPreloadedLoginSecrets && creds.length > 0) {
+    let hasUserKey = false
+    for (const c of creds) {
+      const u = decryptSecret(c.usernameEncrypted)
+      const p = decryptSecret(c.passwordEncrypted)
+      const name = c.role?.name || 'user'
+      const slug = secretKey(name)
+      if (slug === 'reg' || name.toLowerCase() === 'reg') continue
+      if (name === 'user' || slug === 'user') hasUserKey = true
+      vault.set(`${name}.username`, u)
+      vault.set(`${name}.password`, p)
+      vault.set(`${slug}.username`, u)
+      vault.set(`${slug}.password`, p)
+    }
+    const primaryUsername = decryptSecret(creds[0].usernameEncrypted)
+    const primaryPassword = decryptSecret(creds[0].passwordEncrypted)
+    if (!hasUserKey) {
+      vault.set('user.username', primaryUsername)
+      vault.set('user.password', primaryPassword)
+    }
+    vault.set('login.username', primaryUsername)
+    vault.set('login.password', primaryPassword)
   }
 
   const availableCredentials: SavedCredentialOption[] = allCreds.map((c) => ({
@@ -1042,12 +1059,13 @@ export async function buildWebsiteExecutionContext(
   const loginPath = new URL(website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')
   const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
   const primaryCredId = roleId && creds[0] ? creds[0].id : undefined
-  const savedStorageState = !options.skipSavedSession
-    ? (primaryCredId ? loadSavedSession(website.id, primaryCredId) : undefined) ||
-      loadSavedSession(website.id, runRoleSlug)
-    : undefined
+  const savedStorageState =
+    !options.skipSavedSession && !options.skipPreloadedLoginSecrets && creds.length > 0
+      ? (primaryCredId ? loadSavedSession(website.id, primaryCredId) : undefined) ||
+        loadSavedSession(website.id, runRoleSlug)
+      : undefined
   const primaryCred =
-    roleId && creds[0]
+    !options.skipPreloadedLoginSecrets && roleId && creds[0]
       ? {
           loginUrl: website.loginUrl || '/',
           username: decryptSecret(creds[0].usernameEncrypted),
@@ -1222,6 +1240,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   let activeVault: SecretVault | undefined
   try {
     const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
+    const regGoal = isRegistrationTaskGoal(run.task.title, run.goal || run.task.prompt)
     const {
       policy,
       vault,
@@ -1231,7 +1250,8 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       runRoleSlug,
       availableCredentials,
     } = await buildWebsiteExecutionContext(run.task.website, run.task.roleId, {
-      skipSavedSession: authGoal,
+      skipSavedSession: authGoal || regGoal,
+      skipPreloadedLoginSecrets: regGoal,
     })
     activeVault = vault
 
@@ -1242,8 +1262,8 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       policy,
       vault,
       savedStorageState,
-      primaryCred: !authGoal ? primaryCred : undefined,
-      primaryCredId: !authGoal ? primaryCredId : undefined,
+      primaryCred: !(authGoal || regGoal) ? primaryCred : undefined,
+      primaryCredId: !(authGoal || regGoal) ? primaryCredId : undefined,
       runRoleSlug,
       availableCredentials,
     })

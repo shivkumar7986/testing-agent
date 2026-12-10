@@ -70,7 +70,7 @@ export function isLoginPromptVisible(obs: Observation): boolean {
   const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
   const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(obs.pathname || '')
   const hasRegHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some((h) =>
-    /\b(regist|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join\s+us)\b/i.test(
+    /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
       h
     )
   )
@@ -121,43 +121,94 @@ export function isLoginPromptVisible(obs: Observation): boolean {
     )
   if (isRegRoute && !hasLoginModal) return false
 
-  return obs.pageType === 'auth' || hasLoginModal || hasLoginSubmit
+  const isLoginRoute = /\/(log[-_]?in|sign[-_]?in|auth(?:\/|$))/i.test(obs.pathname || '')
+
+  return obs.pageType === 'auth' || isLoginRoute || hasLoginModal || hasLoginSubmit
 }
 
 export function isRegistrationPromptVisible(obs: Observation): boolean {
-  const scopeEls =
-    obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : obs.elements
-  const contextText = [
-    obs.pathname || '',
-    ...obs.dialogs.map((d) => d.title || ''),
-    ...obs.headings,
-  ].join(' ')
-  const matchesRegContext =
-    /\b(regist|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join\s+us)\b/i.test(
-      contextText
-    )
-  if (!matchesRegContext) return false
+  const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
+  const dialogHasInputs = dialogEls.some(
+    (e) => isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox'
+  )
+  const scopeEls = obs.dialogs.length > 0 && dialogHasInputs ? dialogEls : obs.elements
 
+  const hasLoginModal = obs.dialogs.some((d) => {
+    const t = d.title || ''
+    return (
+      /\b(log\s*in|sign\s*in)\b/i.test(t) &&
+      !/\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
+        t
+      )
+    )
+  })
+  if (hasLoginModal && dialogHasInputs) return false
+
+  const pathname = obs.pathname || ''
+  const isPasswordResetRoute = /\/(change|reset|forgot|update)[-_]?password\b/i.test(pathname)
+  const isRegRoute =
+    /\/(register|registration|sign[-_]?up|join(?:[-_a-z0-9]*)?|create[-_]?account)(?:\/|$|\?)/i.test(
+      pathname
+    ) || /\b(register|registration|sign[-_]?up|create[-_]?account)\b/i.test(pathname)
+
+  const headingBlob = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].join(' ')
+  const hasExplicitRegHeading =
+    /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
+      headingBlob
+    )
+
+  const hasEmailOrUsernameInput = scopeEls.some(
+    (e) =>
+      e.region !== 'footer' &&
+      e.widget !== 'search' &&
+      !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+      (e.widget === 'email' ||
+        (e.role === 'textbox' &&
+          /\b(email|e-mail|user\s*name|phone|account)\b/i.test(e.name || '')))
+  )
   const hasRegInput = scopeEls.some(
     (e) =>
-      e.widget === 'email' ||
-      e.widget === 'password' ||
-      (e.role === 'textbox' && /\b(email|name|user\s*name|phone)\b/i.test(e.name || ''))
+      e.region !== 'footer' &&
+      e.widget !== 'search' &&
+      (e.widget === 'email' ||
+        isPasswordInputElement(e) ||
+        (e.role === 'textbox' && /\b(email|e-mail|name|user\s*name|phone)\b/i.test(e.name || '')))
   )
   if (!hasRegInput) return false
 
   const passwordCount = scopeEls.filter(isPasswordInputElement).length
-  const hasExplicitRegHeading =
-    /\b(sign[\s-]*up|regist|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join\s+us)\b/i.test(
-      [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].join(' ')
-    )
-  const hasLoginBtnOnly = scopeEls.some(
+  const hasDualPasswordWithIdentifier =
+    !isPasswordResetRoute && passwordCount >= 2 && hasEmailOrUsernameInput
+
+  if (!isRegRoute && !hasExplicitRegHeading && !hasDualPasswordWithIdentifier) {
+    return false
+  }
+
+  const hasLoginBtn = scopeEls.some(
     (e) =>
+      e.region !== 'header' &&
+      e.region !== 'footer' &&
       (e.role === 'button' || e.role === 'submit') &&
       /\b(log\s*in|sign\s*in)\b/i.test(e.name || '') &&
       !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
   )
-  if (passwordCount === 1 && hasLoginBtnOnly && !hasExplicitRegHeading) {
+  const hasRegOrProgressionBtn = scopeEls.some(
+    (e) =>
+      e.region !== 'header' &&
+      e.region !== 'footer' &&
+      (e.role === 'button' || e.role === 'submit') &&
+      /\b(regist\w*|sign[\s-]*up|create\s+account|join|preview|next|continue|submit)\b/i.test(
+        e.name || ''
+      ) &&
+      !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+  )
+  if (
+    passwordCount === 1 &&
+    hasLoginBtn &&
+    !hasRegOrProgressionBtn &&
+    !hasExplicitRegHeading &&
+    !isRegRoute
+  ) {
     return false
   }
   return true
@@ -308,6 +359,8 @@ export class AuthController {
   private lastOtpFailureReason = ''
   private loggedOutInRun = false
   private usedDummyRegistration = false
+  private lastObsIsRegistration = false
+  private lastObsIsLogin = false
   private readonly hasRegistrationGoal: boolean
   readonly regCapture = {
     email: '',
@@ -320,7 +373,7 @@ export class AuthController {
 
   constructor(private readonly opts: AuthControllerOptions) {
     this.hasRegistrationGoal =
-      /\b(new\s+user|fresh\s+user|sign\s*up|register|registration|create\s+account)\b/i.test(
+      /\b(new\s+user|fresh\s+user|new\s+account|sign[\s-]*up|regist\w*|create\s+(?:an?\s+|new\s+)?account|join\s+(?:as|us|now))\b/i.test(
         opts.goal
       )
   }
@@ -548,8 +601,13 @@ export class AuthController {
     obs: Observation,
     pendingNotes: string[]
   ): Promise<'ok' | 'cancelled' | 'auth_lost'> {
+    const regVisible = isRegistrationPromptVisible(obs)
+    const loginVisible = !regVisible && isLoginPromptVisible(obs)
+    this.lastObsIsRegistration = regVisible
+    this.lastObsIsLogin = loginVisible
+
     // Handle mid-run session expiry without overriding user-selected credentials
-    if (this.loginState === 'verified' && isLoginPromptVisible(obs)) {
+    if (this.loginState === 'verified' && loginVisible) {
       if (this.loginCredRetries >= 2) {
         this.loginState = 'failed'
         return 'auth_lost'
@@ -567,14 +625,13 @@ export class AuthController {
     }
 
     if (
-      this.hasRegistrationGoal &&
       this.regState === 'unknown' &&
       this.opts.hooks.onCredentialNeeded &&
-      isRegistrationPromptVisible(obs)
+      regVisible
     ) {
       const outcome = await this.promptForRegistrationCreds(page, pendingNotes)
       if (outcome === 'run_cancelled') return 'cancelled'
-    } else if (this.regState === 'provided' && isRegistrationPromptVisible(obs)) {
+    } else if (this.regState === 'provided' && regVisible) {
       pendingNotes.push(
         `REGISTRATION CREDENTIALS READY (email: ${this.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
       )
@@ -586,14 +643,14 @@ export class AuthController {
       this.loginState === 'unknown' &&
       !waitingForRegistrationFirst &&
       this.opts.hooks.onCredentialNeeded &&
-      isLoginPromptVisible(obs)
+      loginVisible
     ) {
       const outcome = await this.promptForLoginCreds(page, pendingNotes)
       if (outcome === 'run_cancelled') return 'cancelled'
     } else if (
       (this.loginState === 'attempting' || this.loginState === 'unknown') &&
       this.userSelectedCredentials &&
-      isLoginPromptVisible(obs)
+      loginVisible
     ) {
       pendingNotes.push(
         `LOGIN CREDENTIALS READY (account: ${this.activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
@@ -706,6 +763,11 @@ export class AuthController {
   ): AgentAction {
     if (action.type !== 'fill') return action
 
+    const regVisible = isRegistrationPromptVisible(obs)
+    const loginVisible = !regVisible && isLoginPromptVisible(obs)
+    this.lastObsIsRegistration = regVisible
+    this.lastObsIsLogin = loginVisible
+
     let nextAction: AgentAction = action
     if (
       typeof nextAction.value === 'string' &&
@@ -715,10 +777,41 @@ export class AuthController {
       nextAction = { type: 'fill', agentId: nextAction.agentId, valueRef: nextAction.value.trim() }
     }
 
+    if (typeof nextAction.valueRef === 'string') {
+      const loginSecretOnRegMatch = nextAction.valueRef.match(
+        /^secret:(?:login|user|active)\.(username|password)$/i
+      )
+      if (regVisible && loginSecretOnRegMatch) {
+        const suffix = loginSecretOnRegMatch[1].toLowerCase()
+        return {
+          type: 'fill',
+          agentId: nextAction.agentId,
+          valueRef: `secret:reg.${suffix}`,
+        }
+      }
+      const savedSecretOnLoginMatch = nextAction.valueRef.match(
+        /^secret:(?:login|user)\.(username|password)$/i
+      )
+      if (
+        loginVisible &&
+        savedSecretOnLoginMatch &&
+        ((this.opts.availableCredentials ?? []).length === 0 || this.userSelectedCredentials)
+      ) {
+        const suffix = savedSecretOnLoginMatch[1].toLowerCase()
+        return {
+          type: 'fill',
+          agentId: nextAction.agentId,
+          valueRef: `secret:active.${suffix}`,
+        }
+      }
+    }
+
     if (nextAction.value !== undefined && !nextAction.valueRef && targetEl) {
       if (
-        (this.loginState === 'attempting' || this.userSelectedCredentials) &&
-        isLoginPromptVisible(obs)
+        loginVisible &&
+        (this.loginState === 'attempting' ||
+          this.userSelectedCredentials ||
+          ((this.opts.availableCredentials ?? []).length === 0 && this.loginState !== 'verified'))
       ) {
         const fieldName = targetEl.name || ''
         const isPwdField = isPasswordInputElement(targetEl)
@@ -739,7 +832,11 @@ export class AuthController {
         }
       }
 
-      if (this.regState === 'provided' && isRegistrationPromptVisible(obs)) {
+      if (
+        regVisible &&
+        (this.regState === 'provided' ||
+          (this.regState === 'unknown' && Boolean(this.opts.hooks.onCredentialNeeded)))
+      ) {
         const fieldName = targetEl.name || ''
         if (isPasswordInputElement(targetEl)) {
           return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:reg.password' }
@@ -773,11 +870,65 @@ export class AuthController {
     if (action.type !== 'fill' || typeof action.valueRef !== 'string') {
       return { ok: true }
     }
-    const activeSecretMatch = action.valueRef.match(/^secret:(active\.(?:username|password))$/i)
-    if (!activeSecretMatch) return { ok: true }
 
-    const secretKey = activeSecretMatch[1].toLowerCase()
-    if (this.hasVaultSecret(secretKey)) return { ok: true }
+    const regSecretMatch = action.valueRef.match(/^secret:(reg\.(?:username|password))$/i)
+    if (regSecretMatch) {
+      const regKey = regSecretMatch[1].toLowerCase()
+      if (this.hasVaultSecret(regKey)) return { ok: true }
+      if (this.regState === 'unknown' && this.opts.hooks.onCredentialNeeded) {
+        const outcome = await this.promptForRegistrationCreds(page, pendingNotes)
+        if (outcome === 'run_cancelled') {
+          return { ok: false, cancelledRun: true }
+        }
+        if (outcome === 'provided' && this.hasVaultSecret(regKey)) {
+          return { ok: true }
+        }
+        return {
+          ok: false,
+          blockedReason:
+            'User skipped custom registration credentials — fill unique dummy email/password instead of secret:reg.*',
+        }
+      }
+      if (this.regState === 'dummy') {
+        pendingNotes.push(
+          'User skipped custom registration credentials. Fill a unique dummy email and password using plaintext value instead of secret:reg.*.'
+        )
+      }
+      return { ok: false, blockedReason: `Missing vault secret "${action.valueRef}"` }
+    }
+
+    const loginSecretMatch = action.valueRef.match(
+      /^secret:((?:active|login|user)\.(?:username|password))$/i
+    )
+    if (!loginSecretMatch) return { ok: true }
+
+    const fullKey = loginSecretMatch[1].toLowerCase()
+    const prefix = fullKey.split('.')[0]
+
+    if (this.lastObsIsRegistration) {
+      if (this.regState === 'unknown' && this.opts.hooks.onCredentialNeeded) {
+        const outcome = await this.promptForRegistrationCreds(page, pendingNotes)
+        if (outcome === 'run_cancelled') {
+          return { ok: false, cancelledRun: true }
+        }
+      } else {
+        pendingNotes.push(
+          'Do not fill saved login credentials on registration forms; use registration credentials.'
+        )
+      }
+      return {
+        ok: false,
+        blockedReason: 'Do not use saved login credentials on registration forms; use registration credentials.',
+      }
+    }
+
+    if (prefix === 'login' || prefix === 'user') {
+      if ((this.opts.availableCredentials ?? []).length > 0 && this.hasVaultSecret(fullKey)) {
+        return { ok: true }
+      }
+    } else if (this.hasVaultSecret(fullKey)) {
+      return { ok: true }
+    }
 
     if (this.loginState === 'unknown' && this.opts.hooks.onCredentialNeeded) {
       const outcome = await this.promptForLoginCreds(
