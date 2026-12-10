@@ -413,6 +413,7 @@ export async function runAutonomous(
     let emptySectionFinishNudges = 0
     let expandRegionForNextObs: 'main' | 'sidebar' | undefined
     let consecutiveChallengeTurns = 0
+    let autoPromptedRegCreds = false
 
     while (true) {
       latestObs = obs
@@ -788,6 +789,9 @@ export async function runAutonomous(
       for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
         let action = decision.actions[actionIdx]
         if (action.type === 'request_credentials') {
+          if (action.purpose === 'registration') {
+            autoPromptedRegCreds = true
+          }
           const toolRes = await auth.handleToolRequestCredentials(
             activePage,
             action.purpose,
@@ -1003,6 +1007,34 @@ export async function runAutonomous(
           approvedDestructiveForAction = true
         }
 
+        if (action.type === 'fill' && action.valueRef) {
+          const key = action.valueRef.replace(/^secret:/i, '')
+          if (!opts.vault.has(key)) {
+            if (key.toLowerCase().startsWith('reg.') && !autoPromptedRegCreds) {
+              autoPromptedRegCreds = true
+              const toolRes = await auth.handleToolRequestCredentials(
+                activePage,
+                'registration',
+                `Registration credentials needed to fill ${action.valueRef}`,
+                pendingNotes
+              )
+              if (toolRes.cancelledRun) {
+                reason = 'cancelled'
+                batchTruncated = true
+                break
+              }
+              if (toolRes.blockedReason) blockedReasons.push(toolRes.blockedReason)
+            }
+            if (!opts.vault.has(key)) {
+              blockedReasons.push(`Secret "${action.valueRef}" is not configured in vault`)
+              pendingNotes.push(
+                `Secret "${action.valueRef}" is not configured in vault. Do NOT use valueRef "${action.valueRef}". Either call { "type": "request_credentials" } first, OR fill a realistic demo value directly using plaintext "value" (e.g. "QaPass123!") without "valueRef".`
+              )
+              continue
+            }
+          }
+        }
+
         if (
           !preActionDrained ||
           action.type === 'click' ||
@@ -1113,6 +1145,7 @@ export async function runAutonomous(
           const isStalePostMutationDisable = mutatedInTurn && /\bDISABLED\b/.test(scrubbedErr)
           if (
             !isStalePostMutationDisable &&
+            !/Secret placeholder not configured/i.test(res.error) &&
             /DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)
           ) {
             memory.markHardBlocked(currentObs.structuralFp, action, targetSig, actionContainerSig)

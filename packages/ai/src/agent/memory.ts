@@ -710,9 +710,12 @@ export class RunMemory {
     if (noOpThresholdReached) {
       this.consecutiveNoOpSteps = 0
       this.consecutiveStalls = 0
+      this.forcedChanges++
+      if (this.forcedChanges >= 2) return 'stuck'
+    } else {
+      this.consecutiveStalls = 0
+      this.forcedChanges++
     }
-    this.consecutiveStalls = 0
-    this.forcedChanges++
     if (this.activeItemId) {
       const active = this.item(this.activeItemId)
       const failCount = this.itemFailureCounts.get(this.activeItemId) ?? 0

@@ -40,6 +40,10 @@ export class SecretVault {
     this.#m.set(key.toLowerCase(), value)
   }
 
+  has(key: string): boolean {
+    return this.#m.has(key) || this.#m.has(key.toLowerCase())
+  }
+
   resolve(text: string): string {
     if (!text.includes('{{secret:')) return text
     let out = text
