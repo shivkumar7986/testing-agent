@@ -1069,7 +1069,17 @@ export function RunExecutionView({
   const [showOtherObservations, setShowOtherObservations] = useState(false)
   const [showLiveStream, setShowLiveStream] = useState(true)
   const pointerSeqRef = useRef(0)
-  const [visiblePointer, setVisiblePointer] = useState<(LivePointerEvent & { seq: number }) | null>(null)
+  const [visiblePointer, setVisiblePointer] = useState<
+    (LivePointerEvent & { seq: number; stage: 'init' | 'active' | 'fade' }) | null
+  >(null)
+  const frameContainerRef = useRef<HTMLDivElement | null>(null)
+  const frameImgRef = useRef<HTMLImageElement | null>(null)
+  const [frameRect, setFrameRect] = useState<{
+    left: number
+    top: number
+    width: number
+    height: number
+  } | null>(null)
   const activityScrollRef = useRef<HTMLDivElement | null>(null)
   const isProgrammaticScrollRef = useRef(false)
   const lastActivityScrollTopRef = useRef(0)
@@ -1109,19 +1119,6 @@ export function RunExecutionView({
   useEffect(() => {
     if (isFinishedRun(run.status)) setActiveTab('summary')
   }, [run.status])
-
-  useEffect(() => {
-    if (!isLive || !liveFrame || !livePointer) {
-      setVisiblePointer(null)
-      return
-    }
-    const seq = ++pointerSeqRef.current
-    setVisiblePointer({ ...livePointer, seq })
-    const timer = setTimeout(() => {
-      setVisiblePointer((prev) => (prev && prev.seq === seq ? null : prev))
-    }, 900)
-    return () => clearTimeout(timer)
-  }, [livePointer, isLive, liveFrame])
 
   const scrollActivityToBottom = useCallback((smooth = false) => {
     const el = activityScrollRef.current
@@ -1240,6 +1237,104 @@ export function RunExecutionView({
     (latestLiveStep as any)?.requestSummary?.postUrl ||
     (latestLiveStep as any)?.requestSummary?.preUrl ||
     fallbackPath
+
+  const hasLiveFrame = Boolean(liveFrame)
+  const livePointerActiveRef = useRef(false)
+  livePointerActiveRef.current = isLive && hasLiveFrame && showLiveStream
+
+  const updateFrameRect = useCallback(() => {
+    const img = frameImgRef.current
+    if (!img) {
+      setFrameRect(null)
+      return
+    }
+    const nw = img.naturalWidth
+    const nh = img.naturalHeight
+    const cw = img.clientWidth
+    const ch = img.clientHeight
+    if (!nw || !nh || !cw || !ch) return
+    const scale = Math.min(cw / nw, ch / nh)
+    const width = nw * scale
+    const height = nh * scale
+    const left = img.offsetLeft + (cw - width) / 2
+    const top = img.offsetTop + (ch - height) / 2
+    setFrameRect((prev) =>
+      prev &&
+      Math.abs(prev.left - left) < 0.5 &&
+      Math.abs(prev.top - top) < 0.5 &&
+      Math.abs(prev.width - width) < 0.5 &&
+      Math.abs(prev.height - height) < 0.5
+        ? prev
+        : { left, top, width, height }
+    )
+  }, [])
+
+  useEffect(() => {
+    if (!isLive || !hasLiveFrame || !showLiveStream) {
+      setFrameRect(null)
+      setVisiblePointer(null)
+      return
+    }
+    const img = frameImgRef.current
+    const container = frameContainerRef.current
+    if (!img && !container) return
+    updateFrameRect()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      updateFrameRect()
+    })
+    if (img) ro.observe(img)
+    if (container && container !== img) ro.observe(container)
+    return () => ro.disconnect()
+  }, [isLive, hasLiveFrame, showLiveStream, liveFrame, updateFrameRect])
+
+  useEffect(() => {
+    if (!livePointer || !livePointerActiveRef.current) {
+      setVisiblePointer(null)
+      return
+    }
+    const { xPct, yPct } = livePointer
+    if (
+      !Number.isFinite(xPct) ||
+      !Number.isFinite(yPct) ||
+      xPct < 0 ||
+      xPct > 100 ||
+      yPct < 0 ||
+      yPct > 100
+    ) {
+      setVisiblePointer(null)
+      return
+    }
+    const seq = ++pointerSeqRef.current
+    setVisiblePointer({ ...livePointer, seq, stage: 'init' })
+
+    let raf1 = 0
+    let raf2 = 0
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        setVisiblePointer((prev) =>
+          prev && prev.seq === seq && prev.stage === 'init' ? { ...prev, stage: 'active' } : prev
+        )
+      })
+    })
+    const fadeTimer = setTimeout(() => {
+      setVisiblePointer((prev) => (prev && prev.seq === seq ? { ...prev, stage: 'fade' } : prev))
+    }, 480)
+    const clearTimer = setTimeout(() => {
+      setVisiblePointer((prev) => (prev && prev.seq === seq ? null : prev))
+    }, 720)
+
+    return () => {
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+      clearTimeout(fadeTimer)
+      clearTimeout(clearTimer)
+    }
+  }, [livePointer])
+
+  useEffect(() => {
+    setVisiblePointer(null)
+  }, [latestLiveUrl])
 
   const liveActivitySteps = useMemo(() => {
     const checklistTitleById = new Map<string, string>()
@@ -1577,17 +1672,37 @@ export function RunExecutionView({
             {showLiveStream && (
               <div className="flex-1 bg-[var(--surface-elevated)]/30 p-3 flex items-center justify-center min-h-[320px]">
                 {liveFrame ? (
-                  <div className="relative inline-block max-w-full overflow-hidden rounded-lg border border-[var(--border)] bg-white">
+                  <div
+                    ref={frameContainerRef}
+                    className="relative inline-block max-w-full overflow-hidden rounded-lg border border-[var(--border)] bg-white"
+                  >
                     <img
+                      ref={frameImgRef}
                       src={liveFrame}
                       alt="Live browser frame"
-                      className="block max-w-full max-h-[460px] w-auto h-auto select-none"
+                      onLoad={updateFrameRect}
+                      className="block max-w-full max-h-[460px] w-auto h-auto object-contain select-none"
                     />
-                    <div className="pointer-events-none absolute inset-0 overflow-hidden">
-                      {visiblePointer &&
+                    <div
+                      className="pointer-events-none absolute overflow-hidden"
+                      style={
+                        frameRect
+                          ? {
+                              left: `${frameRect.left}px`,
+                              top: `${frameRect.top}px`,
+                              width: `${frameRect.width}px`,
+                              height: `${frameRect.height}px`,
+                            }
+                          : { inset: 0 }
+                      }
+                    >
+                      {isLive &&
+                        showLiveStream &&
+                        liveFrame &&
+                        visiblePointer &&
                         (() => {
-                          const x = Math.max(0, Math.min(100, visiblePointer.xPct))
-                          const y = Math.max(0, Math.min(100, visiblePointer.yPct))
+                          const x = visiblePointer.xPct
+                          const y = visiblePointer.yPct
                           const verb =
                             visiblePointer.kind === 'click'
                               ? 'Click'
@@ -1600,51 +1715,71 @@ export function RunExecutionView({
                           const pillText = cleanLbl ? `${verb} "${cleanLbl}"` : verb
                           const ringColor =
                             visiblePointer.kind === 'fill'
-                              ? 'border-emerald-400 bg-emerald-500/30'
+                              ? 'border-emerald-400 bg-emerald-500/25'
                               : visiblePointer.kind === 'select'
-                                ? 'border-sky-400 bg-sky-500/30'
-                                : 'border-indigo-400 bg-indigo-500/30'
+                                ? 'border-sky-400 bg-sky-500/25'
+                                : 'border-indigo-400 bg-indigo-500/25'
                           const dotColor =
                             visiblePointer.kind === 'fill'
-                              ? 'bg-emerald-500 shadow-[0_0_12px_rgba(16,185,129,0.85)]'
+                              ? 'bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.85)]'
                               : visiblePointer.kind === 'select'
-                                ? 'bg-sky-500 shadow-[0_0_12px_rgba(14,165,233,0.85)]'
-                                : 'bg-indigo-500 shadow-[0_0_12px_rgba(99,102,241,0.9)]'
-                          const pillPosY = y < 14 ? 'top-4' : '-top-7'
+                                ? 'bg-sky-500 shadow-[0_0_10px_rgba(14,165,233,0.85)]'
+                                : 'bg-indigo-500 shadow-[0_0_10px_rgba(99,102,241,0.9)]'
+                          const pillPosY = y < 15 ? 'top-4' : 'bottom-4'
                           const pillPosX =
-                            x < 18
+                            x < 20
                               ? 'left-0 translate-x-0'
-                              : x > 82
+                              : x > 80
                                 ? 'right-0 translate-x-0'
                                 : 'left-1/2 -translate-x-1/2'
+                          const isRingExpanded = visiblePointer.stage !== 'init'
+                          const isFadingOut = visiblePointer.stage === 'fade'
 
                           return (
                             <div
                               key={visiblePointer.seq}
-                              style={{ left: `${x}%`, top: `${y}%` }}
-                              className="absolute -translate-x-1/2 -translate-y-1/2"
+                              style={{
+                                left: `${x}%`,
+                                top: `${y}%`,
+                                transitionProperty: 'opacity',
+                                transitionDuration: '220ms',
+                                transitionTimingFunction: 'ease-out',
+                              }}
+                              className={cn(
+                                'pointer-events-none absolute -translate-x-1/2 -translate-y-1/2',
+                                isFadingOut ? 'opacity-0' : 'opacity-100'
+                              )}
                             >
                               <span
+                                style={{
+                                  transform: isRingExpanded
+                                    ? 'translate(-50%, -50%) scale(2.1)'
+                                    : 'translate(-50%, -50%) scale(0.35)',
+                                  opacity: isRingExpanded ? 0 : 0.95,
+                                  transitionProperty: 'transform, opacity',
+                                  transitionDuration: '580ms',
+                                  transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                                }}
                                 className={cn(
-                                  'absolute left-1/2 top-1/2 h-8 w-8 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 animate-ping',
+                                  'pointer-events-none absolute left-1/2 top-1/2 h-8 w-8 rounded-full border-2',
                                   ringColor
                                 )}
                               />
                               <span
                                 className={cn(
-                                  'absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border',
+                                  'pointer-events-none absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border',
                                   ringColor
                                 )}
                               />
                               <span
                                 className={cn(
-                                  'relative block h-2.5 w-2.5 rounded-full ring-2 ring-white',
+                                  'pointer-events-none relative block h-2.5 w-2.5 rounded-full ring-2 ring-white',
                                   dotColor
                                 )}
                               />
                               <span
                                 className={cn(
-                                  'absolute whitespace-nowrap max-w-[190px] truncate rounded-full border border-white/25 bg-neutral-950/85 px-2 py-0.5 text-[10.5px] font-medium text-white shadow-md backdrop-blur-sm',
+                                  'pointer-events-none absolute whitespace-nowrap max-w-[190px] truncate rounded-full border border-white/25 bg-neutral-950/85 px-2 py-0.5 text-[10.5px] font-medium text-white shadow-md backdrop-blur-sm',
                                   pillPosY,
                                   pillPosX
                                 )}

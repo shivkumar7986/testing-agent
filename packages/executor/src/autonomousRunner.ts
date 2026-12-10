@@ -1762,7 +1762,7 @@ export async function runAutonomous(
                     checklistItemId: decision.checklistItemId,
                   })
               : undefined,
-            { afterMutation: mutatedInTurn, onPointer: hooks.onPointer }
+            { afterMutation: mutatedInTurn, onPointer: hooks.onPointer, onFrame: opts.onFrame }
           )
         } finally {
           if (approvedDestructiveForAction) {

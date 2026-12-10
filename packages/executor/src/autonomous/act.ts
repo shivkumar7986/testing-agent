@@ -225,17 +225,52 @@ function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   return FINAL_SUBMIT_EXPLICIT_RE.test(label)
 }
 
-async function waitForElementStable(loc: Locator, maxMs = 800): Promise<void> {
-  const deadline = Date.now() + maxMs
-  let prev = ''
+type ElementBoundingBox = { x: number; y: number; width: number; height: number }
+
+async function waitForElementStable(
+  page: Page,
+  locator: Locator,
+  maxWaitMs = 350
+): Promise<ElementBoundingBox | null> {
+  await locator.scrollIntoViewIfNeeded().catch(() => {})
+  await page
+    .evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          let done = false
+          const finish = () => {
+            if (done) return
+            done = true
+            resolve()
+          }
+          setTimeout(finish, 120)
+          requestAnimationFrame(() => requestAnimationFrame(finish))
+        })
+    )
+    .catch(() => {})
+
+  const deadline = Date.now() + maxWaitMs
+  let b1 = await locator.boundingBox().catch(() => null)
+  if (!b1) return null
+
   while (Date.now() < deadline) {
-    const box = await loc.boundingBox().catch(() => null)
-    if (!box) return
-    const key = `${Math.round(box.x)},${Math.round(box.y)},${Math.round(box.width)},${Math.round(box.height)}`
-    if (key === prev) return
-    prev = key
-    await new Promise((r) => setTimeout(r, 90))
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await new Promise((r) => setTimeout(r, Math.min(60, remaining)))
+    const b2 = await locator.boundingBox().catch(() => null)
+    if (!b2) return b1
+    if (
+      Math.abs(b2.x - b1.x) <= 2 &&
+      Math.abs(b2.y - b1.y) <= 2 &&
+      Math.abs(b2.width - b1.width) <= 2 &&
+      Math.abs(b2.height - b1.height) <= 2
+    ) {
+      return b2
+    }
+    b1 = b2
   }
+
+  return b1
 }
 
 async function diagnoseInterceptor(loc: Locator): Promise<string> {
@@ -981,6 +1016,7 @@ export type ActPointerPayload = {
 export interface ActOptions {
   afterMutation?: boolean
   onPointer?: (payload: ActPointerPayload) => void
+  onFrame?: (dataUrl: string) => Promise<void> | void
 }
 
 async function emitPointerFeedback(
@@ -988,17 +1024,34 @@ async function emitPointerFeedback(
   locator: Locator,
   kind: 'click' | 'fill' | 'select',
   label: string | undefined,
-  onPointer?: (payload: ActPointerPayload) => void
+  onPointer?: (payload: ActPointerPayload) => void,
+  onFrame?: (dataUrl: string) => Promise<void> | void
 ): Promise<void> {
-  const box = await locator.boundingBox().catch(() => null)
-  const vp = page.viewportSize()
-  if (!box || !vp || vp.width <= 0 || vp.height <= 0) return
+  const box = await waitForElementStable(page, locator, 350)
+  const vp =
+    page.viewportSize() ??
+    (await page
+      .evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+      .catch(() => null))
+  if (!box || box.width <= 0 || box.height <= 0 || !vp || vp.width <= 0 || vp.height <= 0) {
+    return
+  }
 
   const cx = box.x + box.width / 2
   const cy = box.y + box.height / 2
-  const clampPct = (n: number) => Math.max(0, Math.min(100, n))
-  const xPct = clampPct((cx / vp.width) * 100)
-  const yPct = clampPct((cy / vp.height) * 100)
+  if (cx < 0 || cx > vp.width || cy < 0 || cy > vp.height) {
+    return
+  }
+
+  const xPct = (cx / vp.width) * 100
+  const yPct = (cy / vp.height) * 100
+
+  if (onFrame) {
+    const buf = await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+    if (buf) {
+      await Promise.resolve(onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)).catch(() => {})
+    }
+  }
 
   onPointer?.({ xPct, yPct, kind, label, ts: Date.now() })
 
@@ -1008,6 +1061,9 @@ async function emitPointerFeedback(
         ({ x, y }) => {
           const root = document.documentElement || document.body
           if (!root) return
+          for (const prev of Array.from(document.querySelectorAll('[data-agent-ripple="1"]'))) {
+            prev.remove()
+          }
           const ripple = document.createElement('div')
           ripple.setAttribute('data-agent-ripple', '1')
           Object.assign(ripple.style, {
@@ -1310,7 +1366,7 @@ async function executeAction(
         await loc.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => {})
       }
       if (elInfo?.inDialog || obs.dialogs.length > 0) {
-        await waitForElementStable(loc, 800)
+        await waitForElementStable(page, loc, 800)
       }
 
       const captured = await captureRobustLocator(loc, elInfo)
@@ -1516,7 +1572,7 @@ async function executeAction(
           page.on('requestfailed', onRequestDone)
         }
 
-        await emitPointerFeedback(page, loc, 'click', pointerLabel, actOpts?.onPointer)
+        await emitPointerFeedback(page, loc, 'click', pointerLabel, actOpts?.onPointer, actOpts?.onFrame)
 
         let clicked = false
         try {
@@ -2350,7 +2406,7 @@ async function executeAction(
           if (matchRes.kind === 'match') {
             const targetOpt = matchRes.item
             selectedText = targetOpt.text || opt
-            await emitPointerFeedback(page, loc, 'select', pointerLabel, actOpts?.onPointer)
+            await emitPointerFeedback(page, loc, 'select', pointerLabel, actOpts?.onPointer, actOpts?.onFrame)
             selected = await loc
               .selectOption({ index: targetOpt.index }, { timeout: 4000 })
               .then(() => true)
@@ -2471,7 +2527,7 @@ async function executeAction(
               .catch(() => [] as Array<{ idx: number; text: string; value?: string }>)
 
           const preDisplayVal = await readComboboxDisplay()
-          await emitPointerFeedback(page, loc, 'select', pointerLabel, actOpts?.onPointer)
+          await emitPointerFeedback(page, loc, 'select', pointerLabel, actOpts?.onPointer, actOpts?.onFrame)
           await loc.click({ timeout: 4000 }).catch(() => {})
           await page.waitForTimeout(250)
 
@@ -2623,7 +2679,7 @@ async function executeAction(
         }))
         .catch(() => ({ readOnly: false, inputType: '', isContentEditable: false }))
 
-      await emitPointerFeedback(page, loc, 'fill', pointerLabel, actOpts?.onPointer)
+      await emitPointerFeedback(page, loc, 'fill', pointerLabel, actOpts?.onPointer, actOpts?.onFrame)
 
       if (elInfo?.widget === 'otp_group') {
         const otpChars = rawVal.trim().split('')
