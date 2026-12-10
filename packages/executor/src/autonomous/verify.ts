@@ -523,6 +523,121 @@ function buildSemanticDiff(pre: Observation, post: Observation): string {
   return parts.join('; ')
 }
 
+interface NativeValidityCheck {
+  hasForm: boolean
+  valid: boolean
+  message: string
+  label: string
+  validationMessage: string
+}
+
+const NATIVE_VALIDATION_KEYWORD_RE = /required|fill out|please|invalid|error|validation/i
+
+function matchesNativeValidationExpectation(
+  expect: AgentExpect,
+  nativeValidity: NativeValidityCheck
+): boolean {
+  if (expect.kind !== 'validation_error') return false
+  const expectedText = (expect.text || '').trim()
+  if (!expectedText) return true
+  if (NATIVE_VALIDATION_KEYWORD_RE.test(expectedText)) return true
+  const expectedLower = expectedText.toLowerCase()
+  const msgLower = nativeValidity.message.toLowerCase()
+  const labelLower = nativeValidity.label.toLowerCase()
+  const valMsgLower = nativeValidity.validationMessage.toLowerCase()
+  if (msgLower && (msgLower.includes(expectedLower) || expectedLower.includes(msgLower))) {
+    return true
+  }
+  if (valMsgLower && (valMsgLower.includes(expectedLower) || expectedLower.includes(valMsgLower))) {
+    return true
+  }
+  if (
+    labelLower &&
+    (labelLower.includes(expectedLower) ||
+      (labelLower.length >= 2 && expectedLower.includes(labelLower)))
+  ) {
+    return true
+  }
+  return false
+}
+
+async function checkNativeBrowserValidation(
+  page: Page,
+  formElAgentId?: string
+): Promise<NativeValidityCheck> {
+  return page
+    .evaluate((agentId): NativeValidityCheck => {
+      const isVis = (el: Element | null): el is HTMLElement => {
+        if (!el) return false
+        const s = window.getComputedStyle(el)
+        const r = el.getBoundingClientRect()
+        return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+      }
+      let targetForm: HTMLFormElement | null = null
+      if (agentId) {
+        const btn = document.querySelector(`[data-agent-id="${CSS.escape(agentId)}"]`)
+        targetForm = btn?.closest('form') || null
+      }
+      if (!targetForm) {
+        const forms = Array.from(document.querySelectorAll('form')).filter((f) => isVis(f))
+        targetForm =
+          forms.find((f) => f.closest('[role="dialog"], .modal.show, dialog[open]')) ||
+          forms.find((f) =>
+            Array.from(f.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(
+              isVis
+            )
+          ) ||
+          null
+      }
+      if (!targetForm) {
+        return { hasForm: false, valid: true, message: '', label: '', validationMessage: '' }
+      }
+      const valid = targetForm.checkValidity()
+      if (valid) {
+        return { hasForm: true, valid: true, message: '', label: '', validationMessage: '' }
+      }
+      const invalidControls = Array.from(
+        targetForm.querySelectorAll('input, select, textarea')
+      ).filter((el) => !(el as HTMLInputElement).validity?.valid) as HTMLInputElement[]
+      const firstInvalid = invalidControls.find((el) => isVis(el)) || invalidControls[0]
+      let labelTxt =
+        firstInvalid?.getAttribute('aria-label') ||
+        firstInvalid?.getAttribute('name') ||
+        firstInvalid?.getAttribute('placeholder') ||
+        ''
+      if (!labelTxt && firstInvalid?.id) {
+        const lbl =
+          targetForm.querySelector(`label[for="${CSS.escape(firstInvalid.id)}"]`) ||
+          document.querySelector(`label[for="${CSS.escape(firstInvalid.id)}"]`)
+        labelTxt = (lbl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+      }
+      if (!labelTxt) {
+        const wrapLbl = firstInvalid?.closest('label')
+        if (wrapLbl) {
+          labelTxt = (wrapLbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+        }
+      }
+      if (!labelTxt && firstInvalid?.parentElement) {
+        const siblings = firstInvalid.parentElement.querySelectorAll('input, select, textarea')
+        if (siblings.length === 1) {
+          const sibLbl = firstInvalid.parentElement.querySelector('label')
+          if (sibLbl) {
+            labelTxt = (sibLbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+          }
+        }
+      }
+      const msg = firstInvalid?.validationMessage || ''
+      return {
+        hasForm: true,
+        valid: false,
+        label: labelTxt,
+        validationMessage: msg,
+        message: [labelTxt, msg].filter(Boolean).join(': ').slice(0, 120),
+      }
+    }, formElAgentId || '')
+    .catch(() => ({ hasForm: false, valid: true, message: '', label: '', validationMessage: '' }))
+}
+
 export async function verifyExpectation(
   page: Page,
   expect: AgentExpect,
@@ -639,6 +754,7 @@ export async function verifyExpectation(
 
   let met = false
   let detail = ''
+  let nativeValidityCache: NativeValidityCheck | undefined
 
   const isRegRoutePre = /regist|sign[-_]?up|create[-_]?account/i.test(pre.pathname || '')
   const isAuthViewPre =
@@ -877,10 +993,26 @@ export async function verifyExpectation(
         }
         break
       case 'validation_error':
-        met = newErrors.length > 0
-        detail = met
-          ? `Validation feedback shown: "${formattedNewError || formatSiteErrors(newErrors)}"`
-          : 'No validation error shown'
+        if (newErrors.length > 0) {
+          met = true
+          detail = `Validation feedback shown: "${formattedNewError || formatSiteErrors(newErrors)}"`
+        } else {
+          nativeValidityCache = await checkNativeBrowserValidation(page, ctx?.submitFormAgentId)
+          if (
+            nativeValidityCache.hasForm &&
+            !nativeValidityCache.valid &&
+            matchesNativeValidationExpectation(expect, nativeValidityCache)
+          ) {
+            met = true
+            detail = `Native browser validation triggered${nativeValidityCache.message ? ` (${nativeValidityCache.message})` : ''}`
+          } else {
+            met = false
+            detail =
+              nativeValidityCache.hasForm && !nativeValidityCache.valid
+                ? `Blocked by native browser validation${nativeValidityCache.message ? ` (${nativeValidityCache.message})` : ''}`
+                : 'No validation error shown'
+          }
+        }
         break
       case 'no_change':
         met = post.pathname === pre.pathname
@@ -1243,54 +1375,19 @@ export async function verifyExpectation(
         if (modalClosedWithPositive) evParts.push(`modal closed: "${newSuccesses[0]}"`)
         detail = `Submitted "${label}" (${evParts.join('; ')})`
       } else if (sameOriginMutatingReqs.length === 0) {
-        const nativeValidity = await page
-          .evaluate((formElAgentId) => {
-            const isVis = (el: Element | null): el is HTMLElement => {
-              if (!el) return false
-              const s = window.getComputedStyle(el)
-              const r = el.getBoundingClientRect()
-              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
-            }
-            let targetForm: HTMLFormElement | null = null
-            if (formElAgentId) {
-              const btn = document.querySelector(`[data-agent-id="${CSS.escape(formElAgentId)}"]`)
-              targetForm = btn?.closest('form') || null
-            }
-            if (!targetForm) {
-              const forms = Array.from(document.querySelectorAll('form')).filter((f) => isVis(f))
-              targetForm =
-                forms.find((f) => f.closest('[role="dialog"], .modal.show, dialog[open]')) ||
-                forms.find((f) =>
-                  Array.from(f.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(
-                    isVis
-                  )
-                ) ||
-                null
-            }
-            if (!targetForm) return { hasForm: false, valid: true, message: '' }
-            const valid = targetForm.checkValidity()
-            if (valid) return { hasForm: true, valid: true, message: '' }
-            const firstInvalid = Array.from(
-              targetForm.querySelectorAll('input, select, textarea')
-            ).find((el) => !(el as HTMLInputElement).validity?.valid) as HTMLInputElement | undefined
-            const labelTxt =
-              firstInvalid?.getAttribute('aria-label') ||
-              firstInvalid?.getAttribute('name') ||
-              firstInvalid?.getAttribute('placeholder') ||
-              ''
-            const msg = firstInvalid?.validationMessage || ''
-            return {
-              hasForm: true,
-              valid: false,
-              message: [labelTxt, msg].filter(Boolean).join(': ').slice(0, 120),
-            }
-          }, ctx.submitFormAgentId || '')
-          .catch(() => ({ hasForm: false, valid: true, message: '' }))
+        const nativeValidity =
+          nativeValidityCache ?? (await checkNativeBrowserValidation(page, ctx.submitFormAgentId))
 
         if (nativeValidity.hasForm && !nativeValidity.valid) {
-          met = false
-          submissionVerdictOverride = 'not_met'
-          detail = `Blocked by native browser validation${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
+          if (matchesNativeValidationExpectation(expect, nativeValidity)) {
+            met = true
+            submissionVerdictOverride = 'met'
+            detail = `Native browser validation triggered${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
+          } else {
+            met = false
+            submissionVerdictOverride = 'not_met'
+            detail = `Blocked by native browser validation${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
+          }
         } else {
           met = false
           submissionVerdictOverride = 'unclear'

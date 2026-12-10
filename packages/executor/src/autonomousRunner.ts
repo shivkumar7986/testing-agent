@@ -1522,10 +1522,16 @@ export async function runAutonomous(
             action.type
           skippedLabels.push(`${targetId || action.type} "${humanTarget}"`)
           blockedReasons.push(`${action.type} "${humanTarget}" skipped — already tried`)
-          const altIds = cachedFrontier.untriedElementIds.filter((id) => id !== targetId).slice(0, 6)
-          pendingNotes.push(
-            `Skipped duplicate ${action.type} on "${humanTarget}". Pick a DIFFERENT element${altIds.length ? ` (untried: ${altIds.join(', ')})` : ''} or move to the next checklist item.`
-          )
+          if (action.type === 'standardChecks') {
+            pendingNotes.push(
+              'standardChecks already ran on this form and recorded its findings. Do NOT call standardChecks again and do NOT close/reopen the modal to retry it.'
+            )
+          } else {
+            const altIds = cachedFrontier.untriedElementIds.filter((id) => id !== targetId).slice(0, 6)
+            pendingNotes.push(
+              `Skipped duplicate ${action.type} on "${humanTarget}". Pick a DIFFERENT element${altIds.length ? ` (untried: ${altIds.join(', ')})` : ''} or move to the next checklist item.`
+            )
+          }
           barrierNote(actionIdx, `already-tried ${action.type} on "${humanTarget}" was skipped`)
           break
         }
@@ -2193,7 +2199,9 @@ export async function runAutonomous(
       const hasInlineRegValidationErr =
         post.elements.some((e) => Boolean(e.inlineError || e.constraints?.validationMessage)) ||
         postFeedback.errors.length > 0 ||
-        /Blocked by native browser validation/i.test(verify.detail)
+        /Blocked by native browser validation|Native browser validation triggered/i.test(
+          verify.detail
+        )
       if (clickedFinalRegSubmitInTurn && (Boolean(postCredErrCheck) || hasInlineRegValidationErr)) {
         registrationSubmitted = false
       }
