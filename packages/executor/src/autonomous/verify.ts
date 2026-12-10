@@ -368,10 +368,46 @@ export async function verifyExpectation(
 
   const evaluateExpect = async () => {
     switch (expect.kind) {
-      case 'url_changes':
+      case 'url_changes': {
         met = post.pathname !== pre.pathname || post.url !== pre.url
-        detail = met ? `Navigated to ${post.pathname}` : `URL stayed at ${post.pathname}`
+        if (met) {
+          detail = `Navigated to ${post.pathname}`
+        } else {
+          const clickedWizardProgression = Boolean(
+            ctx?.actionSummaries?.some((s) =>
+              /Clicked\s+"[^"]*(?:preview|review|next|continue)[^"]*"/i.test(s)
+            )
+          )
+          const openedNewOverlay =
+            post.dialogs.length > pre.dialogs.length || (post.hasFloatingPopup && !pre.hasFloatingPopup)
+          const isFinalSubmitBtn = (e: Observation['elements'][number]) =>
+            ['button', 'submit'].includes(e.role) &&
+            /\b(submit|register|confirm|complete|finish|create\s+account)\b/i.test(e.name || '')
+          const preFinalBtnKeys = new Set(
+            pre.elements
+              .filter(isFinalSubmitBtn)
+              .map((e) => `${e.region}|${e.role}|${(e.name || '').trim().toLowerCase()}`)
+          )
+          const revealedFinalSubmitBtn = post.elements.some(
+            (e) =>
+              isFinalSubmitBtn(e) &&
+              !preFinalBtnKeys.has(`${e.region}|${e.role}|${(e.name || '').trim().toLowerCase()}`)
+          )
+          if (
+            post.url === pre.url &&
+            newErrors.length === 0 &&
+            !ctx?.stillLoading &&
+            clickedWizardProgression &&
+            (openedNewOverlay || post.structuralFp !== pre.structuralFp || revealedFinalSubmitBtn)
+          ) {
+            met = true
+            detail = 'Advanced in-place (Preview / next step opened)'
+          } else {
+            detail = `URL stayed at ${post.pathname}`
+          }
+        }
         break
+      }
       case 'dialog_opens': {
         const openedNewOverlay =
           post.dialogs.length > pre.dialogs.length || (post.hasFloatingPopup && !pre.hasFloatingPopup)

@@ -952,6 +952,27 @@ async function observeFrameElements(
         return true
       })
 
+      const finalSubmitNameRe =
+        /^(?:register|submit|confirm|create account|complete registration|finish|apply now)$/i
+      const isFinalSubmitButton = (el: Element): boolean => {
+        const tag = el.tagName.toLowerCase()
+        const typeAttr = (el.getAttribute('type') || '').toLowerCase()
+        const isInputBtn = tag === 'input' && ['submit', 'button'].includes(typeAttr)
+        const isButtonLike =
+          tag === 'button' ||
+          isInputBtn ||
+          el.getAttribute('role') === 'button' ||
+          el.matches('a.btn, a[class*="btn" i]')
+        if (!isButtonLike) return false
+        const accessibleName = firstNonEmpty(
+          el.getAttribute('aria-label'),
+          el.getAttribute('title'),
+          isInputBtn ? (el as HTMLInputElement).value : '',
+          el.textContent
+        )
+        return finalSubmitNameRe.test(accessibleName)
+      }
+
       const isPriorityFormControl = (el: Element): boolean => {
         const tag = el.tagName.toLowerCase()
         if (tag === 'select' || tag === 'textarea') return true
@@ -1041,10 +1062,16 @@ async function observeFrameElements(
       const truncatedRegions: Partial<Record<ElementRegion, number>> = {}
       const pushBucket = (reg: ElementRegion, limit: number, smart = false) => {
         const sorted = smart ? sortMainSmart(buckets[reg]) : sortInViewFirst(buckets[reg])
+        let kept = sorted
         if (sorted.length > limit) {
-          truncatedRegions[reg] = (truncatedRegions[reg] || 0) + (sorted.length - limit)
+          const finalSubmits = sorted.filter(isFinalSubmitButton)
+          const nonFinal = sorted.filter((el) => !isFinalSubmitButton(el))
+          const keptNonFinal = new Set(nonFinal.slice(0, Math.max(0, limit - finalSubmits.length)))
+          const keptFinal = new Set(finalSubmits)
+          kept = sorted.filter((el) => keptNonFinal.has(el) || keptFinal.has(el))
+          truncatedRegions[reg] = (truncatedRegions[reg] || 0) + (sorted.length - kept.length)
         }
-        for (const el of sorted.slice(0, limit)) {
+        for (const el of kept) {
           orderedWithRegion.push({ el, region: reg })
         }
       }
@@ -1054,11 +1081,16 @@ async function observeFrameElements(
 
       pushBucket('popup', 40)
       if (activeDialog) {
+        let modalList = buckets.modal
         if (buckets.modal.length > 110) {
-          truncatedRegions.modal = (truncatedRegions.modal || 0) + (buckets.modal.length - 110)
+          const sortedModal = sortMainSmart(buckets.modal)
+          const finalSubmits = sortedModal.filter(isFinalSubmitButton)
+          const nonFinal = sortedModal.filter((el) => !isFinalSubmitButton(el))
+          const keptNonFinal = new Set(nonFinal.slice(0, Math.max(0, 110 - finalSubmits.length)))
+          const keptFinal = new Set(finalSubmits)
+          modalList = sortedModal.filter((el) => keptNonFinal.has(el) || keptFinal.has(el))
+          truncatedRegions.modal = (truncatedRegions.modal || 0) + (buckets.modal.length - modalList.length)
         }
-        const modalList =
-          buckets.modal.length > 110 ? sortMainSmart(buckets.modal).slice(0, 110) : buckets.modal
         for (const el of modalList) {
           orderedWithRegion.push({ el, region: 'modal' })
         }
@@ -1184,8 +1216,14 @@ async function observeFrameElements(
       const sigCounts = new Map<string, number>()
       let idx = initIdx
 
+      const totalFinalSubmits = orderedWithRegion.filter((x) => isFinalSubmitButton(x.el)).length
+      let seenFinalSubmits = 0
+
       for (const { el, region } of orderedWithRegion) {
-        if (elements.length >= 150) break
+        const isFinalSubmit = isFinalSubmitButton(el)
+        if (isFinalSubmit) seenFinalSubmits++
+        const remainingFinalSubmits = Math.max(0, totalFinalSubmits - seenFinalSubmits)
+        if (!isFinalSubmit && elements.length >= 150 - remainingFinalSubmits) continue
         if (otpGroupSkip.has(el)) continue
         const otpLen = otpGroupFirstLen.get(el)
         const tag = el.tagName.toLowerCase()

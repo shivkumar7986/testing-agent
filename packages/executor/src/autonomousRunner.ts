@@ -391,15 +391,19 @@ export async function runAutonomous(
 
     await emitUniqueFindings(runDetectors(obs, 'init'))
 
+    const runDemoHandle = `qa${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}`
     let pendingHints: AgentHint[] = []
     let pendingNotes: string[] = []
     let stepIndex = 0
     let llmFailures = 0
     let finishRejections = 0
+    let prematureSubmitNudges = 0
     let prevObs: Observation | null = null
     let lastVerdict: 'met' | 'not_met' | 'unclear' | undefined
     let nudgedValidationFormKey = ''
     let attemptedSubmitClick = false
+    let clickedPreviewInRun = false
+    let clickedFinalSubmitInRun = false
     let filledFieldInDialog = false
     const confirmedUploadKeys = new Set<string>()
     let lastUploadTargetKey = ''
@@ -535,6 +539,15 @@ export async function runAutonomous(
       )
       const screenshotBase64 = useVision ? await captureMaskedVisionJpeg(activePage) : undefined
 
+      const isRegFlow = /regist|sign[-_]?up|join|create[-_]?account/i.test(
+        `${opts.config.goal} ${obs.url} ${obs.pathname}`
+      )
+      const demoHandleNote = `Unique demo handle for this run: "${runDemoHandle}" (use this for Username / Profile URL fields so registration never collides with previous runs).`
+      const stepNotes =
+        isRegFlow && !pendingNotes.includes(demoHandleNote)
+          ? [demoHandleNote, ...pendingNotes]
+          : pendingNotes
+
       let llmRes: Awaited<ReturnType<typeof decideStep>>
       try {
         llmRes = await decideStep(opts.provider, {
@@ -552,7 +565,7 @@ export async function runAutonomous(
           stepsLeft: budget.stepsLeft(),
           msLeft: budget.msLeft(),
           hints: pendingHints,
-          notes: pendingNotes,
+          notes: stepNotes,
           screenshotBase64,
           model: opts.model,
           routing: opts.config.routing,
@@ -593,6 +606,34 @@ export async function runAutonomous(
 
       const finishAction = decision.actions.find((a) => a.type === 'finish')
       if (finishAction) {
+        const openSubmitItem = memory.scope.items.find(
+          (i) =>
+            (i.status === 'pending' || i.status === 'in_progress') &&
+            (inferItemKind(i) === 'form_submit' ||
+              (inferItemKind(i) === 'auth' && i.risk === 'mutating'))
+        )
+        const hasVisibleFinalSubmit = obs.elements.some(
+          (e) =>
+            (e.role === 'button' || e.role === 'submit' || e.role === 'link') &&
+            /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
+        )
+        const previewClickedWithoutFinalSubmit = clickedPreviewInRun && !clickedFinalSubmitInRun
+        if (
+          prematureSubmitNudges < 2 &&
+          openSubmitItem &&
+          !memory.hasSubmittedForm &&
+          (hasVisibleFinalSubmit || previewClickedWithoutFinalSubmit)
+        ) {
+          prematureSubmitNudges++
+          pendingNotes.push(
+            `Cannot finish yet: "${openSubmitItem.title}" has not been submitted. A Preview screen showing entered details is NOT a confirmation. Scroll down if needed and click the final "Register" / "Submit" button.`
+          )
+          await hooks.onChecklist?.(memory.scope)
+          await hooks.onBudget?.(budget.snapshot())
+          stepIndex--
+          continue
+        }
+
         if (
           isCompleteProfileGoal &&
           obs.dialogs.length === 0 &&
@@ -757,6 +798,7 @@ export async function runAutonomous(
       let uploadedDirectlyInTurn = false
       let uploadedTargetKeyInTurn = ''
       let clickedCropConfirmInTurn = false
+      let clickedPreviewInTurn = false
       let attemptedLoginClickInTurn = false
       let attemptedOtpSubmitInTurn = false
       let lastActionSettled = false
@@ -1222,6 +1264,10 @@ export async function runAutonomous(
             clickedCropConfirmInTurn = true
           }
           const clickedLabel = targetEl?.name || ''
+          if (action.type === 'click' && /\bpreview\b/i.test(clickedLabel)) {
+            clickedPreviewInTurn = true
+            clickedPreviewInRun = true
+          }
           if (
             (action.type === 'click' || (action.type === 'press' && action.key.toLowerCase() === 'enter')) &&
             /\b(log\s*out|sign\s*out)\b/i.test(clickedLabel)
@@ -1263,6 +1309,13 @@ export async function runAutonomous(
             (targetEl?.role === 'button' || targetEl?.role === 'submit')
           if (!isLoginActionClick && (res.isSubmission || isNamedSubmitClick || isDialogFormActionClick)) {
             attemptedSubmitClick = true
+          }
+          if (
+            action.type === 'click' &&
+            !isLoginActionClick &&
+            /^(?:register|submit|confirm|complete registration)$/i.test(clickedLabel.trim())
+          ) {
+            clickedFinalSubmitInRun = true
           }
           const isTwoStepLoginStepOne =
             isLoginActionClick && currentObs.elements.filter(isPasswordInputElement).length === 0
@@ -1393,6 +1446,19 @@ export async function runAutonomous(
         stepId,
         verifyCtx
       )
+
+      if (clickedPreviewInTurn && verify.verdict === 'met') {
+        const hasPostFinalSubmit = post.elements.some(
+          (e) =>
+            (e.role === 'button' || e.role === 'submit' || e.role === 'link') &&
+            /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
+        )
+        pendingNotes.push(
+          hasPostFinalSubmit
+            ? 'Preview screen is open — the form is NOT submitted yet. Click the final "Register" / "Submit" button now (do NOT click "Preview" again and do NOT call done yet).'
+            : 'Preview screen is open — the form is NOT submitted yet. Scroll down to find and click the final "Register" / "Submit" button (do NOT click "Preview" again and do NOT call done yet).'
+        )
+      }
 
       // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
       if (verify.verdict === 'met' && executedActions.some((a) => a.type === 'navigate')) {
