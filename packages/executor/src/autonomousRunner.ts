@@ -422,6 +422,7 @@ export async function runAutonomous(
     let autoPromptedRegCreds = false
     let dupRegEmailRetries = 0
     let awaitingDuplicateEmailRefill = false
+    let refilledEmailValue: string | null = null
     let registrationSubmitted = false
     let postRegLoginCheckTriggered = false
 
@@ -833,6 +834,73 @@ export async function runAutonomous(
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath =
         currentObs.pathname.split('?')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+      if (refilledEmailValue !== null && decision.actions.length > 0) {
+        const refilledNorm = refilledEmailValue.trim().toLowerCase()
+        const redundantEmailIndices = new Set<number>()
+        for (let idx = 0; idx < decision.actions.length; idx++) {
+          const actItem = decision.actions[idx]
+          if (actItem.type !== 'fill') continue
+          const el = currentObs.elements.find((e) => e.id === actItem.agentId)
+          if (!el) continue
+          const isEmailEl =
+            el.widget === 'email' ||
+            /e-?mail|already\s*registered/i.test(`${el.name || ''} ${el.actionHint || ''} ${el.sig || ''}`) ||
+            actItem.valueRef === 'secret:reg.username'
+          if (!isEmailEl) continue
+          const domEmailVal = await activePage
+            .evaluate((id) => {
+              const node = document.querySelector(`[data-agent-id="${CSS.escape(id)}"]`) as HTMLInputElement | null
+              if (node && 'value' in node) return node.value
+              const emailInp = document.querySelector('input[type="email"]') as HTMLInputElement | null
+              return emailInp ? emailInp.value : ''
+            }, actItem.agentId)
+            .catch(() => '')
+          if (domEmailVal.trim().toLowerCase() === refilledNorm) {
+            redundantEmailIndices.add(idx)
+          }
+        }
+        if (redundantEmailIndices.size > 0) {
+          const remainingActions = decision.actions.filter((_, idx) => !redundantEmailIndices.has(idx))
+          if (remainingActions.length > 0) {
+            decision.actions = remainingActions
+          } else {
+            const regProgressBtn =
+              currentObs.elements.find(
+                (e) =>
+                  (e.role === 'button' || e.role === 'submit') &&
+                  e.region !== 'header' &&
+                  e.region !== 'footer' &&
+                  e.state.enabled &&
+                  /^(?:preview|register)$/i.test((e.name || '').trim())
+              ) ||
+              currentObs.elements.find(
+                (e) =>
+                  (e.role === 'button' || e.role === 'submit') &&
+                  e.region !== 'header' &&
+                  e.region !== 'footer' &&
+                  e.state.enabled &&
+                  /\b(preview|register)\b/i.test(e.name || '') &&
+                  !/\b(already\s+have|edit|back|cancel|close)\b/i.test(e.name || '')
+              )
+            if (regProgressBtn) {
+              for (const key of Array.from(memory.triedActionKeys)) {
+                if (
+                  /\bclick\b/i.test(key) &&
+                  ((regProgressBtn.id && key.includes(regProgressBtn.id)) ||
+                    (regProgressBtn.sig && key.includes(regProgressBtn.sig)))
+                ) {
+                  memory.triedActionKeys.delete(key)
+                }
+              }
+              decision.actions = [{ type: 'click', agentId: regProgressBtn.id }]
+              refilledEmailValue = null
+              pendingNotes.push(
+                `Skipped redundant email re-fill ([secret] is already entered) and clicked "${regProgressBtn.name.trim()}" instead.`
+              )
+            }
+          }
+        }
+      }
       const barrierNote = (idx: number, why: string) => {
         if (idx < decision.actions.length - 1) {
           batchTruncated = true
@@ -1306,6 +1374,9 @@ export async function runAutonomous(
             clickedCropConfirmInTurn = true
           }
           const clickedLabel = targetEl?.name || ''
+          if (action.type === 'click' && /\b(preview|register|submit)\b/i.test(clickedLabel)) {
+            refilledEmailValue = null
+          }
           if (action.type === 'click' && /\bpreview\b/i.test(clickedLabel)) {
             clickedPreviewInTurn = true
             clickedPreviewInRun = true
@@ -1448,7 +1519,7 @@ export async function runAutonomous(
         pendingNotes.push(`DO NOT pick any of these already-skipped controls again: [${skippedLabels.join(', ')}].`)
       }
 
-      const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
+      let post = await safeObserve(activePage, activeTelemetry, opts.vault, {
         detectEmptySections: isCompleteProfileGoal,
         skipSettle: lastActionSettled,
         expandRegion: expandRegionForNextObs,
@@ -1732,19 +1803,31 @@ export async function runAutonomous(
         : null
       const filledEmailInTurn = executedActions.some((a) => {
         if (a.type !== 'fill') return false
+        if (a.valueRef === 'secret:reg.username') return true
         const el = obs.elements.find((e) => e.id === a.agentId)
-        return Boolean(el && (el.widget === 'email' || /\b(e-?mail)\b/i.test(el.name || '')))
+        const postEl = post.elements.find((e) => e.id === a.agentId || (el?.sig && e.sig === el.sig))
+        const blob = `${el?.name || ''} ${el?.actionHint || ''} ${el?.inlineError || ''} ${el?.sig || ''} ${postEl?.name || ''}`
+        return Boolean(
+          el?.widget === 'email' ||
+            postEl?.widget === 'email' ||
+            /e-?mail|already\s*registered|duplicate/i.test(blob)
+        )
       })
       if (
         awaitingDuplicateEmailRefill &&
         filledEmailInTurn &&
-        verify.verdict === 'met' &&
         !auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
       ) {
         awaitingDuplicateEmailRefill = false
+        try {
+          const resolvedEmail = opts.vault.resolve('{{secret:reg.username}}').trim()
+          if (resolvedEmail) refilledEmailValue = resolvedEmail
+        } catch {
+          if (auth.regCapture.email) refilledEmailValue = auth.regCapture.email
+        }
         if (!clickedPreviewInTurn) {
           pendingNotes.push(
-            'Fresh registration email is entered and the duplicate-email error is cleared. Do NOT fill Email again — click "Preview" / "Register" now.'
+            'Registration email has ALREADY been updated to the fresh email ([secret]) and the duplicate-email error is cleared. Do NOT fill the Email field again — click "Preview" or "Register" now.'
           )
         }
       }
@@ -1772,9 +1855,107 @@ export async function runAutonomous(
               break
             }
             if (dupRes.newEmail) {
-              awaitingDuplicateEmailRefill = true
-            }
-            if (dupRes.note) {
+              const foundEmailInput = await activePage
+                .evaluate(() => {
+                  for (const prev of Array.from(document.querySelectorAll('[data-agent-dup-email-refill]'))) {
+                    prev.removeAttribute('data-agent-dup-email-refill')
+                  }
+                  const isVis = (el: Element): boolean => {
+                    const s = window.getComputedStyle(el)
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+                      return false
+                    }
+                    const r = el.getBoundingClientRect()
+                    return r.width > 1 && r.height > 1
+                  }
+                  const inputs = Array.from(
+                    document.querySelectorAll(
+                      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="password"])'
+                    )
+                  ).filter(
+                    (el): el is HTMLInputElement =>
+                      el instanceof HTMLInputElement && isVis(el) && !el.disabled && !el.readOnly
+                  )
+                  const getLabelText = (inp: HTMLInputElement): string => {
+                    const parts: string[] = []
+                    if (inp.id) {
+                      const lbl = document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)
+                      if (lbl) parts.push(lbl.textContent || '')
+                    }
+                    const wrapLabel = inp.closest('label')
+                    if (wrapLabel) parts.push(wrapLabel.textContent || '')
+                    const container = inp.closest('.form-group, .field, .mb-3, .input-group, div, td')
+                    if (container) {
+                      for (const l of Array.from(
+                        container.querySelectorAll(
+                          'label, .invalid-feedback, .error-message, .text-danger, span.error, p.error'
+                        )
+                      )) {
+                        parts.push(l.textContent || '')
+                      }
+                    }
+                    return parts.join(' ').replace(/\s+/g, ' ').trim()
+                  }
+                  const emailRe = /email|already\s*registered/i
+                  const target =
+                    inputs.find((inp) => inp.type.toLowerCase() === 'email') ||
+                    inputs.find((inp) => {
+                      const meta = [
+                        inp.name || '',
+                        inp.id || '',
+                        inp.placeholder || '',
+                        inp.getAttribute('aria-label') || '',
+                        getLabelText(inp),
+                      ].join(' ')
+                      return emailRe.test(meta)
+                    })
+                  if (!target) return false
+                  target.setAttribute('data-agent-dup-email-refill', '1')
+                  return true
+                })
+                .catch(() => false)
+
+              let directRefillOk = false
+              if (foundEmailInput) {
+                const emailLoc = activePage.locator('[data-agent-dup-email-refill="1"]').first()
+                try {
+                  await emailLoc.fill(dupRes.newEmail, { timeout: 4000 })
+                  await emailLoc.evaluate((el) => {
+                    el.removeAttribute('data-agent-dup-email-refill')
+                    el.dispatchEvent(new Event('input', { bubbles: true }))
+                    el.dispatchEvent(new Event('change', { bubbles: true }))
+                    ;(el as HTMLElement).blur()
+                  })
+                  await activePage.waitForTimeout(400).catch(() => {})
+                  post = await safeObserve(activePage, activeTelemetry, opts.vault, {
+                    detectEmptySections: isCompleteProfileGoal,
+                  })
+                  directRefillOk = true
+                } catch {
+                  await emailLoc
+                    .evaluate((el) => el.removeAttribute('data-agent-dup-email-refill'))
+                    .catch(() => {})
+                }
+              }
+
+              if (directRefillOk) {
+                awaitingDuplicateEmailRefill = false
+                refilledEmailValue = dupRes.newEmail
+                for (const key of Array.from(memory.triedActionKeys)) {
+                  if (/\bclick\b/i.test(key) && /\b(preview|register|submit)\b/i.test(key)) {
+                    memory.triedActionKeys.delete(key)
+                  }
+                }
+                pendingNotes.push(
+                  'Registration email has ALREADY been updated to the fresh email ([secret]) and the duplicate-email error is cleared. Do NOT fill the Email field again — click "Preview" or "Register" now.'
+                )
+              } else {
+                awaitingDuplicateEmailRefill = true
+                if (dupRes.note) {
+                  pendingNotes.push(dupRes.note.split(dupRes.newEmail).join('[secret]'))
+                }
+              }
+            } else if (dupRes.note) {
               pendingNotes.push(dupRes.note)
             }
           } else {
@@ -1940,7 +2121,9 @@ export async function runAutonomous(
             /\bfill\b/i.test(key) &&
             (/\bemail\b/i.test(key) || Array.from(emailTokens).some((t) => key.includes(t)))
           const isSubmitClickKey =
-            /\bclick\b/i.test(key) && Array.from(submitTokens).some((t) => key.includes(t))
+            /\bclick\b/i.test(key) &&
+            (/\b(preview|register|submit)\b/i.test(key) ||
+              Array.from(submitTokens).some((t) => key.includes(t)))
           if (isEmailFillKey || isSubmitClickKey) {
             memory.triedActionKeys.delete(key)
           }
