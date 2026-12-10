@@ -101,10 +101,19 @@ export function generateDummyRegEmail(): string {
 export const DUPLICATE_EMAIL_ERROR_RE =
   /(?:email|account).*(?:already\s*(?:registered|exists|in\s*use|taken))|already\s*(?:registered|exists|in\s*use|taken).*(?:email|account)|this\s+email\s+is\s+already\s+registered|duplicate\s+email/i
 
-export function detectDuplicateRegistrationEmailError(
+export const INVALID_EMAIL_ERROR_RE =
+  /(?:email|e-?mail).*(?:invalid|not\s+valid|malformed|format)|(?:invalid|enter\s+a\s+valid)\s+e-?mail/i
+
+export const PASSWORD_POLICY_ERROR_RE =
+  /(?:password|passcode).*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:minimum|at\s+least)\s+\d+\s+char/i
+
+const VISIBLE_FIELD_VALIDATION_RE =
+  /(?:must\s+(?:have|be|contain|include)|minimum|at\s+least|is\s+required|invalid|already\s+(?:registered|exists|in\s*use|taken)|not\s+(?:be\s+)?less\s+than|too\s+short|do(?:es)?\s+not\s+match)/i
+
+export function detectRegistrationCredentialError(
   obs: Observation,
   siteErrors?: string[]
-): string | null {
+): { field: 'email' | 'password'; error: string } | null {
   const candidates: string[] = []
   if (siteErrors?.length) {
     candidates.push(...siteErrors)
@@ -121,27 +130,92 @@ export function detectDuplicateRegistrationEmailError(
   if (obs.telemetry?.dialogMessages?.length) {
     candidates.push(...obs.telemetry.dialogMessages)
   }
+  for (const e of obs.elements) {
+    if (e.name && (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox')) {
+      candidates.push(e.name)
+    }
+  }
   if (obs.bodyTextSample) {
     const segments = obs.bodyTextSample.split(/[\r\n]+|(?<=[.!?])\s+/)
     for (const seg of segments) {
       const trimmed = seg.trim()
-      if (!trimmed || !DUPLICATE_EMAIL_ERROR_RE.test(trimmed)) continue
-      if (trimmed.length > 160) {
-        const subMatch = trimmed.match(
-          /[^.!?;\n]*?(?:(?:email|account)[^.!?\n]{0,40}already\s*(?:registered|exists|in\s*use|taken)|this\s+email\s+is\s+already\s+registered|duplicate\s+email)[^.!?\n]*/i
-        )
-        candidates.push(subMatch ? subMatch[0] : trimmed)
-      } else {
+      if (!trimmed) continue
+      if (DUPLICATE_EMAIL_ERROR_RE.test(trimmed)) {
+        if (trimmed.length > 160) {
+          const subMatch = trimmed.match(
+            /[^.!?;\n]*?(?:(?:email|account)[^.!?\n]{0,40}already\s*(?:registered|exists|in\s*use|taken)|this\s+email\s+is\s+already\s+registered|duplicate\s+email)[^.!?\n]*/i
+          )
+          candidates.push(subMatch ? subMatch[0] : trimmed)
+        } else {
+          candidates.push(trimmed)
+        }
+      } else if (trimmed.length <= 160 && PASSWORD_POLICY_ERROR_RE.test(trimmed)) {
         candidates.push(trimmed)
       }
     }
   }
+
   for (const candidate of candidates) {
-    if (!candidate || !DUPLICATE_EMAIL_ERROR_RE.test(candidate)) continue
-    const formatted = formatSiteError(candidate)
+    if (!candidate) continue
+    if (DUPLICATE_EMAIL_ERROR_RE.test(candidate) || INVALID_EMAIL_ERROR_RE.test(candidate)) {
+      const formatted = formatSiteError(candidate)
+      if (formatted) return { field: 'email', error: formatted }
+    }
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue
+    if (PASSWORD_POLICY_ERROR_RE.test(candidate)) {
+      const formatted = formatSiteError(candidate)
+      if (formatted) return { field: 'password', error: formatted }
+    }
+  }
+  return null
+}
+
+export function extractVisibleFieldValidationError(
+  obs: Observation,
+  siteErrors?: string[]
+): string | null {
+  const directCandidates: string[] = []
+  if (siteErrors?.length) directCandidates.push(...siteErrors)
+  for (const e of obs.elements) {
+    if (e.inlineError) directCandidates.push(e.inlineError)
+    if (e.constraints?.validationMessage) directCandidates.push(e.constraints.validationMessage)
+    if (e.role === 'alert' && e.name) directCandidates.push(e.name)
+  }
+  directCandidates.push(...obs.alerts)
+  if (obs.visibleValidationHints?.length) directCandidates.push(...obs.visibleValidationHints)
+  if (obs.telemetry?.dialogMessages?.length) directCandidates.push(...obs.telemetry.dialogMessages)
+
+  for (const c of directCandidates) {
+    if (!c) continue
+    const formatted = formatSiteError(c)
+    if (formatted && VISIBLE_FIELD_VALIDATION_RE.test(formatted)) return formatted
+  }
+  for (const e of obs.elements) {
+    if (
+      e.name &&
+      (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox') &&
+      VISIBLE_FIELD_VALIDATION_RE.test(e.name)
+    ) {
+      const formatted = formatSiteError(e.name)
+      if (formatted) return formatted
+    }
+  }
+  for (const c of directCandidates) {
+    if (!c) continue
+    const formatted = formatSiteError(c)
     if (formatted) return formatted
   }
   return null
+}
+
+export function detectDuplicateRegistrationEmailError(
+  obs: Observation,
+  siteErrors?: string[]
+): string | null {
+  const detected = detectRegistrationCredentialError(obs, siteErrors)
+  return detected?.field === 'email' ? detected.error : null
 }
 
 export function isLoginPromptVisible(obs: Observation): boolean {
@@ -643,19 +717,33 @@ export class AuthController {
     return detectDuplicateRegistrationEmailError(obs, siteErrors)
   }
 
-  async handleDuplicateRegistrationEmail(
+  detectRegistrationCredentialError(
+    obs: Observation,
+    siteErrors?: string[]
+  ): { field: 'email' | 'password'; error: string } | null {
+    return detectRegistrationCredentialError(obs, siteErrors)
+  }
+
+  extractVisibleFieldValidationError(obs: Observation, siteErrors?: string[]): string | null {
+    return extractVisibleFieldValidationError(obs, siteErrors)
+  }
+
+  async handleRegistrationCredentialError(
     obs: Observation,
     siteErrors?: string[],
     page?: Page
   ): Promise<{
     handled: boolean
+    field?: 'email' | 'password'
+    error?: string
     cancelledRun?: boolean
     formattedError?: string
     newEmail?: string
+    newPassword?: string
     note?: string
   }> {
-    const formattedError = detectDuplicateRegistrationEmailError(obs, siteErrors)
-    if (!formattedError) {
+    const detected = detectRegistrationCredentialError(obs, siteErrors)
+    if (!detected) {
       return { handled: false }
     }
 
@@ -663,6 +751,85 @@ export class AuthController {
       ? this.opts.vault.resolve('{{secret:reg.username}}').trim()
       : ''
     const currentRegEmail = (this.regCapture.email || this.activeRegEmail || vaultRegEmail || '').trim()
+
+    if (detected.field === 'password') {
+      if (!this.usedDummyRegistration && this.opts.hooks.onCredentialNeeded) {
+        this.regState = 'prompting'
+        if (page) await this.emitLiveFrame(page)
+        const credRes = await this.withPausedBudget(() =>
+          this.opts.hooks.onCredentialNeeded!({
+            requestId: crypto.randomUUID(),
+            runId: this.opts.runId,
+            runNumber: this.opts.runNumber,
+            taskTitle: this.opts.taskTitle,
+            websiteId: this.opts.websiteId || '',
+            websiteName: this.opts.websiteName || 'Target Website',
+            purpose: 'registration',
+            mode: 'input',
+            allowSkipToDummy: true,
+            savedCredentials: [],
+            reason: `Website error: "${detected.error}". Please enter a password that meets the website requirements.`,
+            siteError: detected.error,
+            rejectedField: 'password',
+            ...(currentRegEmail ? { prefillEmail: currentRegEmail } : {}),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            ttlMs: 60_000,
+          })
+        )
+        if (await this.opts.hooks.shouldCancel?.()) {
+          return {
+            handled: true,
+            field: 'password',
+            error: detected.error,
+            formattedError: detected.error,
+            cancelledRun: true,
+          }
+        }
+        if (credRes?.ok && credRes.password) {
+          const u = (credRes.username || currentRegEmail || '').trim()
+          const p = credRes.password
+          this.regState = 'provided'
+          this.usedDummyRegistration = false
+          if (u) {
+            this.activeRegEmail = u
+            this.regCapture.email = u
+            this.opts.vault.set('reg.username', u)
+          }
+          this.regCapture.password = p
+          this.regCapture.sawRegRoute = true
+          this.opts.vault.set('reg.password', p)
+          return {
+            handled: true,
+            field: 'password',
+            error: detected.error,
+            formattedError: detected.error,
+            ...(u ? { newEmail: u } : {}),
+            newPassword: p,
+            note: `Registration password was updated ([secret]) to fix Website error: "${detected.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`,
+          }
+        }
+        this.usedDummyRegistration = true
+      }
+
+      const strongCandidates = ['QaTest!9xK2#mP', 'QaReg#8vL4!wZ9']
+      const currentPwd = this.regCapture.password || ''
+      const strongPwd =
+        strongCandidates.find((c) => c !== currentPwd) || `QaTest!9xK2#mP${Math.floor(10 + Math.random() * 89)}`
+      this.regState = 'dummy'
+      this.usedDummyRegistration = true
+      this.regCapture.password = strongPwd
+      this.regCapture.sawRegRoute = true
+      this.opts.vault.set('reg.password', strongPwd)
+      return {
+        handled: true,
+        field: 'password',
+        error: detected.error,
+        formattedError: detected.error,
+        newPassword: strongPwd,
+        note: `Registration password was updated ([secret]) to fix Website error: "${detected.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`,
+      }
+    }
+
     const oldEmail = currentRegEmail.toLowerCase()
     if (oldEmail) {
       this.rejectedRegEmails.add(oldEmail)
@@ -685,14 +852,21 @@ export class AuthController {
           savedCredentials: [],
           reason:
             "That email is already registered on this site. Please enter a different email address or click 'Use dummy'.",
-          siteError: formattedError,
+          siteError: detected.error,
+          rejectedField: 'email',
           ...(currentRegEmail ? { rejectedEmail: currentRegEmail } : {}),
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
           ttlMs: 60_000,
         })
       )
       if (await this.opts.hooks.shouldCancel?.()) {
-        return { handled: true, cancelledRun: true, formattedError }
+        return {
+          handled: true,
+          field: 'email',
+          error: detected.error,
+          formattedError: detected.error,
+          cancelledRun: true,
+        }
       }
       if (credRes?.ok && credRes.username?.trim()) {
         const u = credRes.username.trim()
@@ -707,9 +881,11 @@ export class AuthController {
         if (p) this.opts.vault.set('reg.password', p)
         return {
           handled: true,
-          formattedError,
+          field: 'email',
+          error: detected.error,
+          formattedError: detected.error,
           newEmail: u,
-          note: `Website error: "${formattedError}". Updated REGISTRATION CREDENTIALS READY (new email: ${u}). Re-fill the Email field with valueRef "secret:reg.username" and click Preview / Register.`,
+          note: `Website error: "${detected.error}". Updated REGISTRATION CREDENTIALS READY (new email: ${u}). Re-fill the Email field with valueRef "secret:reg.username" and click Preview / Register.`,
         }
       }
       this.usedDummyRegistration = true
@@ -727,10 +903,26 @@ export class AuthController {
     this.opts.vault.set('reg.password', pwd)
     return {
       handled: true,
-      formattedError,
+      field: 'email',
+      error: detected.error,
+      formattedError: detected.error,
       newEmail: freshEmail,
-      note: `Website error: "${formattedError}". Rotated registration email to fresh unique email "${freshEmail}" (also updated in "secret:reg.username"). Re-fill the Email field with "${freshEmail}" and click Preview / Register.`,
+      note: `Website error: "${detected.error}". Rotated registration email to fresh unique email "${freshEmail}" (also updated in "secret:reg.username"). Re-fill the Email field with "${freshEmail}" and click Preview / Register.`,
     }
+  }
+
+  async handleDuplicateRegistrationEmail(
+    obs: Observation,
+    siteErrors?: string[],
+    page?: Page
+  ): Promise<{
+    handled: boolean
+    cancelledRun?: boolean
+    formattedError?: string
+    newEmail?: string
+    note?: string
+  }> {
+    return this.handleRegistrationCredentialError(obs, siteErrors, page)
   }
 
   async promptForLoginCreds(

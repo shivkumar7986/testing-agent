@@ -428,6 +428,7 @@ export async function runAutonomous(
     let consecutiveChallengeTurns = 0
     let autoPromptedRegCreds = false
     let dupRegEmailRetries = 0
+    let regPasswordRetries = 0
     let awaitingDuplicateEmailRefill = false
     let refilledEmailValue: string | null = null
     let registrationSubmitted = false
@@ -763,14 +764,20 @@ export async function runAutonomous(
           continue
         }
         const hadForcedOpenItems = open.length > 0
+        const finishVisibleErr = auth.extractVisibleFieldValidationError(obs)
         for (const i of open) {
           const isMutatingSubmission = inferItemKind(i) === 'form_submit'
+          const lastNonMet = memory.getLastNonMetDetailForItem(i)
+          const isGenericNonMet =
+            !lastNonMet || /UI state did not change|skipped\s*[—-]\s*already tried/i.test(lastNonMet)
           const blockNote =
             alreadyAppliedVisible && isMutatingSubmission
               ? 'Already applied/completed for this account before submission (status already showed "Applied" after login), so the application form did not open in this run.'
-              : !i.evidenceStepIds || i.evidenceStepIds.length === 0
-                ? 'Not attempted before finish'
-                : memory.getLastNonMetDetailForItem(i) || 'Not confirmed passed before finish'
+              : finishVisibleErr && isGenericNonMet
+                ? `Website error: "${finishVisibleErr}"`
+                : !i.evidenceStepIds || i.evidenceStepIds.length === 0
+                  ? 'Not attempted before finish'
+                  : lastNonMet || 'Not confirmed passed before finish'
           memory.transition(i.id, 'blocked', { reason: blockNote, force: true })
         }
         const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
@@ -1862,12 +1869,12 @@ export async function runAutonomous(
         lastUploadTargetKey = ''
       }
 
-      const postDupErrCheck = auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
+      const postCredErrCheck = auth.detectRegistrationCredentialError(post, postFeedback.errors)
       const hasInlineRegValidationErr =
         post.elements.some((e) => Boolean(e.inlineError || e.constraints?.validationMessage)) ||
         postFeedback.errors.length > 0 ||
         /Blocked by native browser validation/i.test(verify.detail)
-      if (clickedFinalRegSubmitInTurn && (Boolean(postDupErrCheck) || hasInlineRegValidationErr)) {
+      if (clickedFinalRegSubmitInTurn && (Boolean(postCredErrCheck) || hasInlineRegValidationErr)) {
         registrationSubmitted = false
       }
       const postRegPath = /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i.test(
@@ -1899,7 +1906,7 @@ export async function runAutonomous(
       const regSubmitNeedsLoginVerify =
         registrationSubmitted &&
         !postRegLoginCheckTriggered &&
-        !postDupErrCheck &&
+        !postCredErrCheck &&
         !hasInlineRegValidationErr &&
         !hasClearRegSuccess &&
         (verify.verdict !== 'met' || reloadedBlankRegPage)
@@ -1983,11 +1990,11 @@ export async function runAutonomous(
         isRegistrationPromptVisible(post) ||
         /regist|sign[-_]?up|join|create[-_]?account/i.test(post.pathname || '') ||
         post.dialogs.some((d) => /regist|sign[-_]?up|join|create\s*account/i.test(d.title || ''))
-      const hadDupBeforeStep = inRegContextPost
-        ? Boolean(auth.detectDuplicateRegistrationEmail(obs, turnPreFeedback?.errors))
-        : false
-      const postDupError = inRegContextPost
-        ? auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
+      const hadCredBeforeStep = inRegContextPost
+        ? auth.detectRegistrationCredentialError(obs, turnPreFeedback?.errors)
+        : null
+      const postCredError = inRegContextPost
+        ? auth.detectRegistrationCredentialError(post, postFeedback.errors)
         : null
       const filledEmailInTurn = executedActions.some((a) => {
         if (a.type !== 'fill') return false
@@ -2001,10 +2008,17 @@ export async function runAutonomous(
             /e-?mail|already\s*registered|duplicate/i.test(blob)
         )
       })
+      const filledPasswordInTurn = executedActions.some((a) => {
+        if (a.type !== 'fill') return false
+        if (a.valueRef === 'secret:reg.password') return true
+        const el = obs.elements.find((e) => e.id === a.agentId)
+        const postEl = post.elements.find((e) => e.id === a.agentId || (el?.sig && e.sig === el.sig))
+        return Boolean((el && isPasswordInputElement(el)) || (postEl && isPasswordInputElement(postEl)))
+      })
       if (
         awaitingDuplicateEmailRefill &&
         filledEmailInTurn &&
-        !auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
+        auth.detectRegistrationCredentialError(post, postFeedback.errors)?.field !== 'email'
       ) {
         awaitingDuplicateEmailRefill = false
         try {
@@ -2028,21 +2042,108 @@ export async function runAutonomous(
         )
       })
       let unlockRegEmailFillAfterRecord = false
-      if (postDupError) {
-        unlockRegEmailFillAfterRecord = true
-        if (!hadDupBeforeStep || clickedRegSubmitOrPreviewInTurn || windowRequests.length > 0) {
-          if (dupRegEmailRetries < 2) {
-            dupRegEmailRetries++
-            const dupRes = await auth.handleDuplicateRegistrationEmail(
+      let unlockRegPasswordFillAfterRecord = false
+      if (postCredError) {
+        if (postCredError.field === 'email') unlockRegEmailFillAfterRecord = true
+        if (postCredError.field === 'password') unlockRegPasswordFillAfterRecord = true
+        const shouldHandleCredError =
+          postCredError.field === 'password'
+            ? !hadCredBeforeStep ||
+              hadCredBeforeStep.field !== 'password' ||
+              clickedRegSubmitOrPreviewInTurn ||
+              filledPasswordInTurn ||
+              windowRequests.length > 0
+            : !hadCredBeforeStep ||
+              hadCredBeforeStep.field !== 'email' ||
+              clickedRegSubmitOrPreviewInTurn ||
+              filledEmailInTurn ||
+              windowRequests.length > 0
+        if (shouldHandleCredError) {
+          const withinRetryLimit =
+            postCredError.field === 'password' ? regPasswordRetries < 2 : dupRegEmailRetries < 2
+          if (withinRetryLimit) {
+            if (postCredError.field === 'password') {
+              regPasswordRetries++
+            } else {
+              dupRegEmailRetries++
+            }
+            const credRes = await auth.handleRegistrationCredentialError(
               post,
               postFeedback.errors,
               activePage
             )
-            if (dupRes.cancelledRun) {
+            if (credRes.cancelledRun) {
               reason = 'cancelled'
               break
             }
-            if (dupRes.newEmail) {
+            if (credRes.newPassword) {
+              const pwdCount = await activePage
+                .evaluate(() => {
+                  for (const prev of Array.from(document.querySelectorAll('[data-agent-pwd-refill]'))) {
+                    prev.removeAttribute('data-agent-pwd-refill')
+                  }
+                  const isVis = (el: Element): boolean => {
+                    const s = window.getComputedStyle(el)
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+                      return false
+                    }
+                    const r = el.getBoundingClientRect()
+                    return r.width > 1 && r.height > 1
+                  }
+                  const pwds = Array.from(document.querySelectorAll('input[type="password"]')).filter(
+                    (el): el is HTMLInputElement =>
+                      el instanceof HTMLInputElement && isVis(el) && !el.disabled && !el.readOnly
+                  )
+                  pwds.forEach((inp, idx) => inp.setAttribute('data-agent-pwd-refill', String(idx)))
+                  return pwds.length
+                })
+                .catch(() => 0)
+
+              let directPwdRefillOk = false
+              if (pwdCount > 0) {
+                try {
+                  for (let idx = 0; idx < pwdCount; idx++) {
+                    const pwdLoc = activePage.locator(`[data-agent-pwd-refill="${idx}"]`).first()
+                    await pwdLoc.fill(credRes.newPassword, { timeout: 4000 })
+                    await pwdLoc.evaluate((el) => {
+                      el.removeAttribute('data-agent-pwd-refill')
+                      el.dispatchEvent(new Event('input', { bubbles: true }))
+                      el.dispatchEvent(new Event('change', { bubbles: true }))
+                      ;(el as HTMLElement).blur()
+                    })
+                  }
+                  await activePage.waitForTimeout(400).catch(() => {})
+                  post = await safeObserve(activePage, activeTelemetry, opts.vault, {
+                    detectEmptySections: isCompleteProfileGoal,
+                  })
+                  directPwdRefillOk = true
+                } catch {
+                  await activePage
+                    .evaluate(() => {
+                      for (const el of Array.from(document.querySelectorAll('[data-agent-pwd-refill]'))) {
+                        el.removeAttribute('data-agent-pwd-refill')
+                      }
+                    })
+                    .catch(() => {})
+                }
+              }
+
+              if (directPwdRefillOk) {
+                for (const key of Array.from(memory.triedActionKeys)) {
+                  if (
+                    (/\bclick\b/i.test(key) && /\b(preview|register|submit)\b/i.test(key)) ||
+                    (/\bfill\b/i.test(key) && /\bpassword\b/i.test(key))
+                  ) {
+                    memory.triedActionKeys.delete(key)
+                  }
+                }
+                pendingNotes.push(
+                  `Registration password was updated ([secret]) to fix Website error: "${credRes.error || postCredError.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`
+                )
+              } else if (credRes.note) {
+                pendingNotes.push(credRes.note.split(credRes.newPassword).join('[secret]'))
+              }
+            } else if (credRes.newEmail) {
               const foundEmailInput = await activePage
                 .evaluate(() => {
                   for (const prev of Array.from(document.querySelectorAll('[data-agent-dup-email-refill]'))) {
@@ -2107,7 +2208,7 @@ export async function runAutonomous(
               if (foundEmailInput) {
                 const emailLoc = activePage.locator('[data-agent-dup-email-refill="1"]').first()
                 try {
-                  await emailLoc.fill(dupRes.newEmail, { timeout: 4000 })
+                  await emailLoc.fill(credRes.newEmail, { timeout: 4000 })
                   await emailLoc.evaluate((el) => {
                     el.removeAttribute('data-agent-dup-email-refill')
                     el.dispatchEvent(new Event('input', { bubbles: true }))
@@ -2128,7 +2229,7 @@ export async function runAutonomous(
 
               if (directRefillOk) {
                 awaitingDuplicateEmailRefill = false
-                refilledEmailValue = dupRes.newEmail
+                refilledEmailValue = credRes.newEmail
                 for (const key of Array.from(memory.triedActionKeys)) {
                   if (/\bclick\b/i.test(key) && /\b(preview|register|submit)\b/i.test(key)) {
                     memory.triedActionKeys.delete(key)
@@ -2139,16 +2240,16 @@ export async function runAutonomous(
                 )
               } else {
                 awaitingDuplicateEmailRefill = true
-                if (dupRes.note) {
-                  pendingNotes.push(dupRes.note.split(dupRes.newEmail).join('[secret]'))
+                if (credRes.note) {
+                  pendingNotes.push(credRes.note.split(credRes.newEmail).join('[secret]'))
                 }
               }
-            } else if (dupRes.note) {
-              pendingNotes.push(dupRes.note)
+            } else if (credRes.note) {
+              pendingNotes.push(credRes.note)
             }
           } else {
             pendingNotes.push(
-              `Website error: "${postDupError}" persisted after 2 email retries. Do not retry the same duplicate email; mark the registration item failed or blocked referencing this website error.`
+              `Website error: "${postCredError.error}" persisted after 2 ${postCredError.field} retries. Do not retry the same ${postCredError.field}; mark the registration item failed or blocked referencing this website error.`
             )
           }
         }
@@ -2195,9 +2296,26 @@ export async function runAutonomous(
         })
       }
 
+      const postVisibleValidationErr = auth.extractVisibleFieldValidationError(
+        post,
+        postFeedback.errors
+      )
       const scrubbedActionSummaries = actionSummaries.map((s) => opts.vault.scrub(s))
-      const scrubbedBlockedReasons = blockedReasons.map((s) => opts.vault.scrub(s))
+      const scrubbedBlockedReasons = blockedReasons.map((s) => {
+        const scrubbed = opts.vault.scrub(s)
+        if (postVisibleValidationErr && /skipped\s*[—-]\s*already tried/i.test(scrubbed)) {
+          return `Website error: "${postVisibleValidationErr}"`
+        }
+        return scrubbed
+      })
       verify.detail = opts.vault.scrub(verify.detail)
+      if (
+        postVisibleValidationErr &&
+        verify.verdict !== 'met' &&
+        /UI state did not change|skipped\s*[—-]\s*already tried/i.test(verify.detail)
+      ) {
+        verify.detail = `Website error: "${postVisibleValidationErr}"`
+      }
 
       // Capture step screenshot for every step so UI always has visual evidence
       let screenshotPath: string | undefined
@@ -2283,8 +2401,9 @@ export async function runAutonomous(
             'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
         }
       )
-      if (unlockRegEmailFillAfterRecord) {
+      if (unlockRegEmailFillAfterRecord || unlockRegPasswordFillAfterRecord) {
         const emailTokens = new Set<string>()
+        const passwordTokens = new Set<string>()
         const submitTokens = new Set<string>()
         for (const el of [...obs.elements, ...post.elements]) {
           if (
@@ -2293,6 +2412,10 @@ export async function runAutonomous(
           ) {
             if (el.id) emailTokens.add(el.id)
             if (el.sig) emailTokens.add(el.sig)
+          }
+          if (isPasswordInputElement(el)) {
+            if (el.id) passwordTokens.add(el.id)
+            if (el.sig) passwordTokens.add(el.sig)
           }
           if (
             isClickableObservedElement(el) &&
@@ -2306,13 +2429,18 @@ export async function runAutonomous(
         }
         for (const key of Array.from(memory.triedActionKeys)) {
           const isEmailFillKey =
+            unlockRegEmailFillAfterRecord &&
             /\bfill\b/i.test(key) &&
             (/\bemail\b/i.test(key) || Array.from(emailTokens).some((t) => key.includes(t)))
+          const isPasswordFillKey =
+            unlockRegPasswordFillAfterRecord &&
+            /\bfill\b/i.test(key) &&
+            (/\bpassword\b/i.test(key) || Array.from(passwordTokens).some((t) => key.includes(t)))
           const isSubmitClickKey =
             /\bclick\b/i.test(key) &&
             (/\b(preview|register|submit)\b/i.test(key) ||
               Array.from(submitTokens).some((t) => key.includes(t)))
-          if (isEmailFillKey || isSubmitClickKey) {
+          if (isEmailFillKey || isPasswordFillKey || isSubmitClickKey) {
             memory.triedActionKeys.delete(key)
           }
         }
@@ -2425,6 +2553,24 @@ export async function runAutonomous(
 
       const stall = memory.checkStall()
       if (stall === 'stuck') {
+        if (postVisibleValidationErr) {
+          const siteErrNote = `Website error: "${postVisibleValidationErr}"`
+          const targetItem = decision.checklistItemId ? memory.item(decision.checklistItemId) : undefined
+          for (const item of memory.scope.items) {
+            if (
+              item.status === 'in_progress' ||
+              (targetItem && item.id === targetItem.id && item.status === 'pending')
+            ) {
+              memory.transition(item.id, 'failed', {
+                stepId,
+                reason: siteErrNote,
+                force: true,
+              })
+            }
+          }
+          if (!llmError) llmError = siteErrNote
+          await hooks.onChecklist?.(memory.scope)
+        }
         reason = 'stuck'
         break
       }

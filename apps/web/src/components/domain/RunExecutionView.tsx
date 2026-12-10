@@ -326,11 +326,12 @@ function CredentialPromptCard({
   const [selectedCredId, setSelectedCredId] = useState<string>(
     () => savedCredentials[0]?.id || ''
   )
-  const [username, setUsername] = useState('')
+  const [username, setUsername] = useState(() => prompt.prefillEmail?.trim() || '')
   const [password, setPassword] = useState('')
   const [roleName, setRoleName] = useState('')
   const [saveToWebsite, setSaveToWebsite] = useState(true)
   const [showPassword, setShowPassword] = useState(false)
+  const passwordInputRef = useRef<HTMLInputElement | null>(null)
   const remainingSec = usePromptCountdown(
     prompt.requestId,
     (prompt as any).ttlMs,
@@ -345,11 +346,16 @@ function CredentialPromptCard({
     const reg = p.purpose === 'registration'
     setCustomMode(reg || p.mode === 'input' || (p.savedCredentials?.length ?? 0) === 0)
     setSelectedCredId(p.savedCredentials?.[0]?.id || '')
-    setUsername('')
+    setUsername(p.prefillEmail?.trim() || '')
     setPassword('')
     setRoleName('')
     setSaveToWebsite(!reg)
     setShowPassword(false)
+    const isPwdRejected =
+      reg && (p.rejectedField === 'password' || /\b(?:password|passcode)\b/i.test(p.siteError || ''))
+    if (isPwdRejected) {
+      setTimeout(() => passwordInputRef.current?.focus(), 0)
+    }
   }, [prompt.requestId])
 
   useEffect(() => {
@@ -376,20 +382,27 @@ function CredentialPromptCard({
         reasonText
       )
   )
+  const isPasswordRejected =
+    isRegistration &&
+    (prompt.rejectedField === 'password' || /\b(?:password|passcode)\b/i.test(siteErrorText))
   const isDuplicateEmailError =
     isRegistration &&
-    /already\s*(?:registered|exists|in\s*use|taken)|duplicate\s*email/i.test(
-      `${siteErrorText} ${reasonText}`
-    )
+    !isPasswordRejected &&
+    (prompt.rejectedField === 'email' ||
+      /already\s*(?:registered|exists|in\s*use|taken)|duplicate\s*email/i.test(
+        `${siteErrorText} ${reasonText}`
+      ))
   const rejectedEmailClean = prompt.rejectedEmail?.trim() || ''
   const isSameAsRejectedEmail = Boolean(
     rejectedEmailClean && username.trim().toLowerCase() === rejectedEmailClean.toLowerCase()
   )
   const cardTitle = hasRetryError
     ? isRegistration
-      ? isDuplicateEmailError
-        ? 'Email Already Registered — Enter a New Email'
-        : 'Registration Error — Update Details'
+      ? isPasswordRejected
+        ? 'Password Rejected — Enter a Valid Password'
+        : isDuplicateEmailError
+          ? 'Email Already Registered — Enter a New Email'
+          : 'Registration Error — Update Details'
       : 'Login Failed — Check Credentials'
     : isRegistration
       ? 'Registration Input'
@@ -493,7 +506,9 @@ function CredentialPromptCard({
                 </p>
                 <p className="text-[12px] text-[var(--text)]">
                   {isRegistration
-                    ? 'Please enter a different email address below, or switch to Dummy credentials.'
+                    ? isPasswordRejected
+                      ? 'Please enter a password that satisfies the website requirement above.'
+                      : 'Please enter a different email address below, or switch to Dummy credentials.'
                     : 'Please check your credentials below or select another saved account.'}
                 </p>
                 {rejectedEmailClean && (
@@ -591,7 +606,7 @@ function CredentialPromptCard({
                 <input
                   type={isRegistration ? 'email' : 'text'}
                   required
-                  autoFocus
+                  autoFocus={!isPasswordRejected}
                   autoComplete="off"
                   disabled={busy}
                   value={username}
@@ -617,8 +632,10 @@ function CredentialPromptCard({
                 </label>
                 <div className="relative">
                   <input
+                    ref={passwordInputRef}
                     type={showPassword ? 'text' : 'password'}
                     required
+                    autoFocus={isPasswordRejected}
                     autoComplete="new-password"
                     disabled={busy}
                     value={password}

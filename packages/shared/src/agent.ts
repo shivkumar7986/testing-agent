@@ -285,6 +285,8 @@ export const CredentialPrompt = z.object({
   reason: z.string(),
   siteError: z.string().optional(),
   rejectedEmail: z.string().optional(),
+  rejectedField: z.enum(['email', 'password', 'credentials']).optional(),
+  prefillEmail: z.string().optional(),
   expiresAt: z.string(),
   ttlMs: z.number().int().positive().optional(),
 })
