@@ -52,7 +52,7 @@ export default function LoginPage() {
         toast.success(`Welcome, ${res.user.name}!`, {
           description: `Signed in as ${ROLE_DEFINITIONS[res.user.role as UserRole]?.label || res.user.role}`,
         })
-        router.push('/tasks')
+        router.push('/dashboard')
       } catch {
         setError('Email or password is incorrect')
       } finally {
@@ -66,7 +66,7 @@ export default function LoginPage() {
     const user = MOCK_USERS.admin
     setAuth({ ...user, email: trimmedEmail }, 'mock-token-admin')
     toast.success(`Welcome, ${user.name}!`)
-    router.push('/tasks')
+    router.push('/dashboard')
   }
 
   return (

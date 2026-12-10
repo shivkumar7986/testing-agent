@@ -381,7 +381,7 @@ async function executeAutonomousRun(params: {
         initialObservation: prepared.observation,
       },
       onSaveStorageState: (st) => {
-        if (ephemeralCustomSession || !activeCredentialId) return
+        if (ephemeralCustomSession || (!activeCredentialId && !activeRoleSlug)) return
         saveSessionState(run.task.websiteId, activeCredentialId || activeRoleSlug, st)
       },
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
@@ -1063,7 +1063,8 @@ export async function buildWebsiteExecutionContext(
 
   const loginPath = new URL(website.loginUrl || '/', baseParsed).pathname.replace(/\/{2,}/g, '/')
   const runRoleSlug = secretKey(taskRole?.name || creds[0]?.role?.name || 'user')
-  const primaryCredId = roleId && creds[0] ? creds[0].id : undefined
+  const primaryCredId =
+    (roleId ? creds.find((c) => c.roleId === roleId) || creds[0] : creds[0])?.id
   const savedStorageState =
     !options.skipSavedSession && !options.skipPreloadedLoginSecrets && creds.length > 0
       ? (primaryCredId ? loadSavedSession(website.id, primaryCredId) : undefined) ||
