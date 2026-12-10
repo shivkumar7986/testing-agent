@@ -13,11 +13,29 @@ const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
 const isActiveRun = (status: string) => status === 'running' || status === 'queued'
 type RunFinishedPayload = Omit<Run, 'overview'> & { overview?: RunOverviewSummary | null }
 
+export interface LivePointerEvent {
+  xPct: number
+  yPct: number
+  kind: 'click' | 'fill' | 'select'
+  label?: string
+  ts: number
+}
+
+export interface LiveThoughtEvent {
+  stepId: string
+  thought: string
+  actions: string[]
+  checklistItemId?: string
+  ts: number
+}
+
 export function useRunSocket(runId: string) {
   const accessToken = useAuthStore((s) => s.accessToken)
   const [run, setRun] = useState<Run | null>(null)
   const [isLive, setIsLive] = useState(false)
   const [liveFrame, setLiveFrame] = useState<string | null>(null)
+  const [livePointer, setLivePointer] = useState<LivePointerEvent | null>(null)
+  const [liveThoughts, setLiveThoughts] = useState<LiveThoughtEvent[]>([])
   const [pendingApproval, setPendingApproval] = useState<{
     approvalId: string
     runId: string
@@ -42,6 +60,8 @@ export function useRunSocket(runId: string) {
     let unsubscribe: (() => void) | null = null
     let poll: ReturnType<typeof setInterval> | null = null
     let pollErrorLogged = false
+    setLivePointer(null)
+    setLiveThoughts([])
 
     const stopRealtime = () => {
       if (poll) {
@@ -119,6 +139,24 @@ export function useRunSocket(runId: string) {
             setRun((prev) => (prev ? { ...prev, status: 'running' } : prev))
           } else if (event === 'step.finished') {
             setRun((prev) => (prev ? { ...prev, stepLogs: [...prev.stepLogs, payload as StepLog] } : prev))
+          } else if (event === 'run.pointer') {
+            const p = payload as LivePointerEvent
+            if (p && typeof p.xPct === 'number' && typeof p.yPct === 'number') {
+              setLivePointer({ ...p })
+            }
+          } else if (event === 'run.thought') {
+            const p = payload as LiveThoughtEvent
+            if (p?.stepId) {
+              setLiveThoughts((prev) => {
+                const idx = prev.findIndex((t) => t.stepId === p.stepId)
+                if (idx >= 0) {
+                  const next = [...prev]
+                  next[idx] = p
+                  return next
+                }
+                return [...prev, p]
+              })
+            }
           } else if (event === 'run.credential_required') {
             const p = payload as CredentialPrompt
             if (p?.runId === runId || p?.requestId) setPendingCredentialPrompt(p)
@@ -147,6 +185,7 @@ export function useRunSocket(runId: string) {
             }
           } else if (event === 'run.finished') {
             setIsLive(false)
+            setLivePointer(null)
             setPendingApproval(null)
             setPendingCredentialPrompt(null)
             setPendingOtpPrompt(null)
@@ -154,6 +193,7 @@ export function useRunSocket(runId: string) {
             stopRealtime()
           } else if (event === 'run.cancelled') {
             setIsLive(false)
+            setLivePointer(null)
             setPendingApproval(null)
             setPendingCredentialPrompt(null)
             setPendingOtpPrompt(null)
@@ -208,6 +248,29 @@ export function useRunSocket(runId: string) {
       socket.on('run.frame', (payload: { image?: string }) => {
         if (mounted && payload?.image) {
           setLiveFrame(payload.image)
+        }
+      })
+      socket.on('run.pointer', (payload: LivePointerEvent) => {
+        if (
+          mounted &&
+          payload &&
+          typeof payload.xPct === 'number' &&
+          typeof payload.yPct === 'number'
+        ) {
+          setLivePointer({ ...payload })
+        }
+      })
+      socket.on('run.thought', (payload: LiveThoughtEvent) => {
+        if (mounted && payload?.stepId) {
+          setLiveThoughts((prev) => {
+            const idx = prev.findIndex((t) => t.stepId === payload.stepId)
+            if (idx >= 0) {
+              const next = [...prev]
+              next[idx] = payload
+              return next
+            }
+            return [...prev, payload]
+          })
         }
       })
       socket.on('run.scope', (payload: any) => {
@@ -286,6 +349,7 @@ export function useRunSocket(runId: string) {
         if (mounted) {
           setIsLive(false)
           setLiveFrame(null)
+          setLivePointer(null)
           setPendingApproval(null)
           setPendingCredentialPrompt(null)
           setPendingOtpPrompt(null)
@@ -297,6 +361,7 @@ export function useRunSocket(runId: string) {
         if (mounted) {
           setIsLive(false)
           setLiveFrame(null)
+          setLivePointer(null)
           setPendingApproval(null)
           setPendingCredentialPrompt(null)
           setPendingOtpPrompt(null)
@@ -323,6 +388,7 @@ export function useRunSocket(runId: string) {
             if (!isActiveRun(r.status)) {
               setIsLive(false)
               setLiveFrame(null)
+              setLivePointer(null)
               setPendingApproval(null)
               setPendingCredentialPrompt(null)
               setPendingOtpPrompt(null)
@@ -370,6 +436,8 @@ export function useRunSocket(runId: string) {
     isLive,
     setRun,
     liveFrame,
+    livePointer,
+    liveThoughts,
     pendingApproval,
     setPendingApproval,
     pendingCredentialPrompt,

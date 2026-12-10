@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   AlertTriangle,
@@ -33,8 +33,10 @@ import { ActivityTimeline } from '@/components/domain/report/ActivityTimeline'
 import {
   buildReportModel,
   extractAutoStepId,
+  redactSensitiveText,
   type FindingLike,
 } from '@/lib/reportModel'
+import type { LivePointerEvent, LiveThoughtEvent } from '@/lib/socket'
 import type { Run, StepLog } from '@/mocks/data/runs.mock'
 import type {
   CredentialPrompt,
@@ -828,10 +830,192 @@ interface SavedCredentialNotice {
   receivedAt: number
 }
 
+function splitThoughtToBullets(rawThought: string): string[] {
+  const clean = redactSensitiveText(rawThought).trim()
+  if (!clean) return []
+  const normalized = clean
+    .replace(/\r?\n+/g, '\n')
+    .replace(/;\s+/g, '\n')
+    .replace(/\b(e\.g|i\.e|vs|etc)\.\s+/gi, '$1.__ABBR__ ')
+    .replace(/([.!?])\s+/g, '$1\n')
+    .replace(/\.__ABBR__ /g, '. ')
+
+  return normalized
+    .split('\n')
+    .map((part) => part.replace(/^[-*•]\s+|^\d+\.\s+/, '').trim())
+    .filter(Boolean)
+    .slice(0, 4)
+}
+
+function formatStepBullets(opts: {
+  thought: string
+  actions: string[]
+  blockedReasons?: string[]
+  status: 'thinking' | 'passed' | 'failed' | 'skipped'
+  resultDetail?: string
+  fallbackSummary?: string
+}): string[] {
+  const bullets = splitThoughtToBullets(opts.thought)
+  const seen = new Set(bullets.map((b) => b.toLowerCase()))
+
+  for (const rawAct of opts.actions) {
+    const cleanAct = redactSensitiveText(rawAct)
+      .replace(/^step_\d+:\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!cleanAct) continue
+    const key = cleanAct.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      bullets.push(cleanAct)
+    }
+  }
+
+  if (opts.actions.length === 0 && opts.blockedReasons && opts.blockedReasons.length > 0) {
+    for (const reason of opts.blockedReasons.slice(0, 2)) {
+      const cleanReason = redactSensitiveText(reason).replace(/\s+/g, ' ').trim()
+      if (cleanReason && !seen.has(cleanReason.toLowerCase())) {
+        seen.add(cleanReason.toLowerCase())
+        bullets.push(cleanReason)
+      }
+    }
+  }
+
+  if (bullets.length === 0 && opts.fallbackSummary) {
+    const cleanFallback = redactSensitiveText(opts.fallbackSummary)
+      .replace(/^step_\d+:\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (cleanFallback) bullets.push(cleanFallback)
+  }
+
+  if (opts.status !== 'thinking') {
+    const rawDetail = redactSensitiveText(opts.resultDetail || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    const clippedDetail =
+      rawDetail.length > 140 ? `${rawDetail.slice(0, 137).trimEnd()}...` : rawDetail
+    const fallbackResult =
+      opts.status === 'passed'
+        ? 'Step passed'
+        : opts.status === 'failed'
+          ? 'Step failed'
+          : 'Step skipped'
+    bullets.push(`Result: ${clippedDetail || fallbackResult}`)
+  }
+
+  return bullets
+}
+
+function TypewriterBullets({
+  bullets,
+  instant = false,
+  status,
+  onProgress,
+}: {
+  bullets: string[]
+  instant?: boolean
+  status: 'thinking' | 'passed' | 'failed' | 'skipped'
+  onProgress?: () => void
+}) {
+  const [cursor, setCursor] = useState<{ bulletIdx: number; charIdx: number }>(() =>
+    instant && bullets.length > 0
+      ? { bulletIdx: bullets.length - 1, charIdx: bullets[bullets.length - 1]?.length ?? 0 }
+      : { bulletIdx: 0, charIdx: 0 }
+  )
+  const onProgressRef = useRef(onProgress)
+  onProgressRef.current = onProgress
+
+  const bulletsKey = bullets.join('\u0000')
+  const bulletsRef = useRef(bullets)
+  bulletsRef.current = bullets
+
+  const lastIdx = Math.max(0, bullets.length - 1)
+  const isDone =
+    instant ||
+    bullets.length === 0 ||
+    (cursor.bulletIdx >= lastIdx && cursor.charIdx >= (bullets[lastIdx]?.length ?? 0))
+
+  useEffect(() => {
+    if (instant || bulletsRef.current.length === 0 || isDone) return
+    const timer = setInterval(() => {
+      const currentBullets = bulletsRef.current
+      setCursor((prev) => {
+        if (prev.bulletIdx >= currentBullets.length) {
+          const endIdx = Math.max(0, currentBullets.length - 1)
+          return { bulletIdx: endIdx, charIdx: currentBullets[endIdx]?.length ?? 0 }
+        }
+        const curText = currentBullets[prev.bulletIdx] ?? ''
+        if (prev.charIdx < curText.length) {
+          return { bulletIdx: prev.bulletIdx, charIdx: prev.charIdx + 1 }
+        }
+        if (prev.bulletIdx < currentBullets.length - 1) {
+          return { bulletIdx: prev.bulletIdx + 1, charIdx: 0 }
+        }
+        return prev
+      })
+    }, 16)
+    return () => clearInterval(timer)
+  }, [bulletsKey, instant, isDone])
+
+  useEffect(() => {
+    if (!instant && bulletsRef.current.length > 0) {
+      onProgressRef.current?.()
+    }
+  }, [cursor.bulletIdx, cursor.charIdx, bulletsKey, instant])
+
+  if (bullets.length === 0) return null
+
+  const activeBulletIdx = instant ? bullets.length - 1 : Math.min(cursor.bulletIdx, bullets.length - 1)
+  const visibleBullets = instant ? bullets : bullets.slice(0, activeBulletIdx + 1)
+
+  return (
+    <ul className="space-y-1.5 text-[12px] leading-relaxed text-[var(--text)]">
+      {visibleBullets.map((fullText, idx) => {
+        const isTypingThis = !instant && !isDone && idx === activeBulletIdx
+        const shownText =
+          instant || idx < activeBulletIdx ? fullText : fullText.slice(0, cursor.charIdx)
+        const isResultBullet = fullText.startsWith('Result:')
+        const dotCls = isResultBullet
+          ? status === 'failed'
+            ? 'bg-rose-500'
+            : status === 'passed'
+              ? 'bg-emerald-500'
+              : 'bg-[var(--text-muted)]'
+          : 'bg-indigo-500/75'
+
+        return (
+          <li key={idx} className="flex items-start gap-2">
+            <span className={cn('mt-[7px] h-1.5 w-1.5 rounded-full shrink-0', dotCls)} />
+            <span className="min-w-0 break-words">
+              {isResultBullet && shownText.length >= 7 ? (
+                <>
+                  <span className="font-semibold text-[var(--text)]">Result:</span>
+                  {shownText.slice(7)}
+                </>
+              ) : (
+                shownText
+              )}
+              {isTypingThis && (
+                <span
+                  aria-hidden="true"
+                  className="inline-block w-[2px] h-3.5 ml-0.5 align-middle bg-indigo-500 animate-pulse"
+                />
+              )}
+            </span>
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 interface RunExecutionViewProps {
   variant: 'run' | 'report'
   run: Run
   liveFrame?: string | null
+  livePointer?: LivePointerEvent | null
+  liveThoughts?: LiveThoughtEvent[]
   pendingApproval?: {
     approvalId: string
     action?: { type?: string }
@@ -860,6 +1044,8 @@ export function RunExecutionView({
   variant,
   run,
   liveFrame,
+  livePointer,
+  liveThoughts = [],
   pendingApproval,
   approvalBusy = false,
   onApprovalDecision,
@@ -882,6 +1068,25 @@ export function RunExecutionView({
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null)
   const [showOtherObservations, setShowOtherObservations] = useState(false)
   const [showLiveStream, setShowLiveStream] = useState(true)
+  const pointerSeqRef = useRef(0)
+  const [visiblePointer, setVisiblePointer] = useState<(LivePointerEvent & { seq: number }) | null>(null)
+  const activityScrollRef = useRef<HTMLDivElement | null>(null)
+  const isProgrammaticScrollRef = useRef(false)
+  const lastActivityScrollTopRef = useRef(0)
+  const [userScrolledUp, setUserScrolledUp] = useState(false)
+
+  const capturedRunIdRef = useRef<string | null>(null)
+  const initialCompletedKeysRef = useRef<Set<string>>(new Set())
+  if (capturedRunIdRef.current !== run.id) {
+    capturedRunIdRef.current = run.id
+    const initSet = new Set<string>()
+    for (const log of run.stepLogs || []) {
+      if (!isValidationCheckLog(log)) {
+        initSet.add(extractAutoStepId(log) || log.id)
+      }
+    }
+    initialCompletedKeysRef.current = initSet
+  }
 
   const isLive = run.status === 'running' || run.status === 'queued'
   const overview: RunOverviewSummary | null | undefined = run.overview
@@ -905,6 +1110,53 @@ export function RunExecutionView({
     if (isFinishedRun(run.status)) setActiveTab('summary')
   }, [run.status])
 
+  useEffect(() => {
+    if (!isLive || !liveFrame || !livePointer) {
+      setVisiblePointer(null)
+      return
+    }
+    const seq = ++pointerSeqRef.current
+    setVisiblePointer({ ...livePointer, seq })
+    const timer = setTimeout(() => {
+      setVisiblePointer((prev) => (prev && prev.seq === seq ? null : prev))
+    }, 900)
+    return () => clearTimeout(timer)
+  }, [livePointer, isLive, liveFrame])
+
+  const scrollActivityToBottom = useCallback((smooth = false) => {
+    const el = activityScrollRef.current
+    if (!el) return
+    isProgrammaticScrollRef.current = true
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
+    lastActivityScrollTopRef.current = el.scrollHeight
+    requestAnimationFrame(() => {
+      isProgrammaticScrollRef.current = false
+    })
+  }, [])
+
+  const handleActivityScroll = useCallback(() => {
+    const el = activityScrollRef.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const nearBottom = distanceFromBottom <= 32
+    if (isProgrammaticScrollRef.current) {
+      lastActivityScrollTopRef.current = el.scrollTop
+      if (nearBottom) setUserScrolledUp(false)
+      return
+    }
+    const scrolledUp = el.scrollTop < lastActivityScrollTopRef.current - 4
+    lastActivityScrollTopRef.current = el.scrollTop
+    if (nearBottom) {
+      setUserScrolledUp(false)
+    } else if (scrolledUp || distanceFromBottom > 48) {
+      setUserScrolledUp(true)
+    }
+  }, [])
+
   const findingsList: FindingItem[] = useMemo(
     () => ((run as any).findings || []) as FindingItem[],
     [run]
@@ -922,24 +1174,20 @@ export function RunExecutionView({
     [run, findingsList, overview]
   )
 
-  const stepByAutoId = new Map<string, StepLog>()
-  const primarySteps: StepLog[] = []
-  for (const log of run.stepLogs || []) {
-    const autoId = extractAutoStepId(log)
-    if (autoId) stepByAutoId.set(autoId, log)
-    if (!isValidationCheckLog(log)) {
-      primarySteps.push(log)
-    }
-  }
+  const primarySteps = useMemo(
+    () => (run.stepLogs || []).filter((log) => !isValidationCheckLog(log)),
+    [run.stepLogs]
+  )
   const blockSteps = primarySteps.length > 0 ? primarySteps : run.stepLogs || []
-  const stepNumberByLogId = new Map<string, number>()
-  blockSteps.forEach((l, i) => stepNumberByLogId.set(l.id, i + 1))
 
   const passedCount = blockSteps.filter((l) => l.status === 'passed').length
   const failedCount = blockSteps.filter((l) => l.status === 'failed').length
   const skippedCount = blockSteps.filter((l) => l.status === 'skipped').length
 
-  const checklistItems = run.testScope?.items ?? []
+  const checklistItems = useMemo(
+    () => run.testScope?.items ?? [],
+    [run.testScope?.items]
+  )
   const isDraftingScope = isLive && checklistItems.length === 0 && blockSteps.length === 0
   const hasLiveBudget =
     typeof run.budgetState?.stepsUsed === 'number' &&
@@ -987,35 +1235,105 @@ export function RunExecutionView({
     setActiveTab('activity')
   }
 
-  function findStepLogForChecklistItem(item: { evidenceStepIds?: string[] }): StepLog | undefined {
-    const ids = item.evidenceStepIds || []
-    if (ids.length === 0) return undefined
-    for (let i = ids.length - 1; i >= 0; i--) {
-      const found = stepByAutoId.get(ids[i])
-      if (found) return found
-    }
-    return undefined
-  }
-
   const latestLiveStep = blockSteps.length > 0 ? blockSteps[blockSteps.length - 1] : null
   const latestLiveUrl =
     (latestLiveStep as any)?.requestSummary?.postUrl ||
     (latestLiveStep as any)?.requestSummary?.preUrl ||
     fallbackPath
-  const liveItems = checklistItems.map((item) => {
-          const matched = findStepLogForChecklistItem(item)
-          const stepNum = matched ? stepNumberByLogId.get(matched.id) : null
-          return {
-            id: item.id,
-            title: item.title,
-            status: item.status,
-            stepCount: item.evidenceStepIds?.length || 0,
-            currentStepNum: stepNum,
-          }
-        })
-  const liveDoneCount = liveItems.filter(
-    (it: any) => it.status === 'passed' || it.status === 'failed' || it.status === 'blocked' || it.status === 'skipped'
-  ).length
+
+  const liveActivitySteps = useMemo(() => {
+    const checklistTitleById = new Map<string, string>()
+    for (const item of checklistItems) {
+      checklistTitleById.set(item.id, item.title)
+    }
+    const thoughtByStepId = new Map<string, LiveThoughtEvent>()
+    for (const t of liveThoughts) {
+      if (t?.stepId) thoughtByStepId.set(t.stepId, t)
+    }
+
+    const entries: Array<{
+      key: string
+      stepId: string
+      stepNumber: number
+      status: 'thinking' | 'passed' | 'failed' | 'skipped'
+      bullets: string[]
+      checklistTitle?: string
+      internal: boolean
+      instant: boolean
+    }> = []
+    const consumedStepIds = new Set<string>()
+
+    primarySteps.forEach((log, idx) => {
+      const autoId = extractAutoStepId(log)
+      const key = autoId || log.id
+      if (autoId) consumedStepIds.add(autoId)
+      const req = ((log as any)?.requestSummary || {}) as Record<string, any>
+      const resp = ((log as any)?.responseSummary || {}) as Record<string, any>
+      const matchedThought = autoId ? thoughtByStepId.get(autoId) : undefined
+      const status: 'passed' | 'failed' | 'skipped' =
+        log.status === 'passed' ? 'passed' : log.status === 'failed' ? 'failed' : 'skipped'
+      const thoughtText =
+        typeof req.thought === 'string' && req.thought.trim()
+          ? req.thought
+          : matchedThought?.thought || ''
+      const actionList =
+        Array.isArray(req.actions) && req.actions.length > 0
+          ? req.actions.filter((x: unknown): x is string => typeof x === 'string')
+          : matchedThought?.actions || []
+      const blockedList = Array.isArray(req.blockedReasons)
+        ? req.blockedReasons.filter((x: unknown): x is string => typeof x === 'string')
+        : []
+      const resultDetail =
+        (typeof resp.detail === 'string' && resp.detail) || log.errorMessage || ''
+      const checklistItemId =
+        (typeof req.checklistItemId === 'string' && req.checklistItemId) ||
+        matchedThought?.checklistItemId
+
+      entries.push({
+        key,
+        stepId: autoId || `step_${idx + 1}`,
+        stepNumber: idx + 1,
+        status,
+        bullets: formatStepBullets({
+          thought: thoughtText,
+          actions: actionList,
+          blockedReasons: blockedList,
+          status,
+          resultDetail,
+          fallbackSummary: log.checkPerformed || log.action,
+        }),
+        checklistTitle: checklistItemId ? checklistTitleById.get(checklistItemId) : undefined,
+        internal: Boolean(req.internal),
+        instant: !isLive || initialCompletedKeysRef.current.has(key),
+      })
+    })
+
+    for (const t of liveThoughts) {
+      if (!t?.stepId || consumedStepIds.has(t.stepId)) continue
+      entries.push({
+        key: t.stepId,
+        stepId: t.stepId,
+        stepNumber: entries.length + 1,
+        status: 'thinking',
+        bullets: formatStepBullets({
+          thought: t.thought || '',
+          actions: Array.isArray(t.actions) ? t.actions : [],
+          status: 'thinking',
+        }),
+        checklistTitle: t.checklistItemId ? checklistTitleById.get(t.checklistItemId) : undefined,
+        internal: false,
+        instant: false,
+      })
+    }
+
+    return entries
+  }, [primarySteps, liveThoughts, checklistItems, isLive])
+
+  useEffect(() => {
+    if (isLive && !userScrolledUp && liveActivitySteps.length > 0) {
+      scrollActivityToBottom(false)
+    }
+  }, [isLive, userScrolledUp, liveActivitySteps.length, scrollActivityToBottom])
 
   return (
     <div className="animate-enter space-y-5">
@@ -1234,7 +1552,7 @@ export function RunExecutionView({
         />
       )}
 
-      {/* Live Stream + What is being checked (Above Tabs while Running) */}
+      {/* Live Stream + Live AI Activity (Above Tabs while Running) */}
       {isLive && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
           {/* Left: Live Browser Stream */}
@@ -1259,11 +1577,85 @@ export function RunExecutionView({
             {showLiveStream && (
               <div className="flex-1 bg-[var(--surface-elevated)]/30 p-3 flex items-center justify-center min-h-[320px]">
                 {liveFrame ? (
-                  <img
-                    src={liveFrame}
-                    alt="Live browser frame"
-                    className="w-full max-h-[420px] object-contain rounded-lg border border-[var(--border)] bg-white"
-                  />
+                  <div className="relative inline-block max-w-full overflow-hidden rounded-lg border border-[var(--border)] bg-white">
+                    <img
+                      src={liveFrame}
+                      alt="Live browser frame"
+                      className="block max-w-full max-h-[460px] w-auto h-auto select-none"
+                    />
+                    <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                      {visiblePointer &&
+                        (() => {
+                          const x = Math.max(0, Math.min(100, visiblePointer.xPct))
+                          const y = Math.max(0, Math.min(100, visiblePointer.yPct))
+                          const verb =
+                            visiblePointer.kind === 'click'
+                              ? 'Click'
+                              : visiblePointer.kind === 'fill'
+                                ? 'Fill'
+                                : 'Select'
+                          const cleanLbl = visiblePointer.label
+                            ? redactSensitiveText(visiblePointer.label).trim()
+                            : ''
+                          const pillText = cleanLbl ? `${verb} "${cleanLbl}"` : verb
+                          const ringColor =
+                            visiblePointer.kind === 'fill'
+                              ? 'border-emerald-400 bg-emerald-500/30'
+                              : visiblePointer.kind === 'select'
+                                ? 'border-sky-400 bg-sky-500/30'
+                                : 'border-indigo-400 bg-indigo-500/30'
+                          const dotColor =
+                            visiblePointer.kind === 'fill'
+                              ? 'bg-emerald-500 shadow-[0_0_12px_rgba(16,185,129,0.85)]'
+                              : visiblePointer.kind === 'select'
+                                ? 'bg-sky-500 shadow-[0_0_12px_rgba(14,165,233,0.85)]'
+                                : 'bg-indigo-500 shadow-[0_0_12px_rgba(99,102,241,0.9)]'
+                          const pillPosY = y < 14 ? 'top-4' : '-top-7'
+                          const pillPosX =
+                            x < 18
+                              ? 'left-0 translate-x-0'
+                              : x > 82
+                                ? 'right-0 translate-x-0'
+                                : 'left-1/2 -translate-x-1/2'
+
+                          return (
+                            <div
+                              key={visiblePointer.seq}
+                              style={{ left: `${x}%`, top: `${y}%` }}
+                              className="absolute -translate-x-1/2 -translate-y-1/2"
+                            >
+                              <span
+                                className={cn(
+                                  'absolute left-1/2 top-1/2 h-8 w-8 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 animate-ping',
+                                  ringColor
+                                )}
+                              />
+                              <span
+                                className={cn(
+                                  'absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border',
+                                  ringColor
+                                )}
+                              />
+                              <span
+                                className={cn(
+                                  'relative block h-2.5 w-2.5 rounded-full ring-2 ring-white',
+                                  dotColor
+                                )}
+                              />
+                              <span
+                                className={cn(
+                                  'absolute whitespace-nowrap max-w-[190px] truncate rounded-full border border-white/25 bg-neutral-950/85 px-2 py-0.5 text-[10.5px] font-medium text-white shadow-md backdrop-blur-sm',
+                                  pillPosY,
+                                  pillPosX
+                                )}
+                              >
+                                {pillText}
+                              </span>
+                            </div>
+                          )
+                        })()}
+                    </div>
+                  </div>
                 ) : (
                   <div className="w-full h-full min-h-[300px] rounded-lg border border-[var(--border)] bg-[var(--surface)]/60 p-5 flex flex-col justify-between gap-4">
                     <div className="space-y-3">
@@ -1304,83 +1696,141 @@ export function RunExecutionView({
             </div>
           </div>
 
-          {/* Right: What is being checked */}
-          <div className="lg:col-span-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden flex flex-col">
-            <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
-              <span className="text-[13.5px] font-semibold text-[var(--text)]">
-                What is being checked
-              </span>
-              <span className="text-[11.5px] text-[var(--text-muted)]">
-                {liveItems.length > 0
-                  ? `${liveDoneCount} of ${liveItems.length} done`
-                  : 'Drafting plan...'}
-              </span>
-            </div>
-
-            <div className="flex-1 max-h-[400px] overflow-y-auto divide-y divide-[var(--border)]">
-              {liveItems.length === 0 ? (
-                <div>
-                  <div className="px-4 py-3 flex items-center gap-2 text-[12px] text-[var(--text-muted)] bg-indigo-500/[0.04]">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500 shrink-0" />
-                    <span>Drafting test checklist from live page...</span>
-                  </div>
-                  {[0, 1, 2, 3].map((idx) => (
-                    <div key={idx} className="px-4 py-3 flex items-start gap-2.5">
-                      <Skeleton className="h-4 w-4 rounded-full shrink-0 mt-0.5" />
-                      <div className="flex-1 space-y-2">
-                        <Skeleton className={cn('h-3.5', idx % 2 === 0 ? 'w-4/5' : 'w-3/5')} />
-                        <Skeleton className="h-2.5 w-20" />
-                      </div>
-                    </div>
-                  ))}
+          {/* Right: Live AI Activity */}
+          <div className="lg:col-span-4 relative h-[460px] lg:h-auto lg:min-h-[380px]">
+            <div className="lg:absolute lg:inset-0 h-full rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden flex flex-col min-h-0">
+              <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                  <span className="text-[13.5px] font-semibold text-[var(--text)] truncate">
+                    Live AI Activity
+                  </span>
                 </div>
-              ) : (
-                liveItems.map((it: any) => {
-                  const isPass = it.status === 'passed'
-                  const isFail = it.status === 'failed' || it.status === 'blocked'
-                  const isInProg = it.status === 'in_progress' || it.status === 'running'
-                  return (
-                    <div
-                      key={it.id}
-                      className={cn(
-                        'px-4 py-2.5 flex items-start gap-2.5 transition-colors',
-                        isInProg ? 'bg-indigo-500/[0.08]' : ''
-                      )}
-                    >
-                      <div className="mt-0.5 shrink-0">
-                        {isPass ? (
-                          <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-                        ) : isFail ? (
-                          <XCircle className="h-4 w-4 text-rose-500" />
-                        ) : isInProg ? (
-                          <Loader2 className="h-4 w-4 text-indigo-500 animate-spin" />
-                        ) : (
-                          <Clock className="h-4 w-4 text-[var(--text-muted)]" />
-                        )}
+                <span className="text-[11.5px] mono-data text-[var(--text-muted)] tabular-nums shrink-0">
+                  {liveActivitySteps.length > 0
+                    ? `${liveActivitySteps.length} ${liveActivitySteps.length === 1 ? 'step' : 'steps'}`
+                    : 'Waiting...'}
+                </span>
+              </div>
+
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                <div
+                  ref={activityScrollRef}
+                  onScroll={handleActivityScroll}
+                  className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 space-y-3 pr-2"
+                >
+                  {liveActivitySteps.length === 0 ? (
+                    <div className="space-y-3">
+                      <div className="rounded-lg border border-[var(--border)] bg-indigo-500/[0.04] px-3.5 py-2.5 flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500 shrink-0" />
+                        <span>
+                          {isDraftingScope
+                            ? 'Analyzing live page and drafting test plan...'
+                            : 'Observing page and planning next step...'}
+                        </span>
                       </div>
-                      <div className="min-w-0 flex-1">
+                      {[0, 1, 2].map((idx) => (
                         <div
+                          key={idx}
+                          className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)]/25 p-3 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <Skeleton className="h-3.5 w-16" />
+                            <Skeleton className="h-4 w-14 rounded-full" />
+                          </div>
+                          <Skeleton className={cn('h-3', idx % 2 === 0 ? 'w-11/12' : 'w-4/5')} />
+                          <Skeleton className="h-3 w-3/5" />
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    liveActivitySteps.map((entry) => {
+                      const isThinking = entry.status === 'thinking'
+                      const isPassed = entry.status === 'passed'
+                      const isFailed = entry.status === 'failed'
+                      const badgeCls = isThinking
+                        ? 'border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'
+                        : isPassed
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                          : isFailed
+                            ? 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                            : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)]'
+                      const badgeLabel = isThinking
+                        ? 'Thinking'
+                        : isPassed
+                          ? 'Passed'
+                          : isFailed
+                            ? 'Failed'
+                            : 'Skipped'
+
+                      return (
+                        <div
+                          key={entry.key}
                           className={cn(
-                            'text-[12.5px] leading-snug',
-                            isInProg ? 'font-semibold text-[var(--text)]' : 'font-medium text-[var(--text)]'
+                            'rounded-lg border p-3 space-y-2 transition-colors',
+                            isThinking
+                              ? 'border-indigo-500/40 bg-indigo-500/[0.05]'
+                              : 'border-[var(--border)] bg-[var(--surface-elevated)]/25'
                           )}
                         >
-                          {it.title}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[11.5px] font-semibold mono-data text-[var(--text)] shrink-0">
+                                Step {entry.stepNumber}
+                              </span>
+                              {entry.checklistTitle && (
+                                <span className="text-[11px] text-[var(--text-muted)] truncate">
+                                  · {entry.checklistTitle}
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10.5px] font-medium shrink-0',
+                                badgeCls
+                              )}
+                            >
+                              {isThinking ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : isPassed ? (
+                                <CheckCircle2 className="h-3 w-3" />
+                              ) : isFailed ? (
+                                <XCircle className="h-3 w-3" />
+                              ) : (
+                                <Clock className="h-3 w-3" />
+                              )}
+                              {badgeLabel}
+                            </span>
+                          </div>
+
+                          <TypewriterBullets
+                            bullets={entry.bullets}
+                            instant={entry.instant}
+                            status={entry.status}
+                            onProgress={() => {
+                              if (!userScrolledUp) scrollActivityToBottom(false)
+                            }}
+                          />
                         </div>
-                        <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                          {isPass
-                            ? `Passed · ${it.stepCount || 1} steps`
-                            : isFail
-                              ? `Failed · ${it.stepCount || 1} steps`
-                              : isInProg
-                                ? `Testing now${it.currentStepNum ? ` · step ${it.currentStepNum}` : ''}`
-                                : 'Waiting'}
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })
-              )}
+                      )
+                    })
+                  )}
+                </div>
+
+                {userScrolledUp && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserScrolledUp(false)
+                      scrollActivityToBottom(true)
+                    }}
+                    className="absolute bottom-3 right-3 z-10 inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)]/95 px-2.5 py-1 text-[11px] font-semibold text-[var(--text)] shadow-md backdrop-blur-sm hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
+                  >
+                    <ChevronDown className="h-3 w-3" />
+                    Latest
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

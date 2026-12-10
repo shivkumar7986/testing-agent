@@ -16,6 +16,8 @@ export default function RunPage({ params }: { params: { id: string } }) {
     run,
     setRun,
     liveFrame,
+    livePointer,
+    liveThoughts,
     pendingApproval,
     setPendingApproval,
     pendingCredentialPrompt,
@@ -177,6 +179,8 @@ export default function RunPage({ params }: { params: { id: string } }) {
       variant="run"
       run={run}
       liveFrame={liveFrame}
+      livePointer={livePointer}
+      liveThoughts={liveThoughts}
       pendingApproval={pendingApproval}
       approvalBusy={approvalBusy}
       onApprovalDecision={handleApprovalDecision}

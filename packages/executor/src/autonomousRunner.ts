@@ -81,8 +81,26 @@ export interface AutonomousStepEvent {
   executedActionsCount?: number
 }
 
+export interface AutonomousThoughtEvent {
+  stepId: string
+  thought: string
+  actions: string[]
+  checklistItemId?: string
+  ts: number
+}
+
+export interface AutonomousPointerEvent {
+  xPct: number
+  yPct: number
+  kind: 'click' | 'fill' | 'select'
+  label?: string
+  ts: number
+}
+
 export interface AutonomousHooks {
   onStep?: (ev: AutonomousStepEvent) => Promise<void> | void
+  onThought?: (payload: AutonomousThoughtEvent) => void
+  onPointer?: (payload: AutonomousPointerEvent) => void
   onChecklist?: (scope: TestScope) => Promise<void> | void
   onFinding?: (finding: Finding) => Promise<void> | void
   onBudget?: (snapshot: BudgetSnapshot) => Promise<void> | void
@@ -190,6 +208,68 @@ function normalizeRoutePath(rawHref: string, currentUrl: string): string {
 function normOrigin(raw: string): string {
   const u = new URL(raw)
   return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
+}
+
+function summarizePlannedActions(
+  actions: AgentAction[],
+  obs: Observation,
+  vault: SecretVault
+): string[] {
+  const labelFor = (agentId?: string) => {
+    if (!agentId) return 'element'
+    const el = obs.elements.find((e) => e.id === agentId)
+    return vault.scrub(el?.name?.trim() || el?.actionHint?.trim() || agentId)
+  }
+
+  return actions.map((action) => {
+    switch (action.type) {
+      case 'click':
+        return `Click "${labelFor(action.agentId)}"`
+      case 'fill': {
+        const el = obs.elements.find((e) => e.id === action.agentId)
+        const label = labelFor(action.agentId)
+        const isSensitive =
+          Boolean(action.valueRef) ||
+          Boolean(el && isPasswordInputElement(el)) ||
+          /pass|pwd|otp|code|token|secret|cvv/i.test(label)
+        if (isSensitive) return `Fill "${label}" ([secret])`
+        if (typeof action.value === 'string' && action.value.length > 0) {
+          const cleanVal = vault.scrub(action.value)
+          const preview = cleanVal.length > 40 ? `${cleanVal.slice(0, 40)}…` : cleanVal
+          return `Fill "${label}" ("${preview}")`
+        }
+        return `Fill "${label}"`
+      }
+      case 'select':
+        return `Select "${vault.scrub(action.option)}" in "${labelFor(action.agentId)}"`
+      case 'check':
+        return `${action.checked ? 'Check' : 'Uncheck'} "${labelFor(action.agentId)}"`
+      case 'upload':
+        return `Upload ${action.fileKind === 'pdf' ? 'PDF' : 'file'} to "${labelFor(action.agentId)}"`
+      case 'hover':
+        return `Hover "${labelFor(action.agentId)}"`
+      case 'press':
+        return action.agentId
+          ? `Press ${action.key} on "${labelFor(action.agentId)}"`
+          : `Press ${action.key}`
+      case 'scroll':
+        return `Scroll ${action.direction}`
+      case 'navigate':
+        return `Open ${vault.scrub(action.path)}`
+      case 'goBack':
+        return 'Go back'
+      case 'standardChecks':
+        return 'Run form validation checks'
+      case 'listMore':
+        return `Expand ${action.region || 'main'} controls`
+      case 'request_credentials':
+        return `Request ${action.purpose} credentials`
+      case 'request_otp':
+        return 'Request OTP verification code'
+      case 'finish':
+        return `Finish: ${vault.scrub(action.summary)}`
+    }
+  })
 }
 
 const CONTACT_NEWSLETTER_GOAL_RE =
@@ -778,6 +858,17 @@ export async function runAutonomous(
         reportedIssues: llmRes.data.reportedIssues ?? [],
       }
 
+      const emitStepThought = () => {
+        if (!hooks.onThought) return
+        hooks.onThought({
+          stepId,
+          thought: opts.vault.scrub(decision.thought),
+          actions: summarizePlannedActions(decision.actions, obs, opts.vault),
+          ...(decision.checklistItemId ? { checklistItemId: decision.checklistItemId } : {}),
+          ts: Date.now(),
+        })
+      }
+
       const finishAction = decision.actions.find((a) => a.type === 'finish')
       if (finishAction) {
         const finishSummaryRaw = finishAction.type === 'finish' ? finishAction.summary || '' : ''
@@ -1051,6 +1142,7 @@ export async function runAutonomous(
               : ownDetail || 'Not confirmed passed before finish'
           memory.transition(i.id, 'blocked', { reason: blockNote, force: true })
         }
+        emitStepThought()
         const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
           detectEmptySections: isCompleteProfileGoal,
         })
@@ -1260,6 +1352,8 @@ export async function runAutonomous(
           )
         }
       }
+
+      emitStepThought()
 
       for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
         let action = decision.actions[actionIdx]
@@ -1668,7 +1762,7 @@ export async function runAutonomous(
                     checklistItemId: decision.checklistItemId,
                   })
               : undefined,
-            { afterMutation: mutatedInTurn }
+            { afterMutation: mutatedInTurn, onPointer: hooks.onPointer }
           )
         } finally {
           if (approvedDestructiveForAction) {

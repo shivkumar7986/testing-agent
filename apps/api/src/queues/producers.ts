@@ -388,6 +388,8 @@ async function executeAutonomousRun(params: {
     },
     {
       shouldCancel: () => signal.aborted,
+      onThought: (payload) => emitRunEvent(runId, 'run.thought', payload),
+      onPointer: (payload) => emitRunEvent(runId, 'run.pointer', payload),
       onLoginVerified: async () => {
         if (!pendingCustomLoginCred) return
         const credToSave = pendingCustomLoginCred

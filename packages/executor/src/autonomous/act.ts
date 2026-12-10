@@ -970,6 +970,95 @@ async function runScopedStandardChecks(
   }
 }
 
+export type ActPointerPayload = {
+  xPct: number
+  yPct: number
+  kind: 'click' | 'fill' | 'select'
+  label?: string
+  ts: number
+}
+
+export interface ActOptions {
+  afterMutation?: boolean
+  onPointer?: (payload: ActPointerPayload) => void
+}
+
+async function emitPointerFeedback(
+  page: Page,
+  locator: Locator,
+  kind: 'click' | 'fill' | 'select',
+  label: string | undefined,
+  onPointer?: (payload: ActPointerPayload) => void
+): Promise<void> {
+  const box = await locator.boundingBox().catch(() => null)
+  const vp = page.viewportSize()
+  if (!box || !vp || vp.width <= 0 || vp.height <= 0) return
+
+  const cx = box.x + box.width / 2
+  const cy = box.y + box.height / 2
+  const clampPct = (n: number) => Math.max(0, Math.min(100, n))
+  const xPct = clampPct((cx / vp.width) * 100)
+  const yPct = clampPct((cy / vp.height) * 100)
+
+  onPointer?.({ xPct, yPct, kind, label, ts: Date.now() })
+
+  if (kind === 'click') {
+    await page
+      .evaluate(
+        ({ x, y }) => {
+          const root = document.documentElement || document.body
+          if (!root) return
+          const ripple = document.createElement('div')
+          ripple.setAttribute('data-agent-ripple', '1')
+          Object.assign(ripple.style, {
+            pointerEvents: 'none',
+            position: 'fixed',
+            left: `${x}px`,
+            top: `${y}px`,
+            width: '28px',
+            height: '28px',
+            marginLeft: '-14px',
+            marginTop: '-14px',
+            borderRadius: '9999px',
+            border: '2.5px solid rgba(99, 102, 241, 0.95)',
+            background: 'rgba(99, 102, 241, 0.2)',
+            boxShadow: '0 0 0 2px rgba(255, 255, 255, 0.75)',
+            transform: 'scale(0.35)',
+            opacity: '1',
+            transition: 'transform 520ms cubic-bezier(0.16, 1, 0.3, 1), opacity 520ms ease-out',
+            zIndex: '2147483647',
+          })
+          const dot = document.createElement('div')
+          Object.assign(dot.style, {
+            pointerEvents: 'none',
+            position: 'absolute',
+            left: '50%',
+            top: '50%',
+            width: '8px',
+            height: '8px',
+            marginLeft: '-4px',
+            marginTop: '-4px',
+            borderRadius: '9999px',
+            background: 'rgba(99, 102, 241, 1)',
+          })
+          ripple.appendChild(dot)
+          root.appendChild(ripple)
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              ripple.style.transform = 'scale(1.85)'
+              ripple.style.opacity = '0'
+            })
+          })
+          setTimeout(() => {
+            ripple.remove()
+          }, 650)
+        },
+        { x: cx, y: cy }
+      )
+      .catch(() => {})
+  }
+}
+
 export async function act(
   page: Page,
   action: AgentAction,
@@ -977,7 +1066,7 @@ export async function act(
   baseUrl: string,
   vault: SecretVault,
   onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void,
-  actOpts?: { afterMutation?: boolean }
+  actOpts?: ActOptions
 ): Promise<ActResult> {
   try {
     return await executeAction(page, action, obs, baseUrl, vault, onStandardCheck, actOpts)
@@ -999,7 +1088,7 @@ async function executeAction(
   baseUrl: string,
   vault: SecretVault,
   onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void,
-  actOpts?: { afterMutation?: boolean }
+  actOpts?: ActOptions
 ): Promise<ActResult> {
   switch (action.type) {
     case 'finish':
@@ -1226,6 +1315,7 @@ async function executeAction(
 
       const captured = await captureRobustLocator(loc, elInfo)
       const label = elInfo?.name || action.agentId
+      const pointerLabel = vault.scrub(label).replace(/\s+/g, ' ').trim().slice(0, 80) || undefined
 
       if (action.type === 'click') {
         const clickMeta: ClickSubmitMeta = await loc
@@ -1425,6 +1515,8 @@ async function executeAction(
           page.on('requestfinished', onRequestDone)
           page.on('requestfailed', onRequestDone)
         }
+
+        await emitPointerFeedback(page, loc, 'click', pointerLabel, actOpts?.onPointer)
 
         let clicked = false
         try {
@@ -2258,6 +2350,7 @@ async function executeAction(
           if (matchRes.kind === 'match') {
             const targetOpt = matchRes.item
             selectedText = targetOpt.text || opt
+            await emitPointerFeedback(page, loc, 'select', pointerLabel, actOpts?.onPointer)
             selected = await loc
               .selectOption({ index: targetOpt.index }, { timeout: 4000 })
               .then(() => true)
@@ -2378,6 +2471,7 @@ async function executeAction(
               .catch(() => [] as Array<{ idx: number; text: string; value?: string }>)
 
           const preDisplayVal = await readComboboxDisplay()
+          await emitPointerFeedback(page, loc, 'select', pointerLabel, actOpts?.onPointer)
           await loc.click({ timeout: 4000 }).catch(() => {})
           await page.waitForTimeout(250)
 
@@ -2528,6 +2622,8 @@ async function executeAction(
           isContentEditable: Boolean((el as HTMLElement).isContentEditable),
         }))
         .catch(() => ({ readOnly: false, inputType: '', isContentEditable: false }))
+
+      await emitPointerFeedback(page, loc, 'fill', pointerLabel, actOpts?.onPointer)
 
       if (elInfo?.widget === 'otp_group') {
         const otpChars = rawVal.trim().split('')
