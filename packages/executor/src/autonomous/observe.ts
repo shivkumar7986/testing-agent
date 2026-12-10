@@ -967,15 +967,24 @@ async function observeFrameElements(
           el.textContent
         )
       }
-      const isBtnControl = (el: Element): boolean => {
+      const isClickableRoleOrControl = (el: Element): boolean => {
         const tag = el.tagName.toLowerCase()
         const typeAttr = (el.getAttribute('type') || '').toLowerCase()
-        const isInputBtn = tag === 'input' && ['submit', 'button'].includes(typeAttr)
+        const roleAttr = (el.getAttribute('role') || '').toLowerCase()
+        if (typeAttr === 'submit') return true
+        if (['button', 'link', 'generic', 'menuitem', 'submit'].includes(roleAttr)) return true
+        if (tag === 'button' || tag === 'a') return true
+        if (tag === 'input') return ['submit', 'button', 'reset'].includes(typeAttr)
+        if (isEditableRoot(el) || tag === 'select' || tag === 'textarea' || tag === 'label') {
+          return false
+        }
         return (
-          tag === 'button' ||
-          isInputBtn ||
-          el.getAttribute('role') === 'button' ||
-          el.matches('a.btn, a[class*="btn" i]')
+          el.hasAttribute('onclick') ||
+          (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1') ||
+          el.hasAttribute('data-toggle') ||
+          el.hasAttribute('data-bs-toggle') ||
+          el.matches('[class*="btn" i]') ||
+          window.getComputedStyle(el).cursor === 'pointer'
         )
       }
       const isCtrlEnabled = (el: Element): boolean =>
@@ -990,24 +999,22 @@ async function observeFrameElements(
           )
         )
       const forwardProgressBtnRe =
-        /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i
+        /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:registration|profile|submission|(?:&|and)\s+(?:register|submit|continue)))?|complete\s+registration|create\s+account)$/i
       const editProfileBtnRe = /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i
 
       const isEnabledForwardBtn = (el: Element): boolean =>
         !isInNavOrTable(el) &&
-        isBtnControl(el) &&
+        isClickableRoleOrControl(el) &&
         isCtrlEnabled(el) &&
         forwardProgressBtnRe.test(getBtnLabel(el))
 
-      const isEditProfileBtn = (el: Element): boolean => {
-        if (isInNavOrTable(el)) return false
-        const tag = el.tagName.toLowerCase()
-        if (!isBtnControl(el) && tag !== 'a') return false
-        return editProfileBtnRe.test(getBtnLabel(el))
-      }
+      const isEditProfileBtn = (el: Element): boolean =>
+        !isInNavOrTable(el) &&
+        isClickableRoleOrControl(el) &&
+        editProfileBtnRe.test(getBtnLabel(el))
 
       const prioritizeForwardOverEdit = (list: Element[]): Element[] => {
-        if (!list.some(isEnabledForwardBtn) || !list.some(isEditProfileBtn)) return list
+        if (!list.some(isEnabledForwardBtn)) return list
         const forward: Element[] = []
         const middle: Element[] = []
         const edit: Element[] = []
@@ -1020,8 +1027,9 @@ async function observeFrameElements(
       }
 
       const isFinalSubmitButton = (el: Element): boolean => {
-        if (!isBtnControl(el)) return false
-        return finalSubmitNameRe.test(getBtnLabel(el))
+        if (isInNavOrTable(el) || !isClickableRoleOrControl(el)) return false
+        const label = getBtnLabel(el)
+        return (isCtrlEnabled(el) && forwardProgressBtnRe.test(label)) || finalSubmitNameRe.test(label)
       }
 
       const isPriorityFormControl = (el: Element): boolean => {
@@ -1760,6 +1768,7 @@ async function observeFrameElements(
         const hintParts = [
           hasUploadedFile ? 'uploaded=true' : '',
           otpLen ? `otpLen=${otpLen}` : '',
+          typeAttr === 'submit' ? 'type=submit' : '',
           idAttr ? `#${idAttr}` : '',
           typeof el.className === 'string' ? norm(el.className).slice(0, 50) : '',
           el.getAttribute('href') || '',
@@ -3232,6 +3241,23 @@ export async function observe(
   }
 }
 
+export const FORWARD_SUBMIT_BTN_RE =
+  /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:registration|profile|submission|(?:&|and)\s+(?:register|submit|continue)))?|complete\s+registration|create\s+account)$/i
+
+export const EDIT_PROFILE_BTN_RE =
+  /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i
+
+export function isClickableObservedElement(e: ObservedElement): boolean {
+  if (/\btype=submit\b/i.test(e.actionHint || '')) return true
+  if (e.widget) return false
+  const role = (e.role || '').toLowerCase()
+  if (['button', 'submit', 'link', 'generic', 'menuitem', 'div', 'span'].includes(role)) {
+    return true
+  }
+  const tag = (e.tag || '').toLowerCase()
+  return tag === 'button' || tag === 'a'
+}
+
 function formatElementLine(e: ObservedElement, lockedClickIds?: Set<string>): string {
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const otpMatch = e.actionHint?.match(/\botpLen=(\d+)/)
@@ -3448,17 +3474,13 @@ export function serializeObservation(
       const isObsForwardBtn = (e: ObservedElement) =>
         !e.rowContext &&
         e.state.enabled &&
-        (e.role === 'button' ||
-          e.role === 'submit' ||
-          (e.role === 'link' && /\bbtn\b/i.test(e.actionHint || ''))) &&
-        /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i.test(
-          (e.name || '').trim()
-        )
+        isClickableObservedElement(e) &&
+        FORWARD_SUBMIT_BTN_RE.test((e.name || '').trim())
       const isObsEditBtn = (e: ObservedElement) =>
         !e.rowContext &&
-        (e.role === 'button' || e.role === 'submit' || e.role === 'link') &&
-        /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i.test((e.name || '').trim())
-      if (group.some(isObsForwardBtn) && group.some(isObsEditBtn)) {
+        isClickableObservedElement(e) &&
+        EDIT_PROFILE_BTN_RE.test((e.name || '').trim())
+      if (group.some(isObsForwardBtn)) {
         group = [
           ...group.filter(isObsForwardBtn),
           ...group.filter((e) => !isObsForwardBtn(e) && !isObsEditBtn(e)),

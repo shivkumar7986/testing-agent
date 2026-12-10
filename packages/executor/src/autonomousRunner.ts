@@ -47,6 +47,9 @@ import { Budget, type BudgetSnapshot } from './autonomous/budget'
 import { runDetectors } from './autonomous/detectors'
 import {
   captureMaskedVisionJpeg,
+  EDIT_PROFILE_BTN_RE,
+  FORWARD_SUBMIT_BTN_RE,
+  isClickableObservedElement,
   observe,
   serializeObservation,
   wantsVision,
@@ -403,6 +406,7 @@ export async function runAutonomous(
     let llmFailures = 0
     let finishRejections = 0
     let prematureSubmitNudges = 0
+    let prematureRegFinishRejections = 0
     let prevObs: Observation | null = null
     let lastVerdict: 'met' | 'not_met' | 'unclear' | undefined
     let nudgedValidationFormKey = ''
@@ -626,6 +630,56 @@ export async function runAutonomous(
 
       const finishAction = decision.actions.find((a) => a.type === 'finish')
       if (finishAction) {
+        const finishSummaryRaw = finishAction.type === 'finish' ? finishAction.summary || '' : ''
+        const claimsRegSuccess =
+          (/\b(regist(?:er(?:ed)?|ration)|account\s+created|sign(?:ed)?\s*up|submitted|completed|success(?:fully)?)\b/i.test(
+            finishSummaryRaw
+          ) &&
+            !/\b(fail(?:ed|ure)?|unable|cannot|could\s+not|blocked|error|incomplete|not\s+submitted)\b/i.test(
+              finishSummaryRaw
+            )) ||
+          decision.itemUpdates.some((u) => u.status === 'passed') ||
+          memory.scope.items.some(
+            (i) =>
+              i.status === 'passed' &&
+              /\b(regist|sign[\s-]*up|create\s+account|submit)\b/i.test(i.title)
+          )
+        const hasPreviewOrRegisterAvailable = obs.elements.some((e) => {
+          if (
+            e.region === 'header' ||
+            e.region === 'footer' ||
+            e.region === 'sidebar' ||
+            e.rowContext ||
+            !e.state.enabled ||
+            e.widget
+          ) {
+            return false
+          }
+          const trimmedName = (e.name || '').trim()
+          return (
+            (isClickableObservedElement(e) ||
+              /^(?:preview|register|submit|confirm)$/i.test(trimmedName)) &&
+            (/^(?:preview)$/i.test(trimmedName) || FORWARD_SUBMIT_BTN_RE.test(trimmedName))
+          )
+        })
+        if (
+          isRegistrationGoal &&
+          !registrationSubmitted &&
+          prematureRegFinishRejections < 1 &&
+          budget.stepsLeft() > 0 &&
+          claimsRegSuccess &&
+          hasPreviewOrRegisterAvailable
+        ) {
+          prematureRegFinishRejections++
+          pendingNotes.push(
+            'Registration has NOT been submitted yet ("Register" was never clicked). Do NOT finish yet — click "Preview" (if on edit form) and then click "Register" to actually submit.'
+          )
+          await hooks.onChecklist?.(memory.scope)
+          await hooks.onBudget?.(budget.snapshot())
+          stepIndex--
+          continue
+        }
+
         const openSubmitItem = memory.scope.items.find(
           (i) =>
             (i.status === 'pending' || i.status === 'in_progress') &&
@@ -634,7 +688,7 @@ export async function runAutonomous(
         )
         const hasVisibleFinalSubmit = obs.elements.some(
           (e) =>
-            (e.role === 'button' || e.role === 'submit' || e.role === 'link') &&
+            isClickableObservedElement(e) &&
             /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
         )
         const previewClickedWithoutFinalSubmit = clickedPreviewInRun && !clickedFinalSubmitInRun
@@ -870,7 +924,7 @@ export async function runAutonomous(
             const regProgressBtn =
               currentObs.elements.find(
                 (e) =>
-                  (e.role === 'button' || e.role === 'submit') &&
+                  isClickableObservedElement(e) &&
                   e.region !== 'header' &&
                   e.region !== 'footer' &&
                   e.state.enabled &&
@@ -878,7 +932,7 @@ export async function runAutonomous(
               ) ||
               currentObs.elements.find(
                 (e) =>
-                  (e.role === 'button' || e.role === 'submit') &&
+                  isClickableObservedElement(e) &&
                   e.region !== 'header' &&
                   e.region !== 'footer' &&
                   e.state.enabled &&
@@ -976,41 +1030,41 @@ export async function runAutonomous(
           targetEl.region !== 'footer' &&
           targetEl.region !== 'sidebar' &&
           !targetEl.rowContext &&
-          /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i.test(
-            (targetEl.name || '').trim()
-          )
+          isClickableObservedElement(targetEl) &&
+          EDIT_PROFILE_BTN_RE.test((targetEl.name || '').trim())
         ) {
-          const hasVisibleErrors =
+          const hasInlineOrDupErrors =
+            Boolean(auth.detectDuplicateRegistrationEmail(currentObs)) ||
             currentObs.elements.some((e) =>
               Boolean(e.inlineError || e.constraints?.validationMessage)
             ) ||
             currentObs.forms.some(
               (f) => (f.invalidFields?.length ?? 0) > 0 || Boolean(f.passwordMismatch)
-            ) ||
-            currentObs.alerts.some(
-              (a) =>
-                /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|already\s+(?:exists?|taken|registered)|must\s+be|cannot|unable|denied)\b/i.test(
-                  a
-                ) &&
-                !/\b(success(?:fully)?|registered|created|welcome|verified|confirmed)\b/i.test(a)
             )
-          const forwardSubmitBtn = currentObs.elements.find(
-            (e) =>
-              e.region !== 'header' &&
-              e.region !== 'footer' &&
-              e.region !== 'sidebar' &&
-              !e.rowContext &&
-              e.state.enabled &&
-              (e.role === 'button' ||
-                e.role === 'submit' ||
-                (e.role === 'link' && /\bbtn\b/i.test(e.actionHint || ''))) &&
-              /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i.test(
-                (e.name || '').trim()
-              )
-          )
-          if (!hasVisibleErrors && forwardSubmitBtn) {
+          const isPreviewForwardCandidate = (e: Observation['elements'][number]) =>
+            e.region !== 'header' &&
+            e.region !== 'footer' &&
+            e.region !== 'sidebar' &&
+            !e.rowContext &&
+            e.state.enabled &&
+            !e.widget
+          const forwardSubmitBtn =
+            currentObs.elements.find(
+              (e) =>
+                isPreviewForwardCandidate(e) &&
+                isClickableObservedElement(e) &&
+                FORWARD_SUBMIT_BTN_RE.test((e.name || '').trim())
+            ) ||
+            currentObs.elements.find(
+              (e) =>
+                isPreviewForwardCandidate(e) &&
+                /^register$|^submit$|^confirm$/i.test((e.name || '').trim())
+            )
+          if (!hasInlineOrDupErrors && forwardSubmitBtn) {
+            const origEditLabel = (targetEl.name || 'Edit Profile').trim()
+            const targetForwardLabel = (forwardSubmitBtn.name || 'Register').trim()
             pendingNotes.push(
-              `Redirected "${targetEl.name.trim()}" click to enabled "${forwardSubmitBtn.name.trim()}" button to submit the registration form.`
+              `Redirected "${origEditLabel}" click to enabled "${targetForwardLabel}" (${forwardSubmitBtn.id}) to submit registration.`
             )
             action = { type: 'click', agentId: forwardSubmitBtn.id }
             targetId = forwardSubmitBtn.id
@@ -1546,13 +1600,8 @@ export async function runAutonomous(
             targetEl?.region !== 'footer' &&
             targetEl?.region !== 'sidebar' &&
             !targetEl?.rowContext &&
-            (targetEl?.role === 'button' ||
-              targetEl?.role === 'submit' ||
-              targetEl?.role === 'link' ||
-              /\bbtn\b/i.test(targetEl?.actionHint || '')) &&
-            /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:&|and)\s+(?:register|submit))?|complete\s+registration|create\s+account)$/i.test(
-              clickedLabel.trim()
-            )
+            Boolean(targetEl && isClickableObservedElement(targetEl)) &&
+            FORWARD_SUBMIT_BTN_RE.test(clickedLabel.trim())
           if (isFinalSubmitClick) {
             clickedFinalSubmitInRun = true
           }
@@ -1749,7 +1798,7 @@ export async function runAutonomous(
       if (clickedPreviewInTurn && verify.verdict === 'met') {
         const hasPostFinalSubmit = post.elements.some(
           (e) =>
-            (e.role === 'button' || e.role === 'submit' || e.role === 'link') &&
+            isClickableObservedElement(e) &&
             /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
         )
         pendingNotes.push(
@@ -2246,7 +2295,7 @@ export async function runAutonomous(
             if (el.sig) emailTokens.add(el.sig)
           }
           if (
-            (el.role === 'button' || el.role === 'submit') &&
+            isClickableObservedElement(el) &&
             /\b(preview|register|submit|sign\s*up|create\s*account|join|next|continue|confirm)\b/i.test(
               el.name || ''
             )
