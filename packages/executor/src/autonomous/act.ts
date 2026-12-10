@@ -590,6 +590,308 @@ function matchOptionTiered<T extends { text: string; value?: string }>(
   return { kind: 'none' }
 }
 
+type ModalStandardChecksProbe =
+  | { hasModal: false }
+  | { hasModal: true; foundSubmit: false }
+  | {
+      hasModal: true
+      foundSubmit: true
+      scopedAgentId: string
+      stampedTempId: boolean
+      savedScrolls: Array<{ attr: string; top: number; left: number }>
+      winScroll: { x: number; y: number }
+    }
+
+async function runScopedStandardChecks(
+  page: Page,
+  onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void,
+  formAgentId?: string
+): Promise<ActResult> {
+  const modalProbe: ModalStandardChecksProbe = await page
+    .evaluate(
+      ({ explicitSel, fallbackSel, requestedId }): ModalStandardChecksProbe => {
+        const isDialogVis = (el: Element): boolean => {
+          if (el.getAttribute('aria-hidden') === 'true') return false
+          const s = window.getComputedStyle(el)
+          const r = el.getBoundingClientRect()
+          return (
+            s.display !== 'none' &&
+            s.visibility !== 'hidden' &&
+            parseFloat(s.opacity || '1') > 0.05 &&
+            r.width > 120 &&
+            r.height > 80 &&
+            r.bottom > 0 &&
+            r.top < window.innerHeight
+          )
+        }
+        const pickTop = (list: Element[]): Element => {
+          let best = list[list.length - 1]
+          let bestZ = -Infinity
+          for (const d of list) {
+            const z = parseInt(window.getComputedStyle(d).zIndex || '0', 10)
+            const effZ = Number.isFinite(z) ? z : 0
+            if (effZ >= bestZ) {
+              bestZ = effZ
+              best = d
+            }
+          }
+          return best
+        }
+
+        let dialogs = Array.from(document.querySelectorAll(explicitSel)).filter(isDialogVis)
+        if (dialogs.length === 0) {
+          dialogs = Array.from(document.querySelectorAll(fallbackSel)).filter((el) => {
+            if (!isDialogVis(el)) return false
+            const s = window.getComputedStyle(el)
+            const r = el.getBoundingClientRect()
+            const z = parseInt(s.zIndex || '0', 10)
+            if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || z >= 50)) return true
+            return s.position === 'fixed' && r.width > 240 && r.height > 180
+          })
+        }
+        if (dialogs.length === 0) {
+          return { hasModal: false }
+        }
+
+        const topDialog = pickTop(dialogs)
+        const isDisplayedInModal = (el: Element | null): boolean => {
+          if (!el || (el !== topDialog && !topDialog.contains(el))) return false
+          if (el.closest('footer')) return false
+          let cur: Element | null = el
+          while (cur) {
+            if (cur.getAttribute('aria-hidden') === 'true') return false
+            if (
+              cur.hasAttribute('hidden') ||
+              cur.classList.contains('d-none') ||
+              cur.classList.contains('hidden')
+            ) {
+              return false
+            }
+            const s = window.getComputedStyle(cur)
+            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+              return false
+            }
+            if (cur === topDialog) break
+            cur = cur.parentElement
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        }
+
+        const fieldSel =
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
+        const modalForms = Array.from(topDialog.querySelectorAll('form')).filter((f) =>
+          isDisplayedInModal(f)
+        )
+
+        const requestedEl = requestedId
+          ? Array.from(topDialog.querySelectorAll(`[data-agent-id="${CSS.escape(requestedId)}"]`)).find(
+              (el) => isDisplayedInModal(el)
+            ) || null
+          : null
+
+        let formContainer: Element = topDialog
+        if (modalForms.length > 0) {
+          const requestedForm = requestedEl?.closest('form')
+          if (requestedForm && modalForms.includes(requestedForm)) {
+            formContainer = requestedForm
+          } else {
+            let bestForm = modalForms[0]
+            let bestCount = -1
+            for (const f of modalForms) {
+              const cnt = Array.from(f.querySelectorAll(fieldSel)).filter(isDisplayedInModal).length
+              if (cnt > bestCount) {
+                bestCount = cnt
+                bestForm = f
+              }
+            }
+            formContainer = bestForm
+          }
+        } else {
+          const containerFields = Array.from(formContainer.querySelectorAll(fieldSel)).filter(
+            isDisplayedInModal
+          )
+          if (containerFields.length === 0) {
+            return { hasModal: true, foundSubmit: false }
+          }
+        }
+
+        const nonSubmitRe =
+          /\b(close|cancel|dismiss|back|previous|reset|clear|remove|delete|upload|browse|choose\s*file)\b|×|✕/i
+        const submitLabelRe =
+          /\b(submit|apply|save|send|register|confirm|create|update|continue|next|finish|post|request)\b/i
+        const getBtnLabel = (btn: Element): string =>
+          (btn instanceof HTMLInputElement
+            ? btn.value || ''
+            : (btn as HTMLElement).innerText || btn.textContent || btn.getAttribute('aria-label') || ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+        const isEligibleBtn = (btn: Element): boolean => {
+          if (!isDisplayedInModal(btn)) return false
+          if (btn.closest('.modal-header, [data-dismiss="modal"], [data-bs-dismiss="modal"]')) return false
+          if (btn.classList.contains('close') || btn.classList.contains('btn-close')) return false
+          return !nonSubmitRe.test(getBtnLabel(btn))
+        }
+
+        const pickSubmitFromScope = (scope: Element): Element | null => {
+          const explicitSubmits = Array.from(
+            scope.querySelectorAll('button[type="submit"], input[type="submit"]')
+          ).filter(isEligibleBtn)
+          if (explicitSubmits.length > 0) return explicitSubmits[explicitSubmits.length - 1]
+
+          const defaultSubmits = Array.from(
+            scope.querySelectorAll('button:not([type="button"]):not([type="reset"])')
+          ).filter(isEligibleBtn)
+          if (defaultSubmits.length > 0) return defaultSubmits[defaultSubmits.length - 1]
+
+          const labeledSubmits = Array.from(
+            scope.querySelectorAll('button, input[type="button"], [role="button"], a.btn, a[class*="btn"]')
+          ).filter((el) => isEligibleBtn(el) && submitLabelRe.test(getBtnLabel(el)))
+          if (labeledSubmits.length > 0) return labeledSubmits[labeledSubmits.length - 1]
+
+          return null
+        }
+
+        let submitBtn: Element | null = null
+        if (
+          requestedEl &&
+          requestedEl.matches('button, input[type="submit"], input[type="button"], [role="button"]') &&
+          isEligibleBtn(requestedEl)
+        ) {
+          const isExplicitOrLabeled =
+            requestedEl.matches(
+              'button[type="submit"], input[type="submit"], button:not([type="button"]):not([type="reset"])'
+            ) || submitLabelRe.test(getBtnLabel(requestedEl))
+          if (isExplicitOrLabeled) submitBtn = requestedEl
+        }
+        if (!submitBtn) {
+          submitBtn = pickSubmitFromScope(formContainer)
+        }
+        if (!submitBtn && formContainer !== topDialog) {
+          const formId = formContainer.getAttribute('id')
+          if (formId) {
+            const linked = Array.from(
+              topDialog.querySelectorAll(`[form="${CSS.escape(formId)}"]`)
+            ).find(isEligibleBtn)
+            if (linked) submitBtn = linked
+          }
+          if (!submitBtn) {
+            submitBtn = pickSubmitFromScope(topDialog)
+          }
+        }
+        if (!submitBtn) {
+          return { hasModal: true, foundSubmit: false }
+        }
+
+        const scrollToken = `std-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+        const savedScrolls: Array<{ attr: string; top: number; left: number }> = []
+        const seenScrollEls = new Set<Element>()
+        let scrollNode: Element | null = submitBtn
+        while (scrollNode && scrollNode !== document.documentElement) {
+          if (
+            !seenScrollEls.has(scrollNode) &&
+            (scrollNode.scrollHeight > scrollNode.clientHeight + 2 ||
+              scrollNode.scrollWidth > scrollNode.clientWidth + 2)
+          ) {
+            seenScrollEls.add(scrollNode)
+            const attrVal = `${scrollToken}-${savedScrolls.length}`
+            scrollNode.setAttribute('data-agent-std-scroll', attrVal)
+            savedScrolls.push({
+              attr: attrVal,
+              top: scrollNode.scrollTop,
+              left: scrollNode.scrollLeft,
+            })
+          }
+          scrollNode = scrollNode.parentElement
+        }
+        const winScroll = { x: window.scrollX || 0, y: window.scrollY || 0 }
+
+        submitBtn.scrollIntoView({
+          block: 'center',
+          inline: 'nearest',
+          behavior: 'instant' as ScrollBehavior,
+        })
+
+        let scopedAgentId = submitBtn.getAttribute('data-agent-id') || ''
+        let stampedTempId = false
+        if (!scopedAgentId) {
+          scopedAgentId = `__modal_std_${scrollToken}`
+          submitBtn.setAttribute('data-agent-id', scopedAgentId)
+          stampedTempId = true
+        }
+
+        return {
+          hasModal: true,
+          foundSubmit: true,
+          scopedAgentId,
+          stampedTempId,
+          savedScrolls,
+          winScroll,
+        }
+      },
+      {
+        explicitSel: EXPLICIT_MODAL_SELECTOR,
+        fallbackSel: FALLBACK_MODAL_SELECTOR,
+        requestedId: formAgentId || '',
+      }
+    )
+    .catch((): ModalStandardChecksProbe => ({ hasModal: false }))
+
+  if (!modalProbe.hasModal) {
+    const checks = await runFormStandardChecks(page, onStandardCheck, formAgentId, false)
+    return { stale: false, standardChecks: checks, summary: `Ran ${checks.length} form standard checks` }
+  }
+
+  if (!modalProbe.foundSubmit) {
+    return {
+      stale: false,
+      standardChecks: [],
+      summary: 'Ran 0 form standard checks (no submit button inside active modal)',
+    }
+  }
+
+  await page.waitForTimeout(120).catch(() => {})
+  try {
+    const checks = await runFormStandardChecks(
+      page,
+      onStandardCheck,
+      modalProbe.scopedAgentId,
+      false
+    )
+    return { stale: false, standardChecks: checks, summary: `Ran ${checks.length} form standard checks` }
+  } finally {
+    await page
+      .evaluate(
+        ({ tempId, stampedTempId, savedScrolls, winScroll }) => {
+          if (stampedTempId && tempId) {
+            for (const el of Array.from(
+              document.querySelectorAll(`[data-agent-id="${CSS.escape(tempId)}"]`)
+            )) {
+              el.removeAttribute('data-agent-id')
+            }
+          }
+          for (const item of savedScrolls) {
+            const node = document.querySelector(`[data-agent-std-scroll="${CSS.escape(item.attr)}"]`)
+            if (node) {
+              node.removeAttribute('data-agent-std-scroll')
+              node.scrollTop = item.top
+              node.scrollLeft = item.left
+            }
+          }
+          window.scrollTo(winScroll.x, winScroll.y)
+        },
+        {
+          tempId: modalProbe.scopedAgentId,
+          stampedTempId: modalProbe.stampedTempId,
+          savedScrolls: modalProbe.savedScrolls,
+          winScroll: modalProbe.winScroll,
+        }
+      )
+      .catch(() => {})
+  }
+}
+
 export async function act(
   page: Page,
   action: AgentAction,
@@ -783,8 +1085,7 @@ async function executeAction(
     }
 
     case 'standardChecks': {
-      const checks = await runFormStandardChecks(page, onStandardCheck, action.formAgentId, false)
-      return { stale: false, standardChecks: checks, summary: `Ran ${checks.length} form standard checks` }
+      return await runScopedStandardChecks(page, onStandardCheck, action.formAgentId)
     }
 
     case 'listMore':

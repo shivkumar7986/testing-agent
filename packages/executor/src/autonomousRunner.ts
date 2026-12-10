@@ -192,6 +192,75 @@ function normOrigin(raw: string): string {
   return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
 }
 
+const CONTACT_NEWSLETTER_GOAL_RE =
+  /\b(contact(?:\s+us)?|get\s+in\s+touch|inquir(?:y|ies)|newsletter|subscribe|subscription)\b/i
+const CONTACT_NEWSLETTER_FORM_RE =
+  /\b(get\s+in\s+touch|contact(?:\s+us|\s+form)?|newsletter|subscribe)\b/i
+
+async function isUtilityOrFooterForm(
+  page: Page,
+  obs: Observation,
+  form: Observation['forms'][number],
+  goalAndTitle: string
+): Promise<boolean> {
+  if (!form.submitId) return true
+  const submitEl = obs.elements.find((e) => e.id === form.submitId)
+  if (obs.dialogs.length > 0 && submitEl && !submitEl.inDialog && submitEl.region !== 'modal') {
+    return true
+  }
+  if (CONTACT_NEWSLETTER_GOAL_RE.test(goalAndTitle)) {
+    return false
+  }
+  if (submitEl?.region === 'footer') {
+    return true
+  }
+  const obsMeta = [
+    form.id || '',
+    form.nextBtn?.name || '',
+    submitEl?.name || '',
+    submitEl?.actionHint || '',
+    submitEl?.sig || '',
+  ].join(' ')
+  if (CONTACT_NEWSLETTER_FORM_RE.test(obsMeta)) {
+    return true
+  }
+  return page
+    .evaluate((submitId) => {
+      const btn = document.querySelector(`[data-agent-id="${CSS.escape(submitId)}"]`)
+      if (!btn) return false
+      if (btn.closest('footer, [role="contentinfo"]')) return true
+
+      const contactRe =
+        /\b(get\s+in\s+touch|contact(?:\s+us|\s+form)?|newsletter|subscribe)\b/i
+      const formEl = btn.closest('form')
+      const inspectNode = (node: Element | null): boolean => {
+        if (!node) return false
+        const meta = [
+          node.id || '',
+          node.getAttribute('name') || '',
+          node.getAttribute('aria-label') || '',
+          typeof node.className === 'string' ? node.className : '',
+        ].join(' ')
+        if (contactRe.test(meta)) return true
+        for (const h of Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6, legend'))) {
+          const txt = (h.textContent || '').replace(/\s+/g, ' ').trim()
+          if (txt.length <= 80 && contactRe.test(txt)) return true
+        }
+        return false
+      }
+      if (inspectNode(formEl)) return true
+      let cur: Element | null = formEl ? formEl.parentElement : btn.parentElement
+      for (let depth = 0; cur && depth < 3; depth++) {
+        if (cur.matches('main, [role="main"], body, html')) break
+        if (cur.querySelectorAll('form').length > 1) break
+        if (inspectNode(cur)) return true
+        cur = cur.parentElement
+      }
+      return false
+    }, form.submitId)
+    .catch(() => false)
+}
+
 export async function openSessionForScope(
   policy: Policy,
   startUrl: string,
@@ -527,8 +596,18 @@ export async function runAutonomous(
       }
 
       // Auto-nudge when a form's Submit button becomes visible while a validation checklist item is still open
-      if (opts.config.formValidation !== 'off') {
-        const readyForm = obs.forms.find((f) => Boolean(f.submitId))
+      const hasPassedMutatingFormSubmit = memory.scope.items.some(
+        (i) => i.status === 'passed' && inferItemKind(i) === 'form_submit' && i.risk !== 'safe'
+      )
+      if (opts.config.formValidation !== 'off' && !hasPassedMutatingFormSubmit) {
+        const goalAndTitle = `${opts.config.goal} ${opts.taskTitle || ''}`
+        let readyForm: Observation['forms'][number] | undefined
+        for (const f of obs.forms) {
+          if (!f.submitId) continue
+          if (await isUtilityOrFooterForm(activePage, obs, f, goalAndTitle)) continue
+          readyForm = f
+          break
+        }
         if (readyForm?.submitId) {
           const formSig = buildContainerSig(obs.pathname, obs.dialogs[0]?.title, readyForm.id)
           const openValItem = memory.getOpenValidationItem(formSig)
@@ -1547,7 +1626,7 @@ export async function runAutonomous(
 
         actionSummaries.push(res.summary)
 
-        if (action.type === 'standardChecks') {
+        if (action.type === 'standardChecks' && res.standardChecks?.length) {
           const stdForm =
             currentObs.forms.find((f) => f.submitId === action.formAgentId) || currentObs.forms[0]
           standardChecksContainerSig = buildContainerSig(
@@ -2409,6 +2488,8 @@ export async function runAutonomous(
         }
       }
 
+      const ranZeroStandardChecks =
+        executedActions.some((a) => a.type === 'standardChecks') && ranStandardChecksCount === 0
       if (ranNonSkippedStandardChecks > 0) {
         if (stdFindings.length === 0) {
           memory.recordValidationRun(
@@ -2417,7 +2498,11 @@ export async function runAutonomous(
               buildContainerSig(obs.pathname, obs.dialogs[0]?.title)
           )
         }
-      } else if (effectiveExpect.kind === 'validation_error' && verify.verdict === 'met') {
+      } else if (
+        !ranZeroStandardChecks &&
+        effectiveExpect.kind === 'validation_error' &&
+        verify.verdict === 'met'
+      ) {
         memory.recordValidationRun(
           currentFormContainerSig || buildContainerSig(obs.pathname, obs.dialogs[0]?.title)
         )
@@ -2529,6 +2614,9 @@ export async function runAutonomous(
         url: post.url,
       })
 
+      const preRecordTriedKeys = ranZeroStandardChecks
+        ? new Set(memory.triedActionKeys)
+        : undefined
       memory.record(
         obs.structuralFp,
         executedActions,
@@ -2574,6 +2662,17 @@ export async function runAutonomous(
             'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
         }
       )
+      if (ranZeroStandardChecks && preRecordTriedKeys) {
+        for (const key of Array.from(memory.triedActionKeys)) {
+          if (
+            !preRecordTriedKeys.has(key) &&
+            (/\bstandardChecks\b/i.test(key) ||
+              executedActions.every((a) => a.type === 'standardChecks'))
+          ) {
+            memory.triedActionKeys.delete(key)
+          }
+        }
+      }
       if (unlockRegEmailFillAfterRecord || unlockRegPasswordFillAfterRecord) {
         const emailTokens = new Set<string>()
         const passwordTokens = new Set<string>()
@@ -2723,6 +2822,53 @@ export async function runAutonomous(
       prevObs = obs
       obs = post
       latestObs = post
+
+      const remainingEmptyProfileSections = isCompleteProfileGoal
+        ? (post.emptySections || []).filter(
+            (g) => !attemptedSectionTriggers.has(normalizeSectionKey(g.section))
+          ).length
+        : 0
+      const hasRemainingEmptyProfileSections =
+        isCompleteProfileGoal && post.dialogs.length === 0 && remainingEmptyProfileSections >= 2
+
+      const allItemsTerminal =
+        memory.scope.items.length > 0 &&
+        memory.scope.items.every((i) => i.status !== 'pending' && i.status !== 'in_progress')
+      const hasPassedFormSubmit = memory.scope.items.some(
+        (i) => i.status === 'passed' && inferItemKind(i) === 'form_submit'
+      )
+      if (
+        allItemsTerminal &&
+        hasPassedFormSubmit &&
+        !auth.isPostRegLoginVerify &&
+        !regSubmitNeedsLoginVerify &&
+        !hasRemainingEmptyProfileSections
+      ) {
+        reason = 'goal_complete'
+        break
+      }
+
+      const isRegFormSubmitItem = (item: (typeof memory.scope.items)[number]) =>
+        /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+)?account|join)\b/i.test(
+          `${item.title} ${item.scenarios.join(' ')}`
+        )
+      const passedNonRegSubmitItem =
+        !isRegistrationGoal && !hasRemainingEmptyProfileSections
+          ? memory.scope.items.find(
+              (i) =>
+                i.status === 'passed' &&
+                inferItemKind(i) === 'form_submit' &&
+                !isRegFormSubmitItem(i)
+            )
+          : undefined
+      if (
+        passedNonRegSubmitItem &&
+        !pendingNotes.some((n) => n.includes('Primary form submission already succeeded'))
+      ) {
+        pendingNotes.push(
+          `Primary form submission already succeeded (${passedNonRegSubmitItem.id} passed). Do NOT re-open "Apply Now" or submit another form — finish the run now.`
+        )
+      }
 
       const stall = memory.checkStall()
       if (stall === 'stuck') {
