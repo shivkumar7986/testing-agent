@@ -1045,6 +1045,7 @@ async function checkSubmissionBlocked(
     waitMs?: number
     startedInModal?: boolean
     baselineDialogCount?: number
+    targetFallbackSelector?: string
     consumeInterceptedSubmit?: () => { method: string; url: string } | null
   } = {}
 ): Promise<{
@@ -1056,25 +1057,7 @@ async function checkSubmissionBlocked(
 }> {
   const waitMs = opts.waitMs ?? 260
   const maxPollMs = Math.max(waitMs, 700)
-  const baseDialogs = opts.baselineDialogCount ?? (opts.startedInModal ? 1 : 0)
   const isSubmitDisabled = await isSubmitControlDisabled(page, submitSelector)
-
-  opts.consumeInterceptedSubmit?.()
-  if (!isSubmitDisabled) {
-    await visibleLocator(page, submitSelector).click({ timeout: 2000 }).catch(() => {})
-  } else {
-    await safeBlur(page, targetSelector)
-  }
-
-  const normalizePath = (rawUrl: string) => {
-    try {
-      return new URL(rawUrl).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
-    } catch {
-      return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
-    }
-  }
-  const baselineErrSet = new Set(opts.baseline?.baselineErrors ?? [])
-  const startPathNorm = normalizePath(startUrl)
 
   type FieldStateSnap = {
     url: string
@@ -1082,18 +1065,240 @@ async function checkSubmissionBlocked(
     nativeMsg: string
     ariaInvalid: boolean
     fieldError: string
+    targetVisualError: string
+    newControlVisualError: string
+    anyControlVisualError: string
+    targetHadPreErr: boolean
     elStillVisible: boolean
     validationDialogText: string
     confirmModalOpen: boolean
   }
 
-  const readFieldStateSnap = (): Promise<FieldStateSnap | null> =>
+  const runSnapEval = (mode: 'pre' | 'post'): Promise<FieldStateSnap | null> =>
     page
       .evaluate(
-        ({ sel, startedInModal, baseDialogCount }) => {
-          const el = document.querySelector(sel) as HTMLInputElement | HTMLSelectElement | null
-          const nativeInvalid = el?.validity ? !el.validity.valid : false
-          const nativeMsg = el?.validationMessage || ''
+        ({ evalMode, sel, fallbackSel, explicitModalSel }) => {
+          const isElVisible = (node: Element) => {
+            const s = window.getComputedStyle(node)
+            const r = node.getBoundingClientRect()
+            return (
+              s.display !== 'none' &&
+              s.visibility !== 'hidden' &&
+              parseFloat(s.opacity || '1') > 0.05 &&
+              r.width > 0 &&
+              r.height > 0
+            )
+          }
+
+          const isDialogVisible = (m: Element) => {
+            if (m.getAttribute('aria-hidden') === 'true') return false
+            const s = window.getComputedStyle(m)
+            const r = m.getBoundingClientRect()
+            return (
+              s.display !== 'none' &&
+              s.visibility !== 'hidden' &&
+              parseFloat(s.opacity || '1') > 0.05 &&
+              r.height > 60 &&
+              r.width > 60
+            )
+          }
+
+          let colorCtx: CanvasRenderingContext2D | null | undefined
+          const isRedErrorColor = (raw?: string | null): boolean => {
+            if (!raw) return false
+            const str = raw.trim().toLowerCase()
+            if (!str || str === 'transparent' || str === 'none') return false
+            const m = str.match(
+              /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/
+            )
+            let r = 0
+            let g = 0
+            let b = 0
+            let a = 1
+            if (m) {
+              r = Number(m[1])
+              g = Number(m[2])
+              b = Number(m[3])
+              if (m[4] !== undefined) {
+                a = m[4].endsWith('%') ? Number(m[4].slice(0, -1)) / 100 : Number(m[4])
+              }
+            } else {
+              if (colorCtx === undefined) {
+                const canvas = document.createElement('canvas')
+                canvas.width = 1
+                canvas.height = 1
+                colorCtx = canvas.getContext('2d')
+              }
+              if (!colorCtx) return false
+              colorCtx.clearRect(0, 0, 1, 1)
+              colorCtx.fillStyle = 'rgba(0, 0, 0, 0)'
+              colorCtx.fillStyle = str
+              colorCtx.fillRect(0, 0, 1, 1)
+              const px = colorCtx.getImageData(0, 0, 1, 1).data
+              r = px[0]
+              g = px[1]
+              b = px[2]
+              a = px[3] / 255
+            }
+            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+              return false
+            }
+            return a >= 0.25 && r >= 180 && r > g + 60 && r > b + 60
+          }
+
+          const hasRedBorderOrOutline = (node: Element): string => {
+            const s = window.getComputedStyle(node)
+            const sides: Array<[string, string, string]> = [
+              [s.borderTopStyle, s.borderTopWidth, s.borderTopColor],
+              [s.borderRightStyle, s.borderRightWidth, s.borderRightColor],
+              [s.borderBottomStyle, s.borderBottomWidth, s.borderBottomColor],
+              [s.borderLeftStyle, s.borderLeftWidth, s.borderLeftColor],
+            ]
+            for (const [bStyle, bWidth, bColor] of sides) {
+              if (bStyle !== 'none' && bStyle !== 'hidden' && parseFloat(bWidth) > 0 && isRedErrorColor(bColor)) {
+                return `Red validation border (${bColor})`
+              }
+            }
+            if (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0 && isRedErrorColor(s.outlineColor)) {
+              return `Red validation outline (${s.outlineColor})`
+            }
+            if (s.boxShadow && s.boxShadow !== 'none') {
+              const shadowColors = s.boxShadow.match(/(?:rgba?|oklch|oklab|hsla?|color)\([^)]+\)/gi) || []
+              for (const col of shadowColors) {
+                if (isRedErrorColor(col)) {
+                  return `Red validation highlight (${col})`
+                }
+              }
+            }
+            return ''
+          }
+
+          const hasErrorClassOrAttr = (node: Element, isWrapper: boolean): string => {
+            if (node.getAttribute('aria-invalid') === 'true') return 'aria-invalid="true"'
+            if (node.getAttribute('data-invalid') === 'true') return 'data-invalid="true"'
+            if (node.getAttribute('data-error') === 'true') return 'data-error="true"'
+            if (node.getAttribute('data-has-error') === 'true') return 'data-has-error="true"'
+            const dva = node.getAttribute('data-validation-error')
+            if (dva !== null && dva !== 'false') return 'data-validation-error'
+
+            const ngTriggered =
+              node.classList.contains('ng-touched') ||
+              node.classList.contains('ng-dirty') ||
+              Boolean(node.closest('.ng-submitted'))
+            for (const cls of Array.from(node.classList)) {
+              if (/^(?:no|non|not|ignore)[-_]/i.test(cls)) continue
+              if (cls === 'ng-invalid') {
+                if (ngTriggered) return 'Validation error class (ng-invalid)'
+                continue
+              }
+              const matched = isWrapper
+                ? /^(?:is-invalid|is-error|has-error|has-danger|mui-error|p-invalid|parsley-error|v-input--error|ant-form-item-has-error|error|invalid|error-border|err-border|red-border|border-danger|border-error)$/i.test(
+                    cls
+                  ) || /^(?:border|ring|outline)[-_]red(?:[-_]\d+)?$/i.test(cls)
+                : cls === 'error' ||
+                  cls === 'invalid' ||
+                  /^(?:is-invalid|is-error|has-error|has-danger|mui-error|p-invalid|parsley-error|v-input--error|ant-[^ ]*status-error|ant-form-item-has-error)$/i.test(
+                    cls
+                  ) ||
+                  /(?:^|[-_])(?:input|field|form|control|select|text|textarea|validation|border|ring|outline)[-_](?:error|invalid|danger)(?:$|[-_])/i.test(
+                    cls
+                  ) ||
+                  /(?:^|[-_])(?:error|err|red)[-_](?:border|ring|outline|field|input|control)(?:$|[-_])/i.test(
+                    cls
+                  ) ||
+                  /^(?:border|ring|outline)[-_]red(?:[-_]\d+)?$/i.test(cls)
+              if (matched) return `Validation error class (${cls})`
+            }
+            return ''
+          }
+
+          const inspectControlVisualError = (ctrl: Element): string => {
+            const direct = hasErrorClassOrAttr(ctrl, false) || hasRedBorderOrOutline(ctrl)
+            if (direct) return direct
+            let cur: Element | null = ctrl.parentElement
+            for (let depth = 0; depth < 3 && cur; depth++, cur = cur.parentElement) {
+              if (
+                cur === document.body ||
+                cur === document.documentElement ||
+                cur.matches('form, [role="dialog"], [role="alertdialog"], .modal, .modal-content, .modal-dialog')
+              ) {
+                break
+              }
+              if (cur.querySelectorAll('input:not([type="hidden"]), select, textarea').length !== 1) {
+                break
+              }
+              const wrapErr = hasErrorClassOrAttr(cur, true) || hasRedBorderOrOutline(cur)
+              if (wrapErr) return wrapErr
+              const proxy = cur.querySelector('.select2-selection, .MuiOutlinedInput-notchedOutline')
+              if (proxy && isElVisible(proxy)) {
+                const proxyErr = hasErrorClassOrAttr(proxy, true) || hasRedBorderOrOutline(proxy)
+                if (proxyErr) return proxyErr
+              }
+            }
+            return ''
+          }
+
+          let el = document.querySelector(sel) as
+            | HTMLInputElement
+            | HTMLSelectElement
+            | HTMLTextAreaElement
+            | null
+          if (!el && fallbackSel && !fallbackSel.includes(':has-text(') && !fallbackSel.includes(':nth-of-type(')) {
+            const fb = document.querySelector(fallbackSel) as
+              | HTMLInputElement
+              | HTMLSelectElement
+              | HTMLTextAreaElement
+              | null
+            if (fb && isElVisible(fb)) {
+              const idMatch = sel.match(/^\[data-std-id="([^"]+)"\]$/)
+              if (idMatch) fb.setAttribute('data-std-id', idMatch[1])
+              el = fb
+            }
+          }
+
+          const scopeRoot =
+            el?.closest(
+              'form, [role="dialog"], [role="alertdialog"], .modal, .modal-content, .modal-dialog, [class*="modal" i], [class*="popup" i], [class*="dialog" i]'
+            ) || null
+          const controlSet = new Set<Element>()
+          const controlSelector =
+            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
+          if (scopeRoot) {
+            for (const c of Array.from(scopeRoot.querySelectorAll(controlSelector))) {
+              if (isElVisible(c)) controlSet.add(c)
+            }
+          }
+          for (const c of Array.from(document.querySelectorAll('[data-std-id]'))) {
+            if (c.matches(controlSelector) && isElVisible(c)) {
+              controlSet.add(c)
+            }
+          }
+
+          if (evalMode === 'pre') {
+            for (const old of Array.from(document.querySelectorAll('[data-std-pre-dialog]'))) {
+              old.removeAttribute('data-std-pre-dialog')
+            }
+            for (const old of Array.from(document.querySelectorAll('[data-std-pre-err]'))) {
+              old.removeAttribute('data-std-pre-err')
+            }
+            const preDialogSel = explicitModalSel
+              ? `[role="dialog"], [role="alertdialog"], .modal.show, .modal, .jconfirm.jconfirm-open, .swal2-container, ${explicitModalSel}`
+              : '[role="dialog"], [role="alertdialog"], .modal.show, .modal, .jconfirm.jconfirm-open, .swal2-container'
+            for (const m of Array.from(document.querySelectorAll(preDialogSel))) {
+              if (!m.matches('html, body, header, nav, footer, main') && isDialogVisible(m)) {
+                m.setAttribute('data-std-pre-dialog', '1')
+              }
+            }
+            for (const ctrl of Array.from(controlSet)) {
+              if (inspectControlVisualError(ctrl)) {
+                ctrl.setAttribute('data-std-pre-err', '1')
+              }
+            }
+            return null
+          }
+
+          const nativeInvalid = el && 'validity' in el && el.validity ? !el.validity.valid : false
+          const nativeMsg = (el && 'validationMessage' in el ? el.validationMessage : '') || ''
           const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
           const elStillVisible = Boolean(
             el &&
@@ -1138,21 +1343,38 @@ async function checkSubmissionBlocked(
             }
           }
 
+          const targetVisualError =
+            el && elStillVisible && el.matches(controlSelector) ? inspectControlVisualError(el) : ''
+          const targetHadPreErr = Boolean(el?.hasAttribute('data-std-pre-err'))
+
+          let newControlVisualError = ''
+          let anyControlVisualError = ''
+          for (const ctrl of Array.from(controlSet)) {
+            if ((ctrl as HTMLInputElement).disabled) continue
+            const err = inspectControlVisualError(ctrl)
+            if (!err) continue
+            if (!anyControlVisualError) anyControlVisualError = err
+            if (!ctrl.hasAttribute('data-std-pre-err') && !newControlVisualError) {
+              newControlVisualError = err
+            }
+          }
+
           const visibleDialogs = Array.from(
             document.querySelectorAll(
               '[role="dialog"], [role="alertdialog"], .modal.show, .jconfirm.jconfirm-open, .swal2-container'
             )
-          ).filter((m) => {
-            const s = window.getComputedStyle(m)
-            return s.display !== 'none' && s.visibility !== 'hidden' && m.getBoundingClientRect().height > 60
-          })
-          const topDialogs = visibleDialogs.filter(
-            (m) => !visibleDialogs.some((other) => other !== m && other.contains(m))
-          )
+          ).filter(isDialogVisible)
 
-          const alertDialogs = visibleDialogs.filter((m) =>
+          const newlyOpenedDialogs = visibleDialogs.filter(
+            (m) => !m.hasAttribute('data-std-pre-dialog') && !(el && m.contains(el))
+          )
+          const topDialogs = newlyOpenedDialogs.filter(
+            (m) => !newlyOpenedDialogs.some((other) => other !== m && other.contains(m))
+          )
+          const alertDialogs = newlyOpenedDialogs.filter((m) =>
             m.matches('.swal2-container, .jconfirm.jconfirm-open, [role="alertdialog"]')
           )
+
           const errorDialogTextRe =
             /\b(required|invalid|error|please\s+enter|please\s+fill|please\s+select|must\s+be|cannot\s+be\s+empty|valid\s+email|mismatch|too\s+short|field\s+is\s+required)\b/i
           const successDialogTextRe = /\b(success|submitted|thank\s+you|confirm\s+submit|proceed\s+to\s+next)\b/i
@@ -1174,10 +1396,7 @@ async function checkSubmissionBlocked(
           }
 
           const confirmModalOpen =
-            !validationDialogText &&
-            (startedInModal
-              ? alertDialogs.length > 0 || topDialogs.length > Math.max(1, baseDialogCount)
-              : topDialogs.length > baseDialogCount)
+            !validationDialogText && (alertDialogs.length > 0 || topDialogs.length > 0)
 
           return {
             url: window.location.href,
@@ -1185,204 +1404,266 @@ async function checkSubmissionBlocked(
             nativeMsg,
             ariaInvalid,
             fieldError,
+            targetVisualError,
+            newControlVisualError,
+            anyControlVisualError,
+            targetHadPreErr,
             elStillVisible,
             validationDialogText,
             confirmModalOpen,
           }
         },
         {
+          evalMode: mode,
           sel: targetSelector,
-          startedInModal: Boolean(opts.startedInModal),
-          baseDialogCount: baseDialogs,
+          fallbackSel: opts.targetFallbackSelector || null,
+          explicitModalSel: EXPLICIT_MODAL_SELECTOR,
         }
       )
       .catch(() => null)
 
-  let interceptedHit: { method: string; url: string } | null = null
-  let fieldState: FieldStateSnap | null = null
-  let pageErrors: string[] = []
-  let submitNowDisabled = isSubmitDisabled
-  const pollDeadline = Date.now() + maxPollMs
+  await runSnapEval('pre')
+  try {
+    opts.consumeInterceptedSubmit?.()
+    if (!isSubmitDisabled) {
+      await visibleLocator(page, submitSelector).click({ timeout: 2000 }).catch(() => {})
+    } else {
+      await safeBlur(page, targetSelector)
+    }
 
-  while (true) {
-    interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
-    if (interceptedHit) break
+    const normalizePath = (rawUrl: string) => {
+      try {
+        return new URL(rawUrl).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+      } catch {
+        return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
+      }
+    }
+    const baselineErrSet = new Set(opts.baseline?.baselineErrors ?? [])
+    const startPathNorm = normalizePath(startUrl)
 
-    const [fs, errs, nowDisabled] = await Promise.all([
-      readFieldStateSnap(),
-      readVisiblePageErrors(page),
-      isSubmitControlDisabled(page, submitSelector),
-    ])
-    fieldState = fs
-    pageErrors = errs
-    submitNowDisabled = nowDisabled
+    let interceptedHit: { method: string; url: string } | null = null
+    let fieldState: FieldStateSnap | null = null
+    let pageErrors: string[] = []
+    let submitNowDisabled = isSubmitDisabled
+    const pollStart = Date.now()
+    const pollDeadline = pollStart + maxPollMs
 
-    interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
-    if (interceptedHit) break
-
-    if (!fieldState) {
-      await page.waitForLoadState('domcontentloaded', { timeout: 1200 }).catch(() => {})
+    while (true) {
       interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
       if (interceptedHit) break
-      if (normalizePath(page.url()) !== startPathNorm) break
-    } else {
-      const hasNewPageError = pageErrors.some((e) => !baselineErrSet.has(e))
-      const newlyDisabled = Boolean(
-        opts.baseline && !opts.baseline.submitDisabledAtBaseline && submitNowDisabled
-      )
-      if (
-        normalizePath(fieldState.url) !== startPathNorm ||
-        Boolean(fieldState.validationDialogText) ||
-        fieldState.confirmModalOpen ||
-        !fieldState.elStillVisible ||
-        fieldState.nativeInvalid ||
-        fieldState.ariaInvalid ||
-        Boolean(fieldState.fieldError) ||
-        hasNewPageError ||
-        newlyDisabled
-      ) {
-        break
+
+      const [fs, errs, nowDisabled] = await Promise.all([
+        runSnapEval('post'),
+        readVisiblePageErrors(page),
+        isSubmitControlDisabled(page, submitSelector),
+      ])
+      fieldState = fs
+      pageErrors = errs
+      submitNowDisabled = nowDisabled
+
+      interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
+      if (interceptedHit) break
+
+      if (!fieldState) {
+        await page.waitForLoadState('domcontentloaded', { timeout: 1200 }).catch(() => {})
+        interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
+        if (interceptedHit) break
+        if (normalizePath(page.url()) !== startPathNorm) break
+      } else {
+        const hasNewPageError = pageErrors.some((e) => !baselineErrSet.has(e))
+        const newlyDisabled = Boolean(
+          opts.baseline && !opts.baseline.submitDisabledAtBaseline && submitNowDisabled
+        )
+        const visualError =
+          fieldState.targetVisualError ||
+          fieldState.newControlVisualError ||
+          (!opts.baseline ? fieldState.anyControlVisualError : '')
+        const hasImmediateVisualError =
+          Boolean(fieldState.newControlVisualError) ||
+          Boolean(fieldState.targetVisualError && !fieldState.targetHadPreErr)
+        const elapsedMs = Date.now() - pollStart
+        if (
+          normalizePath(fieldState.url) !== startPathNorm ||
+          Boolean(fieldState.validationDialogText) ||
+          fieldState.confirmModalOpen ||
+          !fieldState.elStillVisible ||
+          fieldState.nativeInvalid ||
+          fieldState.ariaInvalid ||
+          Boolean(fieldState.fieldError) ||
+          hasImmediateVisualError ||
+          (Boolean(visualError) && elapsedMs >= waitMs) ||
+          hasNewPageError ||
+          newlyDisabled
+        ) {
+          break
+        }
+      }
+
+      if (Date.now() >= pollDeadline) break
+      await page.waitForTimeout(90).catch(() => {})
+    }
+
+    if (interceptedHit) {
+      return {
+        ok: false,
+        reason: `Form attempted live ${interceptedHit.method} submission to ${interceptedHit.url} despite invalid/empty input (intercepted safely)`,
+        pageError: null,
+        advancedOrModal: false,
+        reloaded: false,
       }
     }
 
-    if (Date.now() >= pollDeadline) break
-    await page.waitForTimeout(90).catch(() => {})
-  }
-
-  if (interceptedHit) {
-    return {
-      ok: false,
-      reason: `Form attempted live ${interceptedHit.method} submission to ${interceptedHit.url} despite invalid/empty input (intercepted safely)`,
-      pageError: null,
-      advancedOrModal: false,
-      reloaded: false,
+    if (!fieldState) {
+      fieldState = (await runSnapEval('post')) ?? {
+        url: page.url(),
+        nativeInvalid: false,
+        nativeMsg: '',
+        ariaInvalid: false,
+        fieldError: '',
+        targetVisualError: '',
+        newControlVisualError: '',
+        anyControlVisualError: '',
+        targetHadPreErr: false,
+        elStillVisible: false,
+        validationDialogText: '',
+        confirmModalOpen: false,
+      }
+      if (pageErrors.length === 0) {
+        pageErrors = await readVisiblePageErrors(page)
+      }
     }
-  }
 
-  if (!fieldState) {
-    fieldState = (await readFieldStateSnap()) ?? {
-      url: page.url(),
-      nativeInvalid: false,
-      nativeMsg: '',
-      ariaInvalid: false,
-      fieldError: '',
-      elStillVisible: false,
-      validationDialogText: '',
-      confirmModalOpen: false,
-    }
-    if (pageErrors.length === 0) {
-      pageErrors = await readVisiblePageErrors(page)
-    }
-  }
-
-  if (fieldState.validationDialogText) {
-    await dismissAlertPopup(page)
-    return {
-      ok: true,
-      reason: fieldState.validationDialogText,
-      pageError: fieldState.validationDialogText,
-    }
-  }
-
-  if (normalizePath(fieldState.url) !== startPathNorm) {
-    await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
-    return {
-      ok: false,
-      reason: `Form submitted and navigated to ${fieldState.url}`,
-      pageError: pageErrors[0] || null,
-      advancedOrModal: true,
-      reloaded: true,
-    }
-  }
-
-  if (!fieldState.elStillVisible || fieldState.confirmModalOpen) {
-    if (opts.startedInModal) {
+    if (fieldState.validationDialogText) {
       await dismissAlertPopup(page)
+      return {
+        ok: true,
+        reason: fieldState.validationDialogText,
+        pageError: fieldState.validationDialogText,
+      }
+    }
+
+    if (normalizePath(fieldState.url) !== startPathNorm) {
+      await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
+      return {
+        ok: false,
+        reason: `Form submitted and navigated to ${fieldState.url}`,
+        pageError: pageErrors[0] || null,
+        advancedOrModal: true,
+        reloaded: true,
+      }
+    }
+
+    if (!fieldState.elStillVisible || fieldState.confirmModalOpen) {
+      if (opts.startedInModal) {
+        await dismissAlertPopup(page)
+        return {
+          ok: false,
+          reason: 'Form advanced or opened a confirmation dialog despite invalid input',
+          pageError: pageErrors[0] || null,
+          advancedOrModal: true,
+          reloaded: false,
+        }
+      }
+      if (fieldState.confirmModalOpen) {
+        await dismissAlertPopup(page)
+      }
+      if (!fieldState.elStillVisible) {
+        const backBtn = page
+          .locator(
+            'button:has-text("Back"), button:has-text("Previous"), a:has-text("Back"), a:has-text("Previous"), [role="button"]:has-text("Back"), [role="button"]:has-text("Previous")'
+          )
+          .locator('visible=true')
+          .first()
+        if ((await backBtn.count().catch(() => 0)) > 0) {
+          await backBtn.click({ timeout: 1500 }).catch(() => {})
+          await page.waitForTimeout(250).catch(() => {})
+          const restored = await visibleLocator(page, targetSelector)
+            .isVisible({ timeout: 700 })
+            .catch(() => false)
+          if (restored) {
+            return {
+              ok: false,
+              reason: 'Form advanced or opened a confirmation dialog despite invalid input',
+              pageError: pageErrors[0] || null,
+              advancedOrModal: true,
+              reloaded: false,
+            }
+          }
+        }
+      }
+      await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
       return {
         ok: false,
         reason: 'Form advanced or opened a confirmation dialog despite invalid input',
         pageError: pageErrors[0] || null,
         advancedOrModal: true,
-        reloaded: false,
+        reloaded: true,
       }
     }
-    if (fieldState.confirmModalOpen) {
-      await dismissAlertPopup(page)
-    }
-    if (!fieldState.elStillVisible) {
-      const backBtn = page
-        .locator(
-          'button:has-text("Back"), button:has-text("Previous"), a:has-text("Back"), a:has-text("Previous"), [role="button"]:has-text("Back"), [role="button"]:has-text("Previous")'
-        )
-        .locator('visible=true')
-        .first()
-      if ((await backBtn.count().catch(() => 0)) > 0) {
-        await backBtn.click({ timeout: 1500 }).catch(() => {})
-        await page.waitForTimeout(250).catch(() => {})
-        const restored = await visibleLocator(page, targetSelector)
-          .isVisible({ timeout: 700 })
-          .catch(() => false)
-        if (restored) {
-          return {
-            ok: false,
-            reason: 'Form advanced or opened a confirmation dialog despite invalid input',
-            pageError: pageErrors[0] || null,
-            advancedOrModal: true,
-            reloaded: false,
-          }
-        }
-      }
-    }
-    await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {})
-    return {
-      ok: false,
-      reason: 'Form advanced or opened a confirmation dialog despite invalid input',
-      pageError: pageErrors[0] || null,
-      advancedOrModal: true,
-      reloaded: true,
-    }
-  }
 
-  const newPageError = pageErrors.find((e) => !baselineErrSet.has(e)) || null
-  const topPageError = newPageError || pageErrors[0] || null
+    const newPageError = pageErrors.find((e) => !baselineErrSet.has(e)) || null
+    const topPageError = newPageError || pageErrors[0] || null
+    const visualError =
+      fieldState.targetVisualError ||
+      fieldState.newControlVisualError ||
+      (!opts.baseline ? fieldState.anyControlVisualError : '')
 
-  if (fieldState.nativeInvalid || fieldState.ariaInvalid || fieldState.fieldError || newPageError) {
-    const signal =
+    if (
+      fieldState.nativeInvalid ||
+      fieldState.ariaInvalid ||
       fieldState.fieldError ||
-      newPageError ||
-      fieldState.nativeMsg ||
-      (fieldState.ariaInvalid ? 'aria-invalid="true"' : 'Native validation blocked')
-    return { ok: true, reason: signal, pageError: topPageError }
-  }
-
-  const effectiveDisabled = submitNowDisabled || isSubmitDisabled
-  const newlyDisabledByMutation = Boolean(
-    opts.baseline && !opts.baseline.submitDisabledAtBaseline && effectiveDisabled
-  )
-  if (newlyDisabledByMutation) {
-    return {
-      ok: true,
-      reason: 'Submit control dynamically disabled when field became invalid/empty',
-      pageError: topPageError,
+      visualError ||
+      newPageError
+    ) {
+      const signal =
+        fieldState.fieldError ||
+        newPageError ||
+        visualError ||
+        fieldState.nativeMsg ||
+        (fieldState.ariaInvalid ? 'aria-invalid="true"' : 'Native validation blocked')
+      return { ok: true, reason: signal, pageError: topPageError }
     }
-  }
 
-  if (opts.allowAlreadyDisabledSubmit && effectiveDisabled) {
-    return {
-      ok: true,
-      reason: topPageError || 'Submit control is disabled while required fields are empty',
-      pageError: topPageError,
+    const effectiveDisabled = submitNowDisabled || isSubmitDisabled
+    const newlyDisabledByMutation = Boolean(
+      opts.baseline && !opts.baseline.submitDisabledAtBaseline && effectiveDisabled
+    )
+    if (newlyDisabledByMutation) {
+      return {
+        ok: true,
+        reason: 'Submit control dynamically disabled when field became invalid/empty',
+        pageError: topPageError,
+      }
     }
-  }
 
-  if (!opts.baseline && !effectiveDisabled && topPageError) {
-    return { ok: true, reason: topPageError, pageError: topPageError }
-  }
+    if (opts.allowAlreadyDisabledSubmit && effectiveDisabled) {
+      return {
+        ok: true,
+        reason: topPageError || 'Submit control is disabled while required fields are empty',
+        pageError: topPageError,
+      }
+    }
 
-  const reason = effectiveDisabled
-    ? 'Submit stayed disabled (likely due to another unmet control) and no field-level validation message appeared'
-    : 'No validation error message displayed on the website'
-  return { ok: false, reason, pageError: topPageError }
+    if (!opts.baseline && !effectiveDisabled && topPageError) {
+      return { ok: true, reason: topPageError, pageError: topPageError }
+    }
+
+    const reason = effectiveDisabled
+      ? 'Submit stayed disabled (likely due to another unmet control) and no field-level validation message appeared'
+      : 'No validation error message displayed on the website'
+    return { ok: false, reason, pageError: topPageError }
+  } finally {
+    await page
+      .evaluate(() => {
+        for (const node of Array.from(document.querySelectorAll('[data-std-pre-dialog]'))) {
+          node.removeAttribute('data-std-pre-dialog')
+        }
+        for (const node of Array.from(document.querySelectorAll('[data-std-pre-err]'))) {
+          node.removeAttribute('data-std-pre-err')
+        }
+      })
+      .catch(() => {})
+  }
 }
 
 function dummyForField(f: FormField): string {
@@ -1567,10 +1848,14 @@ export async function runFormStandardChecks(
       _startUrl: string,
       checkOpts: Parameters<typeof checkSubmissionBlocked>[4] = {}
     ) => {
+      const restampMatch = restampList.find(
+        (item) => `[data-std-id="${item.stdId}"]` === targetSel
+      )
       const res = await checkSubmissionBlocked(page, submitSelector, targetSel, startUrl, {
         startedInModal: inModal,
         baselineDialogCount,
         consumeInterceptedSubmit,
+        targetFallbackSelector: restampMatch?.fallbackSelector,
         ...checkOpts,
       })
       if (res.reloaded) {
