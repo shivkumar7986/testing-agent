@@ -41,6 +41,7 @@ import {
   isLoginPromptVisible,
   isOtpPromptVisible,
   isPasswordInputElement,
+  isRegistrationPromptVisible,
 } from './autonomous/authController'
 import { Budget, type BudgetSnapshot } from './autonomous/budget'
 import { runDetectors } from './autonomous/detectors'
@@ -418,6 +419,7 @@ export async function runAutonomous(
     let expandRegionForNextObs: 'main' | 'sidebar' | undefined
     let consecutiveChallengeTurns = 0
     let autoPromptedRegCreds = false
+    let dupRegEmailRetries = 0
 
     while (true) {
       latestObs = obs
@@ -1390,6 +1392,7 @@ export async function runAutonomous(
         skipSettle: lastActionSettled,
         expandRegion: expandRegionForNextObs,
       })
+      const postFeedback = await collectFeedback(activePage)
       expandRegionForNextObs = undefined
       if (post.dialogs.length < obs.dialogs.length && activeEmptySectionKey) {
         attemptedSectionTriggers.add(activeEmptySectionKey)
@@ -1448,6 +1451,7 @@ export async function runAutonomous(
         baseOrigin: origin,
         windowRequests,
         preFeedback: submissionPreFeedback || turnPreFeedback,
+        postFeedback,
         submitFormAgentId: submissionAgentId,
         executedActionsCount: executedActions.length,
         actionSummaries,
@@ -1545,7 +1549,8 @@ export async function runAutonomous(
         verify,
         { attemptedLoginClickInTurn, attemptedOtpSubmitInTurn },
         memory,
-        pendingNotes
+        pendingNotes,
+        postFeedback.errors
       )
       if (postAuthRes === 'auth_lost') {
         reason = 'auth_lost'
@@ -1585,18 +1590,46 @@ export async function runAutonomous(
       }
 
       const inRegContextPost =
+        isRegistrationPromptVisible(post) ||
         /regist|sign[-_]?up|join|create[-_]?account/i.test(post.pathname || '') ||
         post.dialogs.some((d) => /regist|sign[-_]?up|join|create\s*account/i.test(d.title || ''))
-      if (inRegContextPost) {
-        const dupEmailRe =
-          /already\s+(?:registered|exists|taken|in\s+use)|email\s+(?:is\s+)?already|duplicate\s+email/i
-        const hasDupEmailErr =
-          post.alerts.some((a) => dupEmailRe.test(a)) ||
-          post.elements.some((e) => Boolean(e.inlineError && dupEmailRe.test(e.inlineError)))
-        if (hasDupEmailErr) {
-          pendingNotes.push(
-            'Registration showed an "already registered / already exists" email error. Do NOT reuse secret:reg.username — fill a fresh unique email (e.g. qa.user.7391@example.com) directly and resubmit.'
-          )
+      const hadDupBeforeStep = inRegContextPost
+        ? Boolean(auth.detectDuplicateRegistrationEmail(obs, turnPreFeedback?.errors))
+        : false
+      const postDupError = inRegContextPost
+        ? auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
+        : null
+      const clickedRegSubmitOrPreviewInTurn = executedActions.some((a) => {
+        if (a.type === 'press' && a.key.toLowerCase() === 'enter') return true
+        if (a.type !== 'click') return false
+        const clickedEl = obs.elements.find((e) => e.id === a.agentId)
+        return /\b(preview|register|submit|sign\s*up|create\s*account|join|next|continue|confirm)\b/i.test(
+          clickedEl?.name || ''
+        )
+      })
+      let unlockRegEmailFillAfterRecord = false
+      if (postDupError) {
+        unlockRegEmailFillAfterRecord = true
+        if (!hadDupBeforeStep || clickedRegSubmitOrPreviewInTurn || windowRequests.length > 0) {
+          if (dupRegEmailRetries < 2) {
+            dupRegEmailRetries++
+            const dupRes = await auth.handleDuplicateRegistrationEmail(
+              post,
+              postFeedback.errors,
+              activePage
+            )
+            if (dupRes.cancelledRun) {
+              reason = 'cancelled'
+              break
+            }
+            if (dupRes.note) {
+              pendingNotes.push(dupRes.note)
+            }
+          } else {
+            pendingNotes.push(
+              `Website error: "${postDupError}" persisted after 2 email retries. Do not retry the same duplicate email; mark the registration item failed or blocked referencing this website error.`
+            )
+          }
         }
       }
 
@@ -1729,6 +1762,38 @@ export async function runAutonomous(
             'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
         }
       )
+      if (unlockRegEmailFillAfterRecord) {
+        const emailTokens = new Set<string>()
+        const submitTokens = new Set<string>()
+        for (const el of [...obs.elements, ...post.elements]) {
+          if (
+            el.widget === 'email' ||
+            (el.role === 'textbox' && /\b(e-?mail)\b/i.test(el.name || ''))
+          ) {
+            if (el.id) emailTokens.add(el.id)
+            if (el.sig) emailTokens.add(el.sig)
+          }
+          if (
+            (el.role === 'button' || el.role === 'submit') &&
+            /\b(preview|register|submit|sign\s*up|create\s*account|join|next|continue|confirm)\b/i.test(
+              el.name || ''
+            )
+          ) {
+            if (el.id) submitTokens.add(el.id)
+            if (el.sig) submitTokens.add(el.sig)
+          }
+        }
+        for (const key of Array.from(memory.triedActionKeys)) {
+          const isEmailFillKey =
+            /\bfill\b/i.test(key) &&
+            (/\bemail\b/i.test(key) || Array.from(emailTokens).some((t) => key.includes(t)))
+          const isSubmitClickKey =
+            /\bclick\b/i.test(key) && Array.from(submitTokens).some((t) => key.includes(t))
+          if (isEmailFillKey || isSubmitClickKey) {
+            memory.triedActionKeys.delete(key)
+          }
+        }
+      }
       if (executedActions.length === 0 && scrubbedBlockedReasons.length > 0) {
         memory.note(scrubbedBlockedReasons.join('; '))
       }

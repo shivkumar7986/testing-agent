@@ -57,6 +57,93 @@ export function isPasswordInputElement(e: Observation['elements'][number]): bool
   return e.widget === 'password' || (e.role === 'textbox' && /\bpassword\b/i.test(e.name || ''))
 }
 
+export function formatSiteError(raw: string): string {
+  let cleaned = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  cleaned = cleaned
+    .replace(/^(?:[•·*▪▸►‣⁃×✕✖⚠⛔❗❌ⓘℹ]+|[-–—>!]+\s+)\s*/u, '')
+    .replace(/\s*[×✕✖]$/u, '')
+    .trim()
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)
+  ) {
+    cleaned = cleaned.slice(1, -1).trim()
+  }
+  cleaned = cleaned
+    .replace(/\s+([.!?,;:])/g, '$1')
+    .replace(/!{2,}/g, '!')
+    .replace(/\.{4,}/g, '...')
+    .trim()
+  if (!cleaned) return ''
+  if (cleaned.length >= 6 && /[A-Z]/.test(cleaned) && cleaned === cleaned.toUpperCase()) {
+    cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase()
+  } else if (/^[a-z]/.test(cleaned) && !/^https?:\/\//i.test(cleaned) && !/^\S+@\S+\.\S+$/.test(cleaned)) {
+    cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+  }
+  if (cleaned.length > 160) {
+    let truncated = cleaned.slice(0, 157)
+    const lastSpace = truncated.lastIndexOf(' ')
+    if (lastSpace >= 96) {
+      truncated = truncated.slice(0, lastSpace)
+    }
+    cleaned = `${truncated.replace(/[,;:\s]+$/, '')}...`
+  }
+  return cleaned
+}
+
+export function generateDummyRegEmail(): string {
+  return `qa.reg.${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}@example.com`
+}
+
+export const DUPLICATE_EMAIL_ERROR_RE =
+  /(?:email|account).*(?:already\s*(?:registered|exists|in\s*use|taken))|already\s*(?:registered|exists|in\s*use|taken).*(?:email|account)|this\s+email\s+is\s+already\s+registered|duplicate\s+email/i
+
+export function detectDuplicateRegistrationEmailError(
+  obs: Observation,
+  siteErrors?: string[]
+): string | null {
+  const candidates: string[] = []
+  if (siteErrors?.length) {
+    candidates.push(...siteErrors)
+  }
+  for (const e of obs.elements) {
+    if (e.inlineError) candidates.push(e.inlineError)
+    if (e.constraints?.validationMessage) candidates.push(e.constraints.validationMessage)
+    if (e.role === 'alert' && e.name) candidates.push(e.name)
+  }
+  candidates.push(...obs.alerts)
+  if (obs.visibleValidationHints?.length) {
+    candidates.push(...obs.visibleValidationHints)
+  }
+  if (obs.telemetry?.dialogMessages?.length) {
+    candidates.push(...obs.telemetry.dialogMessages)
+  }
+  if (obs.bodyTextSample) {
+    const segments = obs.bodyTextSample.split(/[\r\n]+|(?<=[.!?])\s+/)
+    for (const seg of segments) {
+      const trimmed = seg.trim()
+      if (!trimmed || !DUPLICATE_EMAIL_ERROR_RE.test(trimmed)) continue
+      if (trimmed.length > 160) {
+        const subMatch = trimmed.match(
+          /[^.!?;\n]*?(?:(?:email|account)[^.!?\n]{0,40}already\s*(?:registered|exists|in\s*use|taken)|this\s+email\s+is\s+already\s+registered|duplicate\s+email)[^.!?\n]*/i
+        )
+        candidates.push(subMatch ? subMatch[0] : trimmed)
+      } else {
+        candidates.push(trimmed)
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    if (!candidate || !DUPLICATE_EMAIL_ERROR_RE.test(candidate)) continue
+    const formatted = formatSiteError(candidate)
+    if (formatted) return formatted
+  }
+  return null
+}
+
 export function isLoginPromptVisible(obs: Observation): boolean {
   const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
   const dialogPwdCount = dialogEls.filter(isPasswordInputElement).length
@@ -361,6 +448,8 @@ export class AuthController {
   private usedDummyRegistration = false
   private lastObsIsRegistration = false
   private lastObsIsLogin = false
+  private readonly rejectedRegEmails = new Set<string>()
+  private readonly triedRegEmails = new Set<string>()
   private readonly hasRegistrationGoal: boolean
   readonly regCapture = {
     email: '',
@@ -427,6 +516,16 @@ export class AuthController {
     }
   }
 
+  private nextUniqueDummyEmail(): string {
+    let candidate = generateDummyRegEmail()
+    let guard = 0
+    while (this.rejectedRegEmails.has(candidate.toLowerCase()) && guard < 10) {
+      candidate = generateDummyRegEmail()
+      guard++
+    }
+    return candidate
+  }
+
   private async emitLiveFrame(page: Page): Promise<void> {
     if (!this.opts.onFrame) return
     const buf = await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
@@ -466,22 +565,122 @@ export class AuthController {
       return 'run_cancelled'
     }
     if (credRes?.ok) {
+      const u = (credRes.username || '').trim()
+      const p = credRes.password || this.regCapture.password || ''
       this.regState = 'provided'
-      this.activeRegEmail = credRes.username || ''
-      this.regCapture.email = this.activeRegEmail
-      this.regCapture.password = credRes.password || ''
+      this.usedDummyRegistration = false
+      this.activeRegEmail = u
+      this.regCapture.email = u
+      if (p) this.regCapture.password = p
       this.regCapture.sawRegRoute = true
+      if (u) this.opts.vault.set('reg.username', u)
+      if (p) this.opts.vault.set('reg.password', p)
       pendingNotes.push(
         `REGISTRATION CREDENTIALS READY (email: ${this.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
       )
       return 'provided'
     }
+    const dummyEmail = this.nextUniqueDummyEmail()
+    const dummyPwd = this.regCapture.password || 'QaPass123!'
     this.regState = 'dummy'
     this.usedDummyRegistration = true
+    this.activeRegEmail = dummyEmail
+    this.regCapture.email = dummyEmail
+    this.regCapture.password = dummyPwd
+    this.regCapture.sawRegRoute = true
+    this.opts.vault.set('reg.username', dummyEmail)
+    this.opts.vault.set('reg.password', dummyPwd)
     pendingNotes.push(
-      'User skipped custom registration credentials. Proceed with a unique dummy email (e.g. qa_user4821@example.com) and strong password (e.g. QaPass123!).'
+      `User skipped custom registration credentials. Proceed with unique dummy email "${dummyEmail}" (or valueRef "secret:reg.username") and strong password "${dummyPwd}" (or valueRef "secret:reg.password").`
     )
     return 'dummy'
+  }
+
+  detectDuplicateRegistrationEmail(obs: Observation, siteErrors?: string[]): string | null {
+    return detectDuplicateRegistrationEmailError(obs, siteErrors)
+  }
+
+  async handleDuplicateRegistrationEmail(
+    obs: Observation,
+    siteErrors?: string[],
+    page?: Page
+  ): Promise<{
+    handled: boolean
+    cancelledRun?: boolean
+    formattedError?: string
+    newEmail?: string
+    note?: string
+  }> {
+    const formattedError = detectDuplicateRegistrationEmailError(obs, siteErrors)
+    if (!formattedError) {
+      return { handled: false }
+    }
+
+    const oldEmail = (this.activeRegEmail || this.regCapture.email || '').trim().toLowerCase()
+    if (oldEmail) {
+      this.rejectedRegEmails.add(oldEmail)
+    }
+
+    if (!this.usedDummyRegistration && this.opts.hooks.onCredentialNeeded) {
+      this.regState = 'prompting'
+      if (page) await this.emitLiveFrame(page)
+      const credRes = await this.withPausedBudget(() =>
+        this.opts.hooks.onCredentialNeeded!({
+          requestId: crypto.randomUUID(),
+          runId: this.opts.runId,
+          runNumber: this.opts.runNumber,
+          taskTitle: this.opts.taskTitle,
+          websiteId: this.opts.websiteId || '',
+          websiteName: this.opts.websiteName || 'Target Website',
+          purpose: 'registration',
+          mode: 'input',
+          allowSkipToDummy: true,
+          savedCredentials: [],
+          reason: `Website error: "${formattedError}". Please enter a different email address (or switch to Dummy).`,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          ttlMs: 60_000,
+        })
+      )
+      if (await this.opts.hooks.shouldCancel?.()) {
+        return { handled: true, cancelledRun: true, formattedError }
+      }
+      if (credRes?.ok && credRes.username?.trim()) {
+        const u = credRes.username.trim()
+        const p = credRes.password || this.regCapture.password || ''
+        this.regState = 'provided'
+        this.usedDummyRegistration = false
+        this.activeRegEmail = u
+        this.regCapture.email = u
+        if (p) this.regCapture.password = p
+        this.regCapture.sawRegRoute = true
+        this.opts.vault.set('reg.username', u)
+        if (p) this.opts.vault.set('reg.password', p)
+        return {
+          handled: true,
+          formattedError,
+          newEmail: u,
+          note: `Website error: "${formattedError}". Updated REGISTRATION CREDENTIALS READY (new email: ${u}). Re-fill the Email field with valueRef "secret:reg.username" and click Preview / Register.`,
+        }
+      }
+      this.usedDummyRegistration = true
+    }
+
+    const freshEmail = this.nextUniqueDummyEmail()
+    const pwd = this.regCapture.password || 'QaPass123!'
+    this.regState = 'dummy'
+    this.usedDummyRegistration = true
+    this.activeRegEmail = freshEmail
+    this.regCapture.email = freshEmail
+    this.regCapture.password = pwd
+    this.regCapture.sawRegRoute = true
+    this.opts.vault.set('reg.username', freshEmail)
+    this.opts.vault.set('reg.password', pwd)
+    return {
+      handled: true,
+      formattedError,
+      newEmail: freshEmail,
+      note: `Website error: "${formattedError}". Rotated registration email to fresh unique email "${freshEmail}" (also updated in "secret:reg.username"). Re-fill the Email field with "${freshEmail}" and click Preview / Register.`,
+    }
   }
 
   async promptForLoginCreds(
@@ -512,7 +711,7 @@ export class AuthController {
         allowSkipToDummy: false,
         savedCredentials: savedCreds,
         reason: this.lastLoginFailureReason
-          ? `Previous login failed (${this.lastLoginFailureReason}). Select a different account or enter valid credentials.`
+          ? `Login failed — Website error: "${formatSiteError(this.lastLoginFailureReason)}". Please verify or enter valid credentials.`
           : customReason ||
             (savedCreds.length > 0
               ? 'Select or confirm which saved credentials to use for login.'
@@ -693,7 +892,7 @@ export class AuthController {
         pendingNotes.push(
           this.regState === 'provided'
             ? `REGISTRATION CREDENTIALS READY (email: ${this.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
-            : 'User skipped custom registration credentials. Proceed with a unique dummy email (e.g. qa_user4821@example.com) and strong password (e.g. QaPass123!).'
+            : `User skipped custom registration credentials. Proceed with unique dummy email "${this.activeRegEmail || this.nextUniqueDummyEmail()}" and strong password "${this.regCapture.password || 'QaPass123!'}".`
         )
       }
       return {
@@ -783,11 +982,17 @@ export class AuthController {
       )
       if (regVisible && loginSecretOnRegMatch) {
         const suffix = loginSecretOnRegMatch[1].toLowerCase()
+        if (suffix === 'username' && this.activeRegEmail) {
+          this.triedRegEmails.add(this.activeRegEmail.trim().toLowerCase())
+        }
         return {
           type: 'fill',
           agentId: nextAction.agentId,
           valueRef: `secret:reg.${suffix}`,
         }
+      }
+      if (regVisible && /^secret:reg\.username$/i.test(nextAction.valueRef) && this.activeRegEmail) {
+        this.triedRegEmails.add(this.activeRegEmail.trim().toLowerCase())
       }
       const savedSecretOnLoginMatch = nextAction.valueRef.match(
         /^secret:(?:login|user)\.(username|password)$/i
@@ -835,6 +1040,7 @@ export class AuthController {
       if (
         regVisible &&
         (this.regState === 'provided' ||
+          this.regState === 'dummy' ||
           (this.regState === 'unknown' && Boolean(this.opts.hooks.onCredentialNeeded)))
       ) {
         const fieldName = targetEl.name || ''
@@ -842,7 +1048,30 @@ export class AuthController {
           return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:reg.password' }
         }
         if (targetEl.widget === 'email' || /\b(e-?mail)\b/i.test(fieldName)) {
-          return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:reg.username' }
+          const candidateEmail = nextAction.value.trim()
+          const currentRegNorm = (this.activeRegEmail || this.regCapture.email || '').trim().toLowerCase()
+          const isFreshEmail =
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidateEmail) &&
+            candidateEmail.toLowerCase() !== currentRegNorm &&
+            !this.rejectedRegEmails.has(candidateEmail.toLowerCase())
+          const shouldAllowPlaintextOverride =
+            this.regState === 'dummy' ||
+            (currentRegNorm !== '' && this.rejectedRegEmails.has(currentRegNorm)) ||
+            (Boolean(detectDuplicateRegistrationEmailError(obs)) &&
+              (currentRegNorm === '' || this.triedRegEmails.has(currentRegNorm)))
+          if (isFreshEmail && shouldAllowPlaintextOverride) {
+            this.activeRegEmail = candidateEmail
+            this.regCapture.email = candidateEmail
+            this.opts.vault.set('reg.username', candidateEmail)
+            this.triedRegEmails.add(candidateEmail.toLowerCase())
+            return nextAction
+          }
+          if (this.regState === 'provided' || this.regState === 'unknown') {
+            if (currentRegNorm) {
+              this.triedRegEmails.add(currentRegNorm)
+            }
+            return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:reg.username' }
+          }
         }
       }
 
@@ -976,6 +1205,9 @@ export class AuthController {
       if (targetEl?.widget === 'email' || /email/i.test(elName)) {
         const freshEmail = action.value.trim()
         this.regCapture.email = freshEmail
+        if (freshEmail.includes('@')) {
+          this.triedRegEmails.add(freshEmail.toLowerCase())
+        }
         if (!action.valueRef && freshEmail.includes('@')) {
           this.activeRegEmail = freshEmail
           this.opts.vault.set('reg.username', freshEmail)
@@ -1035,7 +1267,8 @@ export class AuthController {
     verify: VerifyOutcome,
     flags: { attemptedLoginClickInTurn: boolean; attemptedOtpSubmitInTurn: boolean },
     memory: RunMemory,
-    pendingNotes: string[]
+    pendingNotes: string[],
+    siteErrors?: string[]
   ): Promise<'ok' | 'auth_lost'> {
     if (flags.attemptedLoginClickInTurn) {
       if (
@@ -1055,20 +1288,33 @@ export class AuthController {
           this.liveAutoReloginCount++
         }
         const authErrRe =
-          /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|unverified|activate|failed|denied)\b/i
-        const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
+          /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|unverified|activate|failed|denied|unauthorized|credentials)\b/i
+        const matchedSiteErr = (siteErrors ?? []).find((e) => authErrRe.test(e)) || (siteErrors ?? [])[0]
         const matchedInlineErr = post.elements
           .map((e) => e.inlineError || e.constraints?.validationMessage || '')
           .find((m) => Boolean(m && authErrRe.test(m)))
-        const matchedVerifyErr = authErrRe.test(verify.detail || '') ? verify.detail : ''
-        const failureMsg = (matchedAlert || matchedInlineErr || matchedVerifyErr || '').trim()
+        const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
+        const matchedHint = (post.visibleValidationHints ?? []).find((h) => authErrRe.test(h))
+        const rawVerifyDetail = verify.detail || ''
+        const unwrappedVerifyMatch = rawVerifyDetail.match(/^Website error:\s*"([^"]+)"/i)
+        const verifyCandidate = unwrappedVerifyMatch ? unwrappedVerifyMatch[1] : rawVerifyDetail
+        const matchedVerifyErr = authErrRe.test(verifyCandidate) ? verifyCandidate : ''
+        const rawFailureMsg = (
+          matchedSiteErr ||
+          matchedInlineErr ||
+          matchedAlert ||
+          matchedHint ||
+          matchedVerifyErr ||
+          ''
+        ).trim()
+        const failureMsg = formatSiteError(rawFailureMsg)
         if (failureMsg) {
           this.loginCredRetries++
-          this.lastLoginFailureReason = failureMsg.slice(0, 140)
+          this.lastLoginFailureReason = failureMsg
           if (this.loginCredRetries < 2) {
             this.loginState = 'unknown'
             pendingNotes.push(
-              `Login failed (${this.lastLoginFailureReason}). Re-prompting the user for valid login credentials on the next turn.`
+              `Login failed — Website error: "${this.lastLoginFailureReason}". Re-prompting the user for valid login credentials on the next turn.`
             )
           } else {
             this.loginState = 'failed'
@@ -1085,17 +1331,20 @@ export class AuthController {
       this.otpRetries < 2
     ) {
       const otpErrRe = /\b(invalid|incorrect|expired|wrong|mismatch|failed)\b/i
+      const matchedOtpSiteErr = (siteErrors ?? []).find((e) => otpErrRe.test(e))
       const matchedOtpAlert = post.alerts.find((a) => otpErrRe.test(a))
       const matchedOtpInline = post.elements
         .map((e) => e.inlineError || e.constraints?.validationMessage || '')
         .find((m) => Boolean(m && otpErrRe.test(m)))
-      const otpErrMsg = (matchedOtpAlert || matchedOtpInline || '').trim()
+      const otpErrMsg = formatSiteError(
+        (matchedOtpSiteErr || matchedOtpAlert || matchedOtpInline || '').trim()
+      )
       if (otpErrMsg) {
         this.otpRetries++
         this.otpState = 'idle'
-        this.lastOtpFailureReason = otpErrMsg.slice(0, 140)
+        this.lastOtpFailureReason = otpErrMsg
         pendingNotes.push(
-          `OTP verification failed (${this.lastOtpFailureReason}). Re-prompting the user for a fresh verification code on the next turn.`
+          `OTP verification failed — Website error: "${this.lastOtpFailureReason}". Re-prompting the user for a fresh verification code on the next turn.`
         )
       }
     } else if (

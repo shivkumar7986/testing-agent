@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
 import type { AgentExpect, Finding } from '@testing-agent/shared'
+import { formatSiteError } from './authController'
 import { runDetectors } from './detectors'
 import type { Observation } from './observe'
 import { normalizeOrigin, type TelemetryRequestEntry } from './telemetry'
@@ -29,6 +30,7 @@ export interface VerifyContext {
   baseOrigin?: string
   windowRequests?: TelemetryRequestEntry[]
   preFeedback?: PageFeedback
+  postFeedback?: PageFeedback
   submitFormAgentId?: string
   executedActionsCount?: number
   actionSummaries?: string[]
@@ -52,6 +54,23 @@ const REG_EMAIL_VERIFICATION_RE =
 
 function normFeedbackMsg(s: string): string {
   return s.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+function formatSiteErrors(errors: string[], maxItems = 2): string {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of errors) {
+    const cleaned = formatSiteError(raw)
+    if (!cleaned) continue
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(cleaned)
+    if (out.length >= maxItems) break
+  }
+  const joined = out.join('; ')
+  if (joined.length <= 220) return joined
+  return formatSiteError(out[0])
 }
 
 export async function collectFeedback(page: Page): Promise<PageFeedback> {
@@ -312,30 +331,39 @@ export async function verifyExpectation(
   }
 
   const baseOriginNorm = normalizeOrigin(ctx?.baseOrigin || post.url || pre.url)
-  const postFeedback = await collectFeedback(page)
+  const postFeedback = ctx?.postFeedback ?? (await collectFeedback(page))
 
   const preInlineErrors = pre.elements
     .map((e) => e.inlineError || '')
     .filter((s) => s.trim().length > 0)
   const preAlertErrors = pre.alerts.filter(
-    (a) => !(POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a))
+    (a) =>
+      !(POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)) &&
+      !REG_EMAIL_VERIFICATION_RE.test(a)
   )
   const preErrorSet = new Set(
-    [...(ctx?.preFeedback?.errors ?? preAlertErrors), ...preInlineErrors].map(normFeedbackMsg)
+    [...(ctx?.preFeedback?.errors ?? []), ...preAlertErrors, ...preInlineErrors].map(normFeedbackMsg)
   )
 
   const postInlineErrors = post.elements
     .map((e) => e.inlineError || '')
     .filter((s) => s.trim().length > 0)
+  const postAlertErrors = post.alerts.filter(
+    (a) =>
+      ERROR_FEEDBACK_RE.test(a) &&
+      !(POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)) &&
+      !REG_EMAIL_VERIFICATION_RE.test(a)
+  )
   const postErrors: string[] = []
   const seenPostErrNorm = new Set<string>()
-  for (const e of [...postFeedback.errors, ...postInlineErrors]) {
+  for (const e of [...postFeedback.errors, ...postInlineErrors, ...postAlertErrors]) {
     const n = normFeedbackMsg(e)
     if (!n || seenPostErrNorm.has(n)) continue
     seenPostErrNorm.add(n)
     postErrors.push(e)
   }
   const newErrors = postErrors.filter((e) => !preErrorSet.has(normFeedbackMsg(e)))
+  const formattedNewError = newErrors.length > 0 ? formatSiteErrors(newErrors) : ''
 
   const preAlertSuccesses = pre.alerts.filter(
     (a) => POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)
@@ -548,14 +576,16 @@ export async function verifyExpectation(
             post.dialogs.length !== pre.dialogs.length ||
             revealedNewControls ||
             newlyRevealedPasswordOrOtp
-          const newErr = newErrors[0] || null
+          const newErr = formattedNewError || newErrors[0] || null
 
           if (progressed && !newErr) {
             met = true
             detail = `Progressed and confirmed "${expect.text}"`
           } else {
             met = false
-            detail = `Text "${expect.text}" was already on page and step did not advance${newErr ? ` (${newErr})` : ''}`
+            detail = newErr
+              ? `Website error: "${newErr}"`
+              : `Text "${expect.text}" was already on page and step did not advance`
           }
         } else {
           met = foundNow
@@ -597,7 +627,9 @@ export async function verifyExpectation(
         break
       case 'validation_error':
         met = newErrors.length > 0
-        detail = met ? `Validation feedback shown: ${newErrors[0]}` : 'No validation error shown'
+        detail = met
+          ? `Validation feedback shown: "${formattedNewError || formatSiteErrors(newErrors)}"`
+          : 'No validation error shown'
         break
       case 'no_change':
         met = post.pathname === pre.pathname
@@ -835,23 +867,28 @@ export async function verifyExpectation(
         evidence: {},
       })
     } else if (failedSubmissionReqs.length > 0 || newErrors.length > 0) {
-      const errReason =
-        newErrors[0] ||
-        `${failedSubmissionReqs[0].method} ${failedSubmissionReqs[0].url} returned HTTP ${failedSubmissionReqs[0].status || 'network failure'}`
+      const errReason = formattedNewError
+        ? `Website error: "${formattedNewError}"`
+        : `${failedSubmissionReqs[0].method} ${failedSubmissionReqs[0].url} returned HTTP ${failedSubmissionReqs[0].status || 'network failure'}`
       met = false
       submissionVerdictOverride = 'not_met'
-      detail = `Submission failed after clicking "${label}": ${errReason}`
+      detail = formattedNewError
+        ? `Website error: "${formattedNewError}" (after clicking "${label}")`
+        : `Submission failed after clicking "${label}": ${errReason}`
       emittedSubmissionFinding = true
       findings.push({
         id: crypto.randomUUID(),
         category: 'functional',
         severity: 'major',
-        title: `Submission failed after clicking "${label}": ${errReason.slice(0, 90)}`,
+        title: (formattedNewError
+          ? `Website error on "${label}": "${formattedNewError}"`
+          : `Submission failed after clicking "${label}": ${errReason}`
+        ).slice(0, 160),
         detail: errReason,
         source: 'verifier',
         stepId,
         url: post.url,
-        fingerprint: makeFindingFp('submit-err', post.pathname, errReason),
+        fingerprint: makeFindingFp('submit-err', post.pathname, formattedNewError || errReason),
         evidence: {},
       })
     } else if (regSubmitSucceeded && hasEmailVerificationMsg) {
@@ -944,16 +981,40 @@ export async function verifyExpectation(
   if (met && !ctx?.isSubmission && expect.kind === 'state_toggles') {
     const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
     const serverFailedReq = sameOriginFailedReqs.find((r) => r.status >= 500)
-    const serverErrAlert =
+    const rawServerErrAlert =
       post.telemetry.dialogMessages.find((m) => serverErrRe.test(m)) ||
       newErrors.find((a) => serverErrRe.test(a))
+    const serverErrAlert = rawServerErrAlert ? formatSiteError(rawServerErrAlert) : ''
     if (serverFailedReq || serverErrAlert) {
       met = false
       forcedServerError = true
       const reqDesc = serverFailedReq
         ? `${serverFailedReq.method} ${serverFailedReq.url} returned HTTP ${serverFailedReq.status}`
         : ''
-      detail = [reqDesc, serverErrAlert].filter(Boolean).join(' — ') || 'Server error after action'
+      detail =
+        [reqDesc, serverErrAlert ? `Website error: "${serverErrAlert}"` : '']
+          .filter(Boolean)
+          .join(' — ') || 'Server error after action'
+    }
+  }
+
+  if (!ctx?.isSubmission && expect.kind !== 'validation_error') {
+    const triggeredSubmitOrClick = Boolean(
+      ctx?.actionSummaries?.some((s) => /\b(?:Clicked|Pressed\s+"Enter")\b/i.test(s))
+    )
+    if (formattedNewError && triggeredSubmitOrClick && !routeChangedCleanly) {
+      met = false
+      detail = `Website error: "${formattedNewError}"`
+    } else if (!met && formattedNewError && !/^Website error:/i.test(detail)) {
+      detail =
+        !detail || /^UI state did not change$/i.test(detail)
+          ? `Website error: "${formattedNewError}"`
+          : `Website error: "${formattedNewError}" (${detail})`
+    } else if (!met && !formattedNewError && postErrors.length > 0 && /^UI state did not change$/i.test(detail)) {
+      const formattedActiveErr = formatSiteErrors(postErrors)
+      if (formattedActiveErr) {
+        detail = `Website error: "${formattedActiveErr}" (UI state did not change)`
+      }
     }
   }
 
