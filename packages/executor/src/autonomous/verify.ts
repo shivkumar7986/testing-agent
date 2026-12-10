@@ -23,6 +23,7 @@ export interface VerifyOutcome {
 
 export interface VerifyContext {
   isSubmission?: boolean
+  isPostRegLoginVerify?: boolean
   sawLoader?: boolean
   stillLoading?: boolean
   waitedMs?: number
@@ -51,6 +52,9 @@ const ERROR_FEEDBACK_RE =
 
 const REG_EMAIL_VERIFICATION_RE =
   /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
+
+export const ACCOUNT_UNVERIFIED_RE =
+  /(?:verify|confirm|activate)\s+(?:your\s+)?(?:email|account)|account\s+(?:is\s+)?(?:not\s+(?:yet\s+)?(?:verified|activated|active)|pending\s+(?:verification|activation|approval))|check\s+your\s+(?:email|inbox)|activation\s+(?:link|email)|verification\s+(?:link|email)/i
 
 function normFeedbackMsg(s: string): string {
   return s.replace(/\s+/g, ' ').trim().toLowerCase()
@@ -812,6 +816,57 @@ export async function verifyExpectation(
     const modalClosed = post.dialogs.length < pre.dialogs.length
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
+    if (ctx.isPostRegLoginVerify) {
+      const has5xxServerError =
+        failedSubmissionReqs.some((r) => r.status >= 500) ||
+        sameOriginFailedReqs.some((r) => r.status >= 500)
+      if (!has5xxServerError) {
+        const unverifiedCandidates = [
+          ...newErrors,
+          ...postErrors,
+          ...postFeedback.statuses,
+          ...postFeedback.successes,
+          ...post.alerts,
+          ...post.telemetry.dialogMessages,
+          ...(post.visibleValidationHints ?? []),
+          ...postInlineErrors,
+        ]
+        let rawUnverifiedMatch = unverifiedCandidates.find((c) => ACCOUNT_UNVERIFIED_RE.test(c))
+        if (!rawUnverifiedMatch) {
+          const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
+          const postSegments = (post.bodyTextSample || '')
+            .split(/[\r\n]+|(?<=[.!?])\s+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+          rawUnverifiedMatch = postSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
+        }
+        if (!rawUnverifiedMatch) {
+          const liveBody = await page
+            .evaluate(() => (document.body?.innerText || '').slice(0, 4000))
+            .catch(() => '')
+          const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
+          const liveSegments = liveBody
+            .split(/[\r\n]+|(?<=[.!?])\s+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+          rawUnverifiedMatch = liveSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
+        }
+        if (rawUnverifiedMatch) {
+          const formattedError = formatSiteError(rawUnverifiedMatch)
+          if (formattedError) {
+            return {
+              verdict: 'met',
+              detail: `Account creation confirmed via login check — Website error: "${formattedError}"`,
+              diffSummary,
+              findings,
+              submissionVerified: true,
+              hasNewPositiveFeedback: true,
+            }
+          }
+        }
+      }
+    }
+
     const isRegSubmitContext =
       isRegRoutePre ||
       /\/(register|registration|sign[-_]?up|confirm|verify|activate|thank)/i.test(
@@ -903,7 +958,8 @@ export async function verifyExpectation(
     } else if (
       sameOriginMutatingSuccess.length > 0 ||
       routeChangedCleanly ||
-      modalClosedWithPositive
+      modalClosedWithPositive ||
+      (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
     ) {
       met = true
       submissionVerdictOverride = 'met'

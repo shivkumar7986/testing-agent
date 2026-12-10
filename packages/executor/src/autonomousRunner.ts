@@ -55,6 +55,7 @@ import {
 import { ActionPolicy } from './autonomous/policy'
 import { attachTelemetry } from './autonomous/telemetry'
 import {
+  ACCOUNT_UNVERIFIED_RE,
   collectFeedback,
   verifyExpectation,
   type PageFeedback,
@@ -421,6 +422,8 @@ export async function runAutonomous(
     let autoPromptedRegCreds = false
     let dupRegEmailRetries = 0
     let awaitingDuplicateEmailRefill = false
+    let registrationSubmitted = false
+    let postRegLoginCheckTriggered = false
 
     while (true) {
       latestObs = obs
@@ -546,6 +549,16 @@ export async function runAutonomous(
         `${opts.config.goal} ${obs.url} ${obs.pathname}`
       )
       const demoHandleNote = `Unique demo handle for this run: "${runDemoHandle}" (use this for Username / Profile URL fields so registration never collides with previous runs).`
+      if (
+        postRegLoginCheckTriggered &&
+        auth.isPostRegLoginVerify &&
+        isRegistrationPromptVisible(obs) &&
+        !pendingNotes.some((n) => n.includes('Registration was ALREADY submitted'))
+      ) {
+        pendingNotes.push(
+          'Registration was ALREADY submitted. Do NOT re-fill the registration form — open Login now and test secret:login.username / secret:login.password to verify account creation.'
+        )
+      }
       const stepNotes =
         isRegFlow && !pendingNotes.includes(demoHandleNote)
           ? [demoHandleNote, ...pendingNotes]
@@ -804,6 +817,8 @@ export async function runAutonomous(
       let clickedPreviewInTurn = false
       let attemptedLoginClickInTurn = false
       let attemptedOtpSubmitInTurn = false
+      let clickedFinalRegSubmitInTurn = false
+      let attemptedPostRegLoginSubmitInTurn = false
       let lastActionSettled = false
       let requestedPromptResult: { summary: string; ok: boolean } | null = null
       let turnPreFeedback: PageFeedback | undefined
@@ -1344,9 +1359,54 @@ export async function runAutonomous(
           ) {
             clickedFinalSubmitInRun = true
           }
+          const isRegPageCtx =
+            isRegistrationPromptVisible(currentObs) ||
+            /\/(register|registration|sign[-_]?up|join(?:[-_a-z0-9]*)?|create[-_]?account)(?:\/|$|\?)/i.test(
+              currentObs.pathname || ''
+            ) ||
+            currentObs.dialogs.some((d) =>
+              /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|join)\b/i.test(
+                d.title || ''
+              )
+            )
+          const isFinalRegSubmitBtn =
+            action.type === 'click' &&
+            !isLoginActionClick &&
+            !isNonSubmitDialogBtn &&
+            targetEl?.region !== 'header' &&
+            targetEl?.region !== 'footer' &&
+            targetEl?.region !== 'sidebar' &&
+            /\b(register|sign\s*up|create\s+account|complete\s+registration)\b/i.test(clickedLabel) &&
+            !/\b(already\s+have|edit|back|cancel|close)\b/i.test(clickedLabel)
+          const hadFilledRegInputs =
+            filledFormCount >= 1 ||
+            memory.hasMutatedNonAuthForm ||
+            clickedPreviewInRun ||
+            Boolean(auth.regCapture.email || auth.regCapture.password)
+          if (isRegPageCtx && isFinalRegSubmitBtn && hadFilledRegInputs) {
+            registrationSubmitted = true
+            clickedFinalRegSubmitInTurn = true
+          }
           const isTwoStepLoginStepOne =
             isLoginActionClick && currentObs.elements.filter(isPasswordInputElement).length === 0
-          if (res.isSubmission && !isTwoStepLoginStepOne) {
+          const isPostRegLoginSubmit =
+            auth.isPostRegLoginVerify &&
+            isLoginPromptVisible(currentObs) &&
+            !isTwoStepLoginStepOne &&
+            !isNonSubmitDialogBtn &&
+            ((action.type === 'click' &&
+              (targetEl?.role === 'button' ||
+                targetEl?.role === 'submit' ||
+                /\b(log\s*in|sign\s*in|submit)\b/i.test(clickedLabel)) &&
+              !/\b(forgot|reset|register|sign\s*up|create\s*account|join|google|facebook|apple|show|hide|toggle|remember)\b/i.test(
+                clickedLabel
+              )) ||
+              (action.type === 'press' && action.key.toLowerCase() === 'enter'))
+          if (isPostRegLoginSubmit) {
+            attemptedPostRegLoginSubmitInTurn = true
+            attemptedLoginClickInTurn = true
+          }
+          if ((res.isSubmission && !isTwoStepLoginStepOne) || isPostRegLoginSubmit) {
             submissionActionStartedAt = actionStartedAt
             submissionActionEndedAt = actionEndedAt
             submissionPreFeedback = preActionFeedback || turnPreFeedback
@@ -1356,7 +1416,7 @@ export async function runAutonomous(
               sawLoader: res.sawLoader,
               stillLoading: res.stillLoading,
               waitedMs: res.waitedMs,
-              submitLabel: targetEl?.name || 'Submit',
+              submitLabel: targetEl?.name || (isPostRegLoginSubmit ? 'Log In' : 'Submit'),
             }
           }
           executedActions.push(action)
@@ -1449,6 +1509,7 @@ export async function runAutonomous(
           : []
       const verifyCtx: VerifyContext = {
         ...(submissionCtx || {}),
+        isPostRegLoginVerify: auth.isPostRegLoginVerify,
         baseOrigin: origin,
         windowRequests,
         preFeedback: submissionPreFeedback || turnPreFeedback,
@@ -1543,6 +1604,61 @@ export async function runAutonomous(
         lastUploadTargetKey = ''
       }
 
+      const postDupErrCheck = auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
+      const hasInlineRegValidationErr =
+        post.elements.some((e) => Boolean(e.inlineError || e.constraints?.validationMessage)) ||
+        postFeedback.errors.length > 0 ||
+        /Blocked by native browser validation/i.test(verify.detail)
+      if (clickedFinalRegSubmitInTurn && (Boolean(postDupErrCheck) || hasInlineRegValidationErr)) {
+        registrationSubmitted = false
+      }
+      const postRegPath = /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i.test(
+        post.pathname || ''
+      )
+      const postFilledCount = post.formState.filter((s) => /:1($|:|!)/.test(s)).length
+      const postTextForRegBanner = [
+        post.title,
+        ...post.headings,
+        ...post.alerts,
+        ...postFeedback.successes,
+        ...postFeedback.statuses,
+        ...post.telemetry.dialogMessages,
+        post.bodyTextSample || '',
+      ].join(' ')
+      const hasClearRegSuccess =
+        Boolean(verify.hasNewPositiveFeedback) ||
+        /email verification required/i.test(verify.detail) ||
+        ACCOUNT_UNVERIFIED_RE.test(postTextForRegBanner) ||
+        /verification\s+(?:email|link)|activation\s+(?:email|link)|account\s+created|successfully\s+registered/i.test(
+          postTextForRegBanner
+        ) ||
+        (verify.verdict === 'met' && post.pathname !== obs.pathname && !postRegPath)
+      const reloadedBlankRegPage =
+        postRegPath &&
+        !hasClearRegSuccess &&
+        (postFilledCount === 0 ||
+          (filledFormCount >= 2 && postFilledCount < Math.floor(filledFormCount / 2)))
+      const regSubmitNeedsLoginVerify =
+        registrationSubmitted &&
+        !postRegLoginCheckTriggered &&
+        !postDupErrCheck &&
+        !hasInlineRegValidationErr &&
+        !hasClearRegSuccess &&
+        (verify.verdict !== 'met' || reloadedBlankRegPage)
+      if (regSubmitNeedsLoginVerify) {
+        postRegLoginCheckTriggered = true
+        auth.enablePostRegLoginVerification()
+        verify.findings = verify.findings.filter(
+          (f) => !/Submission stayed stuck on loading screen/i.test(f.title)
+        )
+        if (/Loading screen stayed active|Submission stayed stuck on loading screen/i.test(verify.detail)) {
+          verify.verdict = 'unclear'
+        }
+        pendingNotes.push(
+          'Registration was ALREADY submitted (no clear confirmation toast appeared or the page reset). Do NOT re-fill or re-submit the registration form. Instead, open the Login modal/page and attempt to log in using the exact same credentials (secret:login.username / secret:login.password) to verify whether the account was created. If login succeeds OR the website says the account needs email verification/activation, account creation is CONFIRMED (mark registration passed). If login says invalid/not found, report that registration failed.'
+        )
+      }
+
       const postAuthRes = await auth.evaluatePostAction(
         obs,
         post,
@@ -1557,6 +1673,12 @@ export async function runAutonomous(
         reason = 'auth_lost'
         break
       }
+
+      const confirmedPostRegLoginInTurn =
+        auth.isPostRegLoginVerify &&
+        (attemptedPostRegLoginSubmitInTurn ||
+          (attemptedLoginClickInTurn && Boolean(submissionCtx?.isSubmission))) &&
+        verify.verdict === 'met'
 
       const hasVerifiedMutatingReq = windowRequests.some(
         (r) =>
@@ -1574,6 +1696,7 @@ export async function runAutonomous(
               (post.dialogs.length < obs.dialogs.length && verify.hasNewPositiveFeedback)
           )
       if (
+        !regSubmitNeedsLoginVerify &&
         !attemptedLoginClickInTurn &&
         (submissionCtx?.isSubmission ||
           (attemptedSubmitClick &&
@@ -1586,6 +1709,13 @@ export async function runAutonomous(
           stepId,
           containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
           label: submissionCtx?.submitLabel || 'Submit',
+        })
+        await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
+      } else if (confirmedPostRegLoginInTurn) {
+        memory.recordFormSubmission({
+          stepId,
+          containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+          label: 'Register (verified via login)',
         })
         await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
       }
@@ -1835,6 +1965,70 @@ export async function runAutonomous(
             `Checklist item ${targetItem.id} ("${targetItem.title}") passed via form standard validation checks — move on to the next open checklist item.`
           )
         }
+      }
+
+      if (confirmedPostRegLoginInTurn) {
+        const unverifiedMatch = verify.detail.match(
+          /^Account creation confirmed via login check — Website error:\s*"([^"]+)"/i
+        )
+        const isConfirmedViaUnverified =
+          Boolean(unverifiedMatch) || ACCOUNT_UNVERIFIED_RE.test(verify.detail)
+        const formattedUnverifiedError = unverifiedMatch?.[1] || ''
+        const regPassReason = isConfirmedViaUnverified
+          ? verify.detail
+          : `Account creation confirmed via login check (${verify.detail})`
+
+        const openRegItems = memory.scope.items.filter(
+          (i) =>
+            (i.status === 'pending' || i.status === 'in_progress') &&
+            (inferItemKind(i) === 'form_submit' || inferItemKind(i) === 'auth')
+        )
+        const primaryRegItem =
+          openRegItems.find((i) =>
+            /\b(regist|sign[\s-]*up|create\s+account|join|submit)\b/i.test(
+              `${i.title} ${i.scenarios.join(' ')}`
+            )
+          ) || openRegItems[0]
+
+        if (primaryRegItem) {
+          memory.transition(primaryRegItem.id, 'passed', {
+            stepId,
+            reason: regPassReason,
+            force: true,
+          })
+        }
+
+        if (isConfirmedViaUnverified) {
+          const blockedReason = formattedUnverifiedError
+            ? `Account created, awaiting email activation (${formattedUnverifiedError})`
+            : 'Account created, awaiting email activation'
+          for (const item of memory.scope.items) {
+            if (item.status !== 'pending' && item.status !== 'in_progress') continue
+            if (primaryRegItem && item.id === primaryRegItem.id) continue
+            const kind = inferItemKind(item)
+            const blob = `${item.title} ${item.scenarios.join(' ')}`
+            if (
+              kind === 'auth' ||
+              /\b(profile|dashboard|account|logged[\s-]*in|post[\s-]*login|login|sign[\s-]*in|settings|view\s+profile|edit\s+profile|complete\s+profile)\b/i.test(
+                blob
+              )
+            ) {
+              memory.transition(item.id, 'blocked', {
+                stepId,
+                reason: blockedReason,
+                force: true,
+              })
+            }
+          }
+          pendingNotes.push(
+            `Account creation is CONFIRMED (${regPassReason}). Any remaining post-login items have been marked blocked awaiting email activation; call "finish" if no other open items remain.`
+          )
+        } else {
+          pendingNotes.push(
+            `Account creation and login are CONFIRMED (${regPassReason}). Proceed with any remaining open checklist items or call "finish".`
+          )
+        }
+        auth.completePostRegLoginVerification()
       }
 
       await hooks.onStep?.({

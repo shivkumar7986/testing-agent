@@ -406,6 +406,27 @@ async function hasVisibleLoader(page: Page): Promise<boolean> {
     .catch(() => false)
 }
 
+const POST_SUBMIT_FEEDBACK_SEL =
+  '[role="alert"], [role="status"], .alert-danger, .alert-error, .alert-success, .invalid-feedback, .error-message, .form-error, .text-danger, .text-success, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast, .swal2-popup, .ant-message-notice, .el-message__content'
+
+async function collectVisibleFeedbackTexts(page: Page): Promise<string[]> {
+  return page
+    .evaluate((sel) => {
+      return Array.from(document.querySelectorAll(sel))
+        .filter((el) => {
+          const s = window.getComputedStyle(el)
+          if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+            return false
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        })
+        .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter((txt) => txt.length >= 4)
+    }, POST_SUBMIT_FEEDBACK_SEL)
+    .catch(() => [] as string[])
+}
+
 async function waitForPostSubmitSettled(
   page: Page,
   watch?: {
@@ -413,19 +434,32 @@ async function waitForPostSubmitSettled(
     hasNavigated: () => boolean
     getInFlightCount?: () => number
     sawMutatingRequest?: () => boolean
+    startUrl?: string
+    preFeedbackTexts?: string[]
+    maxLoaderWaitMs?: number
   }
 ): Promise<{ sawLoader: boolean; stillLoading: boolean; waitedMs: number }> {
   const startedAt = Date.now()
+  const loaderWaitCapMs = watch?.maxLoaderWaitMs ?? 15_000
+  const preFeedbackSet = new Set((watch?.preFeedbackTexts ?? []).map((t) => t.trim().toLowerCase()))
+  const hasUrlChanged = (): boolean =>
+    Boolean(watch?.hasNavigated() || (watch?.startUrl && page.url() !== watch.startUrl))
+  const hasNewFeedback = async (): Promise<boolean> => {
+    const texts = await collectVisibleFeedbackTexts(page)
+    return texts.some((t) => !preFeedbackSet.has(t.trim().toLowerCase()))
+  }
+
   await page.waitForTimeout(350).catch(() => {})
   let sawLoader = await hasVisibleLoader(page)
+  let exitedEarly = false
 
-  if (!sawLoader && !watch?.hasNavigated()) {
+  if (!sawLoader && !hasUrlChanged()) {
     if (!watch?.sawMutatingRequest?.()) {
       const startPollDeadline = Date.now() + 250
       while (Date.now() < startPollDeadline) {
         if (
           watch?.sawMutatingRequest?.() ||
-          watch?.hasNavigated() ||
+          hasUrlChanged() ||
           (await hasVisibleLoader(page))
         ) {
           break
@@ -437,14 +471,21 @@ async function waitForPostSubmitSettled(
       }
     }
 
-    if (!sawLoader && !watch?.hasNavigated()) {
+    if (!sawLoader && !hasUrlChanged()) {
       if (watch?.sawMutatingRequest?.()) {
-        const reqDeadline = Date.now() + 10_000
+        const reqDeadline = startedAt + loaderWaitCapMs
         while (Date.now() < reqDeadline && (watch.getInFlightCount?.() ?? 0) > 0) {
-          if (await hasVisibleLoader(page)) sawLoader = true
+          if (await hasVisibleLoader(page)) {
+            sawLoader = true
+            break
+          }
+          if (hasUrlChanged() || (await hasNewFeedback())) {
+            exitedEarly = true
+            break
+          }
           await page.waitForTimeout(150).catch(() => {})
         }
-        if (await hasVisibleLoader(page)) sawLoader = true
+        if (!exitedEarly && (await hasVisibleLoader(page))) sawLoader = true
         if (!sawLoader) {
           await page.waitForTimeout(250).catch(() => {})
           await waitForAnimationsSettled(page, 600)
@@ -456,26 +497,31 @@ async function waitForPostSubmitSettled(
   }
 
   if (sawLoader) {
-    const loaderDeadline = Date.now() + 12_000
+    const loaderDeadline = startedAt + loaderWaitCapMs
     while (Date.now() < loaderDeadline) {
       const busy = await hasVisibleLoader(page)
       if (!busy) break
+      if (hasUrlChanged() || (await hasNewFeedback())) {
+        exitedEarly = true
+        break
+      }
       await page.waitForTimeout(300).catch(() => {})
     }
     await page.waitForTimeout(350).catch(() => {})
     await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => {})
     await waitForAnimationsSettled(page, 600)
-  } else if (watch?.hasNavigated()) {
+  } else if (hasUrlChanged()) {
     await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => {})
     await page.waitForTimeout(350).catch(() => {})
     await waitForAnimationsSettled(page, 600)
   }
 
-  const stillLoading = await hasVisibleLoader(page)
+  const waitedMs = Date.now() - startedAt
+  const stillLoading = !exitedEarly && waitedMs >= loaderWaitCapMs && (await hasVisibleLoader(page))
   return {
-    sawLoader: sawLoader || stillLoading || Boolean(watch?.hasNavigated()),
+    sawLoader: sawLoader || stillLoading || hasUrlChanged(),
     stillLoading,
-    waitedMs: Date.now() - startedAt,
+    waitedMs,
   }
 }
 
@@ -989,6 +1035,9 @@ async function executeAction(
               })
               .catch(() => [] as string[])
           : []
+        const preSubmitFeedbackTexts = isSubmission
+          ? await collectVisibleFeedbackTexts(page)
+          : []
         const trackReqs = isSubmission || isTwoStepAuthContinue
         if (trackReqs) {
           page.on('domcontentloaded', onNavEvent)
@@ -1294,6 +1343,9 @@ async function executeAction(
               hasNavigated: () => sawNavEvent,
               getInFlightCount: () => inFlightReqs.size,
               sawMutatingRequest: () => sawMutatingReq,
+              startUrl: obs.url,
+              preFeedbackTexts: preSubmitFeedbackTexts,
+              maxLoaderWaitMs: 15_000,
             })
             return {
               stale: false,

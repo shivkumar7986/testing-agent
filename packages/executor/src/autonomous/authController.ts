@@ -449,6 +449,7 @@ export class AuthController {
   private usedDummyRegistration = false
   private lastObsIsRegistration = false
   private lastObsIsLogin = false
+  private postRegLoginVerify = false
   private readonly rejectedRegEmails = new Set<string>()
   private readonly triedRegEmails = new Set<string>()
   private readonly hasRegistrationGoal: boolean
@@ -475,6 +476,47 @@ export class AuthController {
 
   get isVerifiedAuthenticated(): boolean {
     return this.loginState === 'verified' && !this.loggedOutInRun && !this.usedDummyRegistration
+  }
+
+  get isPostRegLoginVerify(): boolean {
+    return this.postRegLoginVerify
+  }
+
+  enablePostRegLoginVerification(): void {
+    const regUser = (
+      (this.hasVaultSecret('reg.username')
+        ? this.opts.vault.resolve('{{secret:reg.username}}')
+        : '') ||
+      this.regCapture.email ||
+      this.activeRegEmail ||
+      this.regCapture.username ||
+      ''
+    ).trim()
+    const regPass =
+      (this.hasVaultSecret('reg.password')
+        ? this.opts.vault.resolve('{{secret:reg.password}}')
+        : '') ||
+      this.regCapture.password ||
+      ''
+    if (regUser) {
+      this.opts.vault.set('login.username', regUser)
+      this.opts.vault.set('active.username', regUser)
+      this.opts.vault.set('reg.username', regUser)
+      this.activeLoginLabel = regUser
+    }
+    if (regPass) {
+      this.opts.vault.set('login.password', regPass)
+      this.opts.vault.set('active.password', regPass)
+      this.opts.vault.set('reg.password', regPass)
+    }
+    this.postRegLoginVerify = true
+    this.loginState = 'attempting'
+    this.userSelectedCredentials = true
+    this.lastLoginFailureReason = ''
+  }
+
+  completePostRegLoginVerification(): void {
+    this.postRegLoginVerify = false
   }
 
   syncPreparedAutoLogin(autoLoggedIn: boolean, hadAutoAuth: boolean): void {
@@ -835,22 +877,28 @@ export class AuthController {
       }
     }
 
-    if (
-      this.regState === 'unknown' &&
-      this.opts.hooks.onCredentialNeeded &&
-      regVisible
-    ) {
-      const outcome = await this.promptForRegistrationCreds(page, pendingNotes)
-      if (outcome === 'run_cancelled') return 'cancelled'
-    } else if (this.regState === 'provided' && regVisible) {
-      pendingNotes.push(
-        `REGISTRATION CREDENTIALS READY (email: ${this.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
-      )
+    if (!this.postRegLoginVerify) {
+      if (
+        this.regState === 'unknown' &&
+        this.opts.hooks.onCredentialNeeded &&
+        regVisible
+      ) {
+        const outcome = await this.promptForRegistrationCreds(page, pendingNotes)
+        if (outcome === 'run_cancelled') return 'cancelled'
+      } else if (this.regState === 'provided' && regVisible) {
+        pendingNotes.push(
+          `REGISTRATION CREDENTIALS READY (email: ${this.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+        )
+      }
     }
 
     const waitingForRegistrationFirst =
-      this.hasRegistrationGoal && this.regState !== 'completed'
-    if (
+      this.hasRegistrationGoal && this.regState !== 'completed' && !this.postRegLoginVerify
+    if (this.postRegLoginVerify && loginVisible) {
+      pendingNotes.push(
+        `POST-REGISTRATION LOGIN VERIFICATION READY (account: ${this.activeLoginLabel}). Fill email/username with valueRef "secret:login.username" (or "secret:reg.username") and password with valueRef "secret:login.password" (or "secret:reg.password"), then click Log In / Sign In.`
+      )
+    } else if (
       this.loginState === 'unknown' &&
       !waitingForRegistrationFirst &&
       this.opts.hooks.onCredentialNeeded &&
@@ -913,6 +961,16 @@ export class AuthController {
           this.regState === 'provided'
             ? `Registration credentials provided (${this.activeRegEmail || 'custom'})`
             : 'Registration credentials skipped (use dummy details)',
+      }
+    }
+
+    if (this.postRegLoginVerify) {
+      pendingNotes.push(
+        `POST-REGISTRATION LOGIN VERIFICATION READY (account: ${this.activeLoginLabel}). Fill email/username with valueRef "secret:login.username" (or "secret:reg.username") and password with valueRef "secret:login.password" (or "secret:reg.password"), then click Log In / Sign In.`
+      )
+      return {
+        ok: true,
+        summary: `Login verification credentials ready (${this.activeLoginLabel || 'registered'})`,
       }
     }
 
@@ -1006,6 +1064,21 @@ export class AuthController {
       if (regVisible && /^secret:reg\.username$/i.test(nextAction.valueRef) && this.activeRegEmail) {
         this.triedRegEmails.add(this.activeRegEmail.trim().toLowerCase())
       }
+      if (this.postRegLoginVerify && loginVisible) {
+        if (/^secret:(?:reg|login)\.(username|password)$/i.test(nextAction.valueRef)) {
+          return nextAction
+        }
+        const activeOrUserMatch = nextAction.valueRef.match(
+          /^secret:(?:active|user)\.(username|password)$/i
+        )
+        if (activeOrUserMatch) {
+          return {
+            type: 'fill',
+            agentId: nextAction.agentId,
+            valueRef: `secret:login.${activeOrUserMatch[1].toLowerCase()}`,
+          }
+        }
+      }
       const savedSecretOnLoginMatch = nextAction.valueRef.match(
         /^secret:(?:login|user)\.(username|password)$/i
       )
@@ -1038,14 +1111,22 @@ export class AuthController {
             (targetEl.role === 'textbox' &&
               /\b(email|e-mail|user\s*name|login|account|phone)\b/i.test(fieldName)))
         if (isPwdField) {
-          return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:active.password' }
+          return {
+            type: 'fill',
+            agentId: nextAction.agentId,
+            valueRef: this.postRegLoginVerify ? 'secret:login.password' : 'secret:active.password',
+          }
         }
         if (
           isUserField &&
           (!this.activeLoginLabel ||
             nextAction.value.trim().toLowerCase() !== this.activeLoginLabel.trim().toLowerCase())
         ) {
-          return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:active.username' }
+          return {
+            type: 'fill',
+            agentId: nextAction.agentId,
+            valueRef: this.postRegLoginVerify ? 'secret:login.username' : 'secret:active.username',
+          }
         }
       }
 
@@ -1145,6 +1226,15 @@ export class AuthController {
 
     const fullKey = loginSecretMatch[1].toLowerCase()
     const prefix = fullKey.split('.')[0]
+
+    if (
+      this.postRegLoginVerify &&
+      (prefix === 'login' || prefix === 'active') &&
+      (!this.lastObsIsRegistration || this.lastObsIsLogin) &&
+      this.hasVaultSecret(fullKey)
+    ) {
+      return { ok: true }
+    }
 
     if (this.lastObsIsRegistration) {
       if (this.regState === 'unknown' && this.opts.hooks.onCredentialNeeded) {
@@ -1295,6 +1385,26 @@ export class AuthController {
           this.hasCompletedLiveLogin = true
         }
         await this.opts.hooks.onLoginVerified?.()
+      } else if (this.postRegLoginVerify) {
+        if (verify.verdict !== 'met') {
+          const authErrRe =
+            /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|failed|denied|unauthorized|credentials)\b/i
+          const matchedSiteErr =
+            (siteErrors ?? []).find((e) => authErrRe.test(e)) || (siteErrors ?? [])[0]
+          const matchedInlineErr = post.elements
+            .map((e) => e.inlineError || e.constraints?.validationMessage || '')
+            .find((m) => Boolean(m && authErrRe.test(m)))
+          const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
+          const matchedHint = (post.visibleValidationHints ?? []).find((h) => authErrRe.test(h))
+          const failureMsg = formatSiteError(
+            (matchedSiteErr || matchedInlineErr || matchedAlert || matchedHint || '').trim()
+          )
+          if (failureMsg) {
+            pendingNotes.push(
+              `Post-registration login verification failed — Website error: "${failureMsg}". Account creation was NOT confirmed; report registration failed with this website error.`
+            )
+          }
+        }
       } else if (this.loginState === 'attempting' || this.userSelectedCredentials) {
         if (this.hasCompletedLiveLogin) {
           this.liveAutoReloginCount++
