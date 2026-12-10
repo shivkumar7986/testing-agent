@@ -368,12 +368,39 @@ function CredentialPromptCard({
     })
   }
 
+  const siteErrorText = prompt.siteError?.trim() || ''
+  const reasonText = (prompt.reason || '').trim()
+  const hasRetryError = Boolean(
+    siteErrorText ||
+      /already\s*(?:registered|exists|in\s*use|taken)|duplicate\s*email|website\s*error|login\s*failed|previous\s+login\s+failed|rejected|invalid|incorrect/i.test(
+        reasonText
+      )
+  )
+  const isDuplicateEmailError =
+    isRegistration &&
+    /already\s*(?:registered|exists|in\s*use|taken)|duplicate\s*email/i.test(
+      `${siteErrorText} ${reasonText}`
+    )
+  const rejectedEmailClean = prompt.rejectedEmail?.trim() || ''
+  const isSameAsRejectedEmail = Boolean(
+    rejectedEmailClean && username.trim().toLowerCase() === rejectedEmailClean.toLowerCase()
+  )
+  const cardTitle = hasRetryError
+    ? isRegistration
+      ? isDuplicateEmailError
+        ? 'Email Already Registered — Enter a New Email'
+        : 'Registration Error — Update Details'
+      : 'Login Failed — Check Credentials'
+    : isRegistration
+      ? 'Registration Input'
+      : 'Select Account'
+
   function handleCustomSubmit(e: React.FormEvent) {
     e.preventDefault()
     const trimmedUser = username.trim()
     const rawPass = password
     const trimmedRole = roleName.trim()
-    if (!trimmedUser || !rawPass || busy) return
+    if (!trimmedUser || !rawPass || isSameAsRejectedEmail || busy) return
     setPassword('')
     setShowPassword(false)
     onSubmit({
@@ -414,12 +441,34 @@ function CredentialPromptCard({
   const showCustomForm = isRegistration || !hasSaved || customMode
 
   return (
-    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-sm overflow-hidden">
-      <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-elevated)]/40 flex items-center justify-between gap-3">
+    <div
+      className={cn(
+        'rounded-xl border bg-[var(--surface)] shadow-sm overflow-hidden',
+        hasRetryError ? 'border-rose-500/50' : 'border-[var(--border)]'
+      )}
+    >
+      <div
+        className={cn(
+          'px-4 py-2.5 border-b flex items-center justify-between gap-3',
+          hasRetryError
+            ? 'border-rose-500/30 bg-rose-500/10'
+            : 'border-[var(--border)] bg-[var(--surface-elevated)]/40'
+        )}
+      >
         <div className="flex items-center gap-2 min-w-0">
-          <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-          <span className="text-[11px] font-semibold uppercase tracking-wider mono-data text-[var(--text)]">
-            {isRegistration ? 'Registration Input' : 'Select Account'}
+          <span
+            className={cn(
+              'h-2 w-2 rounded-full animate-pulse shrink-0',
+              hasRetryError ? 'bg-rose-500' : 'bg-emerald-500'
+            )}
+          />
+          <span
+            className={cn(
+              'text-[11px] font-semibold uppercase tracking-wider mono-data',
+              hasRetryError ? 'text-rose-700 dark:text-rose-300' : 'text-[var(--text)]'
+            )}
+          >
+            {cardTitle}
           </span>
           <span className="text-[12px] text-[var(--text-muted)] truncate">
             · {prompt.websiteName}
@@ -431,11 +480,37 @@ function CredentialPromptCard({
       </div>
 
       <div className="p-4 space-y-3.5">
-        <p className="text-[12.5px] text-[var(--text-muted)]">
-          {isRegistration
-            ? 'Enter credentials to register with (saved to Website Config only if signup succeeds), or skip to use dummy details.'
-            : prompt.reason}
-        </p>
+        {hasRetryError ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 space-y-1"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <p className="text-[12.5px] font-semibold text-rose-700 dark:text-rose-300 break-words">
+                  {siteErrorText ? `Website message: "${siteErrorText}"` : reasonText}
+                </p>
+                <p className="text-[12px] text-[var(--text)]">
+                  {isRegistration
+                    ? 'Please enter a different email address below, or switch to Dummy credentials.'
+                    : 'Please check your credentials below or select another saved account.'}
+                </p>
+                {rejectedEmailClean && (
+                  <p className="text-[11.5px] text-[var(--text-muted)]">
+                    Rejected email: <span className="mono-data">{rejectedEmailClean}</span>
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <p className="text-[12.5px] text-[var(--text-muted)]">
+            {isRegistration
+              ? 'Enter credentials to register with (saved to Website Config only if signup succeeds), or skip to use dummy details.'
+              : prompt.reason}
+          </p>
+        )}
 
         {!showCustomForm ? (
           <div className="space-y-3">
@@ -522,8 +597,18 @@ function CredentialPromptCard({
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="user@example.com"
-                  className="w-full h-9 px-3 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--text)]"
+                  className={cn(
+                    'w-full h-9 px-3 rounded-md border bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none',
+                    isSameAsRejectedEmail
+                      ? 'border-rose-500 focus:border-rose-500'
+                      : 'border-[var(--border)] focus:border-[var(--text)]'
+                  )}
                 />
+                {isSameAsRejectedEmail && (
+                  <p role="alert" className="text-[11.5px] font-medium text-rose-600 dark:text-rose-400">
+                    This is the same email the website just rejected — please enter a different email.
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1">
@@ -590,7 +675,7 @@ function CredentialPromptCard({
                 variant="primary"
                 size="sm"
                 loading={busy}
-                disabled={!username.trim() || !password || busy}
+                disabled={!username.trim() || !password || isSameAsRejectedEmail || busy}
               >
                 {isRegistration ? 'Use & Continue' : 'Continue with Credentials'}
               </Button>

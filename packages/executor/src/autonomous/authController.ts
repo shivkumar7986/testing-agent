@@ -264,6 +264,7 @@ export function isRegistrationPromptVisible(obs: Observation): boolean {
   if (!hasRegInput) return false
 
   const passwordCount = scopeEls.filter(isPasswordInputElement).length
+  if (!hasEmailOrUsernameInput && passwordCount === 0) return false
   const hasDualPasswordWithIdentifier =
     !isPasswordResetRoute && passwordCount >= 2 && hasEmailOrUsernameInput
 
@@ -616,7 +617,11 @@ export class AuthController {
       return { handled: false }
     }
 
-    const oldEmail = (this.activeRegEmail || this.regCapture.email || '').trim().toLowerCase()
+    const vaultRegEmail = this.hasVaultSecret('reg.username')
+      ? this.opts.vault.resolve('{{secret:reg.username}}').trim()
+      : ''
+    const currentRegEmail = (this.regCapture.email || this.activeRegEmail || vaultRegEmail || '').trim()
+    const oldEmail = currentRegEmail.toLowerCase()
     if (oldEmail) {
       this.rejectedRegEmails.add(oldEmail)
     }
@@ -636,7 +641,10 @@ export class AuthController {
           mode: 'input',
           allowSkipToDummy: true,
           savedCredentials: [],
-          reason: `Website error: "${formattedError}". Please enter a different email address (or switch to Dummy).`,
+          reason:
+            "That email is already registered on this site. Please enter a different email address or click 'Use dummy'.",
+          siteError: formattedError,
+          ...(currentRegEmail ? { rejectedEmail: currentRegEmail } : {}),
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
           ttlMs: 60_000,
         })
@@ -698,6 +706,9 @@ export class AuthController {
     this.loginState = 'prompting'
     await this.emitLiveFrame(page)
     const savedCreds = this.opts.availableCredentials ?? []
+    const formattedLoginError = this.lastLoginFailureReason
+      ? formatSiteError(this.lastLoginFailureReason)
+      : ''
     const credRes = await this.withPausedBudget(() =>
       this.opts.hooks.onCredentialNeeded!({
         requestId: crypto.randomUUID(),
@@ -710,12 +721,13 @@ export class AuthController {
         mode: savedCreds.length > 0 ? 'select' : 'input',
         allowSkipToDummy: false,
         savedCredentials: savedCreds,
-        reason: this.lastLoginFailureReason
-          ? `Login failed — Website error: "${formatSiteError(this.lastLoginFailureReason)}". Please verify or enter valid credentials.`
+        reason: formattedLoginError
+          ? `Login failed — Website error: "${formattedLoginError}". Please verify or enter valid credentials.`
           : customReason ||
             (savedCreds.length > 0
               ? 'Select or confirm which saved credentials to use for login.'
               : 'No saved credentials found for this website. Enter login credentials to continue.'),
+        ...(formattedLoginError ? { siteError: formattedLoginError } : {}),
         expiresAt: new Date(Date.now() + 180_000).toISOString(),
         ttlMs: 180_000,
       })

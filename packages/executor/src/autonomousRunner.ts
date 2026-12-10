@@ -420,6 +420,7 @@ export async function runAutonomous(
     let consecutiveChallengeTurns = 0
     let autoPromptedRegCreds = false
     let dupRegEmailRetries = 0
+    let awaitingDuplicateEmailRefill = false
 
     while (true) {
       latestObs = obs
@@ -1599,6 +1600,24 @@ export async function runAutonomous(
       const postDupError = inRegContextPost
         ? auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
         : null
+      const filledEmailInTurn = executedActions.some((a) => {
+        if (a.type !== 'fill') return false
+        const el = obs.elements.find((e) => e.id === a.agentId)
+        return Boolean(el && (el.widget === 'email' || /\b(e-?mail)\b/i.test(el.name || '')))
+      })
+      if (
+        awaitingDuplicateEmailRefill &&
+        filledEmailInTurn &&
+        verify.verdict === 'met' &&
+        !auth.detectDuplicateRegistrationEmail(post, postFeedback.errors)
+      ) {
+        awaitingDuplicateEmailRefill = false
+        if (!clickedPreviewInTurn) {
+          pendingNotes.push(
+            'Fresh registration email is entered and the duplicate-email error is cleared. Do NOT fill Email again — click "Preview" / "Register" now.'
+          )
+        }
+      }
       const clickedRegSubmitOrPreviewInTurn = executedActions.some((a) => {
         if (a.type === 'press' && a.key.toLowerCase() === 'enter') return true
         if (a.type !== 'click') return false
@@ -1621,6 +1640,9 @@ export async function runAutonomous(
             if (dupRes.cancelledRun) {
               reason = 'cancelled'
               break
+            }
+            if (dupRes.newEmail) {
+              awaitingDuplicateEmailRefill = true
             }
             if (dupRes.note) {
               pendingNotes.push(dupRes.note)

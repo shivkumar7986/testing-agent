@@ -283,6 +283,8 @@ export const CredentialPrompt = z.object({
   mode: z.enum(['select', 'input']),
   savedCredentials: z.array(SavedCredentialOption).default([]),
   reason: z.string(),
+  siteError: z.string().optional(),
+  rejectedEmail: z.string().optional(),
   expiresAt: z.string(),
   ttlMs: z.number().int().positive().optional(),
 })
