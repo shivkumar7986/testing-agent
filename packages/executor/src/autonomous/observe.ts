@@ -3495,38 +3495,15 @@ export function serializeObservation(
   return lines.join('\n')
 }
 
-function countFormControls(obs: Observation | null | undefined): number {
-  if (!obs) return 0
-  return obs.elements.filter((e) =>
-    ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
-  ).length
-}
-
 export function wantsVision(
-  visionMode: 'off' | 'on_demand',
+  visionMode: 'off' | 'on_demand' | 'always',
   providerHasVision: boolean,
-  obs: Observation,
-  lastVerdict?: 'met' | 'not_met' | 'unclear',
-  opts?: { stepIndex?: number; prevObs?: Observation | null }
+  _obs?: Observation,
+  _lastVerdict?: 'met' | 'not_met' | 'unclear',
+  _opts?: { stepIndex?: number; prevObs?: Observation | null }
 ): boolean {
-  if (visionMode !== 'on_demand' || !providerHasVision) return false
-  if (opts?.stepIndex === 0) return true
-  if (opts?.prevObs && opts.prevObs.pathname !== obs.pathname) return true
-  if (obs.dialogs.length > (opts?.prevObs?.dialogs.length ?? 0)) return true
-  if (opts?.prevObs && countFormControls(obs) - countFormControls(opts.prevObs) >= 4) return true
-  if (obs.hasCanvasOrSvgChart && (!opts?.prevObs || opts.prevObs.pathname !== obs.pathname)) {
-    return true
-  }
-  const hasIconOnlyControls =
-    obs.fingerprint !== opts?.prevObs?.fingerprint &&
-    obs.elements.filter(
-      (e) =>
-        (e.region === 'main' || e.region === 'modal') &&
-        ['button', 'link'].includes(e.role) &&
-        !e.name.trim() &&
-        !e.iconName
-    ).length >= 3
-  return hasIconOnlyControls || lastVerdict === 'unclear' || lastVerdict === 'not_met'
+  if (visionMode === 'off' || !providerHasVision) return false
+  return true
 }
 
 export async function captureMaskedVisionJpeg(page: Page): Promise<string | undefined> {
@@ -3569,7 +3546,7 @@ export async function captureMaskedVisionJpeg(page: Page): Promise<string | unde
     const passwordInputs = page.locator('input[type="password"], [data-secret-masked="true"]')
     const buf = await page.screenshot({
       type: 'jpeg',
-      quality: 60,
+      quality: 80,
       fullPage: false,
       mask: [passwordInputs],
     })

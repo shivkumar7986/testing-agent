@@ -228,7 +228,9 @@ async function isUtilityOrFooterForm(
     .evaluate((submitId) => {
       const btn = document.querySelector(`[data-agent-id="${CSS.escape(submitId)}"]`)
       if (!btn) return false
-      if (btn.closest('footer, [role="contentinfo"]')) return true
+      if (btn.closest('footer, [role="contentinfo"], #footer, .site-footer, .page-footer, .main-footer')) {
+        return true
+      }
 
       const contactRe =
         /\b(get\s+in\s+touch|contact(?:\s+us|\s+form)?|newsletter|subscribe)\b/i
@@ -242,7 +244,9 @@ async function isUtilityOrFooterForm(
           typeof node.className === 'string' ? node.className : '',
         ].join(' ')
         if (contactRe.test(meta)) return true
-        for (const h of Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6, legend'))) {
+        for (const h of Array.from(
+          node.querySelectorAll('h1, h2, h3, h4, h5, h6, legend, [class*="title" i], [class*="heading" i]')
+        )) {
           const txt = (h.textContent || '').replace(/\s+/g, ' ').trim()
           if (txt.length <= 80 && contactRe.test(txt)) return true
         }
@@ -491,6 +495,7 @@ export async function runAutonomous(
     await emitUniqueFindings(runDetectors(obs, 'init'))
 
     const runDemoHandle = `qa${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}`
+    let runDemoEmail = `${runDemoHandle}@example.com`
     let pendingHints: AgentHint[] = []
     let pendingNotes: string[] = []
     let stepIndex = 0
@@ -508,6 +513,7 @@ export async function runAutonomous(
     const confirmedUploadKeys = new Set<string>()
     let lastUploadTargetKey = ''
     const navTransitionCounts = new Map<string, number>()
+    const zeroStandardChecksCountBySig = new Map<string, number>()
     const normalizeSectionKey = (s: string) =>
       s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
     const makeUploadKey = (pathname: string, sig?: string, label?: string) =>
@@ -524,6 +530,46 @@ export async function runAutonomous(
     let refilledEmailValue: string | null = null
     let registrationSubmitted = false
     let postRegLoginCheckTriggered = false
+
+    const hasRemainingEmptySections = (o: Observation): boolean => {
+      if (!isCompleteProfileGoal || o.dialogs.length > 0) return false
+      const remaining = (o.emptySections || []).filter(
+        (g) => !attemptedSectionTriggers.has(normalizeSectionKey(g.section))
+      ).length
+      return remaining >= 2
+    }
+    const isRegFormSubmitItem = (item: (typeof memory.scope.items)[number]) =>
+      /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+)?account|join)\b/i.test(
+        `${item.title} ${item.scenarios.join(' ')}`
+      )
+    const hasOpenFormSubmitItem = () =>
+      memory.scope.items.some(
+        (i) =>
+          (i.status === 'pending' || i.status === 'in_progress') &&
+          inferItemKind(i) === 'form_submit'
+      )
+    const findPassedNonRegSubmitItem = (o: Observation) => {
+      if (isRegistrationGoal || hasRemainingEmptySections(o) || hasOpenFormSubmitItem()) {
+        return undefined
+      }
+      return memory.scope.items.find(
+        (i) =>
+          i.status === 'passed' &&
+          inferItemKind(i) === 'form_submit' &&
+          !isRegFormSubmitItem(i)
+      )
+    }
+    const maybePushFinalSubmitNote = (o: Observation) => {
+      const passedItem = findPassedNonRegSubmitItem(o)
+      if (
+        passedItem &&
+        !pendingNotes.some((n) => n.includes('Final form submission already succeeded'))
+      ) {
+        pendingNotes.push(
+          `Final form submission already succeeded (${passedItem.id} passed). Do NOT re-open the modal or submit any other form — finish the run now.`
+        )
+      }
+    }
 
     while (true) {
       latestObs = obs
@@ -596,10 +642,13 @@ export async function runAutonomous(
       }
 
       // Auto-nudge when a form's Submit button becomes visible while a validation checklist item is still open
-      const hasPassedMutatingFormSubmit = memory.scope.items.some(
-        (i) => i.status === 'passed' && inferItemKind(i) === 'form_submit' && i.risk !== 'safe'
+      const hasPassedFormSubmitForReminder = memory.scope.items.some(
+        (i) => i.status === 'passed' && inferItemKind(i) === 'form_submit'
       )
-      if (opts.config.formValidation !== 'off' && !hasPassedMutatingFormSubmit) {
+      const skipValidationReminderAfterSubmit =
+        hasPassedFormSubmitForReminder && !hasOpenFormSubmitItem()
+      maybePushFinalSubmitNote(obs)
+      if (opts.config.formValidation !== 'off' && !skipValidationReminderAfterSubmit) {
         const goalAndTitle = `${opts.config.goal} ${opts.taskTitle || ''}`
         let readyForm: Observation['forms'][number] | undefined
         for (const f of obs.forms) {
@@ -658,7 +707,7 @@ export async function runAutonomous(
       const isRegFlow = /regist|sign[-_]?up|join|create[-_]?account/i.test(
         `${opts.config.goal} ${obs.url} ${obs.pathname}`
       )
-      const demoHandleNote = `Unique demo handle for this run: "${runDemoHandle}" (use this for Username / Profile URL fields so registration never collides with previous runs).`
+      const demoHandleNote = `Unique demo identity for this run: handle "${runDemoHandle}", email "${runDemoEmail}". Use "${runDemoHandle}" for Username / Profile URL fields, and use "${runDemoEmail}" for Email fields on public/non-auth forms (Job Application, Contact, Inquiry) — NEVER hardcode john.doe@example.com or test@example.com. (For Login / Sign Up registration forms with vault credentials, continue using secret:reg.username / secret:login.username.)`
       if (
         postRegLoginCheckTriggered &&
         auth.isPostRegLoginVerify &&
@@ -669,10 +718,9 @@ export async function runAutonomous(
           'Registration was ALREADY submitted. Do NOT re-fill the registration form — open Login now and test secret:login.username / secret:login.password to verify account creation.'
         )
       }
-      const stepNotes =
-        isRegFlow && !pendingNotes.includes(demoHandleNote)
-          ? [demoHandleNote, ...pendingNotes]
-          : pendingNotes
+      const stepNotes = !pendingNotes.includes(demoHandleNote)
+        ? [demoHandleNote, ...pendingNotes]
+        : pendingNotes
 
       let llmRes: Awaited<ReturnType<typeof decideStep>>
       try {
@@ -1100,6 +1148,8 @@ export async function runAutonomous(
       const blockedReasons: string[] = []
       const skippedLabels: string[] = []
       const stdFindings: Finding[] = []
+      let attemptedStandardChecksInTurn = false
+      let shouldSkipLockZeroStandardChecks = false
       let ranStandardChecksCount = 0
       let ranNonSkippedStandardChecks = 0
       let standardChecksContainerSig = ''
@@ -1626,20 +1676,34 @@ export async function runAutonomous(
 
         actionSummaries.push(res.summary)
 
-        if (action.type === 'standardChecks' && res.standardChecks?.length) {
+        if (action.type === 'standardChecks') {
+          attemptedStandardChecksInTurn = true
           const stdForm =
             currentObs.forms.find((f) => f.submitId === action.formAgentId) || currentObs.forms[0]
-          standardChecksContainerSig = buildContainerSig(
-            currentObs.pathname,
-            currentObs.dialogs[0]?.title,
-            stdForm?.id
-          )
-        }
-
-        if (action.type === 'standardChecks' && (!res.standardChecks || res.standardChecks.length === 0)) {
-          pendingNotes.push(
-            'standardChecks ran 0 checks because the active form/modal does not have a visible Submit button yet. Do NOT leave the modal or touch footer Contact/Get-In-Touch forms — fill the currently visible field(s) inside the modal first to reveal the remaining fields and Submit button.'
-          )
+          const stdSig =
+            buildContainerSig(
+              currentObs.pathname,
+              currentObs.dialogs[0]?.title,
+              stdForm?.id
+            ) || currentObs.pathname
+          if (res.standardChecks?.length) {
+            standardChecksContainerSig = stdSig
+            zeroStandardChecksCountBySig.delete(stdSig)
+          } else {
+            const nextZeroCount = (zeroStandardChecksCountBySig.get(stdSig) ?? 0) + 1
+            zeroStandardChecksCountBySig.set(stdSig, nextZeroCount)
+            if (nextZeroCount === 1) {
+              shouldSkipLockZeroStandardChecks = true
+              pendingNotes.push(
+                'standardChecks ran 0 checks because the active form/modal does not have a visible Submit button yet. Do NOT leave the modal or touch footer Contact/Get-In-Touch forms — fill the currently visible field(s) inside the modal first to reveal the remaining fields and Submit button.'
+              )
+            } else {
+              shouldSkipLockZeroStandardChecks = false
+              pendingNotes.push(
+                'standardChecks found no runnable checks in this form — do not retry standardChecks or touch footer forms; proceed directly to filling and submitting the active form.'
+              )
+            }
+          }
         }
 
         if (action.type === 'listMore') {
@@ -2034,6 +2098,29 @@ export async function runAutonomous(
         stepId,
         verifyCtx
       )
+
+      let unlockPublicEmailRetryAfterRecord = false
+      if (
+        !isRegFlow &&
+        verify.verdict === 'not_met' &&
+        /already\s+(?:exist|exists|registered|applied|in\s+use|taken)|duplicate\s+email/i.test(
+          verify.detail
+        )
+      ) {
+        const prevDemoEmail = runDemoEmail
+        do {
+          runDemoEmail = `qa${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}@example.com`
+        } while (runDemoEmail === prevDemoEmail)
+        unlockPublicEmailRetryAfterRecord = true
+        for (const key of Array.from(memory.triedActionKeys)) {
+          if (/\bclick\b/i.test(key) && /\b(submit|apply|send|confirm)\b/i.test(key)) {
+            memory.triedActionKeys.delete(key)
+          }
+        }
+        pendingNotes.push(
+          `Website rejected the email (${opts.vault.scrub(verify.detail)}). Update the Email field to "${runDemoEmail}" (and re-enter the visible Security Code/Captcha if refreshed), then click Submit again.`
+        )
+      }
 
       if (clickedPreviewInTurn && verify.verdict === 'met') {
         const hasPostFinalSubmit = post.elements.some(
@@ -2489,7 +2576,8 @@ export async function runAutonomous(
       }
 
       const ranZeroStandardChecks =
-        executedActions.some((a) => a.type === 'standardChecks') && ranStandardChecksCount === 0
+        (attemptedStandardChecksInTurn || executedActions.some((a) => a.type === 'standardChecks')) &&
+        ranStandardChecksCount === 0
       if (ranNonSkippedStandardChecks > 0) {
         if (stdFindings.length === 0) {
           memory.recordValidationRun(
@@ -2614,7 +2702,9 @@ export async function runAutonomous(
         url: post.url,
       })
 
-      const preRecordTriedKeys = ranZeroStandardChecks
+      const unlockZeroStandardChecksKey =
+        ranZeroStandardChecks && shouldSkipLockZeroStandardChecks
+      const preRecordTriedKeys = unlockZeroStandardChecksKey
         ? new Set(memory.triedActionKeys)
         : undefined
       memory.record(
@@ -2662,21 +2752,29 @@ export async function runAutonomous(
             'agentId' in a && a.agentId ? obs.elements.find((e) => e.id === a.agentId)?.sig : undefined,
         }
       )
-      if (ranZeroStandardChecks && preRecordTriedKeys) {
+      if (unlockZeroStandardChecksKey && preRecordTriedKeys) {
         for (const key of Array.from(memory.triedActionKeys)) {
           if (
             !preRecordTriedKeys.has(key) &&
             (/\bstandardChecks\b/i.test(key) ||
-              executedActions.every((a) => a.type === 'standardChecks'))
+              (executedActions.length > 0 &&
+                executedActions.every((a) => a.type === 'standardChecks')))
           ) {
             memory.triedActionKeys.delete(key)
           }
         }
       }
-      if (unlockRegEmailFillAfterRecord || unlockRegPasswordFillAfterRecord) {
+      if (
+        unlockRegEmailFillAfterRecord ||
+        unlockRegPasswordFillAfterRecord ||
+        unlockPublicEmailRetryAfterRecord
+      ) {
         const emailTokens = new Set<string>()
         const passwordTokens = new Set<string>()
         const submitTokens = new Set<string>()
+        if (unlockPublicEmailRetryAfterRecord && submissionAgentId) {
+          submitTokens.add(submissionAgentId)
+        }
         for (const el of [...obs.elements, ...post.elements]) {
           if (
             el.widget === 'email' ||
@@ -2691,7 +2789,7 @@ export async function runAutonomous(
           }
           if (
             isClickableObservedElement(el) &&
-            /\b(preview|register|submit|sign\s*up|create\s*account|join|next|continue|confirm)\b/i.test(
+            /\b(preview|register|submit|sign\s*up|create\s*account|join|next|continue|confirm|apply|send|save)\b/i.test(
               el.name || ''
             )
           ) {
@@ -2699,9 +2797,11 @@ export async function runAutonomous(
             if (el.sig) submitTokens.add(el.sig)
           }
         }
+        const shouldUnlockEmail =
+          unlockRegEmailFillAfterRecord || unlockPublicEmailRetryAfterRecord
         for (const key of Array.from(memory.triedActionKeys)) {
           const isEmailFillKey =
-            unlockRegEmailFillAfterRecord &&
+            shouldUnlockEmail &&
             /\bfill\b/i.test(key) &&
             (/\bemail\b/i.test(key) || Array.from(emailTokens).some((t) => key.includes(t)))
           const isPasswordFillKey =
@@ -2710,7 +2810,7 @@ export async function runAutonomous(
             (/\bpassword\b/i.test(key) || Array.from(passwordTokens).some((t) => key.includes(t)))
           const isSubmitClickKey =
             /\bclick\b/i.test(key) &&
-            (/\b(preview|register|submit)\b/i.test(key) ||
+            (/\b(preview|register|submit|apply|send|confirm)\b/i.test(key) ||
               Array.from(submitTokens).some((t) => key.includes(t)))
           if (isEmailFillKey || isPasswordFillKey || isSubmitClickKey) {
             memory.triedActionKeys.delete(key)
@@ -2823,52 +2923,45 @@ export async function runAutonomous(
       obs = post
       latestObs = post
 
-      const remainingEmptyProfileSections = isCompleteProfileGoal
-        ? (post.emptySections || []).filter(
-            (g) => !attemptedSectionTriggers.has(normalizeSectionKey(g.section))
-          ).length
-        : 0
-      const hasRemainingEmptyProfileSections =
-        isCompleteProfileGoal && post.dialogs.length === 0 && remainingEmptyProfileSections >= 2
+      const hasRemainingEmptyProfileSections = hasRemainingEmptySections(post)
 
       const allItemsTerminal =
         memory.scope.items.length > 0 &&
         memory.scope.items.every((i) => i.status !== 'pending' && i.status !== 'in_progress')
-      const hasPassedFormSubmit = memory.scope.items.some(
-        (i) => i.status === 'passed' && inferItemKind(i) === 'form_submit'
-      )
       if (
         allItemsTerminal &&
-        hasPassedFormSubmit &&
         !auth.isPostRegLoginVerify &&
         !regSubmitNeedsLoginVerify &&
         !hasRemainingEmptyProfileSections
       ) {
-        reason = 'goal_complete'
+        const SERVER_ERROR_CHECK_RE =
+          /something went wrong|server error|internal(?:\s+server)?\s+error|\bhttp\s+5\d{2}\b|\b(?:500|502|503|504)\b/i
+        const hasServerErrorFailedItem = memory.scope.items.some((item) => {
+          if (item.status !== 'failed') return false
+          if (item.note && SERVER_ERROR_CHECK_RE.test(item.note)) return true
+          for (const sid of item.evidenceStepIds ?? []) {
+            const stepFindings = findingsByStepId.get(sid) ?? []
+            if (
+              stepFindings.some(
+                (f) =>
+                  (f.request && f.request.status >= 500 && f.request.status <= 599) ||
+                  SERVER_ERROR_CHECK_RE.test(`${f.title} ${f.detail}`)
+              )
+            ) {
+              return true
+            }
+            const outcome = stepOutcomeById.get(sid)
+            if (outcome && outcome.verdict !== 'met' && SERVER_ERROR_CHECK_RE.test(outcome.detail)) {
+              return true
+            }
+          }
+          return false
+        })
+        reason = hasServerErrorFailedItem ? 'blocked_by_site_error' : 'goal_complete'
         break
       }
 
-      const isRegFormSubmitItem = (item: (typeof memory.scope.items)[number]) =>
-        /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+)?account|join)\b/i.test(
-          `${item.title} ${item.scenarios.join(' ')}`
-        )
-      const passedNonRegSubmitItem =
-        !isRegistrationGoal && !hasRemainingEmptyProfileSections
-          ? memory.scope.items.find(
-              (i) =>
-                i.status === 'passed' &&
-                inferItemKind(i) === 'form_submit' &&
-                !isRegFormSubmitItem(i)
-            )
-          : undefined
-      if (
-        passedNonRegSubmitItem &&
-        !pendingNotes.some((n) => n.includes('Primary form submission already succeeded'))
-      ) {
-        pendingNotes.push(
-          `Primary form submission already succeeded (${passedNonRegSubmitItem.id} passed). Do NOT re-open "Apply Now" or submit another form — finish the run now.`
-        )
-      }
+      maybePushFinalSubmitNote(post)
 
       const stall = memory.checkStall()
       if (stall === 'stuck') {

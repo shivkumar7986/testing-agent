@@ -49,13 +49,259 @@ const POSITIVE_FEEDBACK_RE =
   /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
 
 const ERROR_FEEDBACK_RE =
-  /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
+  /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
 
 const REG_EMAIL_VERIFICATION_RE =
   /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
 
 export const ACCOUNT_UNVERIFIED_RE =
   /(?:verify|confirm|activate)\s+(?:your\s+)?(?:email|account)|account\s+(?:is\s+)?(?:not\s+(?:yet\s+)?(?:verified|activated|active)|pending\s+(?:verification|activation|approval))|check\s+your\s+(?:email|inbox)|activation\s+(?:link|email)|verification\s+(?:link|email)/i
+
+export const HTTP200_SUBMISSION_REJECTION_RE =
+  /(?:email|e-mail|account|user|candidate|phone|mobile|record)\s+(?:id\s+|address\s+)?(?:is\s+)?already\s+(?:exist|exists|registered|applied|in\s+use|taken)|already\s+(?:applied|submitted|registered|exists?)|duplicate\s+(?:email|entry|application)|invalid\s+(?:security\s+code|captcha|verification\s+code|email|phone)|(?:wrong|incorrect)\s+(?:security\s+code|captcha|code)|security\s+code\s+(?:does\s+not\s+match|mismatch|invalid)/i
+
+const BENIGN_ALREADY_PROMPT_RE =
+  /^\s*already\s+registered\s*\?|\balready\s+registered\s*\?\s*(?:log\s*in|sign\s*in)|\bif\s+you(?:'ve|\s+have)?\s+already\s+(?:applied|registered|submitted)/i
+
+function isHttp200RejectionText(raw: string, maxLen = 600): boolean {
+  const txt = raw.replace(/\s+/g, ' ').trim()
+  if (txt.length < 4 || txt.length > maxLen) return false
+  if (ACCOUNT_UNVERIFIED_RE.test(txt)) return false
+  if (BENIGN_ALREADY_PROMPT_RE.test(txt)) return false
+  return HTTP200_SUBMISSION_REJECTION_RE.test(txt)
+}
+
+function cleanHttp200RejectionMessage(raw: string): string {
+  const cleaned = formatSiteError(raw)
+  if (cleaned) return cleaned
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 220)
+}
+
+async function findHttp200SubmissionRejection(
+  page: Page,
+  pre: Observation,
+  post: Observation,
+  postFeedback: PageFeedback
+): Promise<string | null> {
+  const rawToasts = (post as Observation & { toasts?: unknown }).toasts
+  const postToasts = Array.isArray(rawToasts)
+    ? rawToasts.filter((t): t is string => typeof t === 'string')
+    : []
+  const postInlineErrors = post.elements
+    .map((e) => e.inlineError || '')
+    .filter((s) => s.trim().length > 0)
+
+  const directCandidates = [
+    ...postFeedback.errors,
+    ...post.alerts,
+    ...postToasts,
+    ...postFeedback.statuses,
+    ...postFeedback.successes,
+    ...post.telemetry.dialogMessages,
+    ...(post.visibleValidationHints ?? []),
+    ...postInlineErrors,
+  ]
+  for (const candidate of directCandidates) {
+    if (isHttp200RejectionText(candidate)) {
+      return cleanHttp200RejectionMessage(candidate)
+    }
+  }
+
+  const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
+  const postSegments = (post.bodyTextSample || '')
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+  for (const seg of postSegments) {
+    if (isHttp200RejectionText(seg, 260)) {
+      return cleanHttp200RejectionMessage(seg)
+    }
+  }
+
+  const preKnownLower = [
+    pre.bodyTextSample || '',
+    ...pre.alerts,
+    ...pre.telemetry.dialogMessages,
+    ...(pre.visibleValidationHints ?? []),
+  ]
+    .join('\n')
+    .toLowerCase()
+
+  const domScan = await page
+    .evaluate(
+      ({ reSource, reFlags, unverifiedSource, unverifiedFlags, benignSource, benignFlags }) => {
+        const rejectRe = new RegExp(reSource, reFlags)
+        const unverifiedRe = new RegExp(unverifiedSource, unverifiedFlags)
+        const benignRe = new RegExp(benignSource, benignFlags)
+
+        const isMatch = (raw: string): boolean => {
+          const txt = raw.replace(/\s+/g, ' ').trim()
+          if (txt.length < 4 || txt.length > 260) return false
+          if (unverifiedRe.test(txt)) return false
+          if (benignRe.test(txt)) return false
+          return rejectRe.test(txt)
+        }
+        const isVis = (el: Element): boolean => {
+          const s = window.getComputedStyle(el)
+          if (
+            s.display === 'none' ||
+            s.visibility === 'hidden' ||
+            parseFloat(s.opacity || '1') <= 0.05
+          ) {
+            return false
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 1 && r.height > 1
+        }
+        const cleanText = (el: Element): string => {
+          const clone = el.cloneNode(true) as HTMLElement
+          clone
+            .querySelectorAll('button, a, script, style, noscript, svg, input, textarea, select, option')
+            .forEach((n) => n.remove())
+          return (clone.textContent || '').replace(/\s+/g, ' ').trim()
+        }
+        const isRedErrorColor = (el: Element): boolean => {
+          const color = window.getComputedStyle(el).color || ''
+          const m = color.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+          if (!m) return false
+          return Number(m[1]) >= 160 && Number(m[2]) <= 95 && Number(m[3]) <= 95
+        }
+
+        const explicitSel = [
+          '[role="alert"]',
+          '[role="status"]',
+          '[data-sonner-toast]',
+          '.Toastify__toast',
+          '.swal2-html-container',
+          '.swal2-title',
+          '.swal-text',
+          '.swal-title',
+          '.ant-message-notice',
+          '.el-message__content',
+          '.jq-toast-single',
+          '.iziToast-message',
+          '.noty_text',
+          '.alert',
+          '[class*="alert"]',
+          '[class*="toast"]',
+          '[class*="error"]',
+          '[class*="danger"]',
+          '[class*="warning"]',
+          '[class*="invalid"]',
+          '[id*="error"]',
+        ].join(', ')
+
+        const explicitMatches: string[] = []
+        const modalMatches: string[] = []
+        const seenExplicit = new Set<string>()
+        const seenModal = new Set<string>()
+
+        const addIfMatches = (arr: string[], seen: Set<string>, txt: string) => {
+          if (!isMatch(txt) || seen.has(txt)) return
+          seen.add(txt)
+          arr.push(txt)
+        }
+
+        for (const el of Array.from(document.querySelectorAll(explicitSel))) {
+          if (el.closest('button, a, script, style, noscript, svg')) continue
+          if (!isVis(el)) continue
+          const txt = cleanText(el)
+          if (txt.length <= 260) {
+            addIfMatches(explicitMatches, seenExplicit, txt)
+          } else {
+            for (const child of Array.from(
+              el.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
+            )) {
+              if (child.closest('button, a') || !isVis(child)) continue
+              addIfMatches(explicitMatches, seenExplicit, cleanText(child))
+            }
+          }
+        }
+
+        const modalContainers = new Set<Element>()
+        for (const el of Array.from(
+          document.querySelectorAll(
+            'dialog[open], [role="dialog"], [aria-modal="true"], .modal.show, .modal.in, .modal[style*="block"], .swal2-popup, .swal-modal, .bootbox'
+          )
+        )) {
+          if (isVis(el)) modalContainers.add(el)
+        }
+        for (const el of Array.from(
+          document.querySelectorAll(
+            'body > *, [class*="popup"], [class*="toast"], [class*="modal"], [class*="overlay"]'
+          )
+        )) {
+          if (el.matches('header, nav, footer, [role="navigation"], [role="banner"]')) continue
+          if (!isVis(el)) continue
+          const pos = window.getComputedStyle(el).position
+          if (pos === 'fixed' || pos === 'sticky') {
+            modalContainers.add(el)
+          }
+        }
+
+        for (const container of modalContainers) {
+          const containerTxt = cleanText(container)
+          if (containerTxt.length <= 260 && isMatch(containerTxt)) {
+            const red = isRedErrorColor(container)
+            addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, containerTxt)
+          }
+          for (const child of Array.from(
+            container.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
+          )) {
+            if (child.closest('button, a') || !isVis(child)) continue
+            const childTxt = cleanText(child)
+            if (childTxt.length > 260 || !isMatch(childTxt)) continue
+            const red = isRedErrorColor(child)
+            addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, childTxt)
+          }
+          const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+          let tn: Node | null
+          while ((tn = walker.nextNode())) {
+            const parentEl = tn.parentElement
+            if (
+              !parentEl ||
+              parentEl.closest('button, a, script, style, noscript, svg, input, textarea, select, option')
+            ) {
+              continue
+            }
+            if (!isVis(parentEl)) continue
+            const txt = (tn.textContent || '').replace(/\s+/g, ' ').trim()
+            if (!isMatch(txt)) continue
+            const red = isRedErrorColor(parentEl)
+            const target = red ? explicitMatches : modalMatches
+            if (target.some((existing) => existing.length <= 160 && existing.includes(txt))) continue
+            addIfMatches(target, red ? seenExplicit : seenModal, txt)
+          }
+        }
+
+        explicitMatches.sort((a, b) => a.length - b.length)
+        modalMatches.sort((a, b) => a.length - b.length)
+        return { explicitMatches, modalMatches }
+      },
+      {
+        reSource: HTTP200_SUBMISSION_REJECTION_RE.source,
+        reFlags: HTTP200_SUBMISSION_REJECTION_RE.flags,
+        unverifiedSource: ACCOUNT_UNVERIFIED_RE.source,
+        unverifiedFlags: ACCOUNT_UNVERIFIED_RE.flags,
+        benignSource: BENIGN_ALREADY_PROMPT_RE.source,
+        benignFlags: BENIGN_ALREADY_PROMPT_RE.flags,
+      }
+    )
+    .catch(() => ({ explicitMatches: [] as string[], modalMatches: [] as string[] }))
+
+  if (domScan.explicitMatches.length > 0) {
+    return cleanHttp200RejectionMessage(domScan.explicitMatches[0])
+  }
+  const openedNewModal = post.dialogs.length > pre.dialogs.length
+  const newModalMatch = domScan.modalMatches.find(
+    (m) => openedNewModal || !preKnownLower.includes(m.toLowerCase())
+  )
+  if (newModalMatch) {
+    return cleanHttp200RejectionMessage(newModalMatch)
+  }
+
+  return null
+}
 
 function normFeedbackMsg(s: string): string {
   return s.replace(/\s+/g, ' ').trim().toLowerCase()
@@ -131,7 +377,7 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
       const positiveRe =
         /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
       const errorHintRe =
-        /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
+        /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
       const regEmailVerifyRe =
         /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
 
@@ -197,7 +443,7 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
             const isRegEmailVerify =
               regEmailVerifyRe.test(txt) &&
               !isErrorStyled &&
-              !/\b(error|fail(?:ed|ure)?|invalid|already\s+(?:exists?|taken|registered|in\s+use)|denied|unauthorized)\b/i.test(
+              !/\b(error|fail(?:ed|ure)?|invalid|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|denied|unauthorized)\b/i.test(
                 txt
               )
             const roleAttr = (el.getAttribute('role') || '').toLowerCase()
@@ -967,81 +1213,94 @@ export async function verifyExpectation(
         submissionVerified: true,
         hasNewPositiveFeedback: true,
       }
-    } else if (
-      sameOriginMutatingSuccess.length > 0 ||
-      routeChangedCleanly ||
-      modalClosedWithPositive ||
-      (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
-    ) {
-      met = true
-      submissionVerdictOverride = 'met'
-      submissionVerified = true
-      const evParts: string[] = []
-      if (sameOriginMutatingSuccess.length > 0) {
-        const req = sameOriginMutatingSuccess[0]
-        evParts.push(`${req.method} HTTP ${req.status}`)
-      }
-      if (routeChangedCleanly) evParts.push(`navigated to ${post.pathname}`)
-      if (modalClosedWithPositive) evParts.push(`modal closed: "${newSuccesses[0]}"`)
-      detail = `Submitted "${label}" (${evParts.join('; ')})`
-    } else if (sameOriginMutatingReqs.length === 0) {
-      const nativeValidity = await page
-        .evaluate((formElAgentId) => {
-          const isVis = (el: Element | null): el is HTMLElement => {
-            if (!el) return false
-            const s = window.getComputedStyle(el)
-            const r = el.getBoundingClientRect()
-            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
-          }
-          let targetForm: HTMLFormElement | null = null
-          if (formElAgentId) {
-            const btn = document.querySelector(`[data-agent-id="${CSS.escape(formElAgentId)}"]`)
-            targetForm = btn?.closest('form') || null
-          }
-          if (!targetForm) {
-            const forms = Array.from(document.querySelectorAll('form')).filter((f) => isVis(f))
-            targetForm =
-              forms.find((f) => f.closest('[role="dialog"], .modal.show, dialog[open]')) ||
-              forms.find((f) =>
-                Array.from(f.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(
-                  isVis
-                )
-              ) ||
-              null
-          }
-          if (!targetForm) return { hasForm: false, valid: true, message: '' }
-          const valid = targetForm.checkValidity()
-          if (valid) return { hasForm: true, valid: true, message: '' }
-          const firstInvalid = Array.from(
-            targetForm.querySelectorAll('input, select, textarea')
-          ).find((el) => !(el as HTMLInputElement).validity?.valid) as HTMLInputElement | undefined
-          const labelTxt =
-            firstInvalid?.getAttribute('aria-label') ||
-            firstInvalid?.getAttribute('name') ||
-            firstInvalid?.getAttribute('placeholder') ||
-            ''
-          const msg = firstInvalid?.validationMessage || ''
-          return {
-            hasForm: true,
-            valid: false,
-            message: [labelTxt, msg].filter(Boolean).join(': ').slice(0, 120),
-          }
-        }, ctx.submitFormAgentId || '')
-        .catch(() => ({ hasForm: false, valid: true, message: '' }))
-
-      if (nativeValidity.hasForm && !nativeValidity.valid) {
+    } else {
+      const http200Rejection = await findHttp200SubmissionRejection(
+        page,
+        pre,
+        post,
+        postFeedback
+      )
+      if (http200Rejection) {
         met = false
         submissionVerdictOverride = 'not_met'
-        detail = `Blocked by native browser validation${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
+        submissionVerified = false
+        detail = `Website error: "${http200Rejection}"`
+      } else if (
+        sameOriginMutatingSuccess.length > 0 ||
+        routeChangedCleanly ||
+        modalClosedWithPositive ||
+        (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
+      ) {
+        met = true
+        submissionVerdictOverride = 'met'
+        submissionVerified = true
+        const evParts: string[] = []
+        if (sameOriginMutatingSuccess.length > 0) {
+          const req = sameOriginMutatingSuccess[0]
+          evParts.push(`${req.method} HTTP ${req.status}`)
+        }
+        if (routeChangedCleanly) evParts.push(`navigated to ${post.pathname}`)
+        if (modalClosedWithPositive) evParts.push(`modal closed: "${newSuccesses[0]}"`)
+        detail = `Submitted "${label}" (${evParts.join('; ')})`
+      } else if (sameOriginMutatingReqs.length === 0) {
+        const nativeValidity = await page
+          .evaluate((formElAgentId) => {
+            const isVis = (el: Element | null): el is HTMLElement => {
+              if (!el) return false
+              const s = window.getComputedStyle(el)
+              const r = el.getBoundingClientRect()
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+            }
+            let targetForm: HTMLFormElement | null = null
+            if (formElAgentId) {
+              const btn = document.querySelector(`[data-agent-id="${CSS.escape(formElAgentId)}"]`)
+              targetForm = btn?.closest('form') || null
+            }
+            if (!targetForm) {
+              const forms = Array.from(document.querySelectorAll('form')).filter((f) => isVis(f))
+              targetForm =
+                forms.find((f) => f.closest('[role="dialog"], .modal.show, dialog[open]')) ||
+                forms.find((f) =>
+                  Array.from(f.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(
+                    isVis
+                  )
+                ) ||
+                null
+            }
+            if (!targetForm) return { hasForm: false, valid: true, message: '' }
+            const valid = targetForm.checkValidity()
+            if (valid) return { hasForm: true, valid: true, message: '' }
+            const firstInvalid = Array.from(
+              targetForm.querySelectorAll('input, select, textarea')
+            ).find((el) => !(el as HTMLInputElement).validity?.valid) as HTMLInputElement | undefined
+            const labelTxt =
+              firstInvalid?.getAttribute('aria-label') ||
+              firstInvalid?.getAttribute('name') ||
+              firstInvalid?.getAttribute('placeholder') ||
+              ''
+            const msg = firstInvalid?.validationMessage || ''
+            return {
+              hasForm: true,
+              valid: false,
+              message: [labelTxt, msg].filter(Boolean).join(': ').slice(0, 120),
+            }
+          }, ctx.submitFormAgentId || '')
+          .catch(() => ({ hasForm: false, valid: true, message: '' }))
+
+        if (nativeValidity.hasForm && !nativeValidity.valid) {
+          met = false
+          submissionVerdictOverride = 'not_met'
+          detail = `Blocked by native browser validation${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
+        } else {
+          met = false
+          submissionVerdictOverride = 'unclear'
+          detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`
+        }
       } else {
         met = false
         submissionVerdictOverride = 'unclear'
-        detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`
+        detail = `Clicked "${label}" — submission request did not confirm completion (${diffSummary})`
       }
-    } else {
-      met = false
-      submissionVerdictOverride = 'unclear'
-      detail = `Clicked "${label}" — submission request did not confirm completion (${diffSummary})`
     }
   }
 

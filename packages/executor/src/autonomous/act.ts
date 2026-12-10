@@ -610,43 +610,88 @@ async function runScopedStandardChecks(
   const modalProbe: ModalStandardChecksProbe = await page
     .evaluate(
       ({ explicitSel, fallbackSel, requestedId }): ModalStandardChecksProbe => {
+        const fieldSel =
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
         const isDialogVis = (el: Element): boolean => {
-          if (el.getAttribute('aria-hidden') === 'true') return false
-          const s = window.getComputedStyle(el)
+          let cur: Element | null = el
+          while (cur && cur !== document.body && cur !== document.documentElement) {
+            if (cur.getAttribute('aria-hidden') === 'true') return false
+            if (
+              cur.hasAttribute('hidden') ||
+              cur.classList.contains('d-none') ||
+              cur.classList.contains('hidden')
+            ) {
+              return false
+            }
+            const cs = window.getComputedStyle(cur)
+            if (
+              cs.display === 'none' ||
+              cs.visibility === 'hidden' ||
+              parseFloat(cs.opacity || '1') <= 0.05
+            ) {
+              return false
+            }
+            cur = cur.parentElement
+          }
           const r = el.getBoundingClientRect()
-          return (
-            s.display !== 'none' &&
-            s.visibility !== 'hidden' &&
-            parseFloat(s.opacity || '1') > 0.05 &&
-            r.width > 120 &&
-            r.height > 80 &&
-            r.bottom > 0 &&
-            r.top < window.innerHeight
-          )
+          return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
+        }
+        const getEffZ = (d: Element): number => {
+          const z = parseInt(window.getComputedStyle(d).zIndex || '0', 10)
+          return Number.isFinite(z) ? z : 0
         }
         const pickTop = (list: Element[]): Element => {
-          let best = list[list.length - 1]
-          let bestZ = -Infinity
+          let maxZ = -Infinity
           for (const d of list) {
-            const z = parseInt(window.getComputedStyle(d).zIndex || '0', 10)
-            const effZ = Number.isFinite(z) ? z : 0
-            if (effZ >= bestZ) {
-              bestZ = effZ
-              best = d
-            }
+            const effZ = getEffZ(d)
+            if (effZ > maxZ) maxZ = effZ
           }
-          return best
+          const topLayer = list.filter((d) => getEffZ(d) === maxZ)
+          const withFields = topLayer.filter((d) =>
+            Boolean(d.querySelector('form') || d.querySelector(fieldSel))
+          )
+          const pool = withFields.length > 0 ? withFields : topLayer
+          return pool[pool.length - 1]
         }
 
-        let dialogs = Array.from(document.querySelectorAll(explicitSel)).filter(isDialogVis)
+        const requiredModalSel =
+          '[role="dialog"], [aria-modal="true"], dialog[open], .modal.show, .modal.in'
+        const combinedExplicitSel = explicitSel ? `${explicitSel}, ${requiredModalSel}` : requiredModalSel
+        let dialogs = Array.from(document.querySelectorAll(combinedExplicitSel)).filter(isDialogVis)
         if (dialogs.length === 0) {
-          dialogs = Array.from(document.querySelectorAll(fallbackSel)).filter((el) => {
+          const modalAndFallbackSel = fallbackSel ? `${fallbackSel}, .modal` : '.modal'
+          dialogs = Array.from(document.querySelectorAll(modalAndFallbackSel)).filter((el) => {
             if (!isDialogVis(el)) return false
             const s = window.getComputedStyle(el)
             const r = el.getBoundingClientRect()
             const z = parseInt(s.zIndex || '0', 10)
-            if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || z >= 50)) return true
-            return s.position === 'fixed' && r.width > 240 && r.height > 180
+            if (el.matches('.modal')) return r.height > 150
+            if (el.matches('[role="dialog"]') && (s.position === 'fixed' || z >= 50)) return true
+            return s.position === 'fixed' && r.width > 240 && r.height > 150
+          })
+        }
+        if (dialogs.length === 0) {
+          const cx = window.innerWidth / 2
+          const cy = window.innerHeight / 2
+          dialogs = Array.from(document.querySelectorAll('div, section, aside')).filter((el) => {
+            if (!isDialogVis(el)) return false
+            if (
+              el.matches(
+                'header, nav, footer, aside, main, [role="main"], [role="navigation"], [role="banner"], [role="contentinfo"], #root, #app, #__next'
+              ) ||
+              el.closest('header, nav, footer') ||
+              el.querySelector('main, [role="main"], footer')
+            ) {
+              return false
+            }
+            const s = window.getComputedStyle(el)
+            if (s.position !== 'fixed') return false
+            const z = parseInt(s.zIndex || '0', 10)
+            if (!Number.isFinite(z) || z < 20) return false
+            const r = el.getBoundingClientRect()
+            if (r.height <= 150 || r.width <= 240) return false
+            const coversCenter = r.left <= cx && r.right >= cx && r.top <= cy && r.bottom >= cy
+            return coversCenter || Boolean(el.querySelector('form'))
           })
         }
         if (dialogs.length === 0) {
@@ -656,7 +701,8 @@ async function runScopedStandardChecks(
         const topDialog = pickTop(dialogs)
         const isDisplayedInModal = (el: Element | null): boolean => {
           if (!el || (el !== topDialog && !topDialog.contains(el))) return false
-          if (el.closest('footer')) return false
+          const footerEl = el.closest('footer')
+          if (footerEl && footerEl !== topDialog && !topDialog.contains(footerEl)) return false
           let cur: Element | null = el
           while (cur) {
             if (cur.getAttribute('aria-hidden') === 'true') return false
@@ -674,12 +720,13 @@ async function runScopedStandardChecks(
             if (cur === topDialog) break
             cur = cur.parentElement
           }
+          if (window.getComputedStyle(el).display === 'contents') {
+            return el.children.length > 0
+          }
           const r = el.getBoundingClientRect()
           return r.width > 0 && r.height > 0
         }
 
-        const fieldSel =
-          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
         const modalForms = Array.from(topDialog.querySelectorAll('form')).filter((f) =>
           isDisplayedInModal(f)
         )
@@ -743,12 +790,15 @@ async function runScopedStandardChecks(
           const defaultSubmits = Array.from(
             scope.querySelectorAll('button:not([type="button"]):not([type="reset"])')
           ).filter(isEligibleBtn)
-          if (defaultSubmits.length > 0) return defaultSubmits[defaultSubmits.length - 1]
+          const labeledDefaults = defaultSubmits.filter((el) => submitLabelRe.test(getBtnLabel(el)))
+          if (labeledDefaults.length > 0) return labeledDefaults[labeledDefaults.length - 1]
 
           const labeledSubmits = Array.from(
             scope.querySelectorAll('button, input[type="button"], [role="button"], a.btn, a[class*="btn"]')
           ).filter((el) => isEligibleBtn(el) && submitLabelRe.test(getBtnLabel(el)))
           if (labeledSubmits.length > 0) return labeledSubmits[labeledSubmits.length - 1]
+
+          if (defaultSubmits.length > 0) return defaultSubmits[defaultSubmits.length - 1]
 
           return null
         }
@@ -812,6 +862,34 @@ async function runScopedStandardChecks(
           inline: 'nearest',
           behavior: 'instant' as ScrollBehavior,
         })
+        const btnRect = submitBtn.getBoundingClientRect()
+        const dlgRect = topDialog.getBoundingClientRect()
+        const visBottom = Math.min(
+          window.innerHeight,
+          dlgRect.bottom > 0 ? dlgRect.bottom : window.innerHeight
+        )
+        const visTop = Math.max(0, dlgRect.top)
+        if (btnRect.bottom > visBottom || btnRect.top < visTop) {
+          let cur: Element | null = submitBtn.parentElement
+          while (cur && cur !== document.documentElement) {
+            const cs = window.getComputedStyle(cur)
+            if (
+              (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cur === topDialog) &&
+              cur.scrollHeight > cur.clientHeight + 2
+            ) {
+              const cRect = cur.getBoundingClientRect()
+              const rNow = submitBtn.getBoundingClientRect()
+              const targetBottom = Math.min(window.innerHeight, cRect.bottom) - 16
+              const targetTop = Math.max(0, cRect.top) + 16
+              if (rNow.bottom > targetBottom) {
+                cur.scrollTop += rNow.bottom - targetBottom
+              } else if (rNow.top < targetTop) {
+                cur.scrollTop -= targetTop - rNow.top
+              }
+            }
+            cur = cur.parentElement
+          }
+        }
 
         let scopedAgentId = submitBtn.getAttribute('data-agent-id') || ''
         let stampedTempId = false

@@ -217,7 +217,7 @@ export const AutonomousConfig = z.object({
   budget: AutonomousBudget.default({}),
   safety: SafetyConfig.default({}),
   routing: ModelRoutingConfig.optional(),
-  vision: z.enum(['off', 'on_demand']).default('off'),
+  vision: z.enum(['off', 'on_demand', 'always']).default('on_demand'),
   recordVideo: z.boolean().default(true),
   viewport: z.enum(['desktop', 'tablet', 'mobile']).default('desktop'),
   formValidation: z.enum(['auto', 'always', 'off']).default('auto'),
