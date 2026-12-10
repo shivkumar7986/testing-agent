@@ -171,6 +171,8 @@ export interface Observation {
   crossOriginFrames: string[]
   truncatedRegions?: Partial<Record<ElementRegion, number>>
   challenge?: ChallengeInfo
+  uncheckedCandidateCheckboxes?: string[]
+  visibleValidationHints?: string[]
   fingerprint: string
   structuralFp: string
   telemetry: TelemetrySnapshot
@@ -3099,6 +3101,50 @@ export async function observe(
       }))
     : undefined
 
+  const candidateCheckboxRe = /(?:agree|accept|terms|policy|confirm|condition|work|service|skill)/i
+  const uncheckedCandidateCheckboxes: string[] = []
+  const seenCheckboxLabels = new Set<string>()
+  for (const el of allElements) {
+    if (uncheckedCandidateCheckboxes.length >= 5) break
+    if (el.role !== 'checkbox' && el.widget !== 'checkbox' && el.widget !== 'switch') continue
+    if (el.state.checked === true || el.state.enabled === false) continue
+    const rawLabel = `${el.name || ''} ${el.rowContext || ''}`.replace(/\s+/g, ' ').trim()
+    if (!rawLabel || !candidateCheckboxRe.test(rawLabel)) continue
+    const concise = (el.name || el.rowContext || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+    if (!concise || seenCheckboxLabels.has(concise.toLowerCase())) continue
+    seenCheckboxLabels.add(concise.toLowerCase())
+    uncheckedCandidateCheckboxes.push(concise)
+  }
+
+  const infoA11yRe = /^(?:\[?info\]?[:\s-]|info\b[:\s-]|accessibility\b|non-semantic\b)/i
+  const visibleValidationHints: string[] = []
+  const seenHints = new Set<string>()
+  const pushHint = (raw: string | undefined) => {
+    if (!raw || visibleValidationHints.length >= 3) return
+    const clean = (vault ? vault.scrub(raw) : raw).replace(/\s+/g, ' ').trim()
+    if (clean.length < 3 || clean.length > 140) return
+    if (infoA11yRe.test(clean)) return
+    const key = clean.toLowerCase()
+    if (seenHints.has(key)) return
+    seenHints.add(key)
+    visibleValidationHints.push(clean)
+  }
+  for (const el of allElements) {
+    if (visibleValidationHints.length >= 3) break
+    pushHint(el.inlineError)
+    pushHint(el.constraints?.validationMessage)
+  }
+  for (const form of mainRaw.forms) {
+    if (visibleValidationHints.length >= 3) break
+    for (const inv of form.invalidFields || []) {
+      pushHint(inv.reason)
+    }
+  }
+  for (const alert of mergedAlerts) {
+    if (visibleValidationHints.length >= 3) break
+    pushHint(alert)
+  }
+
   return {
     url: mainRaw.url,
     pathname: mainRaw.pathname,
@@ -3127,6 +3173,8 @@ export async function observe(
     crossOriginFrames,
     ...(truncatedRegions ? { truncatedRegions } : {}),
     ...(mainRaw.challenge?.detected ? { challenge: mainRaw.challenge } : {}),
+    ...(uncheckedCandidateCheckboxes.length ? { uncheckedCandidateCheckboxes } : {}),
+    ...(visibleValidationHints.length ? { visibleValidationHints } : {}),
     fingerprint,
     structuralFp,
     telemetry: telemetrySnap,
@@ -3296,6 +3344,21 @@ export function serializeObservation(
         : ''
       lines.push(`FORM_STATUS ${f.id}: ${btnPart} | ${missPart}${emptyPart}${invalidPart}${pwdPart}`)
     }
+  }
+  const hasDisabledNextBtn = obs.forms.some((f) => Boolean(f.nextBtn && !f.nextBtn.enabled))
+  if (hasDisabledNextBtn && (obs.uncheckedCandidateCheckboxes?.length || obs.visibleValidationHints?.length)) {
+    const hintBits: string[] = []
+    if (obs.uncheckedCandidateCheckboxes?.length) {
+      hintBits.push(
+        `unchecked_candidates=[${obs.uncheckedCandidateCheckboxes.map((c) => `"${esc(c)}"`).join(', ')}]`
+      )
+    }
+    if (obs.visibleValidationHints?.length) {
+      hintBits.push(
+        `validation_hints=[${obs.visibleValidationHints.map((h) => `"${esc(h)}"`).join(', ')}]`
+      )
+    }
+    lines.push(`DISABLED_HINTS: ${hintBits.join(' | ')}`)
   }
   if (obs.emptySections && obs.emptySections.length > 0) {
     const gapText = obs.emptySections

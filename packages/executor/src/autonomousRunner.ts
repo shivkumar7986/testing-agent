@@ -1181,18 +1181,42 @@ export async function runAutonomous(
           break
         }
 
-        if (res.error) {
+        const isProgressionSubmitClick =
+          action.type === 'click' &&
+          /^(?:preview|register|submit|confirm|next|continue)$/i.test((targetEl?.name || '').trim())
+        const isSkippedDisabledSummary = /skipped\s*\(disabled\)/i.test(res.summary || '')
+
+        if (res.error || (isProgressionSubmitClick && isSkippedDisabledSummary)) {
           lastFailedAction = action
-          const scrubbedErr = opts.vault.scrub(res.error)
+          const scrubbedErr = opts.vault.scrub(res.error || res.summary || 'skipped (disabled)')
+          const isDisabledProgressionBtn =
+            isProgressionSubmitClick && /disabled/i.test(`${scrubbedErr} ${res.summary || ''}`)
           const isStalePostMutationDisable = mutatedInTurn && /\bDISABLED\b/.test(scrubbedErr)
           if (
+            !isDisabledProgressionBtn &&
             !isStalePostMutationDisable &&
-            !/Secret placeholder not configured/i.test(res.error) &&
+            !/Secret placeholder not configured/i.test(res.error || '') &&
             /DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)
           ) {
             memory.markHardBlocked(currentObs.structuralFp, action, targetSig, actionContainerSig)
           }
-          pendingNotes.push(`Action error: ${scrubbedErr}. Try another element, value, or mark item blocked/failed.`)
+          if (isDisabledProgressionBtn) {
+            const btnName = (targetEl?.name || 'Submit').trim()
+            const checkboxHints = (currentObs.uncheckedCandidateCheckboxes || []).slice(0, 5)
+            const errorHints = (currentObs.visibleValidationHints || []).slice(0, 3)
+            const detailParts: string[] = []
+            if (checkboxHints.length > 0) {
+              detailParts.push(`Unchecked candidate checkboxes: [${checkboxHints.map((c) => `"${c}"`).join(', ')}].`)
+            }
+            if (errorHints.length > 0) {
+              detailParts.push(`Visible error/helper hints: [${errorHints.map((h) => `"${h}"`).join(', ')}].`)
+            }
+            pendingNotes.push(
+              `"${btnName}" is currently disabled. ${detailParts.join(' ')} Check any required/agreement checkbox or fix any visible error/length/format rule, then click "${btnName}" once enabled.`
+            )
+          } else {
+            pendingNotes.push(`Action error: ${scrubbedErr}. Try another element, value, or mark item blocked/failed.`)
+          }
           if (actionIdx < decision.actions.length - 1) {
             batchTruncated = true
             const skipped = decision.actions
