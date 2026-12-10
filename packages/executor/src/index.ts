@@ -71,6 +71,14 @@ export class SecretVault {
     return out
   }
 
+  keyFor(value: string): string | undefined {
+    if (!value || !value.trim()) return undefined
+    for (const [k, v] of this.#m) {
+      if (v === value) return k
+    }
+    return undefined
+  }
+
   toJSON() { return '[secret vault]' }
 }
 

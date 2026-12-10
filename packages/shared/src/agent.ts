@@ -346,6 +346,7 @@ export const TerminationReason = z.enum([
   'stuck',
   'auth_lost',
   'blocked_by_challenge',
+  'blocked_by_site_error',
   'llm_failure',
   'policy_halt',
   'cancelled',

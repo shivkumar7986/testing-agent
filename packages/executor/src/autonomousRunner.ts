@@ -383,9 +383,31 @@ export async function runAutonomous(
       if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
     }
     const seenFindingKeys = new Set<string>()
+    const findingsByStepId = new Map<
+      string,
+      Array<{
+        title: string
+        detail: string
+        category: string
+        severity: string
+        request?: { method: string; url: string; status: number }
+      }>
+    >()
+    const stepOutcomeById = new Map<string, { verdict: string; detail: string; url: string }>()
     const emitUniqueFindings = async (list: Finding[]) => {
       const fresh: Finding[] = []
       for (const f of list) {
+        if (f.stepId) {
+          const arr = findingsByStepId.get(f.stepId) ?? []
+          arr.push({
+            title: f.title,
+            detail: f.detail,
+            category: f.category,
+            severity: f.severity,
+            ...(f.evidence?.request ? { request: f.evidence.request } : {}),
+          })
+          findingsByStepId.set(f.stepId, arr)
+        }
         const key = `${f.category}|${f.title}`
         if (seenFindingKeys.has(key)) continue
         seenFindingKeys.add(key)
@@ -763,21 +785,143 @@ export async function runAutonomous(
           stepIndex--
           continue
         }
-        const hadForcedOpenItems = open.length > 0
         const finishVisibleErr = auth.extractVisibleFieldValidationError(obs)
+        const SERVER_ERROR_RE = /something went wrong|server error|internal error|\b500\b|\b502\b|\b503\b/i
+        const serverErrorByItemId = new Map<string, { stepId: string; url: string; note: string }>()
+
+        for (const item of open) {
+          const evidenceIds = item.evidenceStepIds ?? []
+          for (let idx = evidenceIds.length - 1; idx >= 0; idx--) {
+            const sid = evidenceIds[idx]
+            const outcome = stepOutcomeById.get(sid)
+            if (!outcome || outcome.verdict === 'met') continue
+            const stepFindings = findingsByStepId.get(sid) ?? []
+
+            let matchedNote: string | undefined
+            for (const f of stepFindings) {
+              if (f.request && f.request.status >= 500 && f.request.status <= 599) {
+                const reqPath = normalizeRoutePath(f.request.url, outcome.url || obs.url)
+                matchedNote = `Server error: ${f.request.method.toUpperCase()} ${reqPath} returned ${f.request.status} at ${sid}`
+                break
+              }
+              if (f.category === 'console_network' || /\bHTTP\s+5\d{2}\b/i.test(f.title)) {
+                const blob = `${f.title} ${f.detail}`
+                const statusMatch = blob.match(/\b(5\d{2})\b/)
+                if (statusMatch) {
+                  const reqMatch = blob.match(/\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)/i)
+                  if (reqMatch) {
+                    const reqPath = normalizeRoutePath(reqMatch[2], outcome.url || obs.url)
+                    matchedNote = `Server error: ${reqMatch[1].toUpperCase()} ${reqPath} returned ${statusMatch[1]} at ${sid}`
+                  } else {
+                    matchedNote = `Server error: ${f.title} at ${sid}`
+                  }
+                  break
+                }
+              }
+            }
+
+            if (!matchedNote) {
+              const alertHit =
+                (outcome.detail && SERVER_ERROR_RE.test(outcome.detail) ? outcome.detail : undefined) ||
+                stepFindings.find((f) => SERVER_ERROR_RE.test(`${f.title} ${f.detail}`))?.detail ||
+                (idx === evidenceIds.length - 1
+                  ? (finishVisibleErr && SERVER_ERROR_RE.test(finishVisibleErr)
+                      ? finishVisibleErr
+                      : obs.alerts.find((a) => SERVER_ERROR_RE.test(a)))
+                  : undefined)
+              if (alertHit) {
+                const cleanAlert = alertHit.replace(/^Server error:\s*/i, '').trim()
+                matchedNote = `Server error: "${cleanAlert}" at ${sid}`
+              }
+            }
+
+            if (matchedNote) {
+              serverErrorByItemId.set(item.id, {
+                stepId: sid,
+                url: outcome.url || obs.url,
+                note: matchedNote,
+              })
+              break
+            }
+          }
+        }
+
+        let hasSiteServerError = false
+        let hadForceBlockedItems = false
+
         for (const i of open) {
           const isMutatingSubmission = inferItemKind(i) === 'form_submit'
-          const lastNonMet = memory.getLastNonMetDetailForItem(i)
+          if (alreadyAppliedVisible && isMutatingSubmission) {
+            hadForceBlockedItems = true
+            memory.transition(i.id, 'blocked', {
+              reason:
+                'Already applied/completed for this account before submission (status already showed "Applied" after login), so the application form did not open in this run.',
+              force: true,
+            })
+            continue
+          }
+
+          const serverErr = serverErrorByItemId.get(i.id)
+          if (serverErr) {
+            hasSiteServerError = true
+            memory.transition(i.id, 'failed', {
+              stepId: serverErr.stepId,
+              reason: serverErr.note,
+              force: true,
+            })
+            continue
+          }
+
+          const currentIdx = memory.scope.items.findIndex((item) => item.id === i.id)
+          const evidenceIds = i.evidenceStepIds ?? []
+
+          if (evidenceIds.length === 0) {
+            hadForceBlockedItems = true
+            const earlierFailed = memory.scope.items.find(
+              (item, idx) => idx < currentIdx && serverErrorByItemId.has(item.id)
+            )
+            memory.transition(i.id, 'blocked', {
+              reason: earlierFailed
+                ? `Not reached because "${earlierFailed.title}" failed`
+                : 'Not attempted before finish',
+              force: true,
+            })
+            continue
+          }
+
+          const allOwnStepsMet = evidenceIds.every(
+            (sid) => stepOutcomeById.get(sid)?.verdict === 'met'
+          )
+          if (i.risk === 'mutating' && allOwnStepsMet) {
+            const ownLastUrl = stepOutcomeById.get(evidenceIds[evidenceIds.length - 1])?.url || obs.url
+            const ownPath = normalizeRoutePath(ownLastUrl, obs.url)
+            const laterServerFailed = memory.scope.items.find((laterItem, idx) => {
+              if (idx <= currentIdx || laterItem.risk !== 'mutating') return false
+              const laterErr = serverErrorByItemId.get(laterItem.id)
+              if (!laterErr) return false
+              return normalizeRoutePath(laterErr.url, obs.url) === ownPath
+            })
+            if (laterServerFailed) {
+              memory.transition(i.id, 'passed', {
+                reason: `Completed; flow progressed to "${laterServerFailed.title}"`,
+                force: true,
+              })
+              continue
+            }
+          }
+
+          hadForceBlockedItems = true
+          const lastSid = evidenceIds[evidenceIds.length - 1]
+          const lastOutcome = lastSid ? stepOutcomeById.get(lastSid) : undefined
+          const ownDetail =
+            (lastOutcome && lastOutcome.verdict !== 'met' ? lastOutcome.detail : undefined) ||
+            memory.getLastNonMetDetailForItem(i)
           const isGenericNonMet =
-            !lastNonMet || /UI state did not change|skipped\s*[—-]\s*already tried/i.test(lastNonMet)
+            !ownDetail || /UI state did not change|skipped\s*[—-]\s*already tried/i.test(ownDetail)
           const blockNote =
-            alreadyAppliedVisible && isMutatingSubmission
-              ? 'Already applied/completed for this account before submission (status already showed "Applied" after login), so the application form did not open in this run.'
-              : finishVisibleErr && isGenericNonMet
-                ? `Website error: "${finishVisibleErr}"`
-                : !i.evidenceStepIds || i.evidenceStepIds.length === 0
-                  ? 'Not attempted before finish'
-                  : lastNonMet || 'Not confirmed passed before finish'
+            finishVisibleErr && isGenericNonMet
+              ? `Website error: "${finishVisibleErr}"`
+              : ownDetail || 'Not confirmed passed before finish'
           memory.transition(i.id, 'blocked', { reason: blockNote, force: true })
         }
         const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
@@ -809,7 +953,13 @@ export async function runAutonomous(
             evidence: {},
           }))
         await emitUniqueFindings(finishModelFindings)
-        memory.record(
+        stepOutcomeById.set(stepId, {
+        verdict: verify.verdict,
+        detail: verify.detail,
+        url: post.url,
+      })
+
+      memory.record(
           obs.fingerprint,
           [finishAction],
           post.fingerprint,
@@ -839,7 +989,11 @@ export async function runAutonomous(
         })
         await hooks.onChecklist?.(memory.scope)
         await hooks.onBudget?.(budget.snapshot())
-        reason = hadForcedOpenItems ? 'finished_with_open_items' : 'goal_complete'
+        reason = hasSiteServerError
+          ? 'blocked_by_site_error'
+          : hadForceBlockedItems
+            ? 'finished_with_open_items'
+            : 'goal_complete'
         break
       }
 
@@ -2272,13 +2426,26 @@ export async function runAutonomous(
       lastVerdict = verify.verdict
 
       for (const cap of stepCaptures) {
-        const safeAction: AgentAction =
-          cap.action.type === 'fill' && cap.action.value !== undefined
-            ? {
-                ...cap.action,
-                value: cap.isPassword ? '[secret]' : opts.vault.scrub(cap.action.value),
-              }
-            : cap.action
+        let safeAction: AgentAction = cap.action
+        if (cap.action.type === 'fill') {
+          if (cap.action.valueRef) {
+            const { value: _dropped, ...rest } = cap.action
+            safeAction = rest
+          } else {
+            const matchedKey =
+              typeof cap.action.value === 'string'
+                ? opts.vault.keyFor(cap.action.value)
+                : undefined
+            if (matchedKey) {
+              const { value: _dropped, ...rest } = cap.action
+              safeAction = { ...rest, valueRef: `secret:${matchedKey}` }
+            } else if (cap.isPassword) {
+              safeAction = { ...cap.action, value: '[secret]' }
+            } else if (cap.action.value !== undefined) {
+              safeAction = { ...cap.action, value: opts.vault.scrub(cap.action.value) }
+            }
+          }
+        }
         recordedSteps.push({
           stepId,
           url: cap.url,
@@ -2355,6 +2522,12 @@ export async function runAutonomous(
         /regist|sign[-_]?up|onboard|wizard/i.test(`${opts.config.goal} ${obs.pathname}`)
 
       const loggedDecision: AgentDecision = { ...decision, expect: effectiveExpect }
+
+      stepOutcomeById.set(stepId, {
+        verdict: verify.verdict,
+        detail: verify.detail,
+        url: post.url,
+      })
 
       memory.record(
         obs.structuralFp,

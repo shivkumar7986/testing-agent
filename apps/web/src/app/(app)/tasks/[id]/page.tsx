@@ -19,6 +19,8 @@ function formatTerminationReason(reason?: string | null, status?: string): strin
       return status === 'passed' ? 'Completed' : 'Finished (incomplete checks)'
     case 'finished_with_open_items':
       return 'Finished (incomplete checks)'
+    case 'blocked_by_site_error':
+      return 'Site server error'
     case 'llm_failure':
       return 'AI response error'
     case 'budget_steps':

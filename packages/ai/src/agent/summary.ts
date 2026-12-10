@@ -113,6 +113,8 @@ function reasonToPlainText(reason?: string | null): string {
       return 'The user session expired or logged out mid-run.'
     case 'blocked_by_challenge':
       return 'The page showed a security check (CAPTCHA or 2FA) that blocked automated testing.'
+    case 'blocked_by_site_error':
+      return 'Stopped because the target website returned a server error.'
     case 'llm_failure':
       return 'The AI assistant encountered repeated response errors during the run.'
     case 'cancelled':

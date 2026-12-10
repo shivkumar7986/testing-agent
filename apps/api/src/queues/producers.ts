@@ -348,6 +348,7 @@ async function executeAutonomousRun(params: {
   const AUTO_CASE_ID = '00000000-0000-4000-8000-000000000002'
   let totalSteps = 0
   let passedSteps = 0
+  let internalSteps = 0
   let activeRoleSlug = runRoleSlug
   let activeCredentialId: string | undefined = primaryCredId
   let ephemeralCustomSession = false
@@ -771,12 +772,15 @@ async function executeAutonomousRun(params: {
       },
       onStep: async (ev) => {
         const isInternal = Boolean(ev.internal || ev.executedActionsCount === 0)
+        const isFinishStep = ev.decision.actions.some((a) => a.type === 'finish')
         const status: 'passed' | 'failed' | 'skipped' = isInternal
           ? 'skipped'
           : ev.verify.verdict === 'met'
             ? 'passed'
             : 'failed'
-        if (!isInternal) {
+        if (isInternal) {
+          internalSteps++
+        } else if (!isFinishStep) {
           totalSteps++
           if (status === 'passed') passedSteps++
         }
@@ -947,6 +951,7 @@ async function executeAutonomousRun(params: {
     unresolved,
     totalSteps,
     passedSteps,
+    internalSteps,
     findingsCount: findings.length,
     ...(videoUrl ? { videoUrl } : {}),
     overview,

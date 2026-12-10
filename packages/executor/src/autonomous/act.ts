@@ -2294,7 +2294,14 @@ async function executeAction(
         action.valueRef === 'secret:reg.password' ||
         elInfo?.widget === 'password' ||
         inputMeta.inputType === 'password'
-      const displayVal = isSensitiveField ? '[secret]' : vault.scrub(rawVal).slice(0, 60)
+      const displayVal = isSensitiveField
+        ? '[secret]'
+        : (() => {
+            const scrubbed = vault.scrub(rawVal)
+            return rawVal.length > 60
+              ? `${scrubbed.slice(0, 60)}… [${rawVal.length} chars]`
+              : scrubbed.slice(0, 60)
+          })()
       return {
         stale: false,
         locator: captured,
