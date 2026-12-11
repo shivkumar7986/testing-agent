@@ -62,7 +62,7 @@ export function TestedList({
   forceExpandAll = false,
 }: TestedListProps) {
   const [filter, setFilter] = useState<'all' | 'failed' | 'untested' | 'passed'>('all')
-  const [localExpandedId, setLocalExpandedId] = useState<string | null | undefined>(undefined)
+  const [localExpandedId, setLocalExpandedId] = useState<string | null>(null)
   const [openShots, setOpenShots] = useState<Record<string, boolean>>({})
   const [showInternalByItem, setShowInternalByItem] = useState<Record<string, boolean>>({})
 
@@ -84,10 +84,6 @@ export function TestedList({
         }
         return it.status === 'passed'
       })
-
-  const defaultExpandedId = (
-    filtered.find((i) => i.status === 'failed' || i.status === 'blocked') || filtered[0]
-  )?.id
 
   const handleToggle = (id: string, currentlyOpen: boolean) => {
     const next = currentlyOpen ? null : id
@@ -137,11 +133,7 @@ export function TestedList({
         </div>
       ) : (
         filtered.map((item) => {
-          const isOpen = forceExpandAll
-            ? true
-            : activeExpanded === undefined
-              ? item.id === defaultExpandedId
-              : activeExpanded === item.id
+          const isOpen = forceExpandAll ? true : activeExpanded === item.id
           const meta = STATUS_META[item.status] || STATUS_META.pending
           const showInternal = Boolean(showInternalByItem[item.id])
           const visibleSteps = showInternal

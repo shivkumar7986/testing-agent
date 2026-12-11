@@ -24,7 +24,10 @@ import {
   isValidationCheckLog,
   summarizeValidationCoverage,
 } from '@/components/domain/ValidationCoverageCard'
-import { MinorSuggestionsCard } from '@/components/domain/MinorSuggestionsCard'
+import {
+  MinorSuggestionsCard,
+  groupMinorSuggestions,
+} from '@/components/domain/MinorSuggestionsCard'
 import { VerdictBanner } from '@/components/domain/report/VerdictBanner'
 import { Scorecard } from '@/components/domain/report/Scorecard'
 import { TestedList } from '@/components/domain/report/TestedList'
@@ -1083,7 +1086,7 @@ export function RunExecutionView({
     variant === 'report' || isFinishedRun(run.status) ? 'summary' : 'tested'
   )
   const [bugCategoryFilter, setBugCategoryFilter] = useState<string>('all')
-  const [expandedItemId, setExpandedItemId] = useState<string | null | undefined>(undefined)
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null)
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null)
   const [showOtherObservations, setShowOtherObservations] = useState(false)
   const [showLiveStream, setShowLiveStream] = useState(true)
@@ -1193,6 +1196,18 @@ export function RunExecutionView({
       }),
     [run, findingsList, overview]
   )
+
+  const minorSuggestionCount = useMemo(
+    () =>
+      groupMinorSuggestions(
+        reportModel.infoFindings,
+        run.stepLogs || [],
+        fallbackPath
+      ).reduce((acc, pg) => acc + pg.suggestions.length, 0),
+    [reportModel.infoFindings, run.stepLogs, fallbackPath]
+  )
+  const otherObservationsCount =
+    reportModel.otherObservations.length + minorSuggestionCount
 
   const primarySteps = useMemo(
     () => (run.stepLogs || []).filter((log) => !isValidationCheckLog(log)),
@@ -2065,7 +2080,11 @@ export function RunExecutionView({
             <button
               key={t.id}
               type="button"
-              onClick={() => setActiveTab(t.id)}
+              onClick={() => {
+                setExpandedItemId(null)
+                setShowOtherObservations(false)
+                setActiveTab(t.id)
+              }}
               className={cn(
                 'pb-2.5 text-[13px] font-medium border-b-2 transition-colors shrink-0 cursor-pointer',
                 activeTab === t.id
@@ -2160,10 +2179,7 @@ export function RunExecutionView({
                   websiteName={run.websiteName}
                 />
 
-                {/* 2. Scorecard (4 KPIs) */}
-                <Scorecard stats={reportModel.stats} />
-
-                {/* 3. Preserved 1-Row Form Validation Summary Strip */}
+                {/* 2. Preserved 1-Row Form Validation Summary Strip */}
                 {valTotal > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
                     <div className="flex flex-wrap items-center gap-2.5 min-w-0 text-[13px]">
@@ -2199,7 +2215,7 @@ export function RunExecutionView({
                   </div>
                 )}
 
-                {/* 4. What we tested */}
+                {/* 3. What we tested */}
                 {reportModel.tested.length > 0 && (
                   <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
                     <div className="flex items-center justify-between gap-2">
@@ -2208,7 +2224,10 @@ export function RunExecutionView({
                       </h3>
                       <button
                         type="button"
-                        onClick={() => setActiveTab('tested')}
+                        onClick={() => {
+                          setExpandedItemId(null)
+                          setActiveTab('tested')
+                        }}
                         className="text-[12px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
                       >
                         See all steps →
@@ -2262,95 +2281,6 @@ export function RunExecutionView({
                     </div>
                   </section>
                 )}
-
-                {/* 5. Top Issues (max 3) */}
-                {reportModel.topIssues.length > 0 && (
-                  <section className="space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-[14px] font-semibold text-[var(--text)]">
-                        {reportModel.issues.length > 3
-                          ? `Top issues (${reportModel.topIssues.length} of ${reportModel.issues.length})`
-                          : `Top issues (${reportModel.topIssues.length})`}
-                      </h3>
-                      {reportModel.issues.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('issues')}
-                          className="text-[12px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
-                        >
-                          View all issues →
-                        </button>
-                      )}
-                    </div>
-                    <div className="space-y-3">
-                      {reportModel.topIssues.map((iss) => (
-                        <IssueCard
-                          key={iss.key}
-                          issue={iss}
-                          onViewStep={(logId) => jumpToActivityStep(logId)}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                {/* 6. Could not be tested (amber, never framed as product bugs) */}
-                {reportModel.notTested.length > 0 && (
-                  <section className="rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-5 space-y-3">
-                    <div className="flex items-start gap-2.5">
-                      <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                      <div>
-                        <h3 className="text-[14px] font-semibold text-[var(--text)]">
-                          Could not be tested ({reportModel.notTested.length})
-                        </h3>
-                        <p className="text-[12px] text-[var(--text-muted)]">
-                          These checks did not run to completion due to a missing prerequisite or external blocker — they are not counted as website bugs.
-                        </p>
-                      </div>
-                    </div>
-                    <ul className="space-y-2">
-                      {reportModel.notTested.map((nt) => (
-                        <li
-                          key={nt.id}
-                          className="rounded-lg border border-amber-500/25 bg-[var(--surface)] px-3.5 py-2.5 text-[12.5px] space-y-0.5"
-                        >
-                          <div className="font-semibold text-[var(--text)]">{nt.title}</div>
-                          <div className="text-[var(--text-muted)]">{nt.reason}</div>
-                        </li>
-                      ))}
-                    </ul>
-                  </section>
-                )}
-
-                {/* 7. Recommended next steps */}
-                <section className="rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)]/40 p-5 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <h3 className="text-[14px] font-semibold text-[var(--text)]">
-                      Recommended next steps
-                    </h3>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('tested')}
-                        className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)] cursor-pointer"
-                      >
-                        What was tested
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('issues')}
-                        className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--hover-row)] cursor-pointer"
-                      >
-                        Issues ({reportModel.issues.length})
-                      </button>
-                    </div>
-                  </div>
-                  <ul className="space-y-1.5 text-[13px] text-[var(--text-muted)] list-disc pl-5">
-                    {reportModel.nextSteps.map((step, idx) => (
-                      <li key={idx}>{step}</li>
-                    ))}
-                  </ul>
-                </section>
               </>
             )}
           </div>
@@ -2451,7 +2381,7 @@ export function RunExecutionView({
               </div>
             )}
 
-            {(reportModel.otherObservations.length > 0 || reportModel.infoFindings.length > 0) && (
+            {otherObservationsCount > 0 && (
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
                 <button
                   type="button"
@@ -2465,10 +2395,7 @@ export function RunExecutionView({
                     ) : (
                       <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
                     )}
-                    <span>
-                      Other observations (
-                      {reportModel.otherObservations.length + reportModel.infoFindings.length})
-                    </span>
+                    <span>Other observations ({otherObservationsCount})</span>
                     <span className="text-[11.5px] font-normal text-[var(--text-muted)]">
                       minor notices &amp; accessibility suggestions
                     </span>
@@ -2476,7 +2403,7 @@ export function RunExecutionView({
                 </button>
 
                 {showOtherObservations && (
-                  <div className="border-t border-[var(--border)] p-4 space-y-4">
+                  <div className="border-t border-[var(--border)] p-4 space-y-3 bg-[var(--surface-elevated)]/20">
                     {reportModel.otherObservations.length > 0 && (
                       <div className="space-y-3">
                         {reportModel.otherObservations.map((obsItem) => (
