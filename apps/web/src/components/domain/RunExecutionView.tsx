@@ -1087,6 +1087,10 @@ export function RunExecutionView({
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null)
   const [showOtherObservations, setShowOtherObservations] = useState(false)
   const [showLiveStream, setShowLiveStream] = useState(true)
+  const [goalExpanded, setGoalExpanded] = useState(false)
+  const [goalOverflows, setGoalOverflows] = useState(false)
+  const goalTextRef = useRef<HTMLParagraphElement | null>(null)
+  const goalText = (run.goal || run.testScope?.goal || '').trim()
   const pointerSeqRef = useRef(0)
   const [visiblePointer, setVisiblePointer] = useState<
     (LivePointerEvent & { seq: number; stage: 'init' | 'active' | 'fade' }) | null
@@ -1449,11 +1453,35 @@ export function RunExecutionView({
     }
   }, [isLive, userScrolledUp, liveActivitySteps.length, scrollActivityToBottom])
 
+  useEffect(() => {
+    setGoalExpanded(false)
+  }, [run.id, goalText])
+
+  useEffect(() => {
+    const el = goalTextRef.current
+    if (!el || !goalText) {
+      setGoalOverflows(false)
+      return
+    }
+    const checkOverflow = () => {
+      const lineHeight = parseFloat(window.getComputedStyle(el).lineHeight) || 21
+      const overflows = !goalExpanded
+        ? el.scrollHeight > el.clientHeight + 1
+        : el.scrollHeight > lineHeight * 2 + 2
+      setGoalOverflows(overflows)
+    }
+    checkOverflow()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(checkOverflow)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [goalText, goalExpanded])
+
   return (
     <div className="animate-enter space-y-5">
       {/* Top Compact Header (matches reference) */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-1">
+        <div className="space-y-1 min-w-0">
           <div className="flex flex-wrap items-center gap-2 text-[12px]">
             <span className="mono-data text-[var(--text-muted)]">#run-{run.runNumber}</span>
             <span className="mono-data text-[var(--text-muted)]">· {fallbackPath}</span>
@@ -1466,11 +1494,35 @@ export function RunExecutionView({
           <h1 className="text-[20px] font-bold text-[var(--text)] tracking-tight">
             Run #{run.runNumber} — {run.taskTitle || run.taskId}
           </h1>
-          {(run.goal || run.testScope?.goal) && (
-            <p className="text-[13px] text-[var(--text-muted)] max-w-2xl leading-relaxed">
-              <span className="font-medium text-[var(--text)]">Goal: </span>
-              {run.goal || run.testScope?.goal}
-            </p>
+          {goalText && (
+            <div className="max-w-2xl">
+              <p
+                ref={goalTextRef}
+                className={cn(
+                  'text-[13px] text-[var(--text-muted)] leading-relaxed break-words',
+                  !goalExpanded && 'line-clamp-2'
+                )}
+              >
+                <span className="font-medium text-[var(--text)]">Goal: </span>
+                {goalText}
+              </p>
+              {(goalOverflows || goalExpanded) && (
+                <button
+                  type="button"
+                  aria-expanded={goalExpanded}
+                  onClick={() => setGoalExpanded((v) => !v)}
+                  className="mt-0.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer no-print"
+                >
+                  <span>{goalExpanded ? 'Show less' : 'Show more'}</span>
+                  <ChevronDown
+                    className={cn(
+                      'h-3 w-3 transition-transform',
+                      goalExpanded && 'rotate-180'
+                    )}
+                  />
+                </button>
+              )}
+            </div>
           )}
         </div>
 
