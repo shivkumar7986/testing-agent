@@ -1255,10 +1255,47 @@ export async function runAutonomous(
           const reach = getItemReachState(i)
 
           if (evidenceIds.length === 0) {
-            hadForceBlockedItems = true
             const earlierFailed = memory.scope.items.find(
               (item, idx) => idx < currentIdx && serverErrorByItemId.has(item.id)
             )
+            if (!finishVisibleErr && isMutatingSubmission && !earlierFailed) {
+              const priorSubmitEntry = Array.from(stepOutcomeById.entries()).find(
+                ([, o]) => o.verdict === 'met' && /^Submitted\b|^Form submitted\b/i.test(o.detail)
+              )
+              const expectText =
+                decision.expect?.kind === 'text_appears' ? (decision.expect.text || '').trim() : ''
+              const currentObsText = expectText
+                ? [
+                    obs.title,
+                    ...obs.headings,
+                    ...obs.alerts,
+                    ...obs.elements.map((e) => e.name || ''),
+                    obs.bodyTextSample || '',
+                    serializeObservation(obs),
+                  ]
+                    .join(' ')
+                    .toLowerCase()
+                : ''
+              const priorSubmitConfirmed = Boolean(
+                priorSubmitEntry &&
+                  (decision.expect?.kind === 'text_appears'
+                    ? expectText.length > 0 && currentObsText.includes(expectText.toLowerCase())
+                    : (priorSubmitEntry[1].url === obs.url ||
+                        normalizeRoutePath(priorSubmitEntry[1].url || '', obs.url) ===
+                          currentPathAtFinish) &&
+                      i.id === decision.checklistItemId)
+              )
+              if (priorSubmitEntry && priorSubmitConfirmed) {
+                const [priorSubmitSid] = priorSubmitEntry
+                memory.transition(i.id, 'passed', {
+                  stepId: priorSubmitSid,
+                  reason: `Confirmed created/submitted in earlier step (${priorSubmitSid}) and verified on current page`,
+                  force: true,
+                })
+                continue
+              }
+            }
+            hadForceBlockedItems = true
             memory.transition(i.id, 'blocked', {
               reason: earlierFailed
                 ? `Not reached because "${earlierFailed.title}" failed`

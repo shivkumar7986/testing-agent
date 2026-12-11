@@ -1551,30 +1551,46 @@ export async function verifyExpectation(
         evidence: {},
       })
     } else if (failedSubmissionReqs.length > 0 || newErrors.length > 0) {
-      const errReason = formattedNewError
-        ? `Website error: "${formattedNewError}"`
-        : `${failedSubmissionReqs[0].method} ${failedSubmissionReqs[0].url} returned HTTP ${failedSubmissionReqs[0].status || 'network failure'}`
-      met = false
-      submissionVerdictOverride = 'not_met'
-      detail = formattedNewError
-        ? `Website error: "${formattedNewError}" (after clicking "${label}")`
-        : `Submission failed after clicking "${label}": ${errReason}`
-      emittedSubmissionFinding = true
-      findings.push({
-        id: crypto.randomUUID(),
-        category: 'functional',
-        severity: 'major',
-        title: (formattedNewError
-          ? `Website error on "${label}": "${formattedNewError}"`
+      const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+      const serverFailedReq =
+        failedSubmissionReqs.find((r) => r.status === 0 || r.status >= 500) ||
+        sameOriginFailedReqs.find((r) => r.status === 0 || r.status >= 500)
+      const validationMsg = formattedNewError || (newErrors.length > 0 ? formatSiteErrors(newErrors) : '')
+      if (
+        expect.kind === 'validation_error' &&
+        !serverFailedReq &&
+        validationMsg &&
+        !serverErrRe.test(validationMsg)
+      ) {
+        met = true
+        submissionVerdictOverride = 'met'
+        detail = `Validation feedback shown: "${validationMsg}"`
+      } else {
+        const errReason = formattedNewError
+          ? `Website error: "${formattedNewError}"`
+          : `${failedSubmissionReqs[0].method} ${failedSubmissionReqs[0].url} returned HTTP ${failedSubmissionReqs[0].status || 'network failure'}`
+        met = false
+        submissionVerdictOverride = 'not_met'
+        detail = formattedNewError
+          ? `Website error: "${formattedNewError}" (after clicking "${label}")`
           : `Submission failed after clicking "${label}": ${errReason}`
-        ).slice(0, 160),
-        detail: errReason,
-        source: 'verifier',
-        stepId,
-        url: post.url,
-        fingerprint: makeFindingFp('submit-err', post.pathname, formattedNewError || errReason),
-        evidence: {},
-      })
+        emittedSubmissionFinding = true
+        findings.push({
+          id: crypto.randomUUID(),
+          category: 'functional',
+          severity: 'major',
+          title: (formattedNewError
+            ? `Website error on "${label}": "${formattedNewError}"`
+            : `Submission failed after clicking "${label}": ${errReason}`
+          ).slice(0, 160),
+          detail: errReason,
+          source: 'verifier',
+          stepId,
+          url: post.url,
+          fingerprint: makeFindingFp('submit-err', post.pathname, formattedNewError || errReason),
+          evidence: {},
+        })
+      }
     } else if (regSubmitSucceeded && hasEmailVerificationMsg) {
       return {
         verdict: 'met',
@@ -1592,10 +1608,24 @@ export async function verifyExpectation(
         postFeedback
       )
       if (http200Rejection) {
-        met = false
-        submissionVerdictOverride = 'not_met'
-        submissionVerified = false
-        detail = `Website error: "${http200Rejection}"`
+        const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+        const serverFailedReq =
+          failedSubmissionReqs.find((r) => r.status === 0 || r.status >= 500) ||
+          sameOriginFailedReqs.find((r) => r.status === 0 || r.status >= 500)
+        if (
+          expect.kind === 'validation_error' &&
+          !serverFailedReq &&
+          !serverErrRe.test(http200Rejection)
+        ) {
+          met = true
+          submissionVerdictOverride = 'met'
+          detail = `Validation feedback shown: "${http200Rejection}"`
+        } else {
+          met = false
+          submissionVerdictOverride = 'not_met'
+          submissionVerified = false
+          detail = `Website error: "${http200Rejection}"`
+        }
       } else if (
         sameOriginMutatingSuccess.length > 0 ||
         routeChangedCleanly ||
