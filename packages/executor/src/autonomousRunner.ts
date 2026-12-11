@@ -1076,29 +1076,11 @@ export async function runAutonomous(
           (obs.elements.some((e) => /^(already\s+applied|applied)$/i.test((e.name || '').trim())) ||
             obs.alerts.some((a) => /\balready\s+applied\b/i.test(a)))
 
-        const updateRejections: string[] = []
-        memory.applyItemUpdates(decision.itemUpdates, updateRejections, currentFormContainerSig)
-        if (updateRejections.length) pendingNotes.push(...updateRejections)
-
-        const open = memory.scope.items.filter(
-          (i) => i.status === 'pending' || i.status === 'in_progress'
-        )
-        if (open.length && finishRejections < 2 && budget.stepsLeft() > 1) {
-          finishRejections++
-          const extra = updateRejections.length ? ` Reason: ${updateRejections.join(' ')}` : ''
-          const msg = `finish rejected: ${open.length} item(s) unresolved (${open.map((i) => i.id).join(', ')}). Test them now, or mark each failed/blocked with a specific reason why it could not be tested.${extra}`
-          pendingNotes.push(msg)
-          // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
-          await hooks.onChecklist?.(memory.scope)
-          await hooks.onBudget?.(budget.snapshot())
-          stepIndex--
-          continue
-        }
         const finishVisibleErr = auth.extractVisibleFieldValidationError(obs)
         const SERVER_ERROR_RE = /something went wrong|server error|internal error|\b500\b|\b502\b|\b503\b/i
-        const serverErrorByItemId = new Map<string, { stepId: string; url: string; note: string }>()
-
-        for (const item of open) {
+        const findItemServerError = (
+          item: (typeof memory.scope.items)[number]
+        ): { stepId: string; url: string; note: string } | undefined => {
           const evidenceIds = item.evidenceStepIds ?? []
           for (let idx = evidenceIds.length - 1; idx >= 0; idx--) {
             const sid = evidenceIds[idx]
@@ -1134,9 +1116,9 @@ export async function runAutonomous(
                 (outcome.detail && SERVER_ERROR_RE.test(outcome.detail) ? outcome.detail : undefined) ||
                 stepFindings.find((f) => SERVER_ERROR_RE.test(`${f.title} ${f.detail}`))?.detail ||
                 (idx === evidenceIds.length - 1
-                  ? (finishVisibleErr && SERVER_ERROR_RE.test(finishVisibleErr)
-                      ? finishVisibleErr
-                      : obs.alerts.find((a) => SERVER_ERROR_RE.test(a)))
+                  ? finishVisibleErr && SERVER_ERROR_RE.test(finishVisibleErr)
+                    ? finishVisibleErr
+                    : obs.alerts.find((a) => SERVER_ERROR_RE.test(a))
                   : undefined)
               if (alertHit) {
                 const cleanAlert = alertHit.replace(/^Server error:\s*/i, '').trim()
@@ -1145,14 +1127,99 @@ export async function runAutonomous(
             }
 
             if (matchedNote) {
-              serverErrorByItemId.set(item.id, {
+              return {
                 stepId: sid,
                 url: outcome.url || obs.url,
                 note: matchedNote,
-              })
-              break
+              }
             }
           }
+          return undefined
+        }
+
+        const currentPathAtFinish = normalizeRoutePath(obs.url, obs.url)
+        const getItemReachState = (item: (typeof memory.scope.items)[number]) => {
+          const evidenceIds = item.evidenceStepIds ?? []
+          const lastSid = evidenceIds[evidenceIds.length - 1]
+          const lastOutcome = lastSid ? stepOutcomeById.get(lastSid) : undefined
+          const latestStepPassed = lastOutcome?.verdict === 'met'
+          const delayedNavLanded = evidenceIds.some((sid) => {
+            const o = stepOutcomeById.get(sid)
+            return Boolean(o && normalizeRoutePath(o.url, obs.url) !== currentPathAtFinish)
+          })
+          const kind = inferItemKind(item)
+          const isContentItem = kind === 'content'
+          const isNavOrContent = isContentItem || kind === 'navigation'
+          const contentPageReached =
+            isContentItem &&
+            !finishVisibleErr &&
+            (evidenceIds.some((sid) => stepOutcomeById.get(sid)?.verdict === 'met') ||
+              delayedNavLanded ||
+              memory.scope.items.some(
+                (other) =>
+                  other.id !== item.id &&
+                  other.status === 'passed' &&
+                  (inferItemKind(other) === 'navigation' || inferItemKind(other) === 'auth')
+              ) ||
+              Array.from(stepOutcomeById.values()).some((o) => o.verdict === 'met'))
+          return {
+            lastSid,
+            lastOutcome,
+            latestStepPassed,
+            delayedNavLanded,
+            isMutatingSubmission: kind === 'form_submit',
+            isNavOrContent,
+            contentPageReached,
+          }
+        }
+
+        const updateRejections: string[] = []
+        memory.applyItemUpdates(decision.itemUpdates, updateRejections, currentFormContainerSig)
+
+        const acceptedPassItemIds = new Set<string>()
+        for (const u of decision.itemUpdates) {
+          if (u.status !== 'passed') continue
+          const item = memory.item(u.itemId)
+          if (!item || (item.status !== 'pending' && item.status !== 'in_progress')) continue
+          const reach = getItemReachState(item)
+          if (alreadyAppliedVisible && reach.isMutatingSubmission) continue
+          if (findItemServerError(item)) continue
+          const allowDelayedPass =
+            reach.delayedNavLanded &&
+            !finishVisibleErr &&
+            (!reach.isMutatingSubmission || memory.hasSubmittedForm)
+          if (reach.latestStepPassed || reach.contentPageReached || allowDelayedPass) {
+            memory.transition(item.id, 'passed', {
+              ...(reach.lastSid && reach.latestStepPassed ? { stepId: reach.lastSid } : {}),
+              reason: u.note || reach.lastOutcome?.detail || 'Verified on reached view',
+              force: true,
+            })
+            acceptedPassItemIds.add(item.id)
+          }
+        }
+        const remainingRejections = updateRejections.filter(
+          (rej) => !Array.from(acceptedPassItemIds).some((id) => rej.includes(id))
+        )
+        if (remainingRejections.length) pendingNotes.push(...remainingRejections)
+
+        const open = memory.scope.items.filter(
+          (i) => i.status === 'pending' || i.status === 'in_progress'
+        )
+        if (open.length && finishRejections < 2 && budget.stepsLeft() > 1) {
+          finishRejections++
+          const extra = remainingRejections.length ? ` Reason: ${remainingRejections.join(' ')}` : ''
+          const msg = `finish rejected: ${open.length} item(s) unresolved (${open.map((i) => i.id).join(', ')}). Test them now, or mark each failed/blocked with a specific reason why it could not be tested.${extra}`
+          pendingNotes.push(msg)
+          // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
+          await hooks.onChecklist?.(memory.scope)
+          await hooks.onBudget?.(budget.snapshot())
+          stepIndex--
+          continue
+        }
+        const serverErrorByItemId = new Map<string, { stepId: string; url: string; note: string }>()
+        for (const item of open) {
+          const found = findItemServerError(item)
+          if (found) serverErrorByItemId.set(item.id, found)
         }
 
         let hasSiteServerError = false
@@ -1183,6 +1250,7 @@ export async function runAutonomous(
 
           const currentIdx = memory.scope.items.findIndex((item) => item.id === i.id)
           const evidenceIds = i.evidenceStepIds ?? []
+          const reach = getItemReachState(i)
 
           if (evidenceIds.length === 0) {
             hadForceBlockedItems = true
@@ -1219,12 +1287,26 @@ export async function runAutonomous(
             }
           }
 
+          if (
+            reach.latestStepPassed ||
+            reach.contentPageReached ||
+            (reach.isNavOrContent && reach.delayedNavLanded && !finishVisibleErr)
+          ) {
+            memory.transition(i.id, 'passed', {
+              ...(reach.lastSid && reach.latestStepPassed ? { stepId: reach.lastSid } : {}),
+              reason:
+                (reach.latestStepPassed ? reach.lastOutcome?.detail : undefined) ||
+                'Verified on reached page/view',
+              force: true,
+            })
+            continue
+          }
+
           hadForceBlockedItems = true
-          const lastSid = evidenceIds[evidenceIds.length - 1]
-          const lastOutcome = lastSid ? stepOutcomeById.get(lastSid) : undefined
           const ownDetail =
-            (lastOutcome && lastOutcome.verdict !== 'met' ? lastOutcome.detail : undefined) ||
-            memory.getLastNonMetDetailForItem(i)
+            (reach.lastOutcome && reach.lastOutcome.verdict !== 'met'
+              ? reach.lastOutcome.detail
+              : undefined) || memory.getLastNonMetDetailForItem(i)
           const isGenericNonMet =
             !ownDetail || /UI state did not change|skipped\s*[—-]\s*already tried/i.test(ownDetail)
           const blockNote =

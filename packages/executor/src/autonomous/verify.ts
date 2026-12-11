@@ -868,14 +868,56 @@ export async function verifyExpectation(
           !modalViewSwitched &&
           (newPasswordAppeared || newAuthPairAppeared || newAuthHeadingAppeared)
 
-        met = openedNewOverlay || modalViewSwitched || authFormOpened
+        let inPageNavigated = false
+        let postPath = post.pathname || '/'
+        try {
+          const preUrl = new URL(pre.url)
+          const postUrl = new URL(post.url)
+          inPageNavigated = preUrl.pathname !== postUrl.pathname || preUrl.search !== postUrl.search
+          postPath = `${postUrl.pathname}${postUrl.search}` || '/'
+        } catch {
+          inPageNavigated = post.pathname !== pre.pathname || post.url !== pre.url
+        }
+
+        const expectedText = (expect.text || '').trim().toLowerCase()
+        const inPageTextVisible =
+          !openedNewOverlay &&
+          !modalViewSwitched &&
+          !authFormOpened &&
+          !inPageNavigated &&
+          Boolean(expectedText) &&
+          (() => {
+            const toHaystack = (o: Observation) =>
+              [
+                o.title,
+                ...o.headings,
+                ...o.alerts,
+                ...o.elements.map((e) => e.name || ''),
+                o.bodyTextSample || '',
+              ]
+                .join(' ')
+                .toLowerCase()
+            if (!toHaystack(post).includes(expectedText)) return false
+            return !toHaystack(pre).includes(expectedText) || post.structuralFp !== pre.structuralFp
+          })()
+
+        met =
+          openedNewOverlay ||
+          modalViewSwitched ||
+          authFormOpened ||
+          inPageNavigated ||
+          inPageTextVisible
         detail = openedNewOverlay
           ? `Overlay opened (${post.dialogs[0]?.title || 'Popup'})`
           : modalViewSwitched
             ? `Modal view switched (${post.dialogs[0]?.title || 'updated'})`
             : authFormOpened
               ? 'Auth/form view opened'
-              : 'No dialog or popup opened'
+              : inPageNavigated
+                ? `Navigated to ${postPath} (form/view opened in page)`
+                : inPageTextVisible
+                  ? `View opened in page ("${expect.text?.trim()}")`
+                  : 'No dialog or popup opened'
         break
       }
       case 'dialog_closes':

@@ -86,7 +86,8 @@ Core Rules:
 12. VISUAL + DOM GROUNDING: Inspect the attached screenshot on EVERY turn alongside the DOM list. Use the screenshot to verify modal boundaries (never touch background or footer forms while testing a modal), read inline red validation messages above/below inputs, and confirm success popups/banners after clicking Submit.
 13. BATCH FILLING: Batch-fill ALL currently visible independent text, email, phone, and number fields in a single turn (4–8 fills together) instead of filling one input per step.
 14. NO FOOTER HIJACK / NO DUPLICATE SUBMIT: NEVER test or submit unrelated footer "Get In Touch" / Contact / Newsletter forms when the goal is a modal or job-application form, and NEVER re-open or re-submit a form after submission already succeeded.
-15. NETWORK ERROR ATTRIBUTION: Only attribute an HTTP 500 or server error to a form submission/action if that 5xx network failure actually occurred during that step; never blame an earlier init/homepage background widget 500 on a later form submit.`
+15. NETWORK ERROR ATTRIBUTION: Only attribute an HTTP 500 or server error to a form submission/action if that 5xx network failure actually occurred during that step; never blame an earlier init/homepage background widget 500 on a later form submit.
+16. SEPARATE CONTENT VERIFICATION FROM NEXT-STEP CLICKS: Once a navigation step loads a page that satisfies a "content" checklist item (e.g., verifying a listing view), mark that content item "passed" in itemUpdates and switch checklistItemId to the NEXT item before clicking buttons like "Add List" or "Create". Use expect.kind "url_changes" or "state_toggles" rather than only "dialog_opens" when a button may open either a full page or a modal.`
 
 export const MODAL_MODULE_PROMPT = `
 Overlay / Popup Guidance:
