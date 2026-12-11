@@ -100,9 +100,12 @@ export function resolveTargetUrl(relOrAbs: string, base: string): string {
 // a configured local target works against "localhost" and "127.0.0.1".
 // Port still has to match exactly (unless it is the same loopback address).
 const normHost = (h: string) => h.toLowerCase().replace(/^127\.0\.0\.1/, 'localhost')
+const normHostname = (h: string) =>
+  h.toLowerCase().replace(/:\d+$/, '').replace(/^127\.0\.0\.1$/, 'localhost')
 
 export async function installGuard(context: BrowserContext, p: Policy, blocked: string[]) {
   const allowed = new Set(p.allowedHosts.map(normHost))
+  const allowedHostnames = new Set(p.allowedHosts.map(normHostname))
   await context.route('**/*', (route) => {
     const req: Request = route.request()
     const url = new URL(req.url())
@@ -114,7 +117,9 @@ export async function installGuard(context: BrowserContext, p: Policy, blocked: 
     if (!['http:', 'https:'].includes(url.protocol)) return deny('blocked_scheme')
     const read = ['GET', 'HEAD', 'OPTIONS'].includes(req.method())
     const isStaticAsset = read && ['stylesheet', 'font', 'image', 'media', 'script'].includes(req.resourceType())
-    if (!allowed.has(normHost(url.host)) && !isStaticAsset) return deny('blocked_host')
+    const hostOk =
+      allowed.has(normHost(url.host)) || allowedHostnames.has(normHostname(url.hostname))
+    if (!hostOk && !isStaticAsset) return deny('blocked_host')
     const normPath = url.pathname.replace(/\/{2,}/g, '/')
     const okMutation = p.allowedMutations.some(
       (m) => m.method === req.method() && m.path.replace(/\/{2,}/g, '/') === normPath
