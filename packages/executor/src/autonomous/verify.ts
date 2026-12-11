@@ -60,6 +60,9 @@ export const ACCOUNT_UNVERIFIED_RE =
 export const HTTP200_SUBMISSION_REJECTION_RE =
   /(?:email|e-mail|account|user|candidate|phone|mobile|record)\s+(?:id\s+|address\s+)?(?:is\s+)?already\s+(?:exist|exists|registered|applied|in\s+use|taken)|already\s+(?:applied|submitted|registered|exists?)|duplicate\s+(?:email|entry|application)|invalid\s+(?:security\s+code|captcha|verification\s+code|email|phone)|(?:wrong|incorrect)\s+(?:security\s+code|captcha|code)|security\s+code\s+(?:does\s+not\s+match|mismatch|invalid)/i
 
+export const FEATURE_UNAVAILABLE_RE =
+  /\b(not\s+available\s+yet|coming\s+soon|will\s+be\s+back\s+soon|under\s+(?:construction|maintenance)|temporarily\s+unavailable|feature\s+is\s+(?:disabled|unavailable))\b/i
+
 const BENIGN_ALREADY_PROMPT_RE =
   /^\s*already\s+registered\s*\?|\balready\s+registered\s*\?\s*(?:log\s*in|sign\s*in)|\bif\s+you(?:'ve|\s+have)?\s+already\s+(?:applied|registered|submitted)/i
 
@@ -498,6 +501,70 @@ function isSameOriginFailedReq(
   if (!baseOriginNorm) return true
   const reqOrigin = normalizeOrigin(req.url)
   return !reqOrigin || reqOrigin === baseOriginNorm
+}
+
+function findNewUnavailableNotice(pre: Observation, post: Observation): string | null {
+  const normNotice = (s: string) => s.replace(/\s+/g, ' ').trim()
+  const preDialogKeys = new Set(
+    pre.dialogs.map((d) => normNotice(`${d.title} ${d.body || ''}`).toLowerCase()).filter(Boolean)
+  )
+  const preAlertKeys = new Set(
+    [...pre.alerts, ...pre.telemetry.dialogMessages].map((a) => normNotice(a).toLowerCase()).filter(Boolean)
+  )
+  const newDialogNotices = post.dialogs
+    .map((d) => {
+      const title = normNotice(d.title || '')
+      const body = normNotice(d.body || '')
+      const text =
+        body && (!title || title.toLowerCase() === 'dialog' || body.toLowerCase().includes(title.toLowerCase()))
+          ? body
+          : [title && title.toLowerCase() !== 'dialog' ? title : '', body].filter(Boolean).join(': ')
+      return {
+        key: normNotice(`${d.title} ${d.body || ''}`).toLowerCase(),
+        text: text || title,
+      }
+    })
+    .filter((d) => d.text && !preDialogKeys.has(d.key))
+    .map((d) => d.text)
+
+  const newAlertNotices = [...post.alerts, ...post.telemetry.dialogMessages]
+    .map(normNotice)
+    .filter((a) => a && !preAlertKeys.has(a.toLowerCase()))
+
+  const match = [...newDialogNotices, ...newAlertNotices].find((txt) => FEATURE_UNAVAILABLE_RE.test(txt))
+  return match ? match.slice(0, 220) : null
+}
+
+function buildFeatureUnavailableOutcome(
+  label: string,
+  noticeText: string,
+  postUrl: string,
+  postPathname: string,
+  stepId: string,
+  diffSummary: string,
+  findings: Finding[]
+): VerifyOutcome {
+  const detail = `Feature unavailable after clicking "${label}": "${noticeText}"`
+  findings.push({
+    id: crypto.randomUUID(),
+    category: 'functional',
+    severity: 'major',
+    title: `Feature unavailable after clicking "${label}"`.slice(0, 160),
+    detail,
+    source: 'verifier',
+    stepId,
+    url: postUrl,
+    fingerprint: makeFindingFp('feature-unavailable', postPathname, noticeText),
+    evidence: {},
+  })
+  return {
+    verdict: 'not_met',
+    detail,
+    diffSummary,
+    findings,
+    submissionVerified: false,
+    hasNewPositiveFeedback: false,
+  }
 }
 
 function makeFindingFp(tag: string, pathname: string, msg: string): string {
@@ -1443,6 +1510,19 @@ export async function verifyExpectation(
         (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
       ) {
         if (expect.kind !== 'validation_error') {
+          const unavailableNotice = findNewUnavailableNotice(pre, post)
+          if (unavailableNotice) {
+            return buildFeatureUnavailableOutcome(
+              label,
+              unavailableNotice,
+              post.url,
+              post.pathname,
+              stepId,
+              diffSummary,
+              findings
+            )
+          }
+
           const submitValidationRe =
             /must\s+(?:have|contain|be)|at\s+least|uppercase|lowercase|invalid|cannot\s+be|required|failed|error/i
           const readObsToasts = (obs: Observation): string[] => {
@@ -1577,6 +1657,19 @@ export async function verifyExpectation(
             detail = `Blocked by native browser validation${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
           }
         } else {
+          const unavailableNotice =
+            expect.kind !== 'validation_error' ? findNewUnavailableNotice(pre, post) : null
+          if (unavailableNotice) {
+            return buildFeatureUnavailableOutcome(
+              label,
+              unavailableNotice,
+              post.url,
+              post.pathname,
+              stepId,
+              diffSummary,
+              findings
+            )
+          }
           met = false
           submissionVerdictOverride = 'unclear'
           detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`

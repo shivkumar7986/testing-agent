@@ -147,7 +147,7 @@ export interface Observation {
   wizardStep?: string
   headings: string[]
   bodyTextSample?: string
-  dialogs: Array<{ title: string; closeId?: string; confirmId?: string; confirmLabel?: string }>
+  dialogs: Array<{ title: string; body?: string; closeId?: string; confirmId?: string; confirmLabel?: string }>
   hasFloatingPopup: boolean
   alerts: string[]
   forms: ObservedFormSummary[]
@@ -452,6 +452,24 @@ async function observeFrameElements(
           if (modalWrap && isDialogVis(modalWrap)) return modalWrap
         }
 
+        const closeTriggerMetaRe =
+          /(?:close|dismiss|fa-times|fa-close|modal[-_]?close|popup[-_]?close|btn[-_]?close|icon[-_]?close|\btimes\b|\bcancel\b)/i
+
+        const hasCloseCtrl = (el: Element): boolean =>
+          Array.from(el.querySelectorAll('button, [role="button"], a, span, i, img')).some((c) => {
+            if (!isVis(c)) return false
+            const meta = [
+              c.getAttribute('aria-label') || '',
+              c.getAttribute('title') || '',
+              c.getAttribute('alt') || '',
+              c.getAttribute('src') || '',
+              typeof (c as HTMLElement).className === 'string' ? (c as HTMLElement).className : '',
+              c.id || '',
+            ].join(' ')
+            if (closeTriggerMetaRe.test(meta)) return true
+            return /^(×|✕|x)$/i.test(norm(c.textContent || ''))
+          })
+
         const fixedDialogs = Array.from(document.querySelectorAll(fallbackSel)).filter((el) => {
           if (!isDialogVis(el) || isNonModalWidget(el)) return false
           if (el.matches('header, nav, footer, main') || el.closest('header, nav, footer')) return false
@@ -463,13 +481,13 @@ async function observeFrameElements(
           if (el.matches('[role="dialog"], .modal') && (s.position === 'fixed' || effZ >= 50)) return true
           if (
             (s.position === 'fixed' || (s.position === 'absolute' && effZ >= 20)) &&
-            r.width > 240 &&
-            r.height > 160
+            r.width > 220 &&
+            r.height > 110
           ) {
             const ctrlCount = Array.from(
               el.querySelectorAll('input:not([type="hidden"]), select, textarea, button')
             ).filter(isVis).length
-            return ctrlCount >= 2
+            return ctrlCount >= 2 || (hasCloseCtrl(el) && norm(el.textContent || '').length >= 8)
           }
           return false
         })
@@ -485,14 +503,14 @@ async function observeFrameElements(
           const cards = Array.from(overlay.querySelectorAll('div, section, article, form')).filter((c) => {
             if (!isVis(c)) return false
             const cr = c.getBoundingClientRect()
-            if (cr.width < 260 || cr.width > window.innerWidth * 0.9 || cr.height < 160) return false
+            if (cr.width < 240 || cr.width > window.innerWidth * 0.9 || cr.height < 110) return false
             const hasInputsOrForm =
               Boolean(c.querySelector('form')) ||
               Array.from(c.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(isVis)
             const hasHeading = Array.from(
               c.querySelectorAll('h1, h2, h3, h4, h5, [class*="title" i], [class*="heading" i]')
             ).some(isVis)
-            if (!hasInputsOrForm && !hasHeading) return false
+            if (!hasInputsOrForm && !hasHeading && !hasCloseCtrl(c)) return false
             if (totalInputs > 0) {
               const cardInputs = Array.from(
                 c.querySelectorAll('input:not([type="hidden"]), select, textarea')
@@ -504,9 +522,6 @@ async function observeFrameElements(
           // Shallowest card covering all controls keeps headings, close icon, and form together
           return cards[0] || overlay
         }
-
-        const closeTriggerMetaRe =
-          /(?:close|dismiss|fa-times|fa-close|modal[-_]?close|popup[-_]?close|btn[-_]?close|icon[-_]?close|\btimes\b|\bcancel\b)/i
 
         const customOverlays = Array.from(
           document.querySelectorAll(
@@ -532,7 +547,7 @@ async function observeFrameElements(
             if (parseFloat(s.opacity || '1') <= 0.2) return false
             const isFloatingOverlay =
               s.position === 'fixed' || (s.position === 'absolute' && effZ >= 10)
-            if (!isFloatingOverlay || r.width < 260 || r.height < 160) return false
+            if (!isFloatingOverlay || r.width < 240 || r.height < 110) return false
             if (isBackdropWrapperRect(r) && s.position !== 'fixed' && effZ < 10) return false
 
             const visInputs = Array.from(
@@ -545,23 +560,9 @@ async function observeFrameElements(
               (Boolean(el.querySelector('form')) && visBtns.length >= 1) ||
               (visInputs.length >= 1 && visBtns.length >= 1)
             const hasAnyInputOrBtn = visInputs.length >= 1 || visBtns.length >= 1
-            if (!hasFormOrInputs && !hasAnyInputOrBtn) return false
+            const elHasClose = hasCloseCtrl(el)
+            if (!hasFormOrInputs && !hasAnyInputOrBtn && !elHasClose) return false
 
-            const hasCloseCtrl = Array.from(
-              el.querySelectorAll('button, [role="button"], a, span, i, img')
-            ).some((c) => {
-              if (!isVis(c)) return false
-              const meta = [
-                c.getAttribute('aria-label') || '',
-                c.getAttribute('title') || '',
-                c.getAttribute('alt') || '',
-                c.getAttribute('src') || '',
-                typeof (c as HTMLElement).className === 'string' ? (c as HTMLElement).className : '',
-                c.id || '',
-              ].join(' ')
-              if (closeTriggerMetaRe.test(meta)) return true
-              return /^(×|✕|x)$/i.test(norm(c.textContent || ''))
-            })
             const hasAuthHeading = Array.from(
               el.querySelectorAll('h1, h2, h3, h4, h5, [class*="title" i], [class*="heading" i], legend')
             ).some((h) => isVis(h) && authOrFormHeadingRe.test(norm(h.textContent || '')))
@@ -574,28 +575,33 @@ async function observeFrameElements(
               Array.from(el.querySelectorAll('div, section, article, form')).some((c) => {
                 if (!isVis(c)) return false
                 const cr = c.getBoundingClientRect()
-                if (cr.width < 260 || cr.width > window.innerWidth * 0.9 || cr.height < 160) return false
+                if (cr.width < 240 || cr.width > window.innerWidth * 0.9 || cr.height < 110) return false
                 return (
                   Boolean(c.querySelector('form')) ||
                   Array.from(c.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(isVis) ||
-                  Array.from(c.querySelectorAll('h1, h2, h3, h4, h5')).some(isVis)
+                  Array.from(c.querySelectorAll('h1, h2, h3, h4, h5')).some(isVis) ||
+                  hasCloseCtrl(c)
                 )
               })
             const hasBackdrop =
               hasInnerCard ||
               (isBackdropWrapperRect(r) && bgAlpha >= 0.15) ||
               Boolean(s.backdropFilter && s.backdropFilter !== 'none')
-            const isCenteredAuthCard =
+            const isCenteredBox =
               r.width < window.innerWidth * 0.95 &&
               r.left > 0 &&
-              r.right < window.innerWidth &&
+              r.right < window.innerWidth
+            const isCenteredAuthCard =
+              isCenteredBox &&
               visInputs.some((i) =>
                 ['password', 'email'].includes(((i as HTMLInputElement).type || '').toLowerCase())
               )
+            const isCenteredNoticePopup =
+              elHasClose && (hasBackdrop || isCenteredBox) && norm(el.textContent || '').length >= 8
             if (hasAuthHeading && hasAnyInputOrBtn && (hasBackdrop || hasFloatingModalLikePosition(s, effZ))) {
               return true
             }
-            return hasFormOrInputs && (hasCloseCtrl || hasBackdrop || isCenteredAuthCard)
+            return (hasFormOrInputs && (elHasClose || hasBackdrop || isCenteredAuthCard)) || isCenteredNoticePopup
           })
           .map(unwrapModalCard)
         return pickTopDialog(customOverlays)
@@ -2088,7 +2094,7 @@ async function observeFrameElements(
           breadcrumbs: [] as string[],
           wizardStep: undefined as string | undefined,
           headings: [] as string[],
-          dialogs: [] as Array<{ title: string; closeId?: string; confirmId?: string; confirmLabel?: string }>,
+          dialogs: [] as Array<{ title: string; body?: string; closeId?: string; confirmId?: string; confirmLabel?: string }>,
           hasFloatingPopup: visiblePopups.length > 0,
           alerts: [] as string[],
           forms: [] as ObservedFormSummary[],
@@ -2491,10 +2497,41 @@ async function observeFrameElements(
           ).find((h) => isVis(h) && Boolean(norm(h.textContent || '')))
         : null
 
+      const extractDialogBody = (dialog: Element, headingNode: Element | null): string => {
+        const chunks: string[] = []
+        const walk = (node: Node) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            const t = norm(node.textContent || '')
+            if (t && !/^(×|✕|x)$/i.test(t)) chunks.push(t)
+            return
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return
+          const el = node as Element
+          if (headingNode && (el === headingNode || headingNode.contains(el))) return
+          if (closeEl && (el === closeEl || closeEl.contains(el))) return
+          if (
+            el.matches(
+              'script, style, noscript, svg, input, select, textarea, button, [role="button"], a.btn, a[class*="btn" i], .close, .btn-close'
+            )
+          ) {
+            return
+          }
+          if (!isVis(el)) return
+          for (const child of Array.from(el.childNodes)) {
+            walk(child)
+          }
+        }
+        walk(dialog)
+        return norm(chunks.join(' ')).slice(0, 300)
+      }
+
+      const dialogBody = activeDialog ? extractDialogBody(activeDialog, dialogHeadingEl || null) : ''
+
       const dialogs = activeDialog
         ? [
           {
             title: norm(dialogHeadingEl?.textContent || 'Dialog').slice(0, 80),
+            ...(dialogBody ? { body: dialogBody } : {}),
             closeId: closeEl?.getAttribute('data-agent-id') || undefined,
             confirmId: confirmEl?.getAttribute('data-agent-id') || undefined,
             confirmLabel: confirmEl
@@ -3281,7 +3318,7 @@ export async function observe(
   const fpSource = JSON.stringify({
     path: mainRaw.pathname,
     wizardStep: mainRaw.wizardStep || '',
-    dialogs: mainRaw.dialogs.map((d) => d.title),
+    dialogs: mainRaw.dialogs.map((d) => `${d.title}|${d.body || ''}`),
     popup: mainRaw.hasFloatingPopup,
     headings: mainRaw.headings.slice(0, 5),
     tables: mainRaw.tables.map((t) => [t.rowCount, h(JSON.stringify(t.sampleRows))]),
@@ -3301,7 +3338,7 @@ export async function observe(
   const structuralFpSource = JSON.stringify({
     path: mainRaw.pathname,
     wizardStep: mainRaw.wizardStep || '',
-    dialogs: mainRaw.dialogs.map((d) => d.title),
+    dialogs: mainRaw.dialogs.map((d) => `${d.title}|${d.body || ''}`),
     headings: mainRaw.headings.slice(0, 6),
     formFields: mainRaw.formState.map((s) => s.split(':')[0]),
     tableRows: mainRaw.tables.map((t) => t.rowCount),
@@ -3367,6 +3404,14 @@ export async function observe(
     pushHint(alert)
   }
 
+  const dialogs = vault
+    ? mainRaw.dialogs.map((d) => ({
+        ...d,
+        title: vault.scrub(d.title),
+        ...(d.body ? { body: vault.scrub(d.body) } : {}),
+      }))
+    : mainRaw.dialogs
+
   return {
     url: mainRaw.url,
     pathname: mainRaw.pathname,
@@ -3378,7 +3423,7 @@ export async function observe(
     wizardStep: mainRaw.wizardStep,
     headings: mainRaw.headings,
     bodyTextSample,
-    dialogs: mainRaw.dialogs,
+    dialogs,
     hasFloatingPopup: mainRaw.hasFloatingPopup,
     alerts: mergedAlerts,
     forms: mainRaw.forms,
@@ -3538,6 +3583,7 @@ export function serializeObservation(
       ? obs.dialogs
         .map((d) => {
           const bits = [
+            d.body ? `body="${esc(d.body.slice(0, 180))}"` : '',
             d.confirmId ? `confirm=${d.confirmId}${d.confirmLabel ? ` "${esc(d.confirmLabel)}"` : ''}` : '',
             d.closeId ? `close=${d.closeId}` : '',
           ].filter(Boolean)
