@@ -892,7 +892,25 @@ export async function verifyExpectation(
           detail = 'Password/OTP step appeared'
           break
         }
-        const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 6000)).catch(() => '')
+        const bodyText = await page
+          .evaluate(() => {
+            const body = (document.body?.innerText || '').slice(0, 6000)
+            const fieldVals = Array.from(document.querySelectorAll('input, textarea, select'))
+              .map((el) => {
+                const tag = el.tagName.toLowerCase()
+                if (tag === 'select') {
+                  const sel = el as HTMLSelectElement
+                  return sel.options[sel.selectedIndex]?.text || sel.value || ''
+                }
+                const inp = el as HTMLInputElement | HTMLTextAreaElement
+                const type = (inp.getAttribute('type') || '').toLowerCase()
+                if (type === 'hidden' || type === 'password') return ''
+                return inp.value || ''
+              })
+              .filter(Boolean)
+            return `${body} ${fieldVals.join(' ')}`
+          })
+          .catch(() => '')
         const haystack = [
           post.title,
           ...post.headings,
@@ -1048,8 +1066,27 @@ export async function verifyExpectation(
       const postHasPwdInput = post.elements.some((e) => e.widget === 'password')
       const wasAlreadyInPre =
         Boolean(needle && preTextHaystack.includes(needle)) && !(preHasForgotPwdOnly && postHasPwdInput)
-      const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
-      if (bodyText.includes(needle) || (preHasForgotPwdOnly && postHasPwdInput)) {
+      const bodyText = await page
+        .evaluate(() => {
+          const body = document.body?.innerText || ''
+          const fieldVals = Array.from(document.querySelectorAll('input, textarea, select'))
+            .map((el) => {
+              const tag = el.tagName.toLowerCase()
+              if (tag === 'select') {
+                const sel = el as HTMLSelectElement
+                return sel.options[sel.selectedIndex]?.text || sel.value || ''
+              }
+              const inp = el as HTMLInputElement | HTMLTextAreaElement
+              const type = (inp.getAttribute('type') || '').toLowerCase()
+              if (type === 'hidden' || type === 'password') return ''
+              return inp.value || ''
+            })
+            .filter(Boolean)
+          return `${body} ${fieldVals.join(' ')}`.toLowerCase()
+        })
+        .catch(() => '')
+      const postObsVals = post.elements.map((e) => (e.state.value || '').toLowerCase()).join(' ')
+      if (bodyText.includes(needle) || postObsVals.includes(needle) || (preHasForgotPwdOnly && postHasPwdInput)) {
         const sameRoute = post.pathname === pre.pathname
         const noNewDialog = post.dialogs.length === pre.dialogs.length
         const noNewHeading = pre.headings.join('|') === post.headings.join('|')
@@ -1363,6 +1400,115 @@ export async function verifyExpectation(
         modalClosedWithPositive ||
         (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
       ) {
+        if (expect.kind !== 'validation_error') {
+          const submitValidationRe =
+            /must\s+(?:have|contain|be)|at\s+least|uppercase|lowercase|invalid|cannot\s+be|required|failed|error/i
+          const readObsToasts = (obs: Observation): string[] => {
+            const raw = (obs as Observation & { toasts?: unknown }).toasts
+            return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : []
+          }
+          const preValidationSet = new Set(
+            [
+              ...pre.alerts,
+              ...pre.elements.map((e) => e.inlineError || ''),
+              ...pre.elements.map((e) => e.constraints?.validationMessage || ''),
+              ...(pre.visibleValidationHints ?? []),
+              ...pre.telemetry.dialogMessages,
+              ...(ctx.preFeedback?.errors ?? []),
+              ...(ctx.preFeedback?.statuses ?? []),
+              ...readObsToasts(pre),
+            ]
+              .map(normFeedbackMsg)
+              .filter(Boolean)
+          )
+          const postValidationCandidates = [
+            ...post.alerts,
+            ...post.elements.map((e) => e.inlineError || ''),
+            ...post.elements.map((e) => e.constraints?.validationMessage || ''),
+            ...(post.visibleValidationHints ?? []),
+            ...post.telemetry.dialogMessages,
+            ...postFeedback.errors,
+            ...postFeedback.statuses,
+            ...readObsToasts(post),
+          ]
+          const newValidationErr = postValidationCandidates.find((msg) => {
+            const normMsg = normFeedbackMsg(msg)
+            if (!normMsg || preValidationSet.has(normMsg)) return false
+            if (/\b(?:without\s+error|no\s+errors?)\b/i.test(msg)) return false
+            return submitValidationRe.test(msg)
+          })
+          const extractFailedReqRejection = (req: TelemetryRequestEntry): string | null => {
+            const rec = req as TelemetryRequestEntry & Record<string, unknown>
+            const snippets = [
+              rec.responseJson,
+              rec.responseBody,
+              rec.responseSnippet,
+              rec.responseText,
+              rec.response,
+              rec.body,
+              rec.data,
+            ]
+            for (const cand of snippets) {
+              if (!cand) continue
+              let obj: Record<string, unknown> | null = null
+              let text = ''
+              if (typeof cand === 'string') {
+                text = cand.trim()
+                if (text.startsWith('{') || text.startsWith('[')) {
+                  try {
+                    const parsed = JSON.parse(text)
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                      obj = parsed as Record<string, unknown>
+                    }
+                  } catch {
+                    // keep plain text snippet
+                  }
+                }
+              } else if (typeof cand === 'object' && !Array.isArray(cand)) {
+                obj = cand as Record<string, unknown>
+              }
+              if (obj) {
+                const hasBoolFalse = obj.status === false || obj.success === false
+                const errVal = obj.error ?? obj.errors
+                const hasNonEmptyError =
+                  (typeof errVal === 'string' && errVal.trim().length > 0) ||
+                  (Array.isArray(errVal) && errVal.length > 0) ||
+                  (Boolean(errVal) && typeof errVal === 'object' && Object.keys(errVal as object).length > 0)
+                if (hasBoolFalse || hasNonEmptyError) {
+                  if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+                  if (typeof errVal === 'string' && errVal.trim()) return errVal.trim()
+                  if (Array.isArray(errVal) && typeof errVal[0] === 'string' && errVal[0].trim()) {
+                    return errVal[0].trim()
+                  }
+                  return JSON.stringify(obj).slice(0, 180)
+                }
+              } else if (
+                text &&
+                (/(?:"status"|"success")\s*:\s*false\b/i.test(text) ||
+                  /(?:"error"|"errors")\s*:\s*(?:"[^"]+"|\[[^\]]+\]|\{[^}]+\})/i.test(text))
+              ) {
+                return text.slice(0, 180)
+              }
+            }
+            return null
+          }
+          const reqRejection =
+            sameOriginMutatingSuccess.map(extractFailedReqRejection).find(Boolean) || null
+          const rawRejectionText = newValidationErr || reqRejection
+          if (rawRejectionText) {
+            const newErrorText =
+              formatSiteError(rawRejectionText) || rawRejectionText.replace(/\s+/g, ' ').trim().slice(0, 220)
+            return {
+              verdict: 'not_met',
+              detail: `Submit rejected by validation error: "${newErrorText}"`,
+              diffSummary,
+              findings,
+              submissionVerified: false,
+              hasNewPositiveFeedback: newSuccesses.length > 0,
+            }
+          }
+        }
+
         met = true
         submissionVerdictOverride = 'met'
         submissionVerified = true

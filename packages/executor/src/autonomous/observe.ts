@@ -1189,13 +1189,26 @@ async function observeFrameElements(
         return cells.length ? cells.join(' | ').slice(0, 56) : undefined
       }
 
+      const isRedValidationColor = (el: Element): boolean => {
+        const color = window.getComputedStyle(el).color || ''
+        const m = color.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+        if (!m) return false
+        const r = Number(m[1])
+        const g = Number(m[2])
+        const b = Number(m[3])
+        return r >= 150 && g <= 105 && b <= 105 && r - Math.max(g, b) >= 55
+      }
+      const validationPhraseRe =
+        /must\s+(?:have|contain|be)|at\s+least|uppercase|lowercase|invalid|required|please\s+enter/i
+
       const extractInlineError = (el: Element): string | undefined => {
         const inlineErrSel =
-          '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .help-block, [role="alert"], small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"]'
+          '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .error, .help-block, [role="alert"], .alert-danger, .alert-error, .text-danger, [class*="text-red-"], [id$="-error"]'
         const readErrNode = (node: Element | null): string | undefined => {
           if (!node || !isVis(node) || node.closest('button, a')) return undefined
+          if (node.querySelector('input:not([type="hidden"]), select, textarea')) return undefined
           const t = norm(node.textContent || '')
-          return t.length >= 3 && t.length <= 120 ? t : undefined
+          return t.length >= 3 && t.length <= 140 ? t : undefined
         }
         const desc = el.getAttribute('aria-describedby')
         if (desc) {
@@ -1235,6 +1248,18 @@ async function observeFrameElements(
           )
           const found = readErrNode(errNode || null)
           if (found) return found
+          const redMsgNode = Array.from(
+            wrapper.querySelectorAll('span, p, small, label, div, li, em, strong')
+          ).find((n) => {
+            if (n === el || n.contains(el) || !isVis(n) || n.closest('button, a')) return false
+            if (n.children.length > 2 || n.querySelector('input:not([type="hidden"]), select, textarea')) {
+              return false
+            }
+            const t = norm(n.textContent || '')
+            return t.length >= 4 && t.length <= 140 && validationPhraseRe.test(t) && isRedValidationColor(n)
+          })
+          const redFound = readErrNode(redMsgNode || null)
+          if (redFound) return redFound
         }
         return undefined
       }
@@ -2094,19 +2119,27 @@ async function observeFrameElements(
         .filter(Boolean)
         .slice(0, 12)
 
-      const alertSelector =
-        '[role="alert"], [role="status"], .alert, .toast, .toast-message, .swal2-html-container, .invalid-feedback, .help-block, label.error, .error-message, .form-error, small.text-danger, p.text-danger, div.text-danger, [class*="text-red-"]'
+      const errorAndToastSelector =
+        '[role="alert"], .alert-danger, .alert-error, .text-danger, .invalid-feedback, .help-block, label.error, span.error, p.error, div.error, .error, .error-message, .form-error, .toast-error, .toast-message, .swal2-html-container, .swal2-title, .Toastify__toast--error, [data-sonner-toast][data-type="error"], .ant-message-error, .el-message--error, [class*="text-red-"], [id$="-error"]'
+      const genericAlertSelector =
+        '[role="status"], .alert, .toast, [data-sonner-toast], .Toastify__toast, .ant-message-notice, .el-message__content, .jq-toast-single, .iziToast-message, .noty_text'
       const floatingToastSelector =
-        '[data-sonner-toast], .Toastify__toast, .toast, .toast-message, .swal2-html-container, .ant-message-notice'
+        '[data-sonner-toast], .Toastify__toast, .toast, .toast-error, .toast-message, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .jq-toast-single, .iziToast-message, .noty_text'
       const semanticAlertSel =
-        '[role="alert"], [role="status"], .alert, .toast, .toast-message, [data-sonner-toast], .Toastify__toast, .swal2-html-container, .ant-message-notice'
+        '[role="alert"], [role="status"], .alert, .alert-danger, .alert-error, .toast, .toast-error, .toast-message, [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .jq-toast-single, .iziToast-message, .noty_text'
       const alertSet = new Set<string>()
       const collectAlertsFrom = (nodes: Element[]) => {
         for (const node of nodes) {
+          if (alertSet.size >= 12) break
           if (!isVis(node)) continue
           if (node.closest('button, a')) continue
           const isSemanticAlert = node.matches(semanticAlertSel)
-          if (!isSemanticAlert && node.children.length > 2) continue
+          if (
+            !isSemanticAlert &&
+            (node.children.length > 2 || node.querySelector('input:not([type="hidden"]), select, textarea'))
+          ) {
+            continue
+          }
           let txt: string
           let maxLen: number
           if (isSemanticAlert) {
@@ -2121,12 +2154,36 @@ async function observeFrameElements(
           if (txt.length >= 4 && txt.length <= maxLen && !/^[*\s]+$/.test(txt)) {
             alertSet.add(txt)
           }
-          if (alertSet.size >= 12) break
         }
       }
-      collectAlertsFrom(Array.from(queryRoot.querySelectorAll(alertSelector)))
+      collectAlertsFrom(Array.from(queryRoot.querySelectorAll(errorAndToastSelector)))
+      if (alertSet.size < 12) {
+        collectAlertsFrom(Array.from(queryRoot.querySelectorAll(genericAlertSelector)))
+      }
       if (activeDialog && alertSet.size < 12) {
         collectAlertsFrom(Array.from(document.querySelectorAll(floatingToastSelector)))
+      }
+      if (alertSet.size < 12) {
+        for (const node of Array.from(
+          queryRoot.querySelectorAll('span, p, small, label, div, li, em, strong')
+        )) {
+          if (alertSet.size >= 12) break
+          if (node.closest('button, a, input, select, textarea')) continue
+          if (node.children.length > 2 || node.querySelector('input:not([type="hidden"]), select, textarea')) {
+            continue
+          }
+          if (!isVis(node)) continue
+          const txt = norm(node.textContent || '')
+          if (txt.length < 4 || txt.length > 140 || /^[*\s]+$/.test(txt)) continue
+          if (!validationPhraseRe.test(txt)) continue
+          const hasChildSameText = Array.from(node.children).some(
+            (ch) => isVis(ch) && norm(ch.textContent || '') === txt
+          )
+          if (hasChildSameText) continue
+          if (isRedValidationColor(node)) {
+            alertSet.add(txt)
+          }
+        }
       }
       const alerts = Array.from(alertSet)
 
