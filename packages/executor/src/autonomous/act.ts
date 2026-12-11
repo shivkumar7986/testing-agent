@@ -2161,15 +2161,24 @@ async function executeAction(
         } else {
           const navHref = await loc
             .evaluate((el) => {
+              if (el.matches('input[type="file"]') || el.querySelector('input[type="file"]')) return null
               const anchor = (
-                el.tagName.toLowerCase() === 'a' ? el : el.closest('a')
+                el.tagName.toLowerCase() === 'a'
+                  ? el
+                  : el.closest('a') || el.querySelector('a[href]')
               ) as HTMLAnchorElement | null
-              if (!anchor) return null
-              const rawHref = (anchor.getAttribute('href') || '').trim()
-              if (!rawHref || rawHref === '#' || rawHref.startsWith('#') || /^javascript:/i.test(rawHref)) {
-                return null
+              if (anchor) {
+                const rawHref = (anchor.getAttribute('href') || '').trim()
+                if (rawHref && rawHref !== '#' && !rawHref.startsWith('#') && !/^javascript:/i.test(rawHref)) {
+                  return rawHref
+                }
               }
-              return rawHref
+              const onclickHolder = el.hasAttribute('onclick') ? el : el.closest('[onclick]')
+              const onclick = onclickHolder?.getAttribute('onclick') || ''
+              if (/\b(?:window\.)?location(?:\.href|\.assign|\.replace)?\s*=|window\.open\s*\(/i.test(onclick)) {
+                return 'onclick-navigation'
+              }
+              return null
             })
             .catch(() => null)
           if (navHref) {
@@ -2207,12 +2216,23 @@ async function executeAction(
               .catch(() => 0)
 
           const preModalCount = await countVisibleModals()
+          const preUploadPath = (() => { try { return new URL(page.url()).pathname } catch { return '' } })()
           const chooserPromise = page.waitForEvent('filechooser', { timeout: 2500 }).catch(() => null)
           await loc.click({ timeout: 4000 }).catch(() => {})
           const chooser = await chooserPromise
           if (chooser) {
             await chooser.setFiles(payload)
           } else {
+            const postUploadPath = (() => { try { return new URL(page.url()).pathname } catch { return '' } })()
+            if (preUploadPath && postUploadPath && postUploadPath !== preUploadPath) {
+              await page.goBack({ waitUntil: 'domcontentloaded', timeout: 4000 }).catch(() => {})
+              await waitForAnimationsSettled(page, 600)
+              return {
+                stale: false,
+                error: `Clicking "${label}" navigated away to ${postUploadPath} instead of opening a file chooser (returned to ${preUploadPath}). Do NOT use "${label}" for uploads; use the active form's actual file input or drag-and-drop zone instead.`,
+                summary: `Upload blocked — "${label}" navigated away to ${postUploadPath}`,
+              }
+            }
             await waitForAnimationsSettled(page, 600)
             const postModalCount = await countVisibleModals()
             if (postModalCount > preModalCount) {
