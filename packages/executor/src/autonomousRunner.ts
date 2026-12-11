@@ -2995,7 +2995,7 @@ export async function runAutonomous(
       await emitUniqueFindings([...stdFindings, ...verify.findings, ...modelFindings])
 
       const isInternalStep = executedActions.length === 0
-      const stepHasFinding = (findingsByStepId.get(stepId)?.length ?? 0) > 0
+      const stepHasFinding = (findingsByStepId.get(stepId) ?? []).some((f) => f.severity !== 'info')
       const hasErrorMutatingReq = windowRequests.some(
         (r) =>
           r.sameOrigin &&
@@ -3004,9 +3004,8 @@ export async function runAutonomous(
           r.status >= 400
       )
       const isMainEvent =
-        Boolean(hasVerifiedSubmitEvidence) ||
+        Boolean(submissionCtx?.isSubmission && verify.submissionVerified) ||
         Boolean(verify.hasNewPositiveFeedback) ||
-        postFeedback.successes.length > 0 ||
         post.pathname !== obs.pathname ||
         post.dialogs.length !== obs.dialogs.length ||
         attemptedLoginClickInTurn ||
