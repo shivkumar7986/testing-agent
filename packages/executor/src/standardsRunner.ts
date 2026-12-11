@@ -1762,6 +1762,8 @@ export async function runFormStandardChecks(
 ): Promise<StandardCheckResult[]> {
   let routeHandler: ((route: Route) => Promise<void>) | null = null
   let guardMutations = false
+  let cleanupDone = false
+  let restoreCleanup: (() => Promise<void>) | null = null
   try {
     const {
       pageName,
@@ -1893,6 +1895,69 @@ export async function runFormStandardChecks(
     const textOrEmail = emailFields[0] || fields.find((f) => f.kind === 'text') || fields[0]
     const hadPreFilledData =
       fields.filter((f) => f.initialValue.trim().length > 0).length >= (inModal ? 1 : 2)
+
+    const restoreOrResetControls = async () => {
+      if (fields.length > 0 && !(await ensureFormAlive(page, fields, restampList))) {
+        return
+      }
+      await restampStdControls(page, restampList)
+      await page.keyboard.press('Escape').catch(() => {})
+      for (const f of fields) {
+        const targetVal = hadPreFilledData ? f.initialValue : ''
+        const filled = await safeFill(page, f.selector, targetVal)
+        const currentVal = filled ? await safeInputValue(page, f.selector) : null
+        if (!filled || currentVal !== targetVal) {
+          await page
+            .evaluate(
+              ({ sel, fallbackSel, val }) => {
+                const el = (document.querySelector(sel) ||
+                  (fallbackSel && !fallbackSel.includes(':has-text(') && !fallbackSel.includes(':nth-of-type(')
+                    ? document.querySelector(fallbackSel)
+                    : null)) as HTMLInputElement | HTMLTextAreaElement | null
+                if (!el) return
+                const proto =
+                  el.tagName.toLowerCase() === 'textarea'
+                    ? HTMLTextAreaElement.prototype
+                    : HTMLInputElement.prototype
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+                if (setter) setter.call(el, val)
+                else el.value = val
+                el.dispatchEvent(new Event('input', { bubbles: true }))
+                el.dispatchEvent(new Event('change', { bubbles: true }))
+                el.dispatchEvent(new Event('blur', { bubbles: true }))
+              },
+              { sel: f.selector, fallbackSel: f.fallbackSelector, val: targetVal }
+            )
+            .catch(() => {})
+        }
+      }
+      for (const s of selects) {
+        if (touchedSelects.has(s.selector) && s.initialIndex >= 0) {
+          await safeSelectIndex(page, s.selector, s.initialIndex)
+        }
+      }
+      for (const cb of checkboxes) {
+        if (touchedCheckboxes.has(cb.selector)) {
+          await safeSetChecked(page, cb.selector, cb.initialChecked)
+        }
+      }
+      for (const sel of touchedFiles) {
+        const snap = hadPreFilledData ? fileSnapshots.get(sel) : undefined
+        if (snap && snap.length > 0) {
+          await page.locator(sel).first().setInputFiles(snap).catch(() => {})
+        } else {
+          await page
+            .locator(sel)
+            .first()
+            .evaluate((el) => {
+              ;(el as HTMLInputElement).value = ''
+            })
+            .catch(() => {})
+        }
+      }
+      if (fields[0]) await safeBlur(page, fields[0].selector)
+    }
+    restoreCleanup = restoreOrResetControls
 
     guardMutations = true
 
@@ -2874,40 +2939,6 @@ export async function runFormStandardChecks(
 
     const urlChanged = page.url().split('#')[0] !== startUrl.split('#')[0]
 
-    const restoreOrResetControls = async () => {
-      if (fields.length > 0 && !(await ensureFormAlive(page, fields, restampList))) {
-        return
-      }
-      for (const f of fields) {
-        await safeFill(page, f.selector, hadPreFilledData ? f.initialValue : '')
-      }
-      for (const s of selects) {
-        if (touchedSelects.has(s.selector) && s.initialIndex >= 0) {
-          await safeSelectIndex(page, s.selector, s.initialIndex)
-        }
-      }
-      for (const cb of checkboxes) {
-        if (touchedCheckboxes.has(cb.selector)) {
-          await safeSetChecked(page, cb.selector, cb.initialChecked)
-        }
-      }
-      for (const sel of touchedFiles) {
-        const snap = hadPreFilledData ? fileSnapshots.get(sel) : undefined
-        if (snap && snap.length > 0) {
-          await page.locator(sel).first().setInputFiles(snap).catch(() => {})
-        } else {
-          await page
-            .locator(sel)
-            .first()
-            .evaluate((el) => {
-              ;(el as HTMLInputElement).value = ''
-            })
-            .catch(() => {})
-        }
-      }
-      if (fields[0]) await safeBlur(page, fields[0].selector)
-    }
-
     const scrollFormToTop = async () => {
       const firstControlSel = fields[0]?.selector || selects[0]?.selector || null
       await page
@@ -2968,6 +2999,7 @@ export async function runFormStandardChecks(
       await restoreOrResetControls()
       await scrollFormToTop()
     }
+    cleanupDone = true
 
     return results
   } finally {
@@ -2975,10 +3007,20 @@ export async function runFormStandardChecks(
     if (routeHandler) {
       await page.unroute('**/*', routeHandler).catch(() => {})
     }
+    if (!cleanupDone && restoreCleanup) {
+      await restoreCleanup().catch(() => {})
+    }
+    await page.keyboard.press('Escape').catch(() => {})
     await page
       .evaluate(() => {
-        for (const node of Array.from(document.querySelectorAll('[data-std-id]'))) {
+        const active = document.activeElement as HTMLElement | null
+        if (active && typeof active.blur === 'function' && active !== document.body && active !== document.documentElement) {
+          active.blur()
+        }
+        for (const node of Array.from(document.querySelectorAll('[data-std-id], [data-std-pre-dialog], [data-std-pre-err]'))) {
           node.removeAttribute('data-std-id')
+          node.removeAttribute('data-std-pre-dialog')
+          node.removeAttribute('data-std-pre-err')
         }
       })
       .catch(() => {})

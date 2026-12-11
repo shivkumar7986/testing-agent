@@ -1632,57 +1632,108 @@ async function executeAction(
               }
             }
             if (!clicked && /timeout|intercepts pointer events|disabled/i.test(msg)) {
-              const interceptor = await diagnoseInterceptor(loc)
-              const isNavLinkRegion =
-                elInfo?.region === 'header' ||
-                elInfo?.region === 'sidebar' ||
-                elInfo?.region === 'popup'
-              const hrefPath = isNavLinkRegion
-                ? await loc
-                    .evaluate((el, fallbackHref) => {
-                      const anchor = el.tagName.toLowerCase() === 'a' ? el : el.closest('a')
-                      if (!anchor) return ''
-                      const cls = typeof anchor.className === 'string' ? anchor.className : ''
-                      if (
-                        anchor.hasAttribute('data-toggle') ||
-                        anchor.hasAttribute('data-bs-toggle') ||
-                        anchor.hasAttribute('data-target') ||
-                        anchor.hasAttribute('data-bs-target') ||
-                        anchor.hasAttribute('data-remote') ||
-                        anchor.hasAttribute('data-fancybox') ||
-                        anchor.hasAttribute('onclick') ||
-                        /\b(modal|popup|btn)\b/i.test(cls)
-                      ) {
-                        return ''
-                      }
-                      const raw = (anchor.getAttribute('href') || fallbackHref || '').trim()
-                      if (!raw || raw.startsWith('#') || /^(javascript|mailto|tel):/i.test(raw)) return ''
-                      try {
-                        const u = new URL(raw, window.location.href)
-                        if (u.origin !== window.location.origin) return ''
-                        if (/_add\b|\badd_|edit_|delete_|modal|popup/i.test(u.pathname)) return ''
-                        return `${u.pathname}${u.search}`.replace(/\/{2,}/g, '/').slice(0, 80)
-                      } catch {
-                        return ''
-                      }
-                    }, elInfo?.hrefPath || '')
-                    .catch(() => '')
-                : ''
-              if (hrefPath) {
+              const isDisabled = /disabled/i.test(msg) || (await loc.isDisabled().catch(() => false))
+              if (isDisabled) {
                 return {
                   stale: false,
-                  error: `Click on "${label}" was blocked (intercepted by ${interceptor || 'overlay/dropdown'}). This link points to "${hrefPath}" — use { "type": "navigate", "path": "${hrefPath}" } instead.`,
-                  summary: `Click "${label}" blocked`,
+                  error: `Click on "${label}" failed because the control is disabled — fill or fix required/invalid form fields first.`,
+                  summary: `Click "${label}" disabled`,
                 }
               }
-              return {
-                stale: false,
-                error: interceptor
-                  ? `Click on "${label}" was intercepted by ${interceptor} — close that overlay or open its parent menu first.`
-                  : obs.dialogs.length > 0
-                    ? `Click on "${label}" was blocked by open modal (${obs.dialogs[0]?.title || 'Dialog'}).`
-                    : `Click on "${label}" timed out or was blocked by an overlay.`,
-                summary: `Click "${label}" blocked`,
+
+              let interceptor = await diagnoseInterceptor(loc)
+              if (
+                obs.dialogs.length === 0 &&
+                (!interceptor || !/\b(modal|dialog|swal|confirm|alertdialog)\b/i.test(interceptor))
+              ) {
+                await page.mouse.move(4, 4).catch(() => {})
+                await loc
+                  .evaluate((el) =>
+                    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior })
+                  )
+                  .catch(() => {})
+                try {
+                  await loc.click({ timeout: 2500 })
+                  clicked = true
+                } catch (retryErr) {
+                  const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+                  if (
+                    /intercepts pointer events|timeout/i.test(retryMsg) &&
+                    obs.dialogs.length === 0 &&
+                    (await loc.isVisible().catch(() => false)) &&
+                    !(await loc.isDisabled().catch(() => true))
+                  ) {
+                    try {
+                      await loc.click({ force: true, timeout: 2500 })
+                      clicked = true
+                    } catch {
+                      // Fall through to interception error reporting
+                    }
+                  }
+                }
+                if (!clicked && !interceptor) {
+                  interceptor = await diagnoseInterceptor(loc)
+                }
+              }
+
+              if (!clicked) {
+                const isNavLinkRegion =
+                  elInfo?.region === 'header' ||
+                  elInfo?.region === 'sidebar' ||
+                  elInfo?.region === 'popup'
+                const hrefPath = isNavLinkRegion
+                  ? await loc
+                      .evaluate((el, fallbackHref) => {
+                        const anchor = el.tagName.toLowerCase() === 'a' ? el : el.closest('a')
+                        if (!anchor) return ''
+                        const cls = typeof anchor.className === 'string' ? anchor.className : ''
+                        if (
+                          anchor.hasAttribute('data-toggle') ||
+                          anchor.hasAttribute('data-bs-toggle') ||
+                          anchor.hasAttribute('data-target') ||
+                          anchor.hasAttribute('data-bs-target') ||
+                          anchor.hasAttribute('data-remote') ||
+                          anchor.hasAttribute('data-fancybox') ||
+                          anchor.hasAttribute('onclick') ||
+                          /\b(modal|popup|btn)\b/i.test(cls)
+                        ) {
+                          return ''
+                        }
+                        const raw = (anchor.getAttribute('href') || fallbackHref || '').trim()
+                        if (!raw || raw.startsWith('#') || /^(javascript|mailto|tel):/i.test(raw)) return ''
+                        try {
+                          const u = new URL(raw, window.location.href)
+                          if (u.origin !== window.location.origin) return ''
+                          if (/_add\b|\badd_|edit_|delete_|modal|popup/i.test(u.pathname)) return ''
+                          return `${u.pathname}${u.search}`.replace(/\/{2,}/g, '/').slice(0, 80)
+                        } catch {
+                          return ''
+                        }
+                      }, elInfo?.hrefPath || '')
+                      .catch(() => '')
+                  : ''
+                if (hrefPath) {
+                  return {
+                    stale: false,
+                    error: `Click on "${label}" was blocked (intercepted by ${interceptor || 'overlay/dropdown'}). This link points to "${hrefPath}" — use { "type": "navigate", "path": "${hrefPath}" } instead.`,
+                    summary: interceptor
+                      ? `Click "${label}" blocked (${interceptor.slice(0, 40)})`
+                      : `Click "${label}" blocked (overlay)`,
+                  }
+                }
+                return {
+                  stale: false,
+                  error: interceptor
+                    ? `Click on "${label}" was intercepted by ${interceptor} — close that overlay or open its parent menu first.`
+                    : obs.dialogs.length > 0
+                      ? `Click on "${label}" was blocked by open modal (${obs.dialogs[0]?.title || 'Dialog'}).`
+                      : `Click on "${label}" timed out or was blocked by an overlay.`,
+                  summary: interceptor
+                    ? `Click "${label}" blocked (${interceptor.slice(0, 40)})`
+                    : obs.dialogs.length > 0
+                      ? `Click "${label}" blocked (modal)`
+                      : `Click "${label}" blocked (timeout)`,
+                }
               }
             }
             if (!clicked) throw clickErr
