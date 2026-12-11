@@ -453,7 +453,7 @@ function clampStructuredOutput(raw: any): void {
     if (raw.actions.length > 8) raw.actions = raw.actions.slice(0, 8)
     for (const a of raw.actions) {
       if (!a || typeof a !== 'object') continue
-      if (typeof a.value === 'string') a.value = clampStr(a.value, 500)
+      if (typeof a.value === 'string') a.value = clampStr(a.value, 2500)
       if (typeof a.option === 'string') a.option = clampStr(a.option, 200)
       if (typeof a.key === 'string') a.key = clampStr(a.key, 30)
       if (typeof a.path === 'string') a.path = clampStr(a.path, 300)

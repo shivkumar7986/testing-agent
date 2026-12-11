@@ -7,7 +7,7 @@ export const AgentAction = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('fill'),
     agentId: AgentId,
-    value: z.string().max(500).optional(),
+    value: z.string().max(2500).optional(),
     valueRef: z.string().regex(/^secret:[a-zA-Z0-9_.-]+$/).optional(),
   }),
   z.object({ type: z.literal('select'), agentId: AgentId, option: z.string().max(200) }),
