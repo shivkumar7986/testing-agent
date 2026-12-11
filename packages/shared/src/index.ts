@@ -67,5 +67,43 @@ export function secretKey(roleName: string): string {
   )
 }
 
+export interface ProviderKeySummary {
+  id: string
+  role: 'main' | 'backup'
+  maskedKey: string
+  addedAt: string
+  usedToday: number
+  tokensToday: number
+  rateLimitedToday?: boolean
+  lastError?: string
+}
+
+export interface GeminiUsageSummary {
+  dateKey: string
+  totalRequests: number
+  dailyRequestLimit: number
+  totalTokens: number
+  resetsAt: string
+}
+
+export interface AiProviderSummary {
+  id: string
+  kind: ProviderKind
+  baseUrl: string | null
+  defaultModel: string
+  hasApiKey: boolean
+  hasEnvFallback?: boolean
+  isDefault: boolean
+  isEnabled: boolean
+  updatedAt: string
+  keys?: ProviderKeySummary[]
+  usage?: GeminiUsageSummary
+}
+
+export interface GeminiModelsResponse {
+  models: string[]
+  source: 'live' | 'fallback' | 'unconfigured'
+}
+
 export * from './agent'
 export * from './overview'

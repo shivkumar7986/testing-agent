@@ -3,7 +3,6 @@ import path from 'node:path'
 import { prisma } from '@testing-agent/db'
 import {
   OllamaProvider,
-  GeminiProvider,
   draftTestScope,
   inferItemKind,
   summarizeRun,
@@ -33,6 +32,7 @@ import { decryptSecret, encryptSecret } from '../utils/crypto'
 import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
 import { emitRunEvent, registerRunOwner } from '../realtime/eventBridge'
+import { buildGeminiProviderFromRow, resolveEffectiveGeminiKeys } from '../modules/providers/geminiConfig'
 
 function buildStdCheckResponseSummary(
   stdRes: Record<string, any>,
@@ -113,11 +113,11 @@ export function buildProvider(kind: 'ollama' | 'gemini', row: any, modelOverride
     throw Object.assign(new Error(`${kind} provider is disabled in Settings`), { code: 'PROVIDER_AUTH' })
   }
   if (kind === 'gemini') {
-    const apiKey = row?.apiKeyEncrypted ? decryptSecret(row.apiKeyEncrypted) : env.GEMINI_API_KEY || ''
-    if (!apiKey) {
+    const { keys } = resolveEffectiveGeminiKeys(row)
+    if (keys.length === 0) {
       throw Object.assign(new Error('Gemini API key is not configured'), { code: 'PROVIDER_AUTH' })
     }
-    return new GeminiProvider(apiKey, modelOverride || row?.defaultModel || env.GEMINI_DEFAULT_MODEL)
+    return buildGeminiProviderFromRow(row, modelOverride)
   }
   return new OllamaProvider(
     row?.baseUrl || env.OLLAMA_BASE_URL,

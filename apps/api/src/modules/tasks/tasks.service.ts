@@ -1,10 +1,10 @@
 import { prisma } from '@testing-agent/db'
-import { OllamaProvider, GeminiProvider } from '@testing-agent/ai'
+import { OllamaProvider } from '@testing-agent/ai'
 import { env } from '../../config/env'
 import { markRunCancelled } from '../../queues/producers'
-import { decryptSecret } from '../../utils/crypto'
 import { AppError } from '../../utils/errors'
 import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
+import { buildGeminiProviderFromRow, resolveEffectiveGeminiKeys } from '../providers/geminiConfig'
 
 const goalSuggestCache = new Map<string, { suggestion: string; source: 'ai' | 'fallback'; ts: number }>()
 const GOAL_SUGGEST_TTL_MS = 5 * 60_000
@@ -314,11 +314,9 @@ export const tasksService = {
       const provider =
         aiRow.kind === 'gemini'
           ? (() => {
-              const apiKey = aiRow.apiKeyEncrypted
-                ? decryptSecret(aiRow.apiKeyEncrypted)
-                : env.GEMINI_API_KEY || ''
-              if (!apiKey) return null
-              return new GeminiProvider(apiKey, aiRow.defaultModel || env.GEMINI_DEFAULT_MODEL)
+              const { keys } = resolveEffectiveGeminiKeys(aiRow)
+              if (keys.length === 0) return null
+              return buildGeminiProviderFromRow(aiRow)
             })()
           : new OllamaProvider(
               aiRow.baseUrl || env.OLLAMA_BASE_URL,

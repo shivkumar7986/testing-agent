@@ -247,6 +247,50 @@ export class OllamaProvider implements LLMProvider {
   }
 }
 
+export interface GeminiKeyEntry {
+  id: string
+  key: string
+}
+
+export interface GeminiUsageEvent {
+  keyId: string
+  requests: number
+  tokensIn: number
+  tokensOut: number
+  model: string
+  status: 'ok' | 'rate_limit' | 'auth_error' | 'error'
+  errorMessage?: string
+}
+
+export interface GeminiProviderOptions {
+  onUsage?: (ev: GeminiUsageEvent) => void | Promise<void>
+}
+
+export interface GeminiModelsResult {
+  models: string[]
+  source: 'live' | 'fallback' | 'unconfigured'
+}
+
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-flash-latest',
+  'gemini-3.1-pro-preview',
+  'gemini-pro-latest',
+]
+
+function isSupportedGeminiChatModel(m: any): string | null {
+  const methods = m?.supportedGenerationMethods
+  if (!Array.isArray(methods) || !methods.includes('generateContent')) return null
+  const name = String(m?.name || '').replace(/^models\//, '')
+  if (!name.startsWith('gemini-')) return null
+  if (/-(?:tts|image|audio|embedding|robotics)|native-audio|computer-use/i.test(name)) return null
+  return name
+}
+
 export class GeminiProvider implements LLMProvider {
   readonly kind: ProviderKind = 'gemini'
   readonly capabilities: LLMCapabilities = {
@@ -254,12 +298,49 @@ export class GeminiProvider implements LLMProvider {
     structuredOutput: 'native',
     maxContextTokens: 128_000,
   }
-  private apiKey: string
+  private keys: GeminiKeyEntry[]
   private defaultModel: string
+  private onUsage?: GeminiProviderOptions['onUsage']
+  private cooldownUntil = new Map<string, number>()
+  private disabledKeys = new Set<string>()
 
-  constructor(apiKey: string, defaultModel: string) {
-    this.apiKey = apiKey
+  constructor(
+    apiKeyOrKeys: string | GeminiKeyEntry[],
+    defaultModel: string,
+    opts?: GeminiProviderOptions
+  ) {
+    if (typeof apiKeyOrKeys === 'string') {
+      const trimmed = apiKeyOrKeys.trim()
+      this.keys = trimmed ? [{ id: 'main', key: trimmed }] : []
+    } else {
+      this.keys = (apiKeyOrKeys || [])
+        .map((k) => ({ id: k.id, key: k.key.trim() }))
+        .filter((k) => Boolean(k.key))
+    }
     this.defaultModel = defaultModel
+    this.onUsage = opts?.onUsage
+  }
+
+  private emitUsage(ev: GeminiUsageEvent) {
+    if (!this.onUsage) return
+    try {
+      const p = this.onUsage(ev)
+      if (p && typeof (p as Promise<void>).catch === 'function') {
+        ;(p as Promise<void>).catch(() => {})
+      }
+    } catch {
+      // Never fail generation due to telemetry hook
+    }
+  }
+
+  private getOrderedCandidateKeys(): GeminiKeyEntry[] {
+    const now = Date.now()
+    const enabled = this.keys.filter((k) => !this.disabledKeys.has(k.id))
+    const ready = enabled.filter((k) => (this.cooldownUntil.get(k.id) ?? 0) <= now)
+    if (ready.length > 0) return ready
+    return [...enabled].sort(
+      (a, b) => (this.cooldownUntil.get(a.id) ?? 0) - (this.cooldownUntil.get(b.id) ?? 0)
+    )
   }
 
   async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResult<T>> {
@@ -267,7 +348,7 @@ export class GeminiProvider implements LLMProvider {
   }
 
   async chat(messages: ChatMsg[], optsOrModel?: ChatOptions | string): Promise<ChatResponse> {
-    if (!this.apiKey) throw new GenerationError('PROVIDER_AUTH', 'Gemini API key not configured')
+    if (this.keys.length === 0) throw new GenerationError('PROVIDER_AUTH', 'Gemini API key not configured')
     const opts = normalizeChatOpts(optsOrModel)
     const model = (opts.model || this.defaultModel).replace(/^models\//, '')
     const timeoutMs = Number(process.env.LLM_TIMEOUT_MS) || 90_000
@@ -287,125 +368,233 @@ export class GeminiProvider implements LLMProvider {
       return { role: m.role === 'assistant' ? 'model' : 'user', parts }
     })
 
-    return withRetry(async () => {
-      const sig = opts.signal
-        ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
-        : AbortSignal.timeout(timeoutMs)
+    const requestBody = JSON.stringify({
+      ...(systemMsg ? { systemInstruction: { parts: [{ text: systemMsg }] } } : {}),
+      contents,
+      generationConfig: {
+        temperature: opts.temperature ?? 0.2,
+        maxOutputTokens: 16384,
+        responseMimeType: 'application/json',
+        ...(opts.jsonSchema ? { responseJsonSchema: opts.jsonSchema } : {}),
+      },
+    })
 
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
-          body: JSON.stringify({
-            ...(systemMsg ? { systemInstruction: { parts: [{ text: systemMsg }] } } : {}),
-            contents,
-            generationConfig: {
-              temperature: opts.temperature ?? 0.2,
-              maxOutputTokens: 16384,
-              responseMimeType: 'application/json',
-              ...(opts.jsonSchema ? { responseJsonSchema: opts.jsonSchema } : {}),
-            },
-          }),
-          signal: sig,
+    return withRetry(
+      async () => {
+        const candidates = this.getOrderedCandidateKeys()
+        if (candidates.length === 0) {
+          throw new GenerationError('PROVIDER_AUTH', 'All configured Gemini API keys failed authentication')
         }
-      ).catch((err: any) => {
-        if (err?.name === 'AbortError') throw err
-        throw Object.assign(new Error(`Gemini connection error: ${err?.message}`), { retryable: true })
-      })
 
-      if (!res.ok) {
-        const rawDetail = await res.text().catch(() => '')
-        let detailMsg = rawDetail.replace(/\s+/g, ' ').trim()
-        try {
-          const parsedErr = JSON.parse(rawDetail)
-          if (parsedErr?.error?.message) detailMsg = String(parsedErr.error.message)
-        } catch {
-          /* keep flattened text */
+        let lastErr: any = null
+
+        for (const keyEntry of candidates) {
+          opts.signal?.throwIfAborted()
+          const sig = opts.signal
+            ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
+            : AbortSignal.timeout(timeoutMs)
+
+          let res: Response
+          try {
+            res = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyEntry.key },
+                body: requestBody,
+                signal: sig,
+              }
+            )
+          } catch (err: any) {
+            if (err?.name === 'AbortError' || opts.signal?.aborted) throw err
+            lastErr = Object.assign(new Error(`Gemini connection error: ${err?.message}`), { retryable: true })
+            continue
+          }
+
+          if (!res.ok) {
+            const rawDetail = await res.text().catch(() => '')
+            let detailMsg = rawDetail.replace(/\s+/g, ' ').trim()
+            try {
+              const parsedErr = JSON.parse(rawDetail)
+              if (parsedErr?.error?.message) detailMsg = String(parsedErr.error.message)
+            } catch {
+              /* keep flattened text */
+            }
+            const isInvalidKeyBadRequest =
+              res.status === 400 && /api[\s_-]*key|api_key_invalid/i.test(detailMsg)
+            const code: GenerationErrorCode =
+              res.status === 401 || res.status === 403 || isInvalidKeyBadRequest
+                ? 'PROVIDER_AUTH'
+                : res.status === 429 || res.status === 503
+                  ? 'PROVIDER_RATE_LIMIT'
+                  : res.status === 400 || res.status === 404
+                    ? 'PROVIDER_BAD_REQUEST'
+                    : 'PROVIDER_ERROR'
+
+            const err = new GenerationError(code, `Gemini HTTP ${res.status}${detailMsg ? `: ${detailMsg}` : ''}`)
+
+            if (code === 'PROVIDER_AUTH') {
+              this.disabledKeys.add(keyEntry.id)
+              this.emitUsage({
+                keyId: keyEntry.id,
+                requests: 1,
+                tokensIn: 0,
+                tokensOut: 0,
+                model,
+                status: 'auth_error',
+                errorMessage: detailMsg.slice(0, 180),
+              })
+              lastErr = Object.assign(err, { retryable: false })
+              continue
+            }
+
+            if (code === 'PROVIDER_RATE_LIMIT') {
+              this.cooldownUntil.set(keyEntry.id, Date.now() + parseRateLimitDelayMs(detailMsg))
+              this.emitUsage({
+                keyId: keyEntry.id,
+                requests: 1,
+                tokensIn: 0,
+                tokensOut: 0,
+                model,
+                status: 'rate_limit',
+                errorMessage: detailMsg.slice(0, 180),
+              })
+              lastErr = Object.assign(err, { retryable: true })
+              continue
+            }
+
+            this.emitUsage({
+              keyId: keyEntry.id,
+              requests: 1,
+              tokensIn: 0,
+              tokensOut: 0,
+              model,
+              status: 'error',
+              errorMessage: detailMsg.slice(0, 180),
+            })
+
+            if (res.status >= 500) {
+              lastErr = Object.assign(err, { retryable: true })
+              continue
+            }
+
+            throw Object.assign(err, { retryable: false })
+          }
+
+          const data: any = await res.json()
+          const tokensIn = Number(data?.usageMetadata?.promptTokenCount || 0)
+          const tokensOut =
+            Number(data?.usageMetadata?.candidatesTokenCount || 0) +
+            Number(data?.usageMetadata?.thoughtsTokenCount || 0)
+
+          this.emitUsage({
+            keyId: keyEntry.id,
+            requests: 1,
+            tokensIn,
+            tokensOut,
+            model,
+            status: 'ok',
+          })
+
+          if (data?.promptFeedback?.blockReason) {
+            throw new GenerationError('PROVIDER_BLOCKED', `Gemini blocked prompt: ${data.promptFeedback.blockReason}`)
+          }
+          const candidate = data?.candidates?.[0]
+          if (candidate?.finishReason === 'SAFETY') {
+            throw new GenerationError('PROVIDER_BLOCKED', 'Gemini blocked response due to safety filters')
+          }
+          if (candidate?.finishReason === 'MAX_TOKENS') {
+            throw new GenerationError('OUTPUT_TRUNCATED', 'Gemini response was truncated (MAX_TOKENS)')
+          }
+
+          const parts: any[] = candidate?.content?.parts || []
+          const text = parts
+            .filter((p) => !p.thought && typeof p.text === 'string')
+            .map((p) => p.text)
+            .join('')
+
+          return {
+            text,
+            raw: data,
+            model,
+            tokensIn,
+            tokensOut,
+          }
         }
-        const code: GenerationErrorCode =
-          res.status === 401 || res.status === 403
-            ? 'PROVIDER_AUTH'
-            : res.status === 429 || res.status === 503
-              ? 'PROVIDER_RATE_LIMIT'
-              : res.status === 400 || res.status === 404
-                ? 'PROVIDER_BAD_REQUEST'
-                : 'PROVIDER_ERROR'
-        const err = new GenerationError(code, `Gemini HTTP ${res.status}${detailMsg ? `: ${detailMsg}` : ''}`)
-        throw Object.assign(err, { retryable: res.status === 429 || res.status >= 500 })
-      }
 
-      const data: any = await res.json()
-      if (data?.promptFeedback?.blockReason) {
-        throw new GenerationError('PROVIDER_BLOCKED', `Gemini blocked prompt: ${data.promptFeedback.blockReason}`)
-      }
-      const candidate = data?.candidates?.[0]
-      if (candidate?.finishReason === 'SAFETY') {
-        throw new GenerationError('PROVIDER_BLOCKED', 'Gemini blocked response due to safety filters')
-      }
-      if (candidate?.finishReason === 'MAX_TOKENS') {
-        throw new GenerationError('OUTPUT_TRUNCATED', 'Gemini response was truncated (MAX_TOKENS)')
-      }
-
-      const parts: any[] = candidate?.content?.parts || []
-      const text = parts
-        .filter((p) => !p.thought && typeof p.text === 'string')
-        .map((p) => p.text)
-        .join('')
-
-      return {
-        text,
-        raw: data,
-        model,
-        tokensIn: data?.usageMetadata?.promptTokenCount,
-        tokensOut:
-          (data?.usageMetadata?.candidatesTokenCount || 0) +
-          (data?.usageMetadata?.thoughtsTokenCount || 0),
-      }
-    }, opts.signal)
+        throw lastErr || new GenerationError('PROVIDER_ERROR', 'All Gemini API keys failed')
+      },
+      opts.signal,
+      2
+    )
   }
 
   async health() {
     const start = Date.now()
-    if (!this.apiKey) return { ok: false, latencyMs: 0, detail: 'Missing API key' }
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models`, {
-        headers: { 'x-goog-api-key': this.apiKey },
-        signal: AbortSignal.timeout(5000),
+    if (this.keys.length === 0) return { ok: false, latencyMs: 0, detail: 'Missing API key' }
+    const results = await Promise.all(
+      this.keys.map(async (entry) => {
+        try {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models`, {
+            headers: { 'x-goog-api-key': entry.key },
+            signal: AbortSignal.timeout(5000),
+          })
+          return { ok: res.ok, detail: res.ok ? 'Connected' : `HTTP ${res.status}` }
+        } catch (err: any) {
+          return { ok: false, detail: err?.message || 'Connection error' }
+        }
       })
-      return { ok: res.ok, latencyMs: Date.now() - start, detail: res.ok ? 'Connected' : `HTTP ${res.status}` }
-    } catch (err: any) {
-      return { ok: false, latencyMs: Date.now() - start, detail: err?.message }
+    )
+    const healthyCount = results.filter((r) => r.ok).length
+    const latencyMs = Date.now() - start
+    if (healthyCount > 0) {
+      if (this.keys.length === 1) return { ok: true, latencyMs, detail: 'Connected' }
+      const mainHealthy = results[0]?.ok
+      return {
+        ok: true,
+        latencyMs,
+        detail: mainHealthy
+          ? `Connected (${healthyCount}/${this.keys.length} keys healthy)`
+          : `Main key failed; backup active (${healthyCount}/${this.keys.length} keys healthy)`,
+      }
     }
+    return { ok: false, latencyMs, detail: results[0]?.detail || 'Connection failed' }
+  }
+
+  async listModelsDetailed(): Promise<GeminiModelsResult> {
+    if (this.keys.length === 0) {
+      return { models: GEMINI_FALLBACK_MODELS, source: 'unconfigured' }
+    }
+    const modelSet = new Set<string>()
+    const responses = await Promise.all(
+      this.keys.map(async (entry) => {
+        try {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models`, {
+            headers: { 'x-goog-api-key': entry.key },
+            signal: AbortSignal.timeout(5000),
+          })
+          if (!res.ok) return []
+          const data: any = await res.json()
+          return (data?.models || [])
+            .map(isSupportedGeminiChatModel)
+            .filter((name: string | null): name is string => Boolean(name))
+        } catch {
+          return []
+        }
+      })
+    )
+    for (const list of responses) {
+      for (const name of list) modelSet.add(name)
+    }
+    if (modelSet.size > 0) {
+      return { models: Array.from(modelSet), source: 'live' }
+    }
+    return { models: GEMINI_FALLBACK_MODELS, source: 'fallback' }
   }
 
   async listModels(): Promise<string[]> {
-    const fallback = [
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-flash-lite-latest',
-      'gemini-3.8-flash',
-      'gemini-3.7-flash',
-      'gemini-flash-latest',
-      'gemini-3.1-pro-preview',
-      'gemini-pro-latest',
-    ]
-    if (!this.apiKey) return fallback
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models`, {
-        headers: { 'x-goog-api-key': this.apiKey },
-        signal: AbortSignal.timeout(5000),
-      })
-      if (!res.ok) return fallback
-      const data: any = await res.json()
-      const models = (data?.models || [])
-        .filter((m: any) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-        .map((m: any) => String(m.name || '').replace(/^models\//, ''))
-        .filter((name: string) => name.startsWith('gemini-'))
-      return models.length ? models : fallback
-    } catch {
-      return fallback
-    }
+    const res = await this.listModelsDetailed()
+    return res.models
   }
 }
 

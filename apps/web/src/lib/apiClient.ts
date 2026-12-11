@@ -6,7 +6,12 @@ import type { Task } from '@/mocks/data/tasks.mock'
 import type { Run } from '@/mocks/data/runs.mock'
 import type { Member } from '@/mocks/data/users.mock'
 import type { AuditItem } from '@/mocks/data/audit.mock'
-import type { CredentialResponse, OtpResponse } from '@testing-agent/shared'
+import type {
+  AiProviderSummary,
+  CredentialResponse,
+  GeminiModelsResponse,
+  OtpResponse,
+} from '@testing-agent/shared'
 
 import { getApiBaseUrl } from '@/lib/apiBase'
 
@@ -309,12 +314,19 @@ const realClient = {
   createAuditLog: async () => null,
 
   // Providers
-  getProviders: () => request<any[]>('/providers'),
-  updateProvider: (kind: 'ollama' | 'gemini', body: any) =>
-    request<any>(`/providers/${kind}`, { method: 'PUT', body: JSON.stringify(body) }),
-  testProvider: (kind: 'ollama' | 'gemini') =>
-    request<{ ok: boolean; latencyMs: number; detail?: string }>(`/providers/${kind}/test`, { method: 'POST' }),
-  getOllamaModels: () => request<string[]>('/providers/ollama/models'),
+  getProviders: () => request<AiProviderSummary[]>('/providers'),
+  updateProvider: (kind: 'ollama' | 'gemini', body: Record<string, any>) =>
+    request<AiProviderSummary>(`/providers/${kind}`, { method: 'PUT', body: JSON.stringify(body) }),
+  testProvider: (kind: 'ollama' | 'gemini', body?: Record<string, any>) =>
+    request<{ ok: boolean; latencyMs: number; detail?: string }>(`/providers/${kind}/test`, {
+      method: 'POST',
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }),
+  getOllamaModels: (baseUrl?: string) =>
+    request<string[]>(
+      `/providers/ollama/models${baseUrl ? `?baseUrl=${encodeURIComponent(baseUrl)}` : ''}`
+    ),
+  getGeminiModels: () => request<GeminiModelsResponse>('/providers/gemini/models'),
   getProviderUsage: () => request<any[]>('/providers/usage'),
 
   // Workspace Settings & API Tokens

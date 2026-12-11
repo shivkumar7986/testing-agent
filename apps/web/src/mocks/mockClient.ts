@@ -6,7 +6,11 @@ import { INITIAL_MEMBERS, type Member } from './data/users.mock'
 import { INITIAL_AUDIT_LOGS, type AuditItem } from './data/audit.mock'
 import type { UserRole } from '@/stores/auth.store'
 import { paginateArray, type PaginatedResult } from '@/lib/pagination'
-import type { CredentialResponse } from '@testing-agent/shared'
+import type {
+  AiProviderSummary,
+  CredentialResponse,
+  GeminiModelsResponse,
+} from '@testing-agent/shared'
 
 const STORAGE_KEYS = {
   websites: 'testing_agent_mock_websites',
@@ -15,6 +19,7 @@ const STORAGE_KEYS = {
   runs: 'testing_agent_mock_runs',
   members: 'testing_agent_mock_members_v3',
   auditLogs: 'testing_agent_mock_audit_logs',
+  providers: 'testing_agent_mock_providers_v1',
 }
 
 function loadState<T>(key: string, fallback: T): T {
@@ -638,4 +643,119 @@ export const mockClient = {
     }
     return newLog
   },
+
+  // Providers
+  getProviders: async (): Promise<AiProviderSummary[]> => {
+    const today = new Date().toLocaleDateString('en-CA')
+    const midnight = new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() + 1).toISOString()
+    const fallback: AiProviderSummary[] = [
+      {
+        id: 'prov-gemini',
+        kind: 'gemini',
+        baseUrl: null,
+        defaultModel: 'gemini-3.5-flash-lite',
+        hasApiKey: true,
+        isDefault: true,
+        isEnabled: true,
+        updatedAt: new Date().toISOString(),
+        keys: [
+          {
+            id: 'key-main',
+            role: 'main',
+            maskedKey: 'AIza••••••••k3xQ',
+            addedAt: new Date().toISOString(),
+            usedToday: 842,
+            tokensToday: 1240000,
+          },
+        ],
+        usage: {
+          dateKey: today,
+          totalRequests: 879,
+          dailyRequestLimit: 2000,
+          totalTokens: 1300000,
+          resetsAt: midnight,
+        },
+      },
+      {
+        id: 'prov-ollama',
+        kind: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434',
+        defaultModel: 'qwen2.5:14b',
+        hasApiKey: false,
+        isDefault: false,
+        isEnabled: true,
+        updatedAt: new Date().toISOString(),
+      },
+    ]
+    return loadState<AiProviderSummary[]>(STORAGE_KEYS.providers, fallback)
+  },
+
+  updateProvider: async (kind: 'ollama' | 'gemini', body: Record<string, any>): Promise<AiProviderSummary> => {
+    const list = await mockClient.getProviders()
+    const next = list.map((p) => (body.isDefault ? { ...p, isDefault: p.kind === kind } : p))
+    const idx = next.findIndex((p) => p.kind === kind)
+    const cur = next[idx]
+    if (kind === 'gemini' && cur) {
+      let keys = [...(cur.keys || [])]
+      if (Array.isArray(body.removeKeyIds)) {
+        const rm = new Set(body.removeKeyIds)
+        keys = keys.filter((k) => !rm.has(k.id))
+      }
+      const mask = (s: string) => (s.length >= 10 ? `${s.slice(0, 4)}••••••••${s.slice(-4)}` : '••••••••')
+      const incomingMain = typeof body.mainKey === 'string' ? body.mainKey.trim() : typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+      if (incomingMain) {
+        const item = { id: `key-${Date.now()}`, role: 'main' as const, maskedKey: mask(incomingMain), addedAt: new Date().toISOString(), usedToday: 0, tokensToday: 0 }
+        if (keys.length === 0) keys.push(item)
+        else keys[0] = item
+      }
+      if (Array.isArray(body.addBackupKeys)) {
+        for (const raw of body.addBackupKeys) {
+          const trimmed = String(raw || '').trim()
+          if (!trimmed) continue
+          keys.push({ id: `key-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, role: 'backup', maskedKey: mask(trimmed), addedAt: new Date().toISOString(), usedToday: 0, tokensToday: 0 })
+        }
+      }
+      if (typeof body.promoteKeyId === 'string') {
+        const pIdx = keys.findIndex((k) => k.id === body.promoteKeyId)
+        if (pIdx > 0) {
+          const [promoted] = keys.splice(pIdx, 1)
+          keys.unshift(promoted)
+        }
+      }
+      keys = keys.map((k, i) => ({ ...k, role: i === 0 ? 'main' : 'backup' }))
+      next[idx] = {
+        ...cur,
+        ...(body.defaultModel ? { defaultModel: body.defaultModel } : {}),
+        ...(body.isDefault !== undefined ? { isDefault: Boolean(body.isDefault) } : {}),
+        hasApiKey: keys.length > 0,
+        keys,
+        updatedAt: new Date().toISOString(),
+      }
+    } else if (cur) {
+      next[idx] = {
+        ...cur,
+        ...(body.baseUrl !== undefined ? { baseUrl: body.baseUrl } : {}),
+        ...(body.defaultModel ? { defaultModel: body.defaultModel } : {}),
+        ...(body.isDefault !== undefined ? { isDefault: Boolean(body.isDefault) } : {}),
+        updatedAt: new Date().toISOString(),
+      }
+    }
+    saveState(STORAGE_KEYS.providers, next)
+    return next[idx]
+  },
+
+  testProvider: async (kind: 'ollama' | 'gemini', _body?: Record<string, any>) => ({
+    ok: true,
+    latencyMs: kind === 'gemini' ? 140 : 28,
+    detail: 'Connected',
+  }),
+
+  getOllamaModels: async (_baseUrl?: string): Promise<string[]> => ['qwen2.5:14b', 'llama3.1:8b', 'mistral:7b'],
+
+  getGeminiModels: async (): Promise<GeminiModelsResponse> => ({
+    models: ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'],
+    source: 'live',
+  }),
+
+  getProviderUsage: async () => [],
 }

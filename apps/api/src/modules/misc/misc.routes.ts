@@ -157,7 +157,9 @@ miscRouter.post('/notifications/:id/read', async (req, res, next) => {
 miscRouter.get('/settings', requireRole('admin', 'qa_lead'), async (_req, res, next) => {
   try {
     const rows = await prisma.workspaceSetting.findMany()
-    res.json({ data: Object.fromEntries(rows.map((r) => [r.key, r.value])) })
+    res.json({
+      data: Object.fromEntries(rows.filter((r) => !r.key.startsWith('__internal_')).map((r) => [r.key, r.value])),
+    })
   } catch (err) {
     next(err)
   }
@@ -165,7 +167,7 @@ miscRouter.get('/settings', requireRole('admin', 'qa_lead'), async (_req, res, n
 
 miscRouter.put('/settings', requireRole('admin', 'qa_lead'), async (req, res, next) => {
   try {
-    const entries = Object.entries(req.body || {})
+    const entries = Object.entries(req.body || {}).filter(([key]) => !key.startsWith('__internal_'))
     for (const [key, value] of entries) {
       await prisma.workspaceSetting.upsert({
         where: { key },
