@@ -2426,9 +2426,31 @@ async function executeAction(
             }
 
             if (!uploadedViaFallback) {
+              const isDropzoneEl = await loc
+                .evaluate(
+                  (el) =>
+                    el.getAttribute('data-agent-dropzone') === 'true' ||
+                    el.matches('.dropzone, [class*="dropzone" i]')
+                )
+                .catch(() => false)
+              if (isDropzoneEl) {
+                const dzHiddenInput = page.locator('input[type="file"].dz-hidden-input')
+                if ((await dzHiddenInput.count().catch(() => 0)) === 1) {
+                  try {
+                    await dzHiddenInput.first().setInputFiles(payload, { timeout: 5000 })
+                    uploadedViaFallback = true
+                  } catch {
+                    // Fall through to synthetic DragEvent('drop')
+                  }
+                }
+              }
+            }
+
+            if (!uploadedViaFallback) {
               const droppedViaZone = await loc
                 .evaluate((el, fileSpec) => {
-                  const sel = '[class*="dropzone" i], [data-dropzone], [ondrop]'
+                  const sel =
+                    '[data-agent-dropzone="true"], [class*="dropzone" i], [class*="drop-zone" i], [class*="drop-area" i], .dz-message, [data-dropzone], [ondrop]'
                   const target = el.matches(sel) ? el : el.closest(sel)
                   if (!target) return false
                   try {

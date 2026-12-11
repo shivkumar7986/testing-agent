@@ -644,11 +644,12 @@ async function observeFrameElements(
 
       for (const prev of queryDeep(
         document,
-        '[data-agent-id], [data-agent-file-id], [data-agent-file-ref]'
+        '[data-agent-id], [data-agent-file-id], [data-agent-file-ref], [data-agent-dropzone]'
       )) {
         prev.removeAttribute('data-agent-id')
         prev.removeAttribute('data-agent-file-id')
         prev.removeAttribute('data-agent-file-ref')
+        prev.removeAttribute('data-agent-dropzone')
       }
 
       const interactiveSelector = [
@@ -776,6 +777,9 @@ async function observeFrameElements(
             return Boolean(t && navOrSubmitBtnRe.test(t))
           })
 
+        const dropzoneSel =
+          '[class*="dropzone" i], [class*="drop-zone" i], [class*="drop-area" i], .dz-message, [data-dropzone], [ondrop]'
+
         for (const fileInp of Array.from(scanRoot.querySelectorAll('input[type="file"]'))) {
           if (isVis(fileInp)) continue
           const immParent = fileInp.parentElement
@@ -799,7 +803,7 @@ async function observeFrameElements(
               group = walk
               if (
                 walk.matches(
-                  '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, [class*="upload" i], [class*="file" i], label'
+                  '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, [class*="upload" i], [class*="file" i], [class*="dropzone" i], [class*="drop-zone" i], [class*="drop-area" i], [data-dropzone], [ondrop], label'
                 )
               ) {
                 break
@@ -838,6 +842,13 @@ async function observeFrameElements(
             return !t || !navOrSubmitBtnRe.test(t)
           }
 
+          const visibleDropzoneTrigger =
+            (group.matches(dropzoneSel) && isVis(group) && isNotNavOrSubmit(group) ? group : null) ||
+            Array.from(group.querySelectorAll(dropzoneSel)).find(
+              (n) => n !== fileInp && isVis(n) && isNotNavOrSubmit(n)
+            ) ||
+            null
+
           const clickableUploadBtn =
             Array.from(
               group.querySelectorAll('button, [role="button"], [onclick], i[class*="upload" i], svg')
@@ -853,6 +864,7 @@ async function observeFrameElements(
 
           const closestLbl = fileInp.closest('label')
           const visibleTrigger =
+            visibleDropzoneTrigger ||
             clickableUploadBtn ||
             (forLblNode && isVis(forLblNode) ? forLblNode : null) ||
             (closestLbl && isVis(closestLbl) ? closestLbl : null) ||
@@ -877,6 +889,160 @@ async function observeFrameElements(
             seen.add(fileInp)
             fileTriggerMap.set(fileInp, groupLabel)
             candidates.push({ el: fileInp, fromPopup: false })
+          }
+        }
+
+        // Generic visible dropzone scan (handles Dropzone.js with body-level input.dz-hidden-input and custom drag-and-drop divs)
+        const dropzoneTextRe =
+          /drag\s*(?:&|and)\s*drop.*(?:image|photo|file|here)|drop\s+(?:your\s+)?(?:image|photo|file)s?\s+here/i
+        const isNavAnchorEl = (el: Element): boolean => {
+          const a = (el.tagName.toLowerCase() === 'a' ? el : el.closest('a')) as HTMLAnchorElement | null
+          if (!a) return false
+          const h = (a.getAttribute('href') || '').trim()
+          return Boolean(h && h !== '#' && !h.startsWith('#') && !/^javascript:/i.test(h))
+        }
+        const hasVisibleNonFileInput = (node: Element): boolean =>
+          Array.from(
+            node.querySelectorAll('input:not([type="hidden"]):not([type="file"]), select, textarea')
+          ).some(isVis)
+        const isInFileTriggerHierarchy = (el: Element): boolean => {
+          if (fileTriggerMap.has(el)) return true
+          for (const existing of fileTriggerMap.keys()) {
+            if (existing.contains(el) || el.contains(existing)) return true
+          }
+          return false
+        }
+        const isCompactTextDropzone = (el: Element): boolean => {
+          if (!isVis(el) || isAncestorHidden(el) || isCollapsedAncestor(el)) return false
+          const r = el.getBoundingClientRect()
+          if (r.width < 80 || r.height < 50 || r.width > 900 || r.height > 500) return false
+          if (
+            el.querySelector('input:not([type="hidden"]):not([type="file"]), select, textarea') ||
+            hasNavOrSubmitBtn(el)
+          ) {
+            return false
+          }
+          const txt = norm(el.textContent || '')
+          return txt.length > 0 && txt.length <= 160 && dropzoneTextRe.test(txt)
+        }
+        const resolveDropzoneLabel = (el: Element, linkedInp: Element | null): string => {
+          const forId = linkedInp?.id || el.id || ''
+          const forNode = forId ? document.querySelector(`label[for="${CSS.escape(forId)}"]`) : null
+          const rawFor = forNode && !isErrorLabelNode(forNode) ? norm(forNode.textContent || '') : ''
+          if (rawFor && rawFor.length <= 55 && !/^note\s*:/i.test(rawFor)) {
+            return rawFor.slice(0, 70)
+          }
+          const isHeadingCandidate = (node: Element | null): string => {
+            if (!node || node === el || el.contains(node) || node.contains(el)) return ''
+            if (!isVis(node) || isErrorLabelNode(node)) return ''
+            if (node.querySelector('input:not([type="hidden"]), select, textarea, button')) return ''
+            const t = norm(node.textContent || '')
+            return t.length >= 2 && t.length <= 55 && !/^note\s*:/i.test(t) ? t : ''
+          }
+          let walk: Element | null = el
+          for (let depth = 0; depth < 3 && walk; depth++) {
+            let prev: Element | null = walk.previousElementSibling
+            while (prev) {
+              if (prev.matches('label, h4, h5, h6')) {
+                const lbl = isHeadingCandidate(prev)
+                if (lbl) return lbl.slice(0, 70)
+              } else if (
+                !hasVisibleNonFileInput(prev) &&
+                !prev.querySelector('input:not([type="hidden"]), select, textarea')
+              ) {
+                const nestedHeading = Array.from(
+                  prev.querySelectorAll('label:not(.error), h4, h5, h6')
+                )
+                  .map(isHeadingCandidate)
+                  .find(Boolean)
+                if (nestedHeading) return nestedHeading.slice(0, 70)
+              }
+              if (!isVis(prev)) {
+                prev = prev.previousElementSibling
+                continue
+              }
+              break
+            }
+            const parent: HTMLElement | null = walk.parentElement
+            if (!parent || ['BODY', 'HTML', 'MAIN', 'FORM'].includes(parent.tagName.toUpperCase())) {
+              break
+            }
+            if (
+              isAncestorHidden(parent) ||
+              isCollapsedAncestor(parent) ||
+              hasVisibleNonFileInput(parent) ||
+              hasNavOrSubmitBtn(parent)
+            ) {
+              break
+            }
+            const parentLbl = Array.from(parent.querySelectorAll('label:not(.error), h4, h5, h6'))
+              .map(isHeadingCandidate)
+              .find(Boolean)
+            if (parentLbl) return parentLbl.slice(0, 70)
+            walk = parent
+          }
+          return firstNonEmpty(
+            el.getAttribute('aria-label'),
+            el.getAttribute('title'),
+            norm(el.textContent || ''),
+            'Upload File'
+          ).slice(0, 70)
+        }
+
+        const selectorDropzones = Array.from(scanRoot.querySelectorAll(dropzoneSel)).filter(
+          (el) =>
+            isVis(el) &&
+            !isAncestorHidden(el) &&
+            !isCollapsedAncestor(el) &&
+            !hasVisibleNonFileInput(el) &&
+            !hasNavOrSubmitBtn(el)
+        )
+        const textDropzones = Array.from(scanRoot.querySelectorAll('div, section, label, form')).filter(
+          (el) =>
+            isCompactTextDropzone(el) &&
+            !Array.from(el.querySelectorAll('div, section, label, form')).some(isCompactTextDropzone)
+        )
+
+        for (const el of [...selectorDropzones, ...textDropzones]) {
+          if (el.hasAttribute('data-agent-file-ref')) continue
+          if (isInFileTriggerHierarchy(el)) continue
+          if (isNavAnchorEl(el)) continue
+
+          el.setAttribute('data-agent-dropzone', 'true')
+
+          let linkedInp =
+            Array.from(el.querySelectorAll('input[type="file"]')).find(
+              (inp) => !inp.hasAttribute('data-agent-file-id')
+            ) || null
+
+          if (!linkedInp) {
+            const isDropzoneJs =
+              el.classList.contains('dropzone') ||
+              el.classList.contains('dz-clickable') ||
+              Array.from(el.classList).some((c) => c.startsWith('dz-')) ||
+              Boolean(el.querySelector('.dz-message, [class*="dz-"]'))
+            if (isDropzoneJs) {
+              const dzHiddenInputs = document.querySelectorAll('input[type="file"].dz-hidden-input')
+              if (
+                dzHiddenInputs.length === 1 &&
+                !dzHiddenInputs[0].hasAttribute('data-agent-file-id')
+              ) {
+                linkedInp = dzHiddenInputs[0]
+              }
+            }
+          }
+
+          if (linkedInp) {
+            const fileLinkId = `f${fileLinkIdx++}`
+            linkedInp.setAttribute('data-agent-file-id', fileLinkId)
+            el.setAttribute('data-agent-file-ref', fileLinkId)
+          }
+
+          const dropLabel = resolveDropzoneLabel(el, linkedInp)
+          fileTriggerMap.set(el, dropLabel)
+          if (!seen.has(el)) {
+            seen.add(el)
+            candidates.push({ el, fromPopup: false })
           }
         }
       }
@@ -1320,7 +1486,7 @@ async function observeFrameElements(
         const otpLen = otpGroupFirstLen.get(el)
         const tag = el.tagName.toLowerCase()
         const typeAttr = (el.getAttribute('type') || '').toLowerCase()
-        const isFileTrigger = fileTriggerMap.has(el)
+        const isFileTrigger = fileTriggerMap.has(el) || el.getAttribute('data-agent-dropzone') === 'true'
         if (tag === 'input' && typeAttr === 'hidden') continue
         if (tag === 'input' && typeAttr === 'file' && !isVis(el) && !isFileTrigger) continue
 
