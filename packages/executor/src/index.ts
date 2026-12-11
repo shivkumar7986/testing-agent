@@ -250,9 +250,83 @@ export async function launchSession(
         }
         if (closeOpts?.saveStorageState && closeOpts.onSaveStorageState && !page.isClosed()) {
           const stillOnLogin = await page
-            .locator('input[type="password"]')
-            .first()
-            .isVisible()
+            .evaluate(() => {
+              if (
+                /account[-_]?setting|myaccount|dashboard|settings?|profile/i.test(
+                  window.location.pathname || ''
+                )
+              ) {
+                return false
+              }
+              const isVis = (el: Element): boolean => {
+                const s = window.getComputedStyle(el)
+                if (
+                  s.display === 'none' ||
+                  s.visibility === 'hidden' ||
+                  parseFloat(s.opacity || '1') <= 0.05
+                ) {
+                  return false
+                }
+                const r = el.getBoundingClientRect()
+                return r.width > 1 && r.height > 1
+              }
+              const logoutRe = /\b(log[\s-]*out|sign[\s-]*out)\b/i
+              for (const ctrl of Array.from(
+                document.querySelectorAll(
+                  'a, button, [role="button"], [role="menuitem"], input[type="submit"], input[type="button"]'
+                )
+              )) {
+                if (!isVis(ctrl)) continue
+                const txt = (
+                  ctrl.textContent ||
+                  (ctrl as HTMLInputElement).value ||
+                  ctrl.getAttribute('aria-label') ||
+                  ''
+                )
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                if (txt.length <= 80 && logoutRe.test(txt)) return false
+              }
+              const visiblePwds = Array.from(
+                document.querySelectorAll('input[type="password"]')
+              ).filter((el) => isVis(el))
+              if (visiblePwds.length === 0) return false
+              const changePwdRe =
+                /\b(change\s+password|update\s+password|old\s+password|current\s+password|new\s+password|confirm\s+(?:new\s+)?password)\b/i
+              return visiblePwds.some((el) => {
+                const inp = el as HTMLInputElement
+                const parts: string[] = [
+                  inp.name || '',
+                  inp.id || '',
+                  inp.placeholder || '',
+                  inp.getAttribute('aria-label') || '',
+                ]
+                if (inp.id) {
+                  const lbl = document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)
+                  if (lbl) parts.push(lbl.textContent || '')
+                }
+                const wrapLbl = inp.closest('label')
+                if (wrapLbl) parts.push(wrapLbl.textContent || '')
+                const container =
+                  inp.closest('form') ||
+                  inp.closest('section, [role="dialog"], fieldset, .card, .panel, [class*="password" i]') ||
+                  inp.parentElement?.parentElement ||
+                  inp.parentElement
+                if (container) {
+                  for (const node of Array.from(
+                    container.querySelectorAll(
+                      'h1, h2, h3, h4, h5, h6, legend, label, button, input[type="submit"]'
+                    )
+                  )) {
+                    const txt = (node.textContent || (node as HTMLInputElement).value || '')
+                      .replace(/\s+/g, ' ')
+                      .trim()
+                    if (txt && txt.length <= 100) parts.push(txt)
+                  }
+                }
+                return !changePwdRe.test(parts.join(' '))
+              })
+            })
             .catch(() => false)
           if (!stillOnLogin) {
             const finalState = await context.storageState().catch(() => undefined)

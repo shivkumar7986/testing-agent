@@ -314,6 +314,38 @@ async function executeAutonomousRun(params: {
     onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
   })
 
+  let landedPath = '/'
+  try {
+    landedPath =
+      new URL(prepared.observation.url, policy.baseUrl).pathname
+        .replace(/\/{2,}/g, '/')
+        .replace(/\/+$/, '') || '/'
+  } catch {
+    landedPath =
+      (prepared.observation.pathname || '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+  }
+  const normalizedRequestedPath =
+    startUrlParts.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+  const normalizedLandedPath = landedPath.toLowerCase()
+  const redirectedToPublicOrLogin =
+    normalizedRequestedPath !== '/' &&
+    normalizedLandedPath !== normalizedRequestedPath &&
+    (normalizedLandedPath === '/' ||
+      /\/(?:log[-_]?in|sign[-_]?in)(?:\/|$)/i.test(normalizedLandedPath))
+  const hasLoginVisible = prepared.observation.elements.some((e) =>
+    /\b(log[\s-]*in|sign[\s-]*in)\b/i.test((e.name || '').trim())
+  )
+  const hasLogoutVisible = prepared.observation.elements.some((e) =>
+    /\b(log[\s-]*out|sign[\s-]*out)\b/i.test((e.name || '').trim())
+  )
+  const authRedirectNote =
+    redirectedToPublicOrLogin && hasLoginVisible && !hasLogoutVisible
+      ? `Requested startPath "${startPath}" redirected to "${landedPath}" because the browser is not logged in. Log in FIRST before navigating to any target section (do NOT click public header links while logged out), then return to "${startPath}" or navigate from the authenticated dashboard sidebar.`
+      : undefined
+  const scopeObservationText = authRedirectNote
+    ? `IMPORTANT: ${authRedirectNote}\n\n${prepared.observationText}`
+    : prepared.observationText
+
   let scope
   try {
     const scopeRes = await draftTestScope(provider, {
@@ -321,7 +353,7 @@ async function executeAutonomousRun(params: {
       startPath,
       loginPath,
       formValidation: config.formValidation,
-      observationText: prepared.observationText,
+      observationText: scopeObservationText,
       model: run.task.model || undefined,
       routing: config.routing,
       signal,
@@ -375,14 +407,16 @@ async function executeAutonomousRun(params: {
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir,
       signal,
+      initialNotes: authRedirectNote ? [authRedirectNote] : undefined,
       preparedSession: {
         session: prepared.session,
         telemetry: prepared.telemetry,
         initialObservation: prepared.observation,
       },
       onSaveStorageState: (st) => {
-        if (ephemeralCustomSession || (!activeCredentialId && !activeRoleSlug)) return
-        saveSessionState(run.task.websiteId, activeCredentialId || activeRoleSlug, st)
+        if (ephemeralCustomSession) return
+        const key = activeCredentialId || primaryCredId || activeRoleSlug
+        if (key) saveSessionState(run.task.websiteId, key, st)
       },
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
     },

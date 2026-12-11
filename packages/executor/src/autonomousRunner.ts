@@ -150,6 +150,7 @@ export interface AutonomousRunOptions {
   stepTimeoutMs?: number
   shotDir?: string
   signal?: AbortSignal
+  initialNotes?: string[]
   preparedSession?: {
     session: LaunchedSession
     telemetry: ReturnType<typeof attachTelemetry>
@@ -485,6 +486,33 @@ export async function runAutonomous(
     opts.config.goal
   )
 
+  let latestObs: Observation | undefined
+  let lastSavedVerifiedAuth = false
+  const saveStorageStateNow = async () => {
+    if (!opts.onSaveStorageState) return
+    const st = await activePage.context().storageState().catch(() => undefined)
+    if (st) await opts.onSaveStorageState(st)
+  }
+  const syncVerifiedStorageState = async () => {
+    if (auth.isVerifiedAuthenticated) {
+      if (!lastSavedVerifiedAuth) {
+        lastSavedVerifiedAuth = true
+        await saveStorageStateNow()
+      }
+    } else {
+      lastSavedVerifiedAuth = false
+    }
+  }
+
+  const authHooks: AutonomousHooks = {
+    ...hooks,
+    onLoginVerified: async () => {
+      await hooks.onLoginVerified?.()
+      lastSavedVerifiedAuth = true
+      await saveStorageStateNow()
+    },
+  }
+
   const auth = new AuthController({
     runId: opts.runId,
     runNumber: opts.runNumber,
@@ -496,11 +524,9 @@ export async function runAutonomous(
     autoAuth: opts.autoAuth,
     vault: opts.vault,
     budget,
-    hooks,
+    hooks: authHooks,
     onFrame: opts.onFrame,
   })
-
-  let latestObs: Observation | undefined
 
   try {
     let obs: Observation
@@ -512,6 +538,7 @@ export async function runAutonomous(
       if (opts.preparedSession.autoLoggedIn) {
         memory.hasCompletedLogin = true
       }
+      await syncVerifiedStorageState()
     } else {
       activeTelemetry = attachTelemetry(activePage, origin)
       const target = resolveTargetUrl(opts.startUrl, opts.policy.baseUrl)
@@ -520,6 +547,7 @@ export async function runAutonomous(
 
       if (await auth.runInitialAutoLogin(activePage)) {
         memory.hasCompletedLogin = true
+        await syncVerifiedStorageState()
         await gotoWithFallback(activePage, target, 30_000).catch(() => {})
         await activePage.waitForTimeout(400)
       }
@@ -577,7 +605,7 @@ export async function runAutonomous(
     const runDemoHandle = `qa${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}`
     let runDemoEmail = `${runDemoHandle}@example.com`
     let pendingHints: AgentHint[] = []
-    let pendingNotes: string[] = []
+    let pendingNotes: string[] = [...(opts.initialNotes ?? [])]
     let stepIndex = 0
     let llmFailures = 0
     let finishRejections = 0
@@ -707,6 +735,7 @@ export async function runAutonomous(
         reason = 'auth_lost'
         break
       }
+      await syncVerifiedStorageState()
 
       const stepStart = Date.now()
       const stepId = `step_${String(stepIndex + 1).padStart(3, '0')}`
@@ -2025,6 +2054,7 @@ export async function runAutonomous(
             /\b(log\s*out|sign\s*out)\b/i.test(clickedLabel)
           ) {
             auth.markLoggedOut()
+            lastSavedVerifiedAuth = false
           }
           const isLoginActionClick =
             isLoginPromptVisible(currentObs) ||
@@ -2427,6 +2457,7 @@ export async function runAutonomous(
         reason = 'auth_lost'
         break
       }
+      await syncVerifiedStorageState()
 
       const confirmedPostRegLoginInTurn =
         (auth.isPostRegLoginVerify ||
