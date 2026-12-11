@@ -1945,6 +1945,111 @@ async function observeFrameElements(
         })
       }
 
+      const genericActionBtnRe = /^(submit|save|update|continue|apply)$/i
+      const genericBtnGroups = new Map<string, ObservedElement[]>()
+      for (const elObj of elements) {
+        const isBtn = elObj.role === 'button' || elObj.tag === 'button'
+        if (!isBtn) continue
+        const normName = norm(elObj.name).toLowerCase()
+        if (!genericActionBtnRe.test(normName)) continue
+        const list = genericBtnGroups.get(normName)
+        if (list) list.push(elObj)
+        else genericBtnGroups.set(normName, [elObj])
+      }
+
+      const findSectionContextForButton = (btnEl: Element | undefined): string => {
+        if (!btnEl) return ''
+        const headingSel =
+          'h1, h2, h3, h4, h5, h6, legend, .card-title, .card-header, .section-title, .panel-title, .form-title, .modal-title, .title, .heading, strong, b'
+        const cleanHeading = (raw: string): string =>
+          norm(raw).replace(/[*:\s]+$/, '').trim()
+        const isUsableHeadingNode = (node: Element | null): string => {
+          if (!node || !isVis(node) || node === btnEl || node.contains(btnEl) || btnEl.contains(node)) {
+            return ''
+          }
+          if (node.closest('button, a') || node.querySelector('input:not([type="hidden"]), select, textarea, button')) {
+            return ''
+          }
+          const txt = cleanHeading(node.textContent || '')
+          if (txt.length < 2 || txt.length > 50 || genericActionBtnRe.test(txt)) return ''
+          return txt
+        }
+
+        const preferredContainers: Element[] = []
+        const seenContainers = new Set<Element>()
+        const pushContainer = (c: Element | null) => {
+          if (
+            c &&
+            !seenContainers.has(c) &&
+            !['BODY', 'HTML', 'MAIN'].includes(c.tagName.toUpperCase()) &&
+            c.getAttribute('role') !== 'main'
+          ) {
+            seenContainers.add(c)
+            preferredContainers.push(c)
+          }
+        }
+        pushContainer(btnEl.closest('form'))
+        pushContainer(btnEl.closest('.card, section, fieldset, .panel, .box, [class*="card" i], [class*="section" i]'))
+        let walk: Element | null = btnEl.parentElement
+        for (let depth = 0; depth < 5 && walk; depth++, walk = walk.parentElement) {
+          pushContainer(walk)
+        }
+
+        for (const container of preferredContainers) {
+          const headingsInContainer = Array.from(container.querySelectorAll(headingSel))
+          let bestPreceding = ''
+          for (const h of headingsInContainer) {
+            const txt = isUsableHeadingNode(h)
+            if (!txt) continue
+            const pos = h.compareDocumentPosition(btnEl)
+            if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+              bestPreceding = txt
+            } else if (!bestPreceding) {
+              bestPreceding = txt
+            }
+          }
+          if (bestPreceding) return bestPreceding
+
+          let sib: Element | null = container.previousElementSibling
+          for (let sStep = 0; sStep < 2 && sib; sStep++, sib = sib.previousElementSibling) {
+            const sibTxt = isUsableHeadingNode(sib)
+            if (sibTxt) return sibTxt
+            const nestedInSib = Array.from(sib.querySelectorAll(headingSel))
+              .map((h) => isUsableHeadingNode(h))
+              .find(Boolean)
+            if (nestedInSib) return nestedInSib
+          }
+        }
+
+        const formAncestor = btnEl.closest('form')
+        if (formAncestor) {
+          const formMeta = firstNonEmpty(
+            formAncestor.getAttribute('aria-label'),
+            formAncestor.getAttribute('data-form-name'),
+            humanizeId(formAncestor.getAttribute('name') || ''),
+            humanizeId(formAncestor.getAttribute('id') || '')
+          )
+          if (formMeta && formMeta.length >= 2 && formMeta.length <= 50 && !genericActionBtnRe.test(formMeta)) {
+            return cleanHeading(formMeta)
+          }
+        }
+        return ''
+      }
+
+      for (const group of genericBtnGroups.values()) {
+        if (group.length < 2) continue
+        for (const elObj of group) {
+          const domEl = agentElMap.get(elObj.id)
+          const ctx = findSectionContextForButton(domEl)
+          if (!ctx) continue
+          elObj.name = `${elObj.name} [${ctx.slice(0, 40)}]`.slice(0, 80)
+          const newBaseSig = `${elObj.region}|${elObj.role}|${elObj.name}${elObj.rowContext ? `|${elObj.rowContext}` : ''}`
+          const newOcc = (sigCounts.get(newBaseSig) || 0) + 1
+          sigCounts.set(newBaseSig, newOcc)
+          elObj.sig = `${newBaseSig}|${newOcc}`
+        }
+      }
+
       if (!withSummary) {
         return {
           elements,

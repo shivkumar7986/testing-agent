@@ -273,6 +273,48 @@ async function waitForElementStable(
   return b1
 }
 
+const LOADER_OVERLAY_RE = /\b(loader|loading|spinner|preloader|busy|progress|overlay-loader)\b/i
+
+async function waitForLoaderOverlayAndClick(
+  page: Page,
+  loc: Locator,
+  label: string,
+  initialInterceptor: string
+): Promise<{ clicked: boolean; interceptor: string; blockedResult?: ActResult }> {
+  const loaderDeadline = Date.now() + 4000
+  let activeInterceptor = initialInterceptor
+  while (
+    Date.now() < loaderDeadline &&
+    activeInterceptor &&
+    LOADER_OVERLAY_RE.test(activeInterceptor)
+  ) {
+    await page.waitForTimeout(200).catch(() => {})
+    activeInterceptor = await diagnoseInterceptor(loc)
+  }
+  let interceptor = activeInterceptor || initialInterceptor
+  if (!activeInterceptor || !LOADER_OVERLAY_RE.test(activeInterceptor)) {
+    try {
+      await loc.click({ timeout: 2500 })
+      return { clicked: true, interceptor }
+    } catch {
+      const postErrInterceptor = await diagnoseInterceptor(loc)
+      if (postErrInterceptor) interceptor = postErrInterceptor
+    }
+  }
+  if (LOADER_OVERLAY_RE.test(interceptor)) {
+    return {
+      clicked: false,
+      interceptor,
+      blockedResult: {
+        stale: false,
+        error: `Click on "${label}" waited for loading overlay (${interceptor}) which remained active.`,
+        summary: `Click "${label}" blocked (loading overlay active)`,
+      },
+    }
+  }
+  return { clicked: false, interceptor }
+}
+
 async function diagnoseInterceptor(loc: Locator): Promise<string> {
   return loc
     .evaluate((el) => {
@@ -640,7 +682,8 @@ type ModalStandardChecksProbe =
 async function runScopedStandardChecks(
   page: Page,
   onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void,
-  formAgentId?: string
+  formAgentId?: string,
+  goal?: string
 ): Promise<ActResult> {
   const modalProbe: ModalStandardChecksProbe = await page
     .evaluate(
@@ -952,7 +995,7 @@ async function runScopedStandardChecks(
     .catch((): ModalStandardChecksProbe => ({ hasModal: false }))
 
   if (!modalProbe.hasModal) {
-    const checks = await runFormStandardChecks(page, onStandardCheck, formAgentId, false)
+    const checks = await runFormStandardChecks(page, onStandardCheck, formAgentId, false, goal)
     return { stale: false, standardChecks: checks, summary: `Ran ${checks.length} form standard checks` }
   }
 
@@ -970,7 +1013,8 @@ async function runScopedStandardChecks(
       page,
       onStandardCheck,
       modalProbe.scopedAgentId,
-      false
+      false,
+      goal
     )
     return { stale: false, standardChecks: checks, summary: `Ran ${checks.length} form standard checks` }
   } finally {
@@ -1015,6 +1059,7 @@ export type ActPointerPayload = {
 
 export interface ActOptions {
   afterMutation?: boolean
+  goal?: string
   onPointer?: (payload: ActPointerPayload) => void
   onFrame?: (dataUrl: string) => Promise<void> | void
 }
@@ -1308,7 +1353,7 @@ async function executeAction(
     }
 
     case 'standardChecks': {
-      return await runScopedStandardChecks(page, onStandardCheck, action.formAgentId)
+      return await runScopedStandardChecks(page, onStandardCheck, action.formAgentId, actOpts?.goal)
     }
 
     case 'listMore':
@@ -1642,7 +1687,12 @@ async function executeAction(
               }
 
               let interceptor = await diagnoseInterceptor(loc)
-              if (
+              if (interceptor && LOADER_OVERLAY_RE.test(interceptor)) {
+                const loaderRes = await waitForLoaderOverlayAndClick(page, loc, label, interceptor)
+                clicked = loaderRes.clicked
+                interceptor = loaderRes.interceptor
+                if (loaderRes.blockedResult) return loaderRes.blockedResult
+              } else if (
                 obs.dialogs.length === 0 &&
                 (!interceptor || !/\b(modal|dialog|swal|confirm|alertdialog)\b/i.test(interceptor))
               ) {
@@ -1657,7 +1707,13 @@ async function executeAction(
                   clicked = true
                 } catch (retryErr) {
                   const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
-                  if (
+                  const retryInterceptor = await diagnoseInterceptor(loc)
+                  if (retryInterceptor && LOADER_OVERLAY_RE.test(retryInterceptor)) {
+                    const loaderRes = await waitForLoaderOverlayAndClick(page, loc, label, retryInterceptor)
+                    clicked = loaderRes.clicked
+                    interceptor = loaderRes.interceptor
+                    if (loaderRes.blockedResult) return loaderRes.blockedResult
+                  } else if (
                     /intercepts pointer events|timeout/i.test(retryMsg) &&
                     obs.dialogs.length === 0 &&
                     (await loc.isVisible().catch(() => false)) &&

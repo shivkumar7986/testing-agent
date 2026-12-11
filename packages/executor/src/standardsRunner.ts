@@ -188,7 +188,8 @@ export async function readVisiblePageError(page: Page): Promise<string | null> {
 
 async function detectForm(
   page: Page,
-  formAgentId?: string
+  formAgentId?: string,
+  goal?: string
 ): Promise<{
   pageName: string
   formName: string
@@ -204,7 +205,7 @@ async function detectForm(
   inventory: SemanticInventory
 }> {
   return page.evaluate(
-    ({ hintId, explicitSel, fallbackSel }) => {
+    ({ hintId, explicitSel, fallbackSel, goalText }) => {
       for (const old of Array.from(document.querySelectorAll('[data-std-id]'))) {
         old.removeAttribute('data-std-id')
       }
@@ -387,25 +388,91 @@ async function detectForm(
         return null
       }
 
+      const allowPasswordChangeForm = /\b(?:change|reset|update)\s+(?:my\s+|your\s+)?password\b/i.test(
+        goalText || ''
+      )
+      const isPasswordChangeContainer = (root: Element | null): boolean => {
+        if (!root) return false
+        const headingSel =
+          'h1, h2, h3, h4, h5, legend, .card-title, .card-header, .form-title, .modal-title, .section-title, .panel-title'
+        const readHeadingMatch = (el: Element | null) =>
+          Boolean(el && isVisibleEl(el) && /change\s+password/i.test(cleanText(el.textContent)))
+        if (Array.from(root.querySelectorAll(headingSel)).some(readHeadingMatch)) {
+          return true
+        }
+        if (readHeadingMatch(root.previousElementSibling)) return true
+        const cardParent = root.closest(
+          '.card, section, fieldset, .panel, .box, [class*="card" i], [class*="section" i]'
+        )
+        if (cardParent && cardParent !== root) {
+          const cardHeading = Array.from(cardParent.querySelectorAll(headingSel)).find(
+            (h) => isVisibleEl(h) && !root.contains(h)
+          )
+          if (readHeadingMatch(cardHeading || null)) return true
+        }
+        const rootText = cleanText(root.textContent).slice(0, 300)
+        const isRegOrSignup = /\b(regist|sign\s*up|create\s*account|join(?:\s+\w+)?)\b/i.test(rootText)
+        let hasOldOrNewPwd = false
+        let hasConfirmPwd = false
+        for (const inp of Array.from(root.querySelectorAll('input'))) {
+          if (!isVisibleEl(inp)) continue
+          const t = (inp.getAttribute('type') || 'text').toLowerCase()
+          if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)) continue
+          const id = inp.getAttribute('id') || ''
+          const lblEl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null
+          const closestLbl = inp.closest('label')
+          const meta = [
+            inp.getAttribute('aria-label') || '',
+            inp.getAttribute('placeholder') || '',
+            inp.getAttribute('name') || '',
+            id,
+            lblEl?.textContent || '',
+            closestLbl?.textContent || '',
+          ].join(' ')
+          if (/\b(?:old|current|new)[\s_-]*password\b/i.test(meta)) {
+            hasOldOrNewPwd = true
+          }
+          if (/\bconfirm[\s_-]*password\b/i.test(meta) || /\bcpassword\b/i.test(meta)) {
+            hasConfirmPwd = true
+          }
+        }
+        if (hasOldOrNewPwd) return true
+        if (hasConfirmPwd && !isRegOrSignup) {
+          const allPwdCount = Array.from(root.querySelectorAll('input[type="password"]')).filter(isVisibleEl).length
+          const nonPwdCount = Array.from(root.querySelectorAll('input, textarea, select')).filter((el) => {
+            if (!isVisibleEl(el)) return false
+            const t = (el.getAttribute('type') || 'text').toLowerCase()
+            return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file', 'password'].includes(t)
+          }).length
+          if (allPwdCount >= 2 && nonPwdCount === 0) return true
+        }
+        return false
+      }
+      const shouldSkipForm = (f: Element | null) =>
+        Boolean(f && !allowPasswordChangeForm && isPasswordChangeContainer(f))
+
       if (activeModal) {
-        const modalForms = Array.from(activeModal.querySelectorAll('form')).filter(isVisibleEl)
-        if (hintForm && activeModal.contains(hintForm) && isVisibleEl(hintForm)) {
+        const modalForms = Array.from(activeModal.querySelectorAll('form')).filter(
+          (f) => isVisibleEl(f) && !shouldSkipForm(f)
+        )
+        if (hintForm && activeModal.contains(hintForm) && isVisibleEl(hintForm) && !shouldSkipForm(hintForm)) {
           targetForm = hintForm
         } else if (modalForms.length > 0) {
           targetForm = modalForms.slice().sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
-        } else {
+        } else if (!shouldSkipForm(activeModal)) {
           targetForm = activeModal
         }
       } else {
         const visibleForms = Array.from(document.querySelectorAll('form')).filter(isVisibleEl)
-        const nonNavForms = visibleForms.filter((f) => !isSearchOrNavForm(f))
+        const nonNavForms = visibleForms.filter((f) => !isSearchOrNavForm(f) && !shouldSkipForm(f))
         const nonNavFormsWithInputs = nonNavForms.filter((f) => countVisibleInputs(f) > 0)
         const nonFooterFormsWithInputs = nonNavFormsWithInputs.filter((f) => !f.closest('footer'))
         const hintInNonChrome = Boolean(hintEl && !hintEl.closest(PAGE_CHROME_EXCLUDE_SEL))
-        const hintContainer = hintEl && hintInNonChrome && isVisibleEl(hintEl) ? findHintContainer(hintEl) : null
+        const rawHintContainer = hintEl && hintInNonChrome && isVisibleEl(hintEl) ? findHintContainer(hintEl) : null
+        const hintContainer = rawHintContainer && !shouldSkipForm(rawHintContainer) ? rawHintContainer : null
         const fallbackRoot = document.querySelector('main, [role="main"]') || document.body
 
-        if (hintForm && isVisibleEl(hintForm) && !isSearchOrNavForm(hintForm)) {
+        if (hintForm && isVisibleEl(hintForm) && !isSearchOrNavForm(hintForm) && !shouldSkipForm(hintForm)) {
           targetForm = hintForm
         } else if (hintContainer) {
           targetForm = hintContainer
@@ -413,7 +480,10 @@ async function detectForm(
           targetForm = nonFooterFormsWithInputs
             .slice()
             .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
-        } else if (hintInNonChrome || countNonChromeInputs(fallbackRoot) >= 2) {
+        } else if (
+          (hintInNonChrome || countNonChromeInputs(fallbackRoot) >= 2) &&
+          !shouldSkipForm(fallbackRoot)
+        ) {
           targetForm = fallbackRoot
           excludeChromeControls = true
         } else if (nonNavFormsWithInputs.length > 0) {
@@ -605,8 +675,27 @@ async function detectForm(
         }
       }
 
+      const isInsideSkippedPwdSection = (el: Element): boolean => {
+        if (allowPasswordChangeForm) return false
+        const sectionHost = el.closest('form, .card, section, fieldset, .panel, .box')
+        if (sectionHost && sectionHost !== targetForm && targetForm.contains(sectionHost)) {
+          if (isPasswordChangeContainer(sectionHost)) return true
+        }
+        const id = el.getAttribute('id') || ''
+        const lblEl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null
+        const meta = [
+          el.getAttribute('aria-label') || '',
+          el.getAttribute('placeholder') || '',
+          el.getAttribute('name') || '',
+          id,
+          lblEl?.textContent || '',
+          el.closest('label')?.textContent || '',
+        ].join(' ')
+        return /\b(?:old|current|new)[\s_-]*password\b/i.test(meta)
+      }
+
       const isAllowedInTarget = (el: Element) =>
-        !excludeChromeControls || !el.closest(PAGE_CHROME_EXCLUDE_SEL)
+        (!excludeChromeControls || !el.closest(PAGE_CHROME_EXCLUDE_SEL)) && !isInsideSkippedPwdSection(el)
 
       const inputs = Array.from(targetForm.querySelectorAll('input, textarea')).filter((el) => {
         const html = el as HTMLInputElement
@@ -964,7 +1053,7 @@ async function detectForm(
         inventory,
       }
     },
-    { hintId: formAgentId || null, explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR }
+    { hintId: formAgentId || null, explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR, goalText: goal || '' }
   )
 }
 
@@ -1758,12 +1847,13 @@ export async function runFormStandardChecks(
   page: Page,
   onStep?: (res: StandardCheckResult) => Promise<void> | void,
   formAgentId?: string,
-  resetByReload = false
+  resetByReload = false,
+  goal?: string
 ): Promise<StandardCheckResult[]> {
   let routeHandler: ((route: Route) => Promise<void>) | null = null
   let guardMutations = false
   let cleanupDone = false
-  let restoreCleanup: (() => Promise<void>) | null = null
+  let restoreCleanup: (() => Promise<boolean>) | null = null
   try {
     const {
       pageName,
@@ -1778,7 +1868,7 @@ export async function runFormStandardChecks(
       inModal,
       isLoginContainer,
       inventory,
-    } = await detectForm(page, formAgentId)
+    } = await detectForm(page, formAgentId, goal)
     if ((fields.length === 0 && selects.length === 0) || !submitSelector) return []
 
     const restampList: Array<{ stdId: string; fallbackSelector: string }> = [
@@ -1895,26 +1985,31 @@ export async function runFormStandardChecks(
     const textOrEmail = emailFields[0] || fields.find((f) => f.kind === 'text') || fields[0]
     const hadPreFilledData =
       fields.filter((f) => f.initialValue.trim().length > 0).length >= (inModal ? 1 : 2)
+    const originalInputValues = new Map<string, string>()
+    for (const f of fields) {
+      originalInputValues.set(f.selector, f.initialValue)
+    }
 
-    const restoreOrResetControls = async () => {
+    const restoreOrResetControls = async (): Promise<boolean> => {
       if (fields.length > 0 && !(await ensureFormAlive(page, fields, restampList))) {
-        return
+        return false
       }
       await restampStdControls(page, restampList)
       await page.keyboard.press('Escape').catch(() => {})
+      let allFieldsRestored = true
       for (const f of fields) {
-        const targetVal = hadPreFilledData ? f.initialValue : ''
+        const targetVal = originalInputValues.get(f.selector) ?? f.initialValue
         const filled = await safeFill(page, f.selector, targetVal)
-        const currentVal = filled ? await safeInputValue(page, f.selector) : null
+        let currentVal = filled ? await safeInputValue(page, f.selector) : null
         if (!filled || currentVal !== targetVal) {
-          await page
+          const fallbackApplied = await page
             .evaluate(
               ({ sel, fallbackSel, val }) => {
                 const el = (document.querySelector(sel) ||
                   (fallbackSel && !fallbackSel.includes(':has-text(') && !fallbackSel.includes(':nth-of-type(')
                     ? document.querySelector(fallbackSel)
                     : null)) as HTMLInputElement | HTMLTextAreaElement | null
-                if (!el) return
+                if (!el) return false
                 const proto =
                   el.tagName.toLowerCase() === 'textarea'
                     ? HTMLTextAreaElement.prototype
@@ -1925,10 +2020,15 @@ export async function runFormStandardChecks(
                 el.dispatchEvent(new Event('input', { bubbles: true }))
                 el.dispatchEvent(new Event('change', { bubbles: true }))
                 el.dispatchEvent(new Event('blur', { bubbles: true }))
+                return el.value === val
               },
               { sel: f.selector, fallbackSel: f.fallbackSelector, val: targetVal }
             )
-            .catch(() => {})
+            .catch(() => false)
+          currentVal = await safeInputValue(page, f.selector)
+          if (!fallbackApplied || currentVal !== targetVal) {
+            allFieldsRestored = false
+          }
         }
       }
       for (const s of selects) {
@@ -1956,6 +2056,7 @@ export async function runFormStandardChecks(
         }
       }
       if (fields[0]) await safeBlur(page, fields[0].selector)
+      return allFieldsRestored
     }
     restoreCleanup = restoreOrResetControls
 
@@ -2985,9 +3086,10 @@ export async function runFormStandardChecks(
         .catch(() => {})
     }
 
+    let restoredCleanly = true
     if ((inModal || hadPreFilledData) && !urlChanged) {
       await dismissAlertPopup(page)
-      await restoreOrResetControls()
+      restoredCleanly = await restoreOrResetControls()
       await scrollFormToTop()
     } else if (
       urlChanged ||
@@ -2996,10 +3098,100 @@ export async function runFormStandardChecks(
       await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     } else {
       await dismissAlertPopup(page)
-      await restoreOrResetControls()
+      restoredCleanly = await restoreOrResetControls()
       await scrollFormToTop()
     }
     cleanupDone = true
+
+    await page.keyboard.press('Escape').catch(() => {})
+    await page
+      .evaluate(() => {
+        const active = document.activeElement as HTMLElement | null
+        if (active && typeof active.blur === 'function' && active !== document.body && active !== document.documentElement) {
+          active.blur()
+        }
+      })
+      .catch(() => {})
+
+    const hasStuckLoadingOverlay = async (): Promise<boolean> =>
+      page
+        .evaluate((explicitModalSel) => {
+          const isVis = (el: Element): boolean => {
+            if (el.closest('[hidden], .d-none, .hidden')) return false
+            const s = window.getComputedStyle(el)
+            if (
+              s.display === 'none' ||
+              s.visibility === 'hidden' ||
+              parseFloat(s.opacity || '1') <= 0.05
+            ) {
+              return false
+            }
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0 && r.top < window.innerHeight && r.bottom > 0
+          }
+          const ignoreRe = /(upload|download|lazy|crop|avatar|carousel|slider)/i
+          const loaderEls = Array.from(
+            document.querySelectorAll(
+              '.loader, .loading, .spinner, .preloader, [aria-busy="true"], .loading-overlay, .loader-overlay, .page-loader'
+            )
+          )
+          for (const el of loaderEls) {
+            const tag = el.tagName.toLowerCase()
+            if (['script', 'style', 'link', 'input', 'label'].includes(tag)) continue
+            if (
+              el.querySelectorAll('input, select, textarea').length > 0 &&
+              el.getAttribute('aria-busy') !== 'true'
+            ) {
+              continue
+            }
+            const meta = `${typeof (el as HTMLElement).className === 'string' ? (el as HTMLElement).className : ''} ${el.id || ''}`
+            if (el.getAttribute('aria-busy') !== 'true' && ignoreRe.test(meta)) continue
+            if (!isVis(el)) continue
+            const r = el.getBoundingClientRect()
+            const s = window.getComputedStyle(el)
+            if (
+              el.getAttribute('aria-busy') === 'true' ||
+              s.position === 'fixed' ||
+              (r.width >= window.innerWidth * 0.5 && r.height >= window.innerHeight * 0.5) ||
+              (r.width >= 16 && r.height >= 16)
+            ) {
+              return true
+            }
+          }
+
+          const allOverlays = Array.from(document.querySelectorAll('div, section, aside, span'))
+          for (const el of allOverlays) {
+            if (['HTML', 'BODY'].includes(el.tagName) || ['root', '__next', 'app'].includes(el.id)) continue
+            if (el.matches(explicitModalSel) || el.querySelector(explicitModalSel)) continue
+            if (el.querySelector('input:not([type="hidden"]), select, textarea')) continue
+            const s = window.getComputedStyle(el)
+            if (s.position !== 'fixed' || s.pointerEvents === 'none') continue
+            if (!isVis(el)) continue
+            const r = el.getBoundingClientRect()
+            if (r.width < window.innerWidth * 0.85 || r.height < window.innerHeight * 0.85) continue
+            const bg = s.backgroundColor || ''
+            const hasTranslucentBg =
+              /^rgba\([^)]+,\s*0?\.\d+\s*\)$/i.test(bg) ||
+              (bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)' && parseFloat(s.opacity || '1') < 1)
+            const hasLoaderChild = Boolean(
+              el.querySelector('.loader, .loading, .spinner, .preloader, [role="progressbar"], svg, img')
+            )
+            if (hasTranslucentBg || hasLoaderChild) return true
+          }
+          return false
+        }, EXPLICIT_MODAL_SELECTOR)
+        .catch(() => false)
+
+    const overlayDeadline = Date.now() + 2500
+    let overlayVisible = await hasStuckLoadingOverlay()
+    while (overlayVisible && Date.now() < overlayDeadline) {
+      await page.waitForTimeout(150).catch(() => {})
+      overlayVisible = await hasStuckLoadingOverlay()
+    }
+    if (overlayVisible || !restoredCleanly) {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
+      await page.waitForTimeout(500).catch(() => {})
+    }
 
     return results
   } finally {

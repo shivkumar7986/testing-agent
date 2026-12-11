@@ -85,7 +85,8 @@ Core Rules:
 11. FRONT-END UI & VISUAL AUDIT: Read PAGE_SECTIONS and any attached screenshot to verify both functional behavior and front-end UI quality. If you observe a clear, genuine UI/visual defect (overlapping text or buttons, broken layout/alignment, cut-off elements, broken/missing media, or unreadable contrast), report it concisely in "reportedIssues" (category="ui_accessibility" or "functional", severity="minor" or "major"). Do NOT invent issues when the UI looks clean. NEVER report passive HTML/accessibility hints (such as non-semantic <span>/<div> clickable elements) in "reportedIssues" — those are already collected automatically.
 12. VISUAL + DOM GROUNDING: Inspect the attached screenshot on EVERY turn alongside the DOM list. Use the screenshot to verify modal boundaries (never touch background or footer forms while testing a modal), read inline red validation messages above/below inputs, and confirm success popups/banners after clicking Submit.
 13. BATCH FILLING: Batch-fill ALL currently visible independent text, email, phone, and number fields in a single turn (4–8 fills together) instead of filling one input per step.
-14. NO FOOTER HIJACK / NO DUPLICATE SUBMIT: NEVER test or submit unrelated footer "Get In Touch" / Contact / Newsletter forms when the goal is a modal or job-application form, and NEVER re-open or re-submit a form after submission already succeeded.`
+14. NO FOOTER HIJACK / NO DUPLICATE SUBMIT: NEVER test or submit unrelated footer "Get In Touch" / Contact / Newsletter forms when the goal is a modal or job-application form, and NEVER re-open or re-submit a form after submission already succeeded.
+15. NETWORK ERROR ATTRIBUTION: Only attribute an HTTP 500 or server error to a form submission/action if that 5xx network failure actually occurred during that step; never blame an earlier init/homepage background widget 500 on a later form submit.`
 
 export const MODAL_MODULE_PROMPT = `
 Overlay / Popup Guidance:
