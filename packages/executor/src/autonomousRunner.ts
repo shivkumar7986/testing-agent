@@ -2977,20 +2977,6 @@ export async function runAutonomous(
         verify.detail = `Website error: "${postVisibleValidationErr}"`
       }
 
-      // Capture step screenshot for every step so UI always has visual evidence
-      let screenshotPath: string | undefined
-      const shotFile = path.join(session.shotDir, `${stepId}.png`)
-      await activePage
-        .screenshot({
-          path: shotFile,
-          fullPage: false,
-          mask: [activePage.locator('input[type="password"], [data-secret-masked="true"]')],
-        })
-        .catch(() => {})
-      if (fs.existsSync(shotFile)) {
-        screenshotPath = shotFile
-      }
-
       const modelFindings: Finding[] = (decision.reportedIssues || [])
         .filter((iss) => iss.category !== 'console_network')
         .map((iss) => ({
@@ -3007,6 +2993,48 @@ export async function runAutonomous(
           evidence: {},
         }))
       await emitUniqueFindings([...stdFindings, ...verify.findings, ...modelFindings])
+
+      const isInternalStep = executedActions.length === 0
+      const stepHasFinding = (findingsByStepId.get(stepId)?.length ?? 0) > 0
+      const hasErrorMutatingReq = windowRequests.some(
+        (r) =>
+          r.sameOrigin &&
+          ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method.toUpperCase()) &&
+          r.status !== null &&
+          r.status >= 400
+      )
+      const isMainEvent =
+        Boolean(hasVerifiedSubmitEvidence) ||
+        Boolean(verify.hasNewPositiveFeedback) ||
+        postFeedback.successes.length > 0 ||
+        post.pathname !== obs.pathname ||
+        post.dialogs.length !== obs.dialogs.length ||
+        attemptedLoginClickInTurn ||
+        attemptedOtpSubmitInTurn ||
+        confirmedPostRegLoginInTurn
+      const shouldCaptureStepScreenshot = isInternalStep
+        ? stepHasFinding
+        : stepIndex === 0 ||
+          stepId === 'step_001' ||
+          verify.verdict !== 'met' ||
+          stepHasFinding ||
+          hasErrorMutatingReq ||
+          isMainEvent
+
+      let screenshotPath: string | undefined = undefined
+      if (shouldCaptureStepScreenshot) {
+        const shotFile = path.join(session.shotDir, `${stepId}.png`)
+        await activePage
+          .screenshot({
+            path: shotFile,
+            fullPage: false,
+            mask: [activePage.locator('input[type="password"], [data-secret-masked="true"]')],
+          })
+          .catch(() => {})
+        if (fs.existsSync(shotFile)) {
+          screenshotPath = shotFile
+        }
+      }
 
       const isMultiStepFormRun =
         isCompleteProfileGoal ||
