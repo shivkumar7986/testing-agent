@@ -16,7 +16,9 @@ import type { VerifyOutcome } from './verify'
 export type AuthState = 'unknown' | 'prompting' | 'attempting' | 'verified' | 'failed'
 
 export interface AuthPromptHooks {
-  onCredentialNeeded?: (prompt: CredentialPrompt) => Promise<{
+  onCredentialNeeded?: (
+    prompt: CredentialPrompt & { requestedFields?: Array<'email' | 'password'> }
+  ) => Promise<{
     ok: boolean
     username?: string
     password?: string
@@ -218,6 +220,77 @@ export function detectDuplicateRegistrationEmailError(
   return detected?.field === 'email' ? detected.error : null
 }
 
+const NON_AUTH_PATH_RE =
+  /account[-_]?setting|myaccount|settings?|profile|change[-_]?password|update[-_]?password/i
+const EXPLICIT_LOGIN_ROUTE_RE = /\/(log[-_]?in|sign[-_]?in|auth\/log[-_]?in)(?:\/|$|\?)/i
+const EXPLICIT_REG_ROUTE_RE = /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i
+
+export function hasVisibleLogoutControl(obs: Observation): boolean {
+  return obs.elements.some(
+    (e) =>
+      e.role !== 'textbox' &&
+      e.widget !== 'search' &&
+      /\b(log\s*out|sign\s*out)\b/i.test(e.name || '')
+  )
+}
+
+export function isChangePasswordFormVisible(
+  obs: Observation,
+  scopeEls: Observation['elements'] = obs.elements
+): boolean {
+  const pwdEls = scopeEls.filter(isPasswordInputElement)
+  if (pwdEls.length === 0) return false
+  const hasOldOrCurrentPwd = pwdEls.some((e) =>
+    /\b(old|current|existing)\s*password\b/i.test(e.name || '')
+  )
+  const hasNewOrConfirmPwd = pwdEls.some((e) =>
+    /\b(new|confirm)\s*password\b/i.test(e.name || '')
+  )
+  if (hasOldOrCurrentPwd && (hasNewOrConfirmPwd || pwdEls.length >= 2)) {
+    return true
+  }
+  const hasChangePwdHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some((h) =>
+    /\b(change|update)\s+password\b/i.test(h)
+  )
+  const pathname = obs.pathname || ''
+  if (
+    hasChangePwdHeading &&
+    !EXPLICIT_LOGIN_ROUTE_RE.test(pathname) &&
+    !EXPLICIT_REG_ROUTE_RE.test(pathname)
+  ) {
+    return true
+  }
+  return false
+}
+
+export function detectRequestedLoginFields(obs: Observation): Array<'email' | 'password'> {
+  const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
+  const scopeEls = obs.dialogs.length > 0 ? dialogEls : obs.elements
+  if (isChangePasswordFormVisible(obs, scopeEls)) {
+    return ['email', 'password']
+  }
+  const hasPasswordField = scopeEls.some(
+    (e) =>
+      e.state.enabled &&
+      isPasswordInputElement(e) &&
+      !/\b(old|current|new|confirm)\s*password\b/i.test(e.name || '')
+  )
+  const hasEmailField = scopeEls.some(
+    (e) =>
+      e.state.enabled &&
+      e.region !== 'footer' &&
+      e.widget !== 'search' &&
+      !isPasswordInputElement(e) &&
+      !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+      (e.widget === 'email' ||
+        (e.role === 'textbox' &&
+          /\b(email|e-mail|user\s*name|phone|login|account)\b/i.test(e.name || '')))
+  )
+  if (hasEmailField && !hasPasswordField) return ['email']
+  if (!hasEmailField && hasPasswordField) return ['password']
+  return ['email', 'password']
+}
+
 export function isLoginPromptVisible(obs: Observation): boolean {
   const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
   const dialogPwdCount = dialogEls.filter(isPasswordInputElement).length
@@ -229,7 +302,17 @@ export function isLoginPromptVisible(obs: Observation): boolean {
         : obs.elements
   const passwordCount = scopeEls.filter(isPasswordInputElement).length
   const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
-  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(obs.pathname || '')
+  const pathname = obs.pathname || ''
+  if (NON_AUTH_PATH_RE.test(pathname) && !EXPLICIT_LOGIN_ROUTE_RE.test(pathname) && !hasLoginModal) {
+    return false
+  }
+  if (hasVisibleLogoutControl(obs) && !EXPLICIT_LOGIN_ROUTE_RE.test(pathname)) {
+    return false
+  }
+  if (isChangePasswordFormVisible(obs, scopeEls)) {
+    return false
+  }
+  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(pathname)
   const hasRegHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some((h) =>
     /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
       h
@@ -306,6 +389,15 @@ export function isRegistrationPromptVisible(obs: Observation): boolean {
   if (hasLoginModal && dialogHasInputs) return false
 
   const pathname = obs.pathname || ''
+  if (NON_AUTH_PATH_RE.test(pathname) && !EXPLICIT_REG_ROUTE_RE.test(pathname)) {
+    return false
+  }
+  if (hasVisibleLogoutControl(obs) && !EXPLICIT_REG_ROUTE_RE.test(pathname)) {
+    return false
+  }
+  if (isChangePasswordFormVisible(obs, scopeEls)) {
+    return false
+  }
   const isPasswordResetRoute = /\/(change|reset|forgot|update)[-_]?password\b/i.test(pathname)
   const isRegRoute =
     /\/(register|registration|sign[-_]?up|join(?:[-_a-z0-9]*)?|create[-_]?account)(?:\/|$|\?)/i.test(
@@ -465,7 +557,7 @@ export async function attemptAutoLoginOnce(
   } catch {
     return { attempted: false, loggedIn: false }
   }
-  if (/\/(add|edit|create|update|profile|change[-_]?password|reset[-_]?password|regist|sign[-_]?up)(\/|$)/i.test(currentPath)) {
+  if (/\/(add|edit|create|update|profile|account[-_]?setting|myaccount|settings?|change[-_]?password|update[-_]?password|reset[-_]?password|regist|sign[-_]?up)(\/|$)/i.test(currentPath)) {
     return { attempted: false, loggedIn: false }
   }
   const hasPassword = await page.locator('input[type="password"]:visible').count().catch(() => 0)
@@ -510,6 +602,7 @@ export class AuthController {
   otpState: 'idle' | 'prompting' | 'ready' | 'cancelled' = 'idle'
   private autoLoginAttempted = false
   private userSelectedCredentials = false
+  private awaitingSplitPassword = false
   private activeLoginLabel = ''
   private activeRegEmail = ''
   private loginCredRetries = 0
@@ -928,7 +1021,8 @@ export class AuthController {
   async promptForLoginCreds(
     page: Page,
     pendingNotes: string[],
-    customReason?: string
+    customReason?: string,
+    obs?: Observation
   ): Promise<'ready' | 'cancelled' | 'run_cancelled'> {
     if (!this.opts.hooks.onCredentialNeeded) {
       this.loginState = 'failed'
@@ -940,6 +1034,8 @@ export class AuthController {
     this.loginState = 'prompting'
     await this.emitLiveFrame(page)
     const savedCreds = this.opts.availableCredentials ?? []
+    const requestedFields = obs ? detectRequestedLoginFields(obs) : (['email', 'password'] as Array<'email' | 'password'>)
+    const isSplitPwdStep = this.awaitingSplitPassword && requestedFields.length === 1 && requestedFields[0] === 'password'
     const formattedLoginError = this.lastLoginFailureReason
       ? formatSiteError(this.lastLoginFailureReason)
       : ''
@@ -952,15 +1048,19 @@ export class AuthController {
         websiteId: this.opts.websiteId || '',
         websiteName: this.opts.websiteName || 'Target Website',
         purpose: 'login',
-        mode: savedCreds.length > 0 ? 'select' : 'input',
+        mode: isSplitPwdStep ? 'input' : savedCreds.length > 0 ? 'select' : 'input',
         allowSkipToDummy: false,
-        savedCredentials: savedCreds,
+        savedCredentials: isSplitPwdStep ? [] : savedCreds,
+        requestedFields,
+        ...(isSplitPwdStep && this.activeLoginLabel ? { prefillEmail: this.activeLoginLabel } : {}),
         reason: formattedLoginError
           ? `Login failed — Website error: "${formattedLoginError}". Please verify or enter valid credentials.`
           : customReason ||
-            (savedCreds.length > 0
-              ? 'Select or confirm which saved credentials to use for login.'
-              : 'No saved credentials found for this website. Enter login credentials to continue.'),
+            (isSplitPwdStep
+              ? 'Enter your password to sign in.'
+              : savedCreds.length > 0
+                ? 'Select or confirm which saved credentials to use for login.'
+                : 'No saved credentials found for this website. Enter login credentials to continue.'),
         ...(formattedLoginError ? { siteError: formattedLoginError } : {}),
         expiresAt: new Date(Date.now() + 180_000).toISOString(),
         ttlMs: 180_000,
@@ -972,13 +1072,26 @@ export class AuthController {
     if (credRes?.ok) {
       this.loginState = 'attempting'
       this.userSelectedCredentials = true
-      this.activeLoginLabel = credRes.username || ''
+      if (credRes.username) this.activeLoginLabel = credRes.username
       this.lastLoginFailureReason = ''
-      pendingNotes.push(
-        `LOGIN CREDENTIALS READY (account: ${this.activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
-      )
+      if (
+        requestedFields.length === 1 &&
+        requestedFields[0] === 'email' &&
+        !this.hasVaultSecret('active.password')
+      ) {
+        this.awaitingSplitPassword = true
+        pendingNotes.push(
+          `LOGIN EMAIL READY (account: ${this.activeLoginLabel}). Use valueRef "secret:active.username" for the email/username field and click Continue/Next.`
+        )
+      } else {
+        this.awaitingSplitPassword = false
+        pendingNotes.push(
+          `LOGIN CREDENTIALS READY (account: ${this.activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+        )
+      }
       return 'ready'
     }
+    this.awaitingSplitPassword = false
     this.loginState = 'failed'
     pendingNotes.push(
       'User skipped/cancelled or timed out providing login credentials. Do not invent fake credentials; mark login-dependent checklist items as blocked.'
@@ -1073,7 +1186,8 @@ export class AuthController {
       if (
         this.regState === 'unknown' &&
         this.opts.hooks.onCredentialNeeded &&
-        regVisible
+        regVisible &&
+        (!this.isVerifiedAuthenticated || EXPLICIT_REG_ROUTE_RE.test(obs.pathname || ''))
       ) {
         const outcome = await this.promptForRegistrationCreds(page, pendingNotes)
         if (outcome === 'run_cancelled') return 'cancelled'
@@ -1086,26 +1200,66 @@ export class AuthController {
 
     const waitingForRegistrationFirst =
       this.hasRegistrationGoal && this.regState !== 'completed' && !this.postRegLoginVerify
+    const reqLoginFields = loginVisible ? detectRequestedLoginFields(obs) : []
+    if (
+      !this.postRegLoginVerify &&
+      loginVisible &&
+      this.loginState === 'unknown' &&
+      !waitingForRegistrationFirst &&
+      this.loginCredRetries === 0 &&
+      this.opts.autoAuth?.username &&
+      this.opts.autoAuth?.password &&
+      (this.opts.availableCredentials ?? []).length <= 1
+    ) {
+      this.opts.vault.set('active.username', this.opts.autoAuth.username)
+      this.opts.vault.set('active.password', this.opts.autoAuth.password)
+      this.loginState = 'attempting'
+      this.userSelectedCredentials = true
+      this.awaitingSplitPassword = false
+      this.activeLoginLabel = this.opts.autoAuth.username
+    }
+
     if (this.postRegLoginVerify && loginVisible) {
       pendingNotes.push(
         `POST-REGISTRATION LOGIN VERIFICATION READY (account: ${this.activeLoginLabel}). Fill email/username with valueRef "secret:login.username" (or "secret:reg.username") and password with valueRef "secret:login.password" (or "secret:reg.password"), then click Log In / Sign In.`
       )
     } else if (
+      this.awaitingSplitPassword &&
+      loginVisible &&
+      reqLoginFields.includes('password') &&
+      !this.hasVaultSecret('active.password') &&
+      this.opts.hooks.onCredentialNeeded
+    ) {
+      const outcome = await this.promptForLoginCreds(
+        page,
+        pendingNotes,
+        'Enter your password to sign in.',
+        obs
+      )
+      if (outcome === 'run_cancelled') return 'cancelled'
+    } else if (
       this.loginState === 'unknown' &&
       !waitingForRegistrationFirst &&
       this.opts.hooks.onCredentialNeeded &&
-      loginVisible
+      loginVisible &&
+      (!this.isVerifiedAuthenticated || EXPLICIT_LOGIN_ROUTE_RE.test(obs.pathname || ''))
     ) {
-      const outcome = await this.promptForLoginCreds(page, pendingNotes)
+      const outcome = await this.promptForLoginCreds(page, pendingNotes, undefined, obs)
       if (outcome === 'run_cancelled') return 'cancelled'
     } else if (
       (this.loginState === 'attempting' || this.loginState === 'unknown') &&
       this.userSelectedCredentials &&
       loginVisible
     ) {
-      pendingNotes.push(
-        `LOGIN CREDENTIALS READY (account: ${this.activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
-      )
+      if (this.awaitingSplitPassword && !this.hasVaultSecret('active.password')) {
+        pendingNotes.push(
+          `LOGIN EMAIL READY (account: ${this.activeLoginLabel}). Use valueRef "secret:active.username" for the email/username field and click Continue/Next.`
+        )
+      } else {
+        pendingNotes.push(
+          `LOGIN CREDENTIALS READY (account: ${this.activeLoginLabel}). Use valueRef "secret:active.username" for email/username and valueRef "secret:active.password" for password.`
+        )
+      }
     }
 
     const currentOtpKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}`
@@ -1483,6 +1637,9 @@ export class AuthController {
       action.type !== 'fill' ||
       typeof action.value !== 'string' ||
       !action.value.trim() ||
+      this.isVerifiedAuthenticated ||
+      NON_AUTH_PATH_RE.test(obs.pathname || '') ||
+      isChangePasswordFormVisible(obs) ||
       isLoginPromptVisible(obs)
     ) {
       return
@@ -1524,6 +1681,9 @@ export class AuthController {
     pageTitle: string
   ): Promise<void> {
     if (
+      this.isVerifiedAuthenticated ||
+      this.regState === 'dummy' ||
+      this.usedDummyRegistration ||
       !memory.hasSubmittedForm ||
       this.regCapture.saved ||
       !(this.regCapture.sawRegRoute || this.regCapture.sawConfirmPassword) ||
@@ -1534,10 +1694,14 @@ export class AuthController {
     }
     if (this.regState !== 'provided') {
       this.usedDummyRegistration = true
+      return
+    }
+    const capturedUsername = this.regCapture.email || this.regCapture.username
+    if (!this.hasRegistrationGoal && /^qa\.reg\./i.test(capturedUsername)) {
+      return
     }
     this.regCapture.saved = true
     this.regState = 'completed'
-    const capturedUsername = this.regCapture.email || this.regCapture.username
     this.opts.vault.set('active.username', capturedUsername)
     this.opts.vault.set('active.password', this.regCapture.password)
     this.activeLoginLabel = capturedUsername
@@ -1570,13 +1734,17 @@ export class AuthController {
         !isOtpPromptVisible(post).visible &&
         (verify.verdict === 'met' || post.pathname !== obs.pathname)
       ) {
+        const wasAlreadyVerified = this.isVerifiedAuthenticated
         memory.creditLoginStep(stepId)
         this.loginState = 'verified'
+        this.awaitingSplitPassword = false
         this.loggedOutInRun = false
         if (this.userSelectedCredentials) {
           this.hasCompletedLiveLogin = true
         }
-        await this.opts.hooks.onLoginVerified?.()
+        if (!wasAlreadyVerified) {
+          await this.opts.hooks.onLoginVerified?.()
+        }
       } else if (this.postRegLoginVerify) {
         if (verify.verdict !== 'met') {
           const authErrRe =

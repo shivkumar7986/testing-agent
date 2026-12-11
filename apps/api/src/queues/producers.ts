@@ -394,6 +394,12 @@ async function executeAutonomousRun(params: {
         if (!pendingCustomLoginCred) return
         const credToSave = pendingCustomLoginCred
         pendingCustomLoginCred = null
+        if (ephemeralCustomSession) return
+        if (!regGoal && /^qa\.reg\./i.test(credToSave.username)) {
+          ephemeralCustomSession = true
+          return
+        }
+        if (!credToSave.username || !credToSave.password) return
         try {
           const saved = await upsertWebsiteCredential(run.task.websiteId, {
             roleName: credToSave.roleName,
@@ -416,6 +422,11 @@ async function executeAutonomousRun(params: {
         }
       },
       onRegistrationCredentialsCaptured: async (cred) => {
+        if (!regGoal && /^qa\.reg\./i.test(cred.username)) {
+          pendingCustomLoginCred = null
+          ephemeralCustomSession = true
+          return
+        }
         try {
           const saved = await upsertWebsiteCredential(run.task.websiteId, {
             roleName: cred.roleName,
@@ -493,6 +504,8 @@ async function executeAutonomousRun(params: {
             return { ok: true, username: u, password: p }
           }
 
+          pendingCustomLoginCred = null
+          ephemeralCustomSession = true
           emitRunEvent(
             runId,
             'run.credential_resolved',
@@ -522,6 +535,9 @@ async function executeAutonomousRun(params: {
           // Fall back to preloaded credentials
         }
 
+        const reqFields = (prompt as any).requestedFields as Array<'email' | 'password'> | undefined
+        const isSplitPwdPrompt =
+          prompt.mode === 'input' && reqFields?.length === 1 && reqFields[0] === 'password'
         const hasFailureReason = Boolean(prompt.reason && /previous login failed|failed/i.test(prompt.reason))
         const livePrompt: CredentialPrompt = {
           ...prompt,
@@ -529,14 +545,17 @@ async function executeAutonomousRun(params: {
           allowSkipToDummy: false,
           runNumber: run.runNumber,
           taskTitle: run.task.title,
-          savedCredentials: liveSavedCredentials,
-          mode: liveSavedCredentials.length > 0 ? 'select' : 'input',
+          savedCredentials: isSplitPwdPrompt ? [] : liveSavedCredentials,
+          mode: isSplitPwdPrompt ? 'input' : liveSavedCredentials.length > 0 ? 'select' : 'input',
+          ...(reqFields ? { requestedFields: reqFields } : {}),
           reason: hasFailureReason
             ? prompt.reason
-            : liveSavedCredentials.length > 0
-              ? 'Select or confirm which saved credentials to use for login.'
-              : 'No saved credentials found for this website. Enter login credentials to continue.',
-        }
+            : isSplitPwdPrompt
+              ? prompt.reason || 'Enter your password to sign in.'
+              : liveSavedCredentials.length > 0
+                ? 'Select or confirm which saved credentials to use for login.'
+                : 'No saved credentials found for this website. Enter login credentials to continue.',
+        } as CredentialPrompt
 
         emitRunEvent(runId, 'run.credential_required', livePrompt, ownerUserId)
         const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
@@ -564,6 +583,9 @@ async function executeAutonomousRun(params: {
         let ok = false
         let chosenUsername: string | undefined
 
+        const needsEmail = !reqFields || reqFields.includes('email')
+        const needsPassword = !reqFields || reqFields.includes('password')
+
         if (response?.action === 'use_saved' && response.credentialId) {
           const row = await prisma.credential.findFirst({
             where: { id: response.credentialId, websiteId: run.task.websiteId },
@@ -585,26 +607,70 @@ async function executeAutonomousRun(params: {
           }
         } else if (
           response?.action === 'use_custom' &&
-          response.username?.trim() &&
-          response.password
+          (!needsEmail || Boolean(response.username?.trim())) &&
+          (!needsPassword || Boolean(response.password))
         ) {
-          const u = response.username.trim()
-          const p = response.password
-          vault.set('active.username', u)
-          vault.set('active.password', p)
-          vault.set('user.username', u)
-          vault.set('user.password', p)
-          activeRoleSlug = secretKey(response.roleName || 'user')
-          activeCredentialId = undefined
-          ephemeralCustomSession = response.saveToWebsite === false
-          chosenUsername = u
-          ok = true
+          if (needsEmail && !needsPassword) {
+            const u = response.username!.trim()
+            vault.set('active.username', u)
+            vault.set('user.username', u)
+            activeRoleSlug = secretKey(response.roleName || 'user')
+            activeCredentialId = undefined
+            const isDummyLike = !regGoal && /^qa\.reg\./i.test(u)
+            ephemeralCustomSession = isDummyLike || response.saveToWebsite === false
+            chosenUsername = u
+            ok = true
+            pendingCustomLoginCred =
+              !ephemeralCustomSession && response.saveToWebsite !== false
+                ? { roleName: response.roleName || 'User', username: u, password: '' }
+                : null
+          } else if (!needsEmail && needsPassword) {
+            const p = response.password!
+            const prevUsername =
+              pendingCustomLoginCred?.username ||
+              (vault.has('active.username') ? vault.resolve('{{secret:active.username}}') : '') ||
+              response.username?.trim() ||
+              ''
+            vault.set('active.password', p)
+            vault.set('user.password', p)
+            if (prevUsername) chosenUsername = prevUsername
+            const isDummyLike = !regGoal && /^qa\.reg\./i.test(prevUsername)
+            ephemeralCustomSession = isDummyLike || ephemeralCustomSession || response.saveToWebsite === false
+            ok = true
+            if (isDummyLike || ephemeralCustomSession) {
+              pendingCustomLoginCred = null
+            } else if (pendingCustomLoginCred || (response.saveToWebsite !== false && prevUsername)) {
+              pendingCustomLoginCred = {
+                roleName: pendingCustomLoginCred?.roleName || response.roleName || 'User',
+                username: prevUsername,
+                password: p,
+              }
+            }
+          } else {
+            const u = response.username!.trim()
+            const p = response.password!
+            vault.set('active.username', u)
+            vault.set('active.password', p)
+            vault.set('user.username', u)
+            vault.set('user.password', p)
+            activeRoleSlug = secretKey(response.roleName || 'user')
+            activeCredentialId = undefined
+            const isDummyLike = !regGoal && /^qa\.reg\./i.test(u)
+            ephemeralCustomSession = isDummyLike || response.saveToWebsite === false
+            chosenUsername = u
+            ok = true
 
-          // Defer persistence until AuthController verifies post-login authentication
-          pendingCustomLoginCred =
-            response.saveToWebsite !== false
-              ? { roleName: response.roleName || 'User', username: u, password: p }
-              : null
+            // Defer persistence until AuthController verifies post-login authentication
+            pendingCustomLoginCred =
+              !ephemeralCustomSession && response.saveToWebsite !== false
+                ? { roleName: response.roleName || 'User', username: u, password: p }
+                : null
+          }
+        }
+
+        if (!ok) {
+          pendingCustomLoginCred = null
+          ephemeralCustomSession = true
         }
 
         emitRunEvent(

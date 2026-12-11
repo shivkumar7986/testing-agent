@@ -322,6 +322,14 @@ function CredentialPromptCard({
   const isRegistration = prompt.purpose === 'registration'
   const savedCredentials = prompt.savedCredentials || []
   const hasSaved = !isRegistration && savedCredentials.length > 0
+  const requestedFields: Array<'email' | 'password'> =
+    ((prompt as any).requestedFields as Array<'email' | 'password'> | undefined)?.length
+      ? ((prompt as any).requestedFields as Array<'email' | 'password'>)
+      : ['email', 'password']
+  const showEmailField = isRegistration || requestedFields.includes('email')
+  const showPasswordField = isRegistration || requestedFields.includes('password')
+  const isEmailOnly = !isRegistration && showEmailField && !showPasswordField
+  const isPasswordOnly = !isRegistration && !showEmailField && showPasswordField
   const [customMode, setCustomMode] = useState<boolean>(
     () => isRegistration || prompt.mode === 'input' || !hasSaved
   )
@@ -398,6 +406,7 @@ function CredentialPromptCard({
   const isSameAsRejectedEmail = Boolean(
     rejectedEmailClean && username.trim().toLowerCase() === rejectedEmailClean.toLowerCase()
   )
+  const showCustomForm = isRegistration || !hasSaved || customMode
   const cardTitle = hasRetryError
     ? isRegistration
       ? isPasswordRejected
@@ -408,20 +417,28 @@ function CredentialPromptCard({
       : 'Login Failed — Check Credentials'
     : isRegistration
       ? 'Registration Input'
-      : 'Select Account'
+      : showCustomForm && isEmailOnly
+        ? 'Enter Email / Username to continue'
+        : showCustomForm && isPasswordOnly
+          ? 'Enter Password to sign in'
+          : 'Select Account'
+
+  const isEmailValid = !showEmailField || (Boolean(username.trim()) && !isSameAsRejectedEmail)
+  const isPasswordValid = !showPasswordField || Boolean(password)
+  const canSubmitCustom = isEmailValid && isPasswordValid && !busy
 
   function handleCustomSubmit(e: React.FormEvent) {
     e.preventDefault()
     const trimmedUser = username.trim()
     const rawPass = password
     const trimmedRole = roleName.trim()
-    if (!trimmedUser || !rawPass || isSameAsRejectedEmail || busy) return
+    if (!canSubmitCustom) return
     setPassword('')
     setShowPassword(false)
     onSubmit({
       action: 'use_custom',
-      username: trimmedUser,
-      password: rawPass,
+      username: showEmailField ? trimmedUser : (prompt.prefillEmail?.trim() || ''),
+      password: showPasswordField ? rawPass : '',
       ...(!isRegistration && trimmedRole ? { roleName: trimmedRole } : {}),
       saveToWebsite: isRegistration ? false : saveToWebsite,
     })
@@ -452,8 +469,6 @@ function CredentialPromptCard({
     setShowPassword(false)
     setCustomMode(false)
   }
-
-  const showCustomForm = isRegistration || !hasSaved || customMode
 
   return (
     <div
@@ -598,64 +613,68 @@ function CredentialPromptCard({
             <div
               className={cn(
                 'grid grid-cols-1 gap-3',
-                isRegistration ? 'sm:grid-cols-2' : 'sm:grid-cols-3'
+                isRegistration || isEmailOnly || isPasswordOnly ? 'sm:grid-cols-2' : 'sm:grid-cols-3'
               )}
             >
-              <div className="space-y-1">
-                <label className="block text-[11.5px] font-medium text-[var(--text)]">
-                  {isRegistration ? 'Email' : 'Email / Username'}
-                </label>
-                <input
-                  type={isRegistration ? 'email' : 'text'}
-                  required
-                  autoFocus={!isPasswordRejected}
-                  autoComplete="off"
-                  disabled={busy}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="user@example.com"
-                  className={cn(
-                    'w-full h-9 px-3 rounded-md border bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none',
-                    isSameAsRejectedEmail
-                      ? 'border-rose-500 focus:border-rose-500'
-                      : 'border-[var(--border)] focus:border-[var(--text)]'
-                  )}
-                />
-                {isSameAsRejectedEmail && (
-                  <p role="alert" className="text-[11.5px] font-medium text-rose-600 dark:text-rose-400">
-                    This is the same email the website just rejected — please enter a different email.
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-[11.5px] font-medium text-[var(--text)]">
-                  Password
-                </label>
-                <div className="relative">
+              {showEmailField && (
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[var(--text)]">
+                    {isRegistration ? 'Email' : 'Email / Username'}
+                  </label>
                   <input
-                    ref={passwordInputRef}
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    autoFocus={isPasswordRejected}
-                    autoComplete="new-password"
+                    type={isRegistration ? 'email' : 'text'}
+                    required={showEmailField}
+                    autoFocus={!isPasswordRejected && !isPasswordOnly}
+                    autoComplete="off"
                     disabled={busy}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter password"
-                    className="w-full h-9 pl-3 pr-9 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--text)]"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="user@example.com"
+                    className={cn(
+                      'w-full h-9 px-3 rounded-md border bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none',
+                      isSameAsRejectedEmail
+                        ? 'border-rose-500 focus:border-rose-500'
+                        : 'border-[var(--border)] focus:border-[var(--text)]'
+                    )}
                   />
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                  </button>
+                  {isSameAsRejectedEmail && (
+                    <p role="alert" className="text-[11.5px] font-medium text-rose-600 dark:text-rose-400">
+                      This is the same email the website just rejected — please enter a different email.
+                    </p>
+                  )}
                 </div>
-              </div>
+              )}
+
+              {showPasswordField && (
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[var(--text)]">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      ref={passwordInputRef}
+                      type={showPassword ? 'text' : 'password'}
+                      required={showPasswordField}
+                      autoFocus={isPasswordRejected || isPasswordOnly}
+                      autoComplete="new-password"
+                      disabled={busy}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter password"
+                      className="w-full h-9 pl-3 pr-9 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--text)]"
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {!isRegistration && (
                 <div className="space-y-1">
@@ -694,7 +713,7 @@ function CredentialPromptCard({
                 variant="primary"
                 size="sm"
                 loading={busy}
-                disabled={!username.trim() || !password || isSameAsRejectedEmail || busy}
+                disabled={!canSubmitCustom}
               >
                 {isRegistration ? 'Use & Continue' : 'Continue with Credentials'}
               </Button>

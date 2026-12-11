@@ -858,6 +858,68 @@ export async function runAutonomous(
         reportedIssues: llmRes.data.reportedIssues ?? [],
       }
 
+      const isLogoutStep = decision.actions.some((a) => {
+        if (a.type !== 'click' || !('agentId' in a) || !a.agentId) return false
+        const el = obs.elements.find((e) => e.id === a.agentId)
+        return Boolean(el && /\b(log\s*out|sign\s*out)\b/i.test(el.name || ''))
+      })
+      const hasNonAuthFormOrContentAction = decision.actions.some(
+        (a) =>
+          a.type === 'fill' ||
+          a.type === 'select' ||
+          a.type === 'check' ||
+          a.type === 'upload' ||
+          a.type === 'standardChecks' ||
+          a.type === 'click'
+      )
+      const selectedChecklistItem = decision.checklistItemId
+        ? memory.item(decision.checklistItemId)
+        : undefined
+      if (
+        (auth.isVerifiedAuthenticated || memory.hasCompletedLogin) &&
+        selectedChecklistItem &&
+        inferItemKind(selectedChecklistItem) === 'auth' &&
+        !isLoginPromptVisible(obs) &&
+        !isLogoutStep
+      ) {
+        if (
+          selectedChecklistItem.status === 'pending' ||
+          selectedChecklistItem.status === 'in_progress'
+        ) {
+          memory.transition(selectedChecklistItem.id, 'passed', {
+            reason: 'Login completed and authenticated view active',
+            force: true,
+          })
+        }
+        if (hasNonAuthFormOrContentAction) {
+          const isStdChecks = decision.actions.some((a) => a.type === 'standardChecks')
+          const openNonAuth = memory.scope.items.filter(
+            (i) =>
+              (i.status === 'pending' || i.status === 'in_progress') &&
+              inferItemKind(i) !== 'auth'
+          )
+          const replacement =
+            (isStdChecks
+              ? openNonAuth.find((i) => inferItemKind(i) === 'form_validation')
+              : undefined) ||
+            openNonAuth.find((i) => inferItemKind(i) === 'form_submit') ||
+            openNonAuth.find((i) => inferItemKind(i) === 'content') ||
+            openNonAuth[0]
+          if (replacement) {
+            decision.checklistItemId = replacement.id
+          }
+        }
+        if (selectedChecklistItem.status === 'passed' && decision.itemUpdates.length > 0) {
+          decision.itemUpdates = decision.itemUpdates.filter(
+            (u) =>
+              !(
+                u.itemId === selectedChecklistItem.id &&
+                (u.status === 'blocked' || u.status === 'failed')
+              )
+          )
+        }
+      }
+
       const emitStepThought = () => {
         if (!hooks.onThought) return
         hooks.onThought({
@@ -1697,7 +1759,11 @@ export async function runAutonomous(
         if (action.type === 'fill' && action.valueRef) {
           const key = action.valueRef.replace(/^secret:/i, '')
           if (!opts.vault.has(key)) {
-            if (key.toLowerCase().startsWith('reg.') && !autoPromptedRegCreds) {
+            if (
+              key.toLowerCase().startsWith('reg.') &&
+              !autoPromptedRegCreds &&
+              (!auth.isVerifiedAuthenticated || isRegistrationPromptVisible(currentObs))
+            ) {
               autoPromptedRegCreds = true
               const toolRes = await auth.handleToolRequestCredentials(
                 activePage,
@@ -1961,7 +2027,8 @@ export async function runAutonomous(
             auth.markLoggedOut()
           }
           const isLoginActionClick =
-            isLoginPromptVisible(currentObs) || /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel)
+            isLoginPromptVisible(currentObs) ||
+            (!auth.isVerifiedAuthenticated && /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel))
           if (action.type === 'click' && isLoginActionClick) {
             attemptedLoginClickInTurn = true
           }
