@@ -277,6 +277,8 @@ const CONTACT_NEWSLETTER_GOAL_RE =
   /\b(contact(?:\s+us)?|get\s+in\s+touch|inquir(?:y|ies)|newsletter|subscribe|subscription)\b/i
 const CONTACT_NEWSLETTER_FORM_RE =
   /\b(get\s+in\s+touch|contact(?:\s+us|\s+form)?|newsletter|subscribe)\b/i
+const UPLOAD_ERR_RE =
+  /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required|minimum\s+\d+\s+(?:image|photo|file)|at\s+least\s+\d+\s+(?:image|photo|file)|(?:image|photo|file)s?\s+(?:are|is)\s+required/i
 
 async function isUtilityOrFooterForm(
   page: Page,
@@ -1731,7 +1733,7 @@ export async function runAutonomous(
                 ))
           )
         const currentUploadKey = makeUploadKey(currentObs.pathname, targetSig, targetEl?.name)
-        const uploadErrRe = /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required/i
+        const uploadErrRe = UPLOAD_ERR_RE
         if (
           (action.type === 'upload' || isFileTriggerClick) &&
           confirmedUploadKeys.has(currentUploadKey)
@@ -2441,7 +2443,7 @@ export async function runAutonomous(
         }
       }
 
-      const postUploadErrRe = /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required/i
+      const postUploadErrRe = UPLOAD_ERR_RE
       const postHasUploadError =
         post.alerts.some((a) => postUploadErrRe.test(a)) ||
         post.elements.some((e) =>
@@ -2466,6 +2468,42 @@ export async function runAutonomous(
       ) {
         confirmedUploadKeys.add(lastUploadTargetKey)
         lastUploadTargetKey = ''
+      }
+
+      let unlockUploadRetryAfterRecord = false
+      const clearCurrentUploadTriedKeys = () => {
+        const postContainerSig =
+          post.forms.length > 0
+            ? buildContainerSig(post.pathname, post.dialogs[0]?.title, post.forms[0]?.id)
+            : currentFormContainerSig
+        const postBasePath = post.pathname.split('?')[0].toLowerCase()
+        for (const key of Array.from(memory.triedActionKeys)) {
+          if (!/\bupload\b/i.test(key)) continue
+          if (
+            (postContainerSig && key.includes(postContainerSig)) ||
+            (currentFormContainerSig && key.includes(currentFormContainerSig)) ||
+            key.includes(post.pathname) ||
+            (postBasePath && key.toLowerCase().includes(postBasePath)) ||
+            key.includes(obs.structuralFp) ||
+            key.includes(post.structuralFp) ||
+            !key.includes('/')
+          ) {
+            memory.triedActionKeys.delete(key)
+          }
+        }
+      }
+      if (verify.verdict === 'not_met' && UPLOAD_ERR_RE.test(verify.detail)) {
+        const postUploadPrefix = `${post.pathname}|`
+        for (const key of Array.from(confirmedUploadKeys)) {
+          if (key.startsWith(postUploadPrefix)) {
+            confirmedUploadKeys.delete(key)
+          }
+        }
+        clearCurrentUploadTriedKeys()
+        unlockUploadRetryAfterRecord = true
+        pendingNotes.push(
+          `Form requires additional images (${opts.vault.scrub(verify.detail)}). Upload more images directly to the SAME form's drag-and-drop / file input zone inside the form — do NOT touch promotional "Upload Now" links outside the form.`
+        )
       }
 
       const postCredErrCheck = auth.detectRegistrationCredentialError(post, postFeedback.errors)
@@ -3045,6 +3083,9 @@ export async function runAutonomous(
             memory.triedActionKeys.delete(key)
           }
         }
+      }
+      if (unlockUploadRetryAfterRecord) {
+        clearCurrentUploadTriedKeys()
       }
       if (
         unlockRegEmailFillAfterRecord ||

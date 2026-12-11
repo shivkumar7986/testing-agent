@@ -107,6 +107,7 @@ function buildDemoPdf(): Buffer {
 }
 
 const DEMO_PDF = buildDemoPdf()
+let demoImageSeq = 0
 
 export interface ActResult {
   stale: boolean
@@ -2149,11 +2150,36 @@ async function executeAction(
             ))
         const payload = isPdf
           ? { name: 'demo-resume.pdf', mimeType: 'application/pdf', buffer: DEMO_PDF }
-          : { name: 'demo-avatar.png', mimeType: 'image/png', buffer: buildDemoPng(1000, 1000) }
+          : {
+              name: `demo-avatar-${++demoImageSeq}.png`,
+              mimeType: 'image/png',
+              buffer: buildDemoPng(1000, 1000),
+            }
 
         if (uploadMeta.tag === 'input' && uploadMeta.type === 'file') {
           await loc.setInputFiles(payload, { timeout: 6000 })
         } else {
+          const navHref = await loc
+            .evaluate((el) => {
+              const anchor = (
+                el.tagName.toLowerCase() === 'a' ? el : el.closest('a')
+              ) as HTMLAnchorElement | null
+              if (!anchor) return null
+              const rawHref = (anchor.getAttribute('href') || '').trim()
+              if (!rawHref || rawHref === '#' || rawHref.startsWith('#') || /^javascript:/i.test(rawHref)) {
+                return null
+              }
+              return rawHref
+            })
+            .catch(() => null)
+          if (navHref) {
+            return {
+              stale: false,
+              error: `Refused upload on navigational link "${label}" (${navHref}) — clicking it navigates away from the form. Upload directly to the active form's <input type="file"> or drag-and-drop zone instead.`,
+              summary: `Upload blocked — "${label}" is a navigation link`,
+            }
+          }
+
           const countVisibleModals = () =>
             page
               .evaluate(
@@ -2335,11 +2361,17 @@ async function executeAction(
                       '.form-group, .field, .mb-3, .upload-box, .avatar-upload, .profile-pic, .card, .panel, .box, .modal, [role="dialog"], [class*="card" i], [class*="section" i], [class*="upload" i], [class*="resume" i], form, .col, .row, section'
                     ) || el.parentElement
                   if (!container) return null
+                  const isNavAnchor = (n: Element) => {
+                    const a = (n.tagName.toLowerCase() === 'a' ? n : n.closest('a')) as HTMLAnchorElement | null
+                    if (!a) return false
+                    const h = (a.getAttribute('href') || '').trim()
+                    return Boolean(h && h !== '#' && !h.startsWith('#') && !/^javascript:/i.test(h))
+                  }
                   const btn = Array.from(
                     container.querySelectorAll(
                       'button, [role="button"], [class*="upload" i], i[class*="upload" i]'
                     )
-                  ).find((n) => n !== el && !n.contains(el) && isVisBtn(n))
+                  ).find((n) => n !== el && !n.contains(el) && isVisBtn(n) && !isNavAnchor(n))
                   if (!btn) return null
                   const token = `ub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
                   btn.setAttribute('data-agent-upload-btn', token)

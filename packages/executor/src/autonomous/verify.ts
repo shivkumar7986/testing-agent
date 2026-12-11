@@ -503,13 +503,27 @@ function isSameOriginFailedReq(
   return !reqOrigin || reqOrigin === baseOriginNorm
 }
 
-function findNewUnavailableNotice(pre: Observation, post: Observation): string | null {
+async function findNewUnavailableNotice(
+  page: Page,
+  pre: Observation,
+  post: Observation,
+  preFeedback?: PageFeedback,
+  postFeedback?: PageFeedback
+): Promise<string | null> {
   const normNotice = (s: string) => s.replace(/\s+/g, ' ').trim()
   const preDialogKeys = new Set(
     pre.dialogs.map((d) => normNotice(`${d.title} ${d.body || ''}`).toLowerCase()).filter(Boolean)
   )
   const preAlertKeys = new Set(
-    [...pre.alerts, ...pre.telemetry.dialogMessages].map((a) => normNotice(a).toLowerCase()).filter(Boolean)
+    [
+      ...pre.alerts,
+      ...pre.telemetry.dialogMessages,
+      ...(preFeedback?.errors ?? []),
+      ...(preFeedback?.successes ?? []),
+      ...(preFeedback?.statuses ?? []),
+    ]
+      .map((a) => normNotice(a).toLowerCase())
+      .filter(Boolean)
   )
   const newDialogNotices = post.dialogs
     .map((d) => {
@@ -527,12 +541,91 @@ function findNewUnavailableNotice(pre: Observation, post: Observation): string |
     .filter((d) => d.text && !preDialogKeys.has(d.key))
     .map((d) => d.text)
 
-  const newAlertNotices = [...post.alerts, ...post.telemetry.dialogMessages]
+  const newAlertNotices = [
+    ...post.alerts,
+    ...post.telemetry.dialogMessages,
+    ...(postFeedback?.errors ?? []),
+    ...(postFeedback?.successes ?? []),
+  ]
     .map(normNotice)
     .filter((a) => a && !preAlertKeys.has(a.toLowerCase()))
 
   const match = [...newDialogNotices, ...newAlertNotices].find((txt) => FEATURE_UNAVAILABLE_RE.test(txt))
-  return match ? match.slice(0, 220) : null
+  if (match) return match.slice(0, 220)
+
+  const preKnownTexts = [
+    ...pre.dialogs.flatMap((d) => [d.title || '', d.body || '']),
+    ...pre.alerts,
+    ...pre.telemetry.dialogMessages,
+    ...(preFeedback?.errors ?? []),
+    ...(preFeedback?.successes ?? []),
+    ...(preFeedback?.statuses ?? []),
+    pre.bodyTextSample || '',
+  ]
+    .map((s) => normNotice(s).toLowerCase())
+    .filter(Boolean)
+
+  const domCandidates = await page
+    .evaluate(
+      ({ reSource, reFlags }) => {
+        const re = new RegExp(reSource, reFlags)
+        const isVis = (el: Element): boolean => {
+          if (el.getAttribute('aria-hidden') === 'true') return false
+          const s = window.getComputedStyle(el)
+          if (
+            s.display === 'none' ||
+            s.visibility === 'hidden' ||
+            parseFloat(s.opacity || '1') <= 0.05
+          ) {
+            return false
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 1 && r.height > 1
+        }
+        const cleanText = (el: Element): string => {
+          const clone = el.cloneNode(true) as HTMLElement
+          clone
+            .querySelectorAll('button, script, style, noscript, svg')
+            .forEach((n) => n.remove())
+          return (clone.textContent || '').replace(/\s+/g, ' ').trim()
+        }
+        const containerSel =
+          '[role="dialog"], [aria-modal="true"], .modal, .popup, [class*="swal"], .toast, .alert, [class*="notice" i]'
+        const targets = new Set<Element>(Array.from(document.querySelectorAll(containerSel)))
+        for (const el of Array.from(document.querySelectorAll('body *'))) {
+          if (targets.has(el)) continue
+          if (el.matches('script, style, noscript, svg, header, nav, footer')) continue
+          const pos = window.getComputedStyle(el).position
+          if (pos === 'fixed' || pos === 'absolute') {
+            targets.add(el)
+          }
+        }
+        const matches: string[] = []
+        const seen = new Set<string>()
+        for (const el of targets) {
+          if (el.closest('header, nav, footer') && !el.matches('[role="dialog"], [aria-modal="true"]')) {
+            continue
+          }
+          if (!isVis(el)) continue
+          const txt = cleanText(el)
+          if (!txt || txt.length > 400 || !re.test(txt)) continue
+          if (!seen.has(txt)) {
+            seen.add(txt)
+            matches.push(txt)
+          }
+        }
+        matches.sort((a, b) => a.length - b.length)
+        return matches
+      },
+      { reSource: FEATURE_UNAVAILABLE_RE.source, reFlags: FEATURE_UNAVAILABLE_RE.flags }
+    )
+    .catch(() => [] as string[])
+
+  const freshDomMatch = domCandidates.find((raw) => {
+    const low = normNotice(raw).toLowerCase()
+    return !preKnownTexts.some((p) => p === low || (low.length >= 8 && p.includes(low)))
+  })
+  return freshDomMatch ? freshDomMatch.slice(0, 220) : null
 }
 
 function buildFeatureUnavailableOutcome(
@@ -1510,7 +1603,13 @@ export async function verifyExpectation(
         (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
       ) {
         if (expect.kind !== 'validation_error') {
-          const unavailableNotice = findNewUnavailableNotice(pre, post)
+          const unavailableNotice = await findNewUnavailableNotice(
+            page,
+            pre,
+            post,
+            ctx.preFeedback,
+            postFeedback
+          )
           if (unavailableNotice) {
             return buildFeatureUnavailableOutcome(
               label,
@@ -1658,7 +1757,9 @@ export async function verifyExpectation(
           }
         } else {
           const unavailableNotice =
-            expect.kind !== 'validation_error' ? findNewUnavailableNotice(pre, post) : null
+            expect.kind !== 'validation_error'
+              ? await findNewUnavailableNotice(page, pre, post, ctx.preFeedback, postFeedback)
+              : null
           if (unavailableNotice) {
             return buildFeatureUnavailableOutcome(
               label,
