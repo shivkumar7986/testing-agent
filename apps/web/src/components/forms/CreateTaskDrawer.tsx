@@ -37,14 +37,17 @@ export function CreateTaskDrawer({
   const [recordVideo, setRecordVideo] = useState(false)
   const [formValidation, setFormValidation] = useState<'auto' | 'always' | 'off'>('auto')
   const [loading, setLoading] = useState(false)
-  const [goalFocused, setGoalFocused] = useState(false)
+  const [isGoalFocused, setIsGoalFocused] = useState(false)
   const [goalSuggestion, setGoalSuggestion] = useState<string | null>(null)
   const [suggestLoading, setSuggestLoading] = useState(false)
   const [suggestTick, setSuggestTick] = useState(0)
-  const [dismissedKey, setDismissedKey] = useState('')
+  const [isSuggestionDismissed, setIsSuggestionDismissed] = useState(false)
   const [keptGoalValue, setKeptGoalValue] = useState<string | null>(null)
   const goalTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const suggestSeqRef = useRef(0)
+  const lastHandledTickRef = useRef(0)
+  const isGoalFocusedRef = useRef(false)
+  isGoalFocusedRef.current = isGoalFocused
 
   const editingTask = formDrawerData?.task as any | undefined
   const isWebsiteLocked = Boolean(formDrawerData?.websiteId || editingTask)
@@ -88,52 +91,78 @@ export function CreateTaskDrawer({
         }
       }
       loadSites()
-      setGoalFocused(false)
+      setIsGoalFocused(false)
+      isGoalFocusedRef.current = false
       setGoalSuggestion(null)
       setSuggestLoading(false)
       setSuggestTick(0)
-      setDismissedKey('')
+      lastHandledTickRef.current = 0
+      setIsSuggestionDismissed(false)
       setKeptGoalValue(null)
 
       window.addEventListener('testing_agent_websites_changed', loadSites)
       return () => {
         window.removeEventListener('testing_agent_websites_changed', loadSites)
       }
+    } else {
+      setIsGoalFocused(false)
+      isGoalFocusedRef.current = false
+      setGoalSuggestion(null)
+      setSuggestLoading(false)
+      setSuggestTick(0)
+      lastHandledTickRef.current = 0
+      setIsSuggestionDismissed(false)
+      setKeptGoalValue(null)
     }
   }, [isOpen, formDrawerData])
 
-  const currentSuggestKey = `${selectedWebsiteId}::${title.trim()}::${startPath.trim()}::${instruction.trim()}`
-
   useEffect(() => {
-    if (!isOpen) return
+    setSuggestLoading(false)
+
+    if (!isOpen || !isGoalFocused) {
+      return
+    }
+
     const trimmedTitle = title.trim()
+    const trimmedStartPath = startPath.trim()
     const trimmedGoal = instruction.trim()
-    if (trimmedTitle.length < 3 || (!goalFocused && !trimmedGoal && suggestTick === 0)) {
+    const isRefresh = suggestTick > lastHandledTickRef.current
+
+    const hasEnoughContext =
+      trimmedTitle.length >= 3 ||
+      trimmedGoal.length >= 3 ||
+      trimmedStartPath.length >= 3
+    if (!hasEnoughContext) {
       return
     }
-    if (dismissedKey === currentSuggestKey && suggestTick === 0) {
+
+    if (isSuggestionDismissed && !isRefresh) {
       return
     }
-    if (keptGoalValue !== null && trimmedGoal === keptGoalValue && suggestTick === 0) {
+
+    if (keptGoalValue !== null && trimmedGoal === keptGoalValue && !isRefresh) {
       return
     }
 
     const seq = ++suggestSeqRef.current
     const controller = new AbortController()
-    const delay = suggestTick > 0 ? 0 : 900
+    const delay = isRefresh ? 0 : 550
     const timer = setTimeout(async () => {
+      lastHandledTickRef.current = suggestTick
       setSuggestLoading(true)
       try {
         const res = await apiClient.suggestTaskGoal(
           {
             websiteId: selectedWebsiteId || undefined,
-            title: trimmedTitle,
-            startPath: startPath.trim() || undefined,
+            title: trimmedTitle.length >= 3 ? trimmedTitle : (trimmedGoal || trimmedStartPath),
+            startPath: trimmedStartPath || undefined,
             currentGoal: trimmedGoal || undefined,
           },
           controller.signal
         )
-        if (controller.signal.aborted || suggestSeqRef.current !== seq) return
+        if (controller.signal.aborted || suggestSeqRef.current !== seq || !isGoalFocusedRef.current) {
+          return
+        }
         const next = res?.suggestion?.trim()
         if (next && next !== trimmedGoal) {
           setGoalSuggestion(next)
@@ -142,7 +171,7 @@ export function CreateTaskDrawer({
         }
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) return
-        if (suggestSeqRef.current === seq) {
+        if (suggestSeqRef.current === seq && isGoalFocusedRef.current) {
           setGoalSuggestion(null)
         }
       } finally {
@@ -153,10 +182,21 @@ export function CreateTaskDrawer({
     }, delay)
 
     return () => {
+      suggestSeqRef.current += 1
       clearTimeout(timer)
       controller.abort()
     }
-  }, [isOpen, selectedWebsiteId, title, startPath, instruction, goalFocused, suggestTick, dismissedKey, currentSuggestKey, keptGoalValue])
+  }, [
+    isOpen,
+    isGoalFocused,
+    selectedWebsiteId,
+    title,
+    startPath,
+    instruction,
+    suggestTick,
+    isSuggestionDismissed,
+    keptGoalValue,
+  ])
 
   function handleKeepSuggestion() {
     if (!goalSuggestion) return
@@ -165,9 +205,22 @@ export function CreateTaskDrawer({
     setInstruction(kept)
     setGoalSuggestion(null)
     setSuggestLoading(false)
-    setSuggestTick(0)
-    setDismissedKey('')
-    requestAnimationFrame(() => goalTextareaRef.current?.focus())
+    lastHandledTickRef.current = suggestTick
+    setIsSuggestionDismissed(false)
+    requestAnimationFrame(() => {
+      const el = goalTextareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(kept.length, kept.length)
+      }
+    })
+  }
+
+  function handleDismissSuggestion() {
+    setIsSuggestionDismissed(true)
+    setGoalSuggestion(null)
+    setSuggestLoading(false)
+    lastHandledTickRef.current = suggestTick
   }
 
   useEffect(() => {
@@ -416,41 +469,62 @@ export function CreateTaskDrawer({
                 rows={5}
                 placeholder="Describe the goal and expected outcome (required)..."
                 value={instruction}
-                onFocus={() => setGoalFocused(true)}
+                onFocus={() => {
+                  isGoalFocusedRef.current = true
+                  setIsGoalFocused(true)
+                }}
+                onBlur={() => {
+                  isGoalFocusedRef.current = false
+                  setIsGoalFocused(false)
+                  setSuggestLoading(false)
+                  setGoalSuggestion(null)
+                  lastHandledTickRef.current = suggestTick
+                }}
                 onChange={(e) => {
                   const nextVal = e.target.value
+                  const trimmedChanged = nextVal.trim() !== instruction.trim()
                   setInstruction(nextVal)
+                  setIsSuggestionDismissed(false)
+                  lastHandledTickRef.current = suggestTick
                   if (keptGoalValue !== null && nextVal.trim() !== keptGoalValue) {
                     setKeptGoalValue(null)
                   }
-                  if (goalSuggestion && nextVal.trim() === goalSuggestion) {
+                  if (trimmedChanged || (goalSuggestion && nextVal.trim() === goalSuggestion)) {
                     setGoalSuggestion(null)
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (!goalSuggestion) return
+                  if (!isGoalFocused || isSuggestionDismissed || suggestLoading || !goalSuggestion) {
+                    return
+                  }
                   if (e.key === 'Tab' && !e.shiftKey) {
                     e.preventDefault()
                     handleKeepSuggestion()
                   } else if (e.key === 'Escape') {
                     e.preventDefault()
                     e.stopPropagation()
-                    setDismissedKey(currentSuggestKey)
-                    setGoalSuggestion(null)
+                    e.nativeEvent.stopPropagation()
+                    handleDismissSuggestion()
                   }
                 }}
                 className="w-full p-3.5 text-[13px] rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--ai-ring)] transition-all resize-none"
               />
 
-              {suggestLoading && (
-                <div className="flex items-center gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-[12px] text-[var(--text-muted)]">
+              {isGoalFocused && !isSuggestionDismissed && suggestLoading && (
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="flex items-center gap-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-[12px] text-[var(--text-muted)]"
+                >
                   <Sparkles className="h-3.5 w-3.5 text-[var(--primary)] animate-pulse shrink-0" />
                   <span>Drafting AI goal suggestion...</span>
                 </div>
               )}
 
-              {!suggestLoading && goalSuggestion && (
-                <div className="rounded-lg border border-dashed border-[var(--primary)]/45 bg-[var(--primary-tint)]/40 p-3 space-y-2">
+              {isGoalFocused && !isSuggestionDismissed && !suggestLoading && goalSuggestion && (
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="rounded-lg border border-dashed border-[var(--primary)]/45 bg-[var(--primary-tint)]/40 p-3 space-y-2"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--primary)]">
                       <Sparkles className="h-3.5 w-3.5" />
@@ -462,6 +536,7 @@ export function CreateTaskDrawer({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={handleKeepSuggestion}
                         className="inline-flex items-center gap-1 h-6 px-2.5 rounded-[5px] bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-text)] text-[11.5px] font-medium transition-colors cursor-pointer"
                       >
@@ -469,8 +544,10 @@ export function CreateTaskDrawer({
                       </button>
                       <button
                         type="button"
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={() => {
-                          setDismissedKey('')
+                          setIsSuggestionDismissed(false)
+                          setKeptGoalValue(null)
                           setSuggestTick((t) => t + 1)
                         }}
                         title="Regenerate suggestion"
@@ -480,10 +557,8 @@ export function CreateTaskDrawer({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          setDismissedKey(currentSuggestKey)
-                          setGoalSuggestion(null)
-                        }}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={handleDismissSuggestion}
                         title="Dismiss suggestion (Esc)"
                         className="inline-flex items-center justify-center h-6 w-6 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
                       >
