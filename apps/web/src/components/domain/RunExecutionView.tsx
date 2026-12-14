@@ -1733,6 +1733,39 @@ export function RunExecutionView({
         />
       )}
 
+      {/* Approval Required Banner */}
+      {pendingApproval && onApprovalDecision && (
+        <div className="no-print rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-sm overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-elevated)]/40 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />
+              <span className="text-[11px] font-semibold uppercase tracking-wider mono-data text-[var(--text)]">
+                Approval Required
+              </span>
+              <span className="text-[12px] text-[var(--text-muted)] truncate">
+                · {pendingApproval.action?.type?.toUpperCase() || 'ACTION'} on &ldquo;{pendingApproval.elementLabel}&rdquo;
+              </span>
+            </div>
+            {hasApprovalTimer && (
+              <span className="text-[11.5px] font-medium mono-data tabular-nums text-[var(--text-muted)] shrink-0">
+                {approvalRemainingSec > 0 ? formatCountdown(approvalRemainingSec) : '00:00'}
+              </span>
+            )}
+          </div>
+          <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-[12.5px] text-[var(--text-muted)]">{pendingApproval.reason}</p>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button variant="secondary" size="sm" disabled={approvalBusy} onClick={() => onApprovalDecision(false)}>
+                Deny
+              </Button>
+              <Button size="sm" disabled={approvalBusy} onClick={() => onApprovalDecision(true)}>
+                {approvalBusy ? 'Submitting...' : 'Approve Once'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Live Stream + Live AI Activity (Above Tabs while Running) */}
       {isLive && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
@@ -2104,39 +2137,6 @@ export function RunExecutionView({
           <span className="hidden sm:inline">{variant === 'report' ? 'Back to Reports' : 'Back to Task'}</span>
         </Link>
       </div>
-
-      {/* Approval Required Banner */}
-      {pendingApproval && onApprovalDecision && (
-        <div className="no-print rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-sm overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-elevated)]/40 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />
-              <span className="text-[11px] font-semibold uppercase tracking-wider mono-data text-[var(--text)]">
-                Approval Required
-              </span>
-              <span className="text-[12px] text-[var(--text-muted)] truncate">
-                · {pendingApproval.action?.type?.toUpperCase() || 'ACTION'} on &ldquo;{pendingApproval.elementLabel}&rdquo;
-              </span>
-            </div>
-            {hasApprovalTimer && (
-              <span className="text-[11.5px] font-medium mono-data tabular-nums text-[var(--text-muted)] shrink-0">
-                {approvalRemainingSec > 0 ? formatCountdown(approvalRemainingSec) : '00:00'}
-              </span>
-            )}
-          </div>
-          <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-[12.5px] text-[var(--text-muted)]">{pendingApproval.reason}</p>
-            <div className="flex items-center gap-2 shrink-0">
-              <Button variant="secondary" size="sm" disabled={approvalBusy} onClick={() => onApprovalDecision(false)}>
-                Deny
-              </Button>
-              <Button size="sm" disabled={approvalBusy} onClick={() => onApprovalDecision(true)}>
-                {approvalBusy ? 'Submitting...' : 'Approve Once'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Setup / Configuration Error Notice */}
       {configErrors.length > 0 && (
