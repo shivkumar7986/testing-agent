@@ -87,7 +87,7 @@ export const websitesService = {
     input: {
       name: string
       baseUrl: string
-      loginUrl: string
+      loginUrl?: string | null
       environment: 'dev' | 'staging' | 'qa' | 'production'
       groupKey?: string
       isInternal?: boolean
@@ -96,7 +96,7 @@ export const websitesService = {
   ) {
     const cleanName = input.name.trim()
     const cleanBaseUrl = input.baseUrl.trim().replace(/\/+$/, '')
-    const cleanLoginUrl = input.loginUrl.trim()
+    const cleanLoginUrl = (input.loginUrl ?? '').trim()
     const normalized = normalizeBaseUrl(cleanBaseUrl)
 
     const allWebsites = await prisma.website.findMany({
@@ -157,6 +157,7 @@ export const websitesService = {
 
     const cleanUpdates = { ...updates }
     if (typeof cleanUpdates.name === 'string') cleanUpdates.name = cleanUpdates.name.trim()
+    if (cleanUpdates.loginUrl === null) cleanUpdates.loginUrl = ''
     if (typeof cleanUpdates.loginUrl === 'string') cleanUpdates.loginUrl = cleanUpdates.loginUrl.trim()
     if (typeof cleanUpdates.baseUrl === 'string') {
       cleanUpdates.baseUrl = cleanUpdates.baseUrl.trim().replace(/\/+$/, '')

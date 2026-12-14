@@ -125,6 +125,20 @@ export function buildProvider(kind: 'ollama' | 'gemini', row: any, modelOverride
   )
 }
 
+function formatValidationIssues(issues: unknown[]): string | null {
+  const formatted = issues
+    .slice(0, 3)
+    .map((iss: any) => {
+      if (!iss || typeof iss !== 'object') return ''
+      const field = Array.isArray(iss.path) && iss.path.length > 0 ? iss.path.join('.') : ''
+      const msg = String(iss.message || 'Invalid value').trim()
+      return field ? `${field} — ${msg}` : msg
+    })
+    .filter(Boolean)
+  if (formatted.length === 0) return null
+  return `Validation error: ${formatted.join('; ')}`.slice(0, 300)
+}
+
 export function publicErrorMessage(err: any): string {
   const code = err?.code as string | undefined
   switch (code) {
@@ -144,8 +158,34 @@ export function publicErrorMessage(err: any): string {
       return 'The operation timed out.'
     case 'CANCELLED':
       return 'The operation was cancelled.'
-    default:
-      return String(err?.message || 'Background job failed').split('\n')[0].slice(0, 300)
+    default: {
+      if (err?.name === 'ZodError' || Array.isArray(err?.issues) || Array.isArray(err?.errors)) {
+        const rawIssues = Array.isArray(err?.issues)
+          ? err.issues
+          : Array.isArray(err?.errors)
+            ? err.errors
+            : []
+        const formatted = formatValidationIssues(rawIssues)
+        if (formatted) return formatted
+      }
+      const rawMsg = String(err?.message || '').trim()
+      if (rawMsg.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(rawMsg)
+          if (Array.isArray(parsed)) {
+            const formatted = formatValidationIssues(parsed)
+            if (formatted) return formatted
+          }
+        } catch {
+          // fall through to non-bracket line extraction
+        }
+      }
+      const firstMeaningfulLine = rawMsg
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.length > 0 && line !== '[' && line !== '{' && line !== ']' && line !== '}')
+      return (firstMeaningfulLine || 'Background job failed').slice(0, 300)
+    }
   }
 }
 
@@ -296,7 +336,7 @@ async function executeAutonomousRun(params: {
   const goalTarget = !config.startPath
     ? extractSameOriginGoalTarget(config.goal, policy.baseUrl)
     : undefined
-  const initialTarget = config.startPath || goalTarget || (authGoal && loginPath ? loginPath : '/')
+  const initialTarget = config.startPath || goalTarget || (authGoal && loginPath ? loginPath : policy.baseUrl)
   const startUrl = resolveTargetUrl(initialTarget, policy.baseUrl)
   const startUrlParts = new URL(startUrl)
   const startPath = `${startUrlParts.pathname}${startUrlParts.search}`
@@ -393,6 +433,7 @@ async function executeAutonomousRun(params: {
       taskTitle: run.task.title,
       websiteId: run.task.websiteId,
       websiteName: run.task.website.name,
+      websiteEnvironment: run.task.website.environment,
       availableCredentials,
       config,
       scope,
@@ -1057,6 +1098,7 @@ async function executeAutonomousRun(params: {
     findingsCount: findings.length,
     ...(videoUrl ? { videoUrl } : {}),
     overview,
+    ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
   }
   const createdReport = await prisma.report.upsert({
     where: { runId },
@@ -1101,7 +1143,8 @@ async function executeAutonomousRun(params: {
       environment: run.task.website.environment,
       passRate,
       overview,
-      report: { id: createdReport.id },
+      ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
+      report: { id: createdReport.id, summary: reportSummary },
       ...(videoUrl ? { videoUrl } : {}),
     },
     ownerUserId
@@ -1390,8 +1433,12 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
     const finishedAt = new Date()
     const rawErrMsg = publicErrorMessage(err)
     const errMsg = activeVault ? activeVault.scrub(rawErrMsg) : rawErrMsg
+    const isZodLikeErr =
+      err?.name === 'ZodError' ||
+      Array.isArray(err?.issues) ||
+      String(err?.message || '').trim().startsWith('[')
     const rawExtraMsg =
-      err?.message && err.message !== rawErrMsg ? String(err.message).slice(0, 300) : ''
+      !isZodLikeErr && err?.message && err.message !== rawErrMsg ? String(err.message).slice(0, 300) : ''
     const cleanExtraMsg = rawExtraMsg ? (activeVault ? activeVault.scrub(rawExtraMsg) : rawExtraMsg) : ''
     await prisma.runFinding.create({
       data: {

@@ -41,20 +41,35 @@ export const LoginBodySchema = z.object({
   password: z.string().min(1),
 })
 
+const OptionalLoginUrlSchema = z
+  .string()
+  .trim()
+  .max(255)
+  .refine((val) => val === '' || z.string().url().safeParse(val).success, {
+    message: 'Invalid URL',
+  })
+
 /** Validation schema for registering a new target website. */
 export const CreateWebsiteSchema = z.object({
   name: z.string().min(2).max(150),
   baseUrl: z.string().url().max(255),
-  loginUrl: z.string().url().max(255),
+  loginUrl: OptionalLoginUrlSchema.nullable()
+    .optional()
+    .transform((val) => val ?? ''),
   environment: EnvironmentSchema,
   groupKey: z.string().max(100).optional(),
   isInternal: z.boolean().optional().default(false),
 })
 
 /** Validation schema for partially updating an existing website, including archive status. */
-export const UpdateWebsiteSchema = CreateWebsiteSchema.partial().extend({
-  status: z.enum(['active', 'archived']).optional(),
-})
+export const UpdateWebsiteSchema = CreateWebsiteSchema.omit({ loginUrl: true })
+  .partial()
+  .extend({
+    loginUrl: OptionalLoginUrlSchema.nullable()
+      .optional()
+      .transform((val) => (val === null ? '' : val)),
+    status: z.enum(['active', 'archived']).optional(),
+  })
 
 /**
  * Validation schema for creating a testing task.

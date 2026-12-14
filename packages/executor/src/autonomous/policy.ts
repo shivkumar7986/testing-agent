@@ -16,13 +16,27 @@
  * external links enforce origin/path-prefix containment; and destructive actions or checklist items consult `gateDestructive`.
  */
 import type { AgentAction, ChecklistItem, SafetyConfig, TestScope } from '@testing-agent/shared'
-import type { Observation } from './observe'
+import type { Observation, ObservedElement } from './observe'
 
 /** Decision returned by `ActionPolicy.check` indicating whether an action can run, is blocked, or needs operator approval. */
 export type PolicyVerdict =
-  | { kind: 'allow' }
+  | { kind: 'allow'; autoApprovedReason?: string }
   | { kind: 'block'; reason: string }
   | { kind: 'needs_approval'; reason: string }
+
+/** Optional runtime environment and same-run record context for safe test-cleanup auto-approval. */
+export interface ActionPolicyEnvOptions {
+  websiteEnvironment?: string
+  getCreatedRecordHints?: () => string[]
+  hasCreatedRecordInRun?: () => boolean
+  didLastDeleteTargetCreatedRecord?: () => boolean
+}
+
+const CLEANUP_DELETE_RE = /\b(delete|remove|trash|destroy|purge)\b/i
+const HIGH_RISK_NON_CLEANUP_RE =
+  /\b(log\s*out|sign\s*out|close\s+account|place\s+order|pay\s+now|send\s+(?:campaign|email|broadcast)|unsubscribe|cancel\s+(?:subscription|order|plan|membership))\b/i
+const LOCAL_OR_PRIVATE_ORIGIN_RE =
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?(?:\/|$)/i
 
 const DESTRUCTIVE =
   /\b(delete|remove|destroy|deactivate|deactive|archive|revoke|reset|purge|terminate|log\s*out|sign\s*out|cancel\s+(?:subscription|order|plan|membership)|trash|discard|unsubscribe|close\s+account|unlink|disconnect|clear\s+all|empty\s+cart|place\s+order|pay\s+now|publish|send\s+(?:campaign|email|broadcast))\b/i
@@ -84,34 +98,104 @@ export class ActionPolicy {
     private scope: TestScope,
     private origin: string,
     private loginPath?: string,
-    private formValidation: 'auto' | 'always' | 'off' = 'auto'
+    private formValidation: 'auto' | 'always' | 'off' = 'auto',
+    private envOpts?: ActionPolicyEnvOptions
   ) {}
 
   /**
    * Resolves the policy verdict for a destructive action or checklist item according to `SafetyConfig`.
    *
    * **Working:**
-   * Allows immediately if `cfg.allowDestructive`, `destructiveMode === 'allow'`, or `item.id` is in `cfg.allowedDestructive`;
-   * otherwise returns `needs_approval` when `destructiveMode === 'ask_approval'` or `block` when `'block'`.
+   * Allows immediately if `cfg.allowDestructive`, `destructiveMode === 'allow'`, or `item.id` is in `cfg.allowedDestructive`.
+   * Respects `destructiveMode === 'block'`. When `destructiveMode === 'ask_approval'`, keeps manual approval on production
+   * and existing data, but auto-approves safe delete/cleanup actions when BOTH:
+   * (a) the website environment is non-production (`dev`/`staging`/`qa`/`local`) OR destructive cleanup is explicitly requested in the run goal, AND
+   * (b) the action targets a test record created earlier in the same run (or is a standard test cleanup action on a non-production environment).
    *
    * @param label - Human-readable label of the control or option.
    * @param item - Optional active `ChecklistItem`.
+   * @param obs - Optional live `Observation` for dialog/context inspection.
+   * @param targetEl - Optional targeted `ObservedElement`.
    * @returns `PolicyVerdict`.
    */
-  private gateDestructive(label: string, item?: ChecklistItem): PolicyVerdict {
+  private gateDestructive(
+    label: string,
+    item?: ChecklistItem,
+    obs?: Observation,
+    targetEl?: ObservedElement
+  ): PolicyVerdict {
     const mode = this.cfg.allowDestructive ? 'allow' : (this.cfg.destructiveMode ?? 'ask_approval')
     if (mode === 'allow') return { kind: 'allow' }
     const explicitlyAllowed = Boolean(item && this.cfg.allowedDestructive.includes(item.id))
     if (explicitlyAllowed) return { kind: 'allow' }
-    if (mode === 'ask_approval') {
+    if (mode === 'block') {
       return {
-        kind: 'needs_approval',
-        reason: `Destructive action "${label}" requires approval`,
+        kind: 'block',
+        reason: `Destructive action "${label}" blocked (destructiveMode=block)`,
       }
     }
+
+    const dialogText = (obs?.dialogs ?? []).map((d) => `${d.title} ${d.body || ''}`).join(' ')
+    const inDeleteConfirmDialog = Boolean(
+      obs?.dialogs.some((d) => CLEANUP_DELETE_RE.test(`${d.title} ${d.body || ''}`)) &&
+        /\b(yes|confirm|ok|proceed|continue|delete|remove)\b/i.test(label)
+    )
+    const itemText = item ? `${item.title} ${(item.scenarios || []).join(' ')}` : ''
+    const actionContextText = `${label} ${dialogText} ${itemText}`
+    const isSafeCleanupCandidate =
+      !HIGH_RISK_NON_CLEANUP_RE.test(label) &&
+      !HIGH_RISK_NON_CLEANUP_RE.test(dialogText) &&
+      (CLEANUP_DELETE_RE.test(label) ||
+        inDeleteConfirmDialog ||
+        (Boolean(item && (item.risk === 'destructive' || item.kind === 'destructive')) &&
+          CLEANUP_DELETE_RE.test(actionContextText)))
+
+    if (isSafeCleanupCandidate) {
+      const envName = (this.envOpts?.websiteEnvironment || '').trim().toLowerCase()
+      const isExplicitProd = envName === 'production' || envName === 'prod'
+      const isLocalOrigin = LOCAL_OR_PRIVATE_ORIGIN_RE.test(this.origin)
+      const isNonProductionEnv =
+        !isExplicitProd &&
+        (['dev', 'development', 'staging', 'stage', 'qa', 'local', 'test'].includes(envName) ||
+          isLocalOrigin)
+      const goalRequestsCleanup = /\b(delete|remove|clean\s*up|cleanup|trash|purge)\b/i.test(
+        this.scope.goal || ''
+      )
+      const condA = isNonProductionEnv || goalRequestsCleanup
+
+      const createdHints = (this.envOpts?.getCreatedRecordHints?.() ?? []).filter(
+        (h) => h.trim().length >= 3
+      )
+      const targetSurface = [label, targetEl?.rowContext || '', dialogText].join(' ').toLowerCase()
+      const matchedHint = createdHints.find((h) => targetSurface.includes(h.trim().toLowerCase()))
+      const targetsCreatedRecord =
+        Boolean(matchedHint) ||
+        (inDeleteConfirmDialog && Boolean(this.envOpts?.didLastDeleteTargetCreatedRecord?.())) ||
+        (Boolean(this.envOpts?.hasCreatedRecordInRun?.()) &&
+          (inDeleteConfirmDialog || Boolean(item && CLEANUP_DELETE_RE.test(itemText))))
+      const isStandardNonProdCleanup =
+        isNonProductionEnv &&
+        (goalRequestsCleanup ||
+          Boolean(item && (item.risk === 'destructive' || item.kind === 'destructive')))
+      const condB = targetsCreatedRecord || isStandardNonProdCleanup
+
+      if (condA && condB) {
+        const envLabel = envName || (isLocalOrigin ? 'local' : 'configured')
+        const basis = matchedHint
+          ? `targets test record created in this run ("${matchedHint.slice(0, 50)}")`
+          : targetsCreatedRecord
+            ? 'targets test record created in this run'
+            : 'standard test cleanup on non-production environment'
+        return {
+          kind: 'allow',
+          autoApprovedReason: `Auto-approved safe test cleanup ("${label}") on ${envLabel} — ${basis}`,
+        }
+      }
+    }
+
     return {
-      kind: 'block',
-      reason: `Destructive action "${label}" blocked (destructiveMode=block)`,
+      kind: 'needs_approval',
+      reason: `Destructive action "${label}" requires approval`,
     }
   }
 
@@ -153,7 +237,14 @@ export class ActionPolicy {
 
     if (a.type === 'navigate') {
       try {
-        const u = new URL(a.path, obs.url)
+        const trimmedPath = a.path.trim()
+        const u =
+          trimmedPath.startsWith('/') && !trimmedPath.startsWith('//')
+            ? new URL(trimmedPath, new URL(this.origin).origin)
+            : new URL(trimmedPath, obs.url)
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+          return { kind: 'block', reason: `Disallowed navigation protocol (${u.protocol})` }
+        }
         if (normOrigin(u.origin) !== normOrigin(this.origin)) {
           return { kind: 'block', reason: `Off-origin navigation blocked (${u.origin})` }
         }
@@ -174,7 +265,7 @@ export class ActionPolicy {
           !isLoginRoute
         ) {
           if (itemIsDestructive) {
-            return this.gateDestructive(u.pathname, item)
+            return this.gateDestructive(u.pathname, item, obs)
           }
           return {
             kind: 'block',
@@ -213,7 +304,7 @@ export class ActionPolicy {
       const submitEl = obs.elements.find((e) => e.id === a.formAgentId)
       const submitLabel = submitEl?.name || a.formAgentId
       if ((submitEl && isDestructiveText(submitEl.name)) || itemIsDestructive) {
-        return this.gateDestructive(submitLabel, item)
+        return this.gateDestructive(submitLabel, item, obs, submitEl)
       }
       return { kind: 'allow' }
     }
@@ -259,19 +350,19 @@ export class ActionPolicy {
           itemIsDestructive && ['button', 'submit', 'link'].includes(el.role)
 
         if (isDestructiveLabel || inDestructiveDialog || destructiveByItem) {
-          return this.gateDestructive(el.name || targetId, item)
+          return this.gateDestructive(el.name || targetId, item, obs, el)
         }
       } else if (a.type === 'select') {
         if (isDestructiveText(a.option) || isDestructiveText(el.name)) {
-          return this.gateDestructive(a.option || el.name || targetId, item)
+          return this.gateDestructive(a.option || el.name || targetId, item, obs, el)
         }
       } else if (a.type === 'check') {
         if (isDestructiveText(el.name)) {
-          return this.gateDestructive(el.name || targetId, item)
+          return this.gateDestructive(el.name || targetId, item, obs, el)
         }
       } else if (a.type === 'press' && a.key.toLowerCase() === 'enter') {
         if (isDestructiveText(el.name) || itemIsDestructive) {
-          return this.gateDestructive(el.name || targetId, item)
+          return this.gateDestructive(el.name || targetId, item, obs, el)
         }
       }
     }

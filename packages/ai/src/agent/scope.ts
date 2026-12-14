@@ -160,6 +160,18 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
         normalizedPrefixes.push(publicResourcePrefix)
       }
     }
+    // Also capture any explicit same-origin public route prefixes mentioned in the goal (e.g. /blog, /posts)
+    for (const match of input.goal.matchAll(/(?:^|[\s("'`])(\/[a-z0-9_-]{2,}(?:\/[a-z0-9_-]+)*)/gi)) {
+      const candidatePath = normalizePrefixPath(match[1])
+      if (!candidatePath || candidatePath === '/') continue
+      if (ADMIN_START_PATH_RE.test(candidatePath)) continue
+      const firstSeg = candidatePath.split('/').filter(Boolean)[0] || ''
+      if (!firstSeg || NON_PUBLIC_RESOURCE_RE.test(firstSeg)) continue
+      const topPrefix = `/${firstSeg}`
+      if (!isPrefixCovered(normalizedPrefixes, topPrefix)) {
+        normalizedPrefixes.push(topPrefix)
+      }
+    }
   }
 
   return {

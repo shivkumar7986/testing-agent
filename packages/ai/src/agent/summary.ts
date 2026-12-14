@@ -138,6 +138,40 @@ function truncateWords(text: string, max: number): string {
  * @param max - Maximum length (default `180`).
  * @returns Sanitized plain-English string.
  */
+function formatReadableErrorText(raw?: string | null): string | undefined {
+  if (!raw) return undefined
+  const trimmed = String(raw).trim()
+  if (!trimmed) return undefined
+  if (trimmed === '[' || trimmed === '{') {
+    return 'Validation error: invalid run configuration or input.'
+  }
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((x) => x && typeof x === 'object')) {
+        const parts = parsed.slice(0, 3).map((iss: any) => {
+          const field = Array.isArray(iss.path) && iss.path.length > 0 ? iss.path.join('.') : ''
+          const msg = String(iss.message || 'Invalid value').trim()
+          return field ? `${field} — ${msg}` : msg
+        })
+        if (parts.length > 0) {
+          return `Validation error: ${parts.join('; ')}`
+        }
+      }
+    } catch {
+      const msgMatch = trimmed.match(/"message"\s*:\s*"([^"]+)"/)
+      const pathMatch = trimmed.match(/"path"\s*:\s*\[\s*"([^"]+)"/)
+      if (msgMatch?.[1]) {
+        return pathMatch?.[1]
+          ? `Validation error: ${pathMatch[1]} — ${msgMatch[1]}`
+          : `Validation error: ${msgMatch[1]}`
+      }
+      return 'Validation error: invalid run configuration or input.'
+    }
+  }
+  return trimmed
+}
+
 function cleanText(s?: string | null, max = 180): string {
   const normalized = String(s || '')
     .replace(/\be\d{1,4}\b/g, 'the control')
@@ -378,8 +412,10 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       ? firstProblemItem?.note
       : undefined
 
+  const readableTerminationDetail = formatReadableErrorText(input.terminationDetail)
+
   const why = cleanText(
-    input.terminationDetail ||
+    readableTerminationDetail ||
       (isStuckOrBudget
         ? lastFailedStep?.blockedReasons?.[0] || reasonToPlainText(input.terminationReason)
         : undefined) ||
@@ -388,7 +424,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
         ? `"${firstProblemItem.title}" could not be tested during this run.`
         : undefined) ||
       lastFailedStep?.blockedReasons?.[0] ||
-      lastFailedStep?.errorMessage ||
+      formatReadableErrorText(lastFailedStep?.errorMessage) ||
       lastFailedStep?.detail ||
       topDirectFinding?.title ||
       reasonToPlainText(input.terminationReason),
@@ -586,7 +622,9 @@ export async function summarizeRun(
       input.websiteName ? `<website>${input.websiteName}</website>` : '',
       `<run_outcome status="${passedRun ? 'passed' : input.finalStatus}" terminationReason="${input.terminationReason || ''}" />`,
       lockedDirective,
-      input.terminationDetail ? `<termination_detail>${input.terminationDetail}</termination_detail>` : '',
+      formatReadableErrorText(input.terminationDetail)
+        ? `<termination_detail>${formatReadableErrorText(input.terminationDetail)}</termination_detail>`
+        : '',
       checklistLines.length ? `<checklist>\n${checklistLines.join('\n')}\n</checklist>` : '',
       problemCheckLines.length
         ? `<failed_or_blocked_checks>\n${problemCheckLines.join('\n')}\n</failed_or_blocked_checks>`

@@ -252,7 +252,7 @@ export type ModelRoutingConfig = z.infer<typeof ModelRoutingConfig>
 
 /** Top-level configuration governing an autonomous test run's goal, budget, safety, vision, viewport, and form audit mode. */
 export const AutonomousConfig = z.object({
-  goal: z.string().min(3).max(500),
+  goal: z.string().min(3).max(2000),
   startPath: z.string().optional(),
   budget: AutonomousBudget.default({}),
   safety: SafetyConfig.default({}),

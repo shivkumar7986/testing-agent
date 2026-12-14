@@ -221,6 +221,7 @@ export const runsService = {
       passedCases,
       failedCases,
       overview,
+      siteInfo: reportSummary?.siteInfo ?? null,
       videoUrl: resolvedVideoUrl,
       latestFrame: isRunActive ? getLatestRunFrame(run.id) ?? null : null,
       pendingApproval: isRunActive ? getPendingApprovalPrompt(run.id) : null,

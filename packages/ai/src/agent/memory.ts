@@ -45,6 +45,10 @@ const LEGACY_FORM_VALIDATION_RE =
   /\b(validat\w*|invalid\s+(?:format|input|email|password|data|creds?|credentials)|empty\s+(?:form|field|submit|submission)|required\s+field|negative\s+(?:test|check|case|validat\w*)|form\s+error|validation\s+error|shows?\s+(?:validation\s+)?errors?)\b/i
 const LEGACY_FORM_SUBMIT_RE =
   /\b(submit|submission|register|registration|sign\s*up|create\s+account|confirm|confirmation|save\s+changes|apply|application)\b/i
+const EXPLICIT_UPLOAD_REQ_RE =
+  /\b(?:upload(?:ed|ing)?|attach(?:ed|ing)?)\s+(?:an?\s+|the\s+|new\s+|at\s+least\s+\d+\s+)?(?:image|photo|picture|avatar|thumbnail|cover|banner|file|pdf|resume|document)s?\b|\b(?:with|and)\s+(?:an?\s+)?uploaded\s+(?:image|photo|picture|file|pdf|resume|document)\b/i
+const INTERACTIVE_ACTION_ITEM_RE =
+  /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site))\b/i
 
 /**
  * Builds a canonical container signature pairing the page pathname with the active dialog title, form ID, or `'main'`.
@@ -191,6 +195,8 @@ export class RunMemory {
   >()
   private readonly zeroChangeAttempts = new Map<string, number>()
   private readonly itemFailureCounts = new Map<string, number>()
+  private readonly itemMetAttempts = new Map<string, number>()
+  private readonly itemNonMetAttempts = new Map<string, number>()
   private readonly blockedAtStepIdx = new Map<string, number>()
   private readonly clickLockMeta = new Map<
     string,
@@ -204,6 +210,7 @@ export class RunMemory {
   private forcedChanges = 0
   private activeItemId: string | undefined
   hasUploadedImage = false
+  hasUploadedFileInRun = false
   hasCompletedLogin = false
   hasMutatedNonAuthForm = false
 
@@ -809,6 +816,20 @@ export class RunMemory {
       isNavOrAuth,
     })
 
+    if (decision.checklistItemId) {
+      if (!isInternal && verdict === 'met') {
+        this.itemMetAttempts.set(
+          decision.checklistItemId,
+          (this.itemMetAttempts.get(decision.checklistItemId) ?? 0) + 1
+        )
+      } else if (isInternal || verdict !== 'met') {
+        this.itemNonMetAttempts.set(
+          decision.checklistItemId,
+          (this.itemNonMetAttempts.get(decision.checklistItemId) ?? 0) + 1
+        )
+      }
+    }
+
     if (decision.checklistItemId && !isInternal) {
       this.activeItemId = decision.checklistItemId
       const item = this.item(decision.checklistItemId)
@@ -906,10 +927,28 @@ export class RunMemory {
       const itemKind = inferItemKind(item)
 
       if (u.status === 'passed') {
-        let lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+        const ownNonMetCount = this.itemNonMetAttempts.get(item.id) ?? 0
+        const ownMetCount = this.itemMetAttempts.get(item.id) ?? 0
+        if (ownNonMetCount > 0 && ownMetCount === 0) {
+          if (item.status === 'pending') this.transition(item.id, 'in_progress')
+          rejectionNotes.push(
+            `Cannot mark ${item.id} ("${item.title}") passed because all steps attributed to it failed, were skipped, or were not met. Run a successful step for it OR mark it "failed" / "blocked" honestly.`
+          )
+          continue
+        }
 
-        // Only read-only content/navigation items with no recorded step yet may adopt the latest passing nav/login step
-        if (!lastStepId && (itemKind === 'content' || itemKind === 'navigation')) {
+        let lastStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+        const itemBlobForAdopt = `${item.title} ${item.scenarios.join(' ')}`
+        const isPassiveReadOnlyArea =
+          item.area !== 'search_filter_sort' &&
+          item.area !== 'pagination' &&
+          item.area !== 'tabs_accordions' &&
+          item.area !== 'overlays' &&
+          item.area !== 'forms' &&
+          !INTERACTIVE_ACTION_ITEM_RE.test(itemBlobForAdopt)
+
+        // Only passive read-only content/navigation items with zero failed/skipped attempts may adopt the latest passing nav/login step
+        if (!lastStepId && ownNonMetCount === 0 && isPassiveReadOnlyArea && (itemKind === 'content' || itemKind === 'navigation')) {
           const latestNavOrAuthId = Array.from(this.passedStepIds).reduce<string | undefined>(
             (best, id) => {
               const outcome = this.stepOutcomes.get(id)
@@ -981,6 +1020,17 @@ export class RunMemory {
             if (item.status === 'pending') this.transition(item.id, 'in_progress')
             rejectionNotes.push(
               `Cannot mark ${item.id} ("${item.title}") passed yet — you clicked Submit without actually filling, editing, or uploading any profile/form fields. Update at least one field before submitting.`
+            )
+            continue
+          }
+          const itemRequiresUpload = EXPLICIT_UPLOAD_REQ_RE.test(itemBlob)
+          const goalRequiresUpload =
+            EXPLICIT_UPLOAD_REQ_RE.test(this.scope.goal || '') &&
+            this.scope.items.filter((it) => inferItemKind(it) === 'form_submit').length === 1
+          if ((itemRequiresUpload || goalRequiresUpload) && !this.hasUploadedFileInRun) {
+            if (item.status === 'pending') this.transition(item.id, 'in_progress')
+            rejectionNotes.push(
+              `Cannot mark ${item.id} ("${item.title}") passed — an explicit image/file upload is required, but no file upload succeeded in this run. Locate and upload to the file input/upload control, or mark the item "blocked" if no upload control exists on that screen.`
             )
             continue
           }

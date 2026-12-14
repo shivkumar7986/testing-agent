@@ -33,6 +33,7 @@ import { Scorecard } from '@/components/domain/report/Scorecard'
 import { TestedList } from '@/components/domain/report/TestedList'
 import { IssueCard } from '@/components/domain/report/IssueCard'
 import { ActivityTimeline } from '@/components/domain/report/ActivityTimeline'
+import { SiteInfoPanel } from '@/components/domain/report/SiteInfoPanel'
 import {
   buildReportModel,
   extractAutoStepId,
@@ -47,6 +48,7 @@ import type {
   OtpPrompt,
   OtpResponse,
   RunOverviewSummary,
+  SiteInfoSummary,
 } from '@testing-agent/shared'
 import { getApiBaseUrl } from '@/lib/apiBase'
 import { formatDuration } from '@/lib/format'
@@ -1060,7 +1062,7 @@ interface RunExecutionViewProps {
   onRerun?: () => void
 }
 
-type ReportTab = 'summary' | 'tested' | 'validations' | 'issues' | 'activity' | 'video'
+type ReportTab = 'summary' | 'tested' | 'validations' | 'issues' | 'activity' | 'siteInfo' | 'video'
 
 export function RunExecutionView({
   variant,
@@ -1126,6 +1128,7 @@ export function RunExecutionView({
 
   const isLive = run.status === 'running' || run.status === 'queued'
   const overview: RunOverviewSummary | null | undefined = run.overview
+  const siteInfo: SiteInfoSummary | null = run.report?.summary?.siteInfo ?? run.siteInfo ?? null
   const fallbackPath = run.testScope?.startPath || '/'
   const valSummary = summarizeValidationCoverage(run.stepLogs || [], fallbackPath, run.websiteName)
   const valPassed = valSummary.totalPassed
@@ -2107,6 +2110,7 @@ export function RunExecutionView({
                 : []),
               { id: 'issues' as const, label: `Issues (${reportModel.issues.length})` },
               { id: 'activity' as const, label: `Activity (${reportModel.stats.executedStepsCount})` },
+              { id: 'siteInfo' as const, label: 'Site Info' },
               ...(fullVideoUrl ? [{ id: 'video' as const, label: 'Video' }] : []),
             ] satisfies Array<{ id: ReportTab; label: string }>
           ).map((t) => (
@@ -2436,6 +2440,11 @@ export function RunExecutionView({
             steps={reportModel.timeline}
             highlightedLogId={highlightedStepId}
           />
+        )}
+
+        {/* ==================== TAB: SITE INFO ==================== */}
+        {activeTab === 'siteInfo' && (
+          <SiteInfoPanel siteInfo={siteInfo} isLive={isLive} />
         )}
 
         {/* ==================== TAB: VIDEO ==================== */}

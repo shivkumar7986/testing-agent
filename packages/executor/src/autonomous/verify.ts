@@ -46,6 +46,7 @@ export interface VerifyOutcome {
 /** Contextual runtime signals supplied by `autonomousRunner.ts` to disambiguate submissions, prompts, and standard checks. */
 export interface VerifyContext {
   isSubmission?: boolean
+  isDestructiveItem?: boolean
   isPostRegLoginVerify?: boolean
   isRegistrationGoal?: boolean
   sawLoader?: boolean
@@ -1464,33 +1465,68 @@ export async function verifyExpectation(
 
         const openedNewDialog = post.dialogs.length > pre.dialogs.length
         const hasConfirmBtns = (o: Observation) => {
-          const scopeEls = o.elements.filter((e) => e.inDialog || e.region === 'modal' || e.region === 'popup')
-          const hasYes = scopeEls.some((e) => /\b(yes|confirm|ok|proceed|delete)\b/i.test(e.name || ''))
+          const scopeEls = o.elements.filter(
+            (e) => e.inDialog || e.region === 'modal' || e.region === 'popup' || e.region === 'overlay'
+          )
+          const hasYes = scopeEls.some((e) => /\b(yes|confirm|ok|proceed|delete|remove)\b/i.test(e.name || ''))
           const hasCancel = scopeEls.some((e) => /\b(no|cancel|close)\b/i.test(e.name || ''))
           return hasYes && hasCancel
         }
         const openedConfirmPopup =
           !openedNewDialog &&
-          post.hasFloatingPopup &&
-          !pre.hasFloatingPopup &&
+          ((post.hasFloatingPopup && !pre.hasFloatingPopup) || (!hasConfirmBtns(pre) && hasConfirmBtns(post))) &&
           hasConfirmBtns(post)
 
         const isDeleteAction = Boolean(
-          ctx?.actionSummaries?.some((s) =>
-            /\b(?:Clicked|Selected)\s+"[^"]*\b(?:delete|remove|trash|destroy|purge)\b[^"]*"/i.test(s)
-          ) || /\b(?:delete|remove|trash|destroy|purge)\b/i.test(ctx?.submitLabel || '')
+          ctx?.isDestructiveItem ||
+            ctx?.actionSummaries?.some((s) =>
+              /\b(?:Clicked|Selected)\s+"[^"]*\b(?:delete|remove|trash|destroy|purge)\b[^"]*"/i.test(s)
+            ) ||
+            /\b(?:delete|remove|trash|destroy|purge)\b/i.test(ctx?.submitLabel || '')
         )
 
-        if ((openedNewDialog || openedConfirmPopup) && !rowsDecreased && !tableContentChanged) {
+        const targetNeedle = (expect.text || '').trim().toLowerCase()
+        const postTableHaystack = [
+          ...post.tables.flatMap((t) => t.sampleRows.flat()),
+          ...post.elements
+            .filter((e) => !e.inDialog && e.region === 'main')
+            .map((e) => `${e.name || ''} ${e.rowContext || ''}`),
+          post.bodyTextSample || '',
+        ]
+          .join(' ')
+          .toLowerCase()
+        const targetTextStillPresent = Boolean(targetNeedle && postTableHaystack.includes(targetNeedle))
+
+        if ((openedNewDialog || openedConfirmPopup) && !rowsDecreased && (!tableContentChanged || isDeleteAction)) {
           met = false
           openedConfirmOverlayOnRowsChange = true
           const dlgTitle = post.dialogs[0]?.title || 'Confirmation dialog'
-          detail = `Confirmation overlay opened ("${dlgTitle}") — rows did not decrease yet (${preRows || 'list'} -> ${postRows || 'list'}); confirm the dialog to complete deletion`
-        } else if (isDeleteAction && !rowsDecreased && !tableContentChanged && !mainContentChanged) {
-          met = false
-          detail = hasTables
-            ? `Rows did not decrease (${preRows} -> ${postRows}) and visible table rows remained unchanged — deletion not completed`
-            : 'List items did not decrease or change — deletion not completed'
+          detail = `Confirmation modal opened ("${dlgTitle}") — rows remained unchanged (${preRows || 'list'} -> ${postRows || 'list'}); confirm the dialog to complete deletion`
+        } else if (isDeleteAction) {
+          if (hasTables) {
+            if (!rowsDecreased && (targetTextStillPresent || !tableContentChanged)) {
+              met = false
+              detail = targetTextStillPresent
+                ? `Table rows remained unchanged (${preRows} -> ${postRows}) and target "${expect.text?.trim()}" is still present — deletion not completed`
+                : `Table rows remained unchanged (${preRows} -> ${postRows}) — deletion not completed`
+            } else if (targetTextStillPresent) {
+              met = false
+              detail = `Target "${expect.text?.trim()}" is still present after delete (${preRows} -> ${postRows}) — deletion not completed`
+            } else {
+              met = rowsDecreased || tableContentChanged
+              detail = met
+                ? `Table rows updated after deletion (${preRows} -> ${postRows})`
+                : `Table rows remained unchanged (${preRows} -> ${postRows}) — deletion not completed`
+            }
+          } else if (targetTextStillPresent || !mainContentChanged) {
+            met = false
+            detail = targetTextStillPresent
+              ? `Target "${expect.text?.trim()}" is still present in the list — deletion not completed`
+              : 'List items remained unchanged — deletion not completed'
+          } else {
+            met = true
+            detail = 'List items updated after deletion'
+          }
         } else if (hasTables) {
           met = rowCountChanged || tableContentChanged || mainContentChanged
           detail = met

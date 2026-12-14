@@ -164,28 +164,37 @@ export class SecretVault {
 }
 
 /**
- * Resolves a relative path or absolute URL against a configured `base` URL, preserving any base path prefix.
+ * Resolves a relative path or absolute URL against a configured `base` URL following standard browser URL semantics.
  *
  * **Working:**
- * 1. Returns absolute `http(s)://` URLs unchanged.
- * 2. Normalizes `base` pathname and prepends it to `relOrAbs` when `basePath` is non-root and not already prefixed.
- * 3. Collapses duplicate slashes and resolves against `baseUrl.origin`.
+ * 1. Returns `base` normalized when `relOrAbs` is empty.
+ * 2. Returns absolute `http(s)://` URLs unchanged.
+ * 3. Resolves root-relative paths starting with a single `/` (e.g., `'/blog/post'`, `'/admin/blog'`) against `baseUrl.origin` without prepending `baseUrl.pathname`.
+ * 4. Resolves non-leading-slash relative paths against `baseUrl` (as a directory base) and collapses duplicate slashes in `pathname`.
  *
- * @param relOrAbs - Relative path (e.g., `'/dashboard'`) or full URL.
+ * @param relOrAbs - Root-relative path (e.g., `'/blog/my-post'`), relative path, or full URL.
  * @param base - Website base URL.
  * @returns Fully qualified target URL string.
  */
 export function resolveTargetUrl(relOrAbs: string, base: string): string {
-  const trimmed = (relOrAbs || '/').trim()
-  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  const trimmed = (relOrAbs || '').trim()
   const baseUrl = new URL(base)
-  const basePath = baseUrl.pathname.replace(/\/+$/, '')
-  const relPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
-  const fullPath =
-    basePath && basePath !== '/' && !relPath.startsWith(`${basePath}/`) && relPath !== basePath
-      ? `${basePath}${relPath}`
-      : relPath
-  return new URL(fullPath.replace(/\/{2,}/g, '/'), baseUrl.origin).toString()
+  if (!trimmed) return baseUrl.toString()
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  if (trimmed.startsWith('//')) {
+    return new URL(trimmed, baseUrl.origin).toString()
+  }
+  if (trimmed.startsWith('/')) {
+    const resolved = new URL(trimmed, baseUrl.origin)
+    resolved.pathname = resolved.pathname.replace(/\/{2,}/g, '/')
+    return resolved.toString()
+  }
+  const baseWithTrailingSlash = baseUrl.pathname.endsWith('/')
+    ? baseUrl.toString()
+    : new URL(`${baseUrl.pathname}/${baseUrl.search}`, baseUrl.origin).toString()
+  const resolved = new URL(trimmed, baseWithTrailingSlash)
+  resolved.pathname = resolved.pathname.replace(/\/{2,}/g, '/')
+  return resolved.toString()
 }
 
 // ─────────────────────────── NETWORK GUARD ──────────────────────────────────

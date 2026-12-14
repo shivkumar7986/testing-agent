@@ -35,6 +35,7 @@ import type {
   RecordedLocator,
   RecordedStep,
   SavedCredentialOption,
+  SiteInfoSummary,
   TerminationReason,
   TestScope,
 } from '@testing-agent/shared'
@@ -77,7 +78,14 @@ import {
   type Observation,
 } from './autonomous/observe'
 import { ActionPolicy } from './autonomous/policy'
-import { attachTelemetry } from './autonomous/telemetry'
+import { attachTelemetry, type TelemetryCollector } from './autonomous/telemetry'
+import {
+  buildSiteInfoSummary,
+  capturePageSiteSignals,
+  captureSafeCookieFlags,
+  mergeSiteTelemetry,
+  type PageSiteSignals,
+} from './autonomous/siteInfo'
 import {
   ACCOUNT_UNVERIFIED_RE,
   collectFeedback,
@@ -161,6 +169,7 @@ export interface AutonomousRunOptions {
   taskTitle?: string
   websiteId?: string
   websiteName?: string
+  websiteEnvironment?: string
   availableCredentials?: SavedCredentialOption[]
   config: AutonomousConfig
   scope: TestScope
@@ -186,7 +195,7 @@ export interface AutonomousRunOptions {
   }
 }
 
-/** Final output returned by `runAutonomous` containing updated scope, budget snapshot, termination reason, recorded steps, and video path. */
+/** Final output returned by `runAutonomous` containing updated scope, budget snapshot, termination reason, recorded steps, video path, and optional passive site diagnostics. */
 export interface AutonomousRunResult {
   scope: TestScope
   budget: BudgetSnapshot
@@ -194,6 +203,7 @@ export interface AutonomousRunResult {
   recordedSteps: RecordedStep[]
   error?: string
   videoPath?: string
+  siteInfo?: SiteInfoSummary
 }
 
 /**
@@ -495,6 +505,7 @@ export async function openSessionForScope(
     const autoRes = await attemptAutoLoginOnce(session.page, opts.autoAuth)
     const autoLoggedIn = autoRes.loggedIn
     if (autoLoggedIn) {
+      telemetry.requestMainDocRefresh()
       await gotoWithFallback(session.page, target, 30_000).catch(() => {})
       await session.page.waitForTimeout(400)
     }
@@ -548,12 +559,22 @@ export async function runAutonomous(
       })
 
   const origin = new URL(opts.policy.baseUrl).origin
+  const pendingCreatedRecordDrafts = new Set<string>()
+  const createdRecordHints = new Set<string>()
+  let hasCreatedRecordInRun = false
+  let lastDeleteTargetedCreatedRecord = false
   const actionPolicy = new ActionPolicy(
     opts.config.safety,
     opts.scope,
     origin,
     opts.loginPath,
-    opts.config.formValidation
+    opts.config.formValidation,
+    {
+      websiteEnvironment: opts.websiteEnvironment,
+      getCreatedRecordHints: () => Array.from(createdRecordHints),
+      hasCreatedRecordInRun: () => hasCreatedRecordInRun,
+      didLastDeleteTargetCreatedRecord: () => lastDeleteTargetedCreatedRecord,
+    }
   )
   const budget = new Budget(opts.config.budget)
   const memory = new RunMemory(opts.scope)
@@ -564,8 +585,35 @@ export async function runAutonomous(
   let reason: TerminationReason = 'budget_steps'
   let llmError: string | undefined
   let videoPath: string | undefined
+  let siteInfo: SiteInfoSummary | undefined
   let activePage: Page = session.page
   let activeTelemetry: ReturnType<typeof attachTelemetry>
+  const allTelemetries: TelemetryCollector[] = []
+  const siteSignalsList: PageSiteSignals[] = []
+  const runBrokenImages = new Set<string>()
+  let capturedPostAuthSiteSignals = false
+
+  const registerTelemetry = (t: TelemetryCollector) => {
+    if (!allTelemetries.includes(t)) allTelemetries.push(t)
+  }
+  const recordBrokenImages = (observation?: Observation | null) => {
+    try {
+      for (const img of observation?.brokenImages ?? []) {
+        if (img?.src) runBrokenImages.add(img.src)
+      }
+    } catch {
+      // non-blocking
+    }
+  }
+  const recordSiteSignals = async (page: Page) => {
+    try {
+      if (siteSignalsList.length >= 6) return
+      const snap = await capturePageSiteSignals(page)
+      if (snap) siteSignalsList.push(snap)
+    } catch {
+      // non-blocking
+    }
+  }
   const normBaseOrigin = normOrigin(origin)
   const allowedOriginHosts = new Set(
     opts.policy.allowedHosts.map((h) =>
@@ -597,6 +645,7 @@ export async function runAutonomous(
         newPage.setDefaultTimeout(session.stepTimeout)
         activePage = newPage
         activeTelemetry = attachTelemetry(newPage, origin)
+        registerTelemetry(activeTelemetry)
       } else {
         await newPage.close().catch(() => {})
       }
@@ -635,6 +684,11 @@ export async function runAutonomous(
   const authHooks: AutonomousHooks = {
     ...hooks,
     onLoginVerified: async () => {
+      try {
+        for (const t of allTelemetries) t.requestMainDocRefresh()
+      } catch {
+        // non-blocking
+      }
       await hooks.onLoginVerified?.()
       lastSavedVerifiedAuth = true
       await saveStorageStateNow()
@@ -661,6 +715,7 @@ export async function runAutonomous(
 
     if (opts.preparedSession) {
       activeTelemetry = opts.preparedSession.telemetry
+      registerTelemetry(activeTelemetry)
       obs = opts.preparedSession.initialObservation
       auth.syncPreparedAutoLogin(Boolean(opts.preparedSession.autoLoggedIn), Boolean(opts.autoAuth))
       if (opts.preparedSession.autoLoggedIn) {
@@ -669,12 +724,14 @@ export async function runAutonomous(
       await syncVerifiedStorageState()
     } else {
       activeTelemetry = attachTelemetry(activePage, origin)
+      registerTelemetry(activeTelemetry)
       const target = resolveTargetUrl(opts.startUrl, opts.policy.baseUrl)
       await gotoWithFallback(activePage, target, 30_000)
       await activePage.waitForTimeout(400)
 
       if (await auth.runInitialAutoLogin(activePage)) {
         memory.hasCompletedLogin = true
+        activeTelemetry.requestMainDocRefresh()
         await syncVerifiedStorageState()
         await gotoWithFallback(activePage, target, 30_000).catch(() => {})
         await activePage.waitForTimeout(400)
@@ -683,6 +740,9 @@ export async function runAutonomous(
         detectEmptySections: isCompleteProfileGoal,
       })
     }
+
+    recordBrokenImages(obs)
+    await recordSiteSignals(activePage)
 
     await hooks.onChecklist?.(memory.scope)
     await hooks.onBudget?.(budget.snapshot())
@@ -703,6 +763,52 @@ export async function runAutonomous(
       }>
     >()
     const stepOutcomeById = new Map<string, { verdict: string; detail: string; url: string }>()
+    const itemStepStats = new Map<
+      string,
+      { met: number; nonMet: number; lastNonMetDetail?: string; lastBlockedReason?: string }
+    >()
+    const EXPLICIT_UPLOAD_REQ_RUNNER_RE =
+      /\b(?:upload(?:ed|ing)?|attach(?:ed|ing)?)\s+(?:an?\s+|the\s+|new\s+|at\s+least\s+\d+\s+)?(?:image|photo|picture|avatar|thumbnail|cover|banner|file|pdf|resume|document)s?\b|\b(?:with|and)\s+(?:an?\s+)?uploaded\s+(?:image|photo|picture|file|pdf|resume|document)\b/i
+    const INTERACTIVE_OR_FRONTEND_ITEM_RE =
+      /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site))\b/i
+    const reconcileHonestItemStatuses = (): boolean => {
+      let downgradedAny = false
+      const formSubmitCount = memory.scope.items.filter(
+        (it) => inferItemKind(it) === 'form_submit'
+      ).length
+      const goalNeedsUpload = EXPLICIT_UPLOAD_REQ_RUNNER_RE.test(opts.config.goal || '')
+      for (const item of memory.scope.items) {
+        if (item.status !== 'passed') continue
+        const stats = itemStepStats.get(item.id)
+        const hasMetEvidence = (item.evidenceStepIds ?? []).some(
+          (sid) => stepOutcomeById.get(sid)?.verdict === 'met'
+        )
+        if (stats && stats.nonMet > 0 && stats.met === 0 && !hasMetEvidence) {
+          const targetStatus = stats.lastBlockedReason ? 'blocked' : 'failed'
+          const reasonNote =
+            stats.lastBlockedReason ||
+            stats.lastNonMetDetail ||
+            'All attributed steps failed, were skipped, or were not met'
+          memory.transition(item.id, targetStatus, { reason: reasonNote, force: true })
+          downgradedAny = true
+          continue
+        }
+        if (inferItemKind(item) === 'form_submit' && !memory.hasUploadedFileInRun) {
+          const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
+          const requiresUpload =
+            EXPLICIT_UPLOAD_REQ_RUNNER_RE.test(itemBlob) ||
+            (goalNeedsUpload && formSubmitCount === 1)
+          if (requiresUpload) {
+            memory.transition(item.id, 'blocked', {
+              reason: 'Required image/file upload was not performed in this run',
+              force: true,
+            })
+            downgradedAny = true
+          }
+        }
+      }
+      return downgradedAny
+    }
     const emitUniqueFindings = async (list: Finding[]) => {
       const fresh: Finding[] = []
       for (const f of list) {
@@ -1270,31 +1376,58 @@ export async function runAutonomous(
           const evidenceIds = item.evidenceStepIds ?? []
           const lastSid = evidenceIds[evidenceIds.length - 1]
           const lastOutcome = lastSid ? stepOutcomeById.get(lastSid) : undefined
-          const latestStepPassed = lastOutcome?.verdict === 'met'
-          const delayedNavLanded = evidenceIds.some((sid) => {
-            const o = stepOutcomeById.get(sid)
-            return Boolean(o && normalizeRoutePath(o.url, obs.url) !== currentPathAtFinish)
-          })
+          const stats = itemStepStats.get(item.id)
+          const hasOwnMet =
+            (stats?.met ?? 0) > 0 ||
+            evidenceIds.some((sid) => stepOutcomeById.get(sid)?.verdict === 'met')
+          const hasOwnNonMet =
+            (stats?.nonMet ?? 0) > 0 ||
+            evidenceIds.some((sid) => {
+              const v = stepOutcomeById.get(sid)?.verdict
+              return v !== undefined && v !== 'met'
+            })
+          const allAttributedNonMet = hasOwnNonMet && !hasOwnMet
+          const latestStepPassed = !allAttributedNonMet && lastOutcome?.verdict === 'met'
+          const delayedNavLanded =
+            !allAttributedNonMet &&
+            evidenceIds.some((sid) => {
+              const o = stepOutcomeById.get(sid)
+              return Boolean(
+                o && o.verdict === 'met' && normalizeRoutePath(o.url, obs.url) !== currentPathAtFinish
+              )
+            })
           const kind = inferItemKind(item)
           const isContentItem = kind === 'content'
           const isNavOrContent = isContentItem || kind === 'navigation'
-          const contentPageReached =
+          const itemBlobForReach = `${item.title} ${item.scenarios.join(' ')}`
+          const isPassiveReadOnlyContent =
             isContentItem &&
+            item.area !== 'search_filter_sort' &&
+            item.area !== 'pagination' &&
+            item.area !== 'tabs_accordions' &&
+            item.area !== 'overlays' &&
+            item.area !== 'forms' &&
+            !INTERACTIVE_OR_FRONTEND_ITEM_RE.test(itemBlobForReach)
+          const contentPageReached =
+            isPassiveReadOnlyContent &&
             !finishVisibleErr &&
-            (evidenceIds.some((sid) => stepOutcomeById.get(sid)?.verdict === 'met') ||
+            !hasOwnNonMet &&
+            (hasOwnMet ||
               delayedNavLanded ||
-              memory.scope.items.some(
-                (other) =>
-                  other.id !== item.id &&
-                  other.status === 'passed' &&
-                  (inferItemKind(other) === 'navigation' || inferItemKind(other) === 'auth')
-              ) ||
-              Array.from(stepOutcomeById.values()).some((o) => o.verdict === 'met'))
+              (evidenceIds.length === 0 &&
+                memory.scope.items.some(
+                  (other) =>
+                    other.id !== item.id &&
+                    other.status === 'passed' &&
+                    (inferItemKind(other) === 'navigation' || inferItemKind(other) === 'auth')
+                )))
           return {
             lastSid,
             lastOutcome,
             latestStepPassed,
             delayedNavLanded,
+            allAttributedNonMet,
+            stats,
             isMutatingSubmission: kind === 'form_submit',
             isNavOrContent,
             contentPageReached,
@@ -1310,6 +1443,7 @@ export async function runAutonomous(
           const item = memory.item(u.itemId)
           if (!item || (item.status !== 'pending' && item.status !== 'in_progress')) continue
           const reach = getItemReachState(item)
+          if (reach.allAttributedNonMet) continue
           if (alreadyAppliedVisible && reach.isMutatingSubmission) continue
           if (findItemServerError(item)) continue
           const allowDelayedPass =
@@ -1422,10 +1556,14 @@ export async function runAutonomous(
               }
             }
             hadForceBlockedItems = true
-            memory.transition(i.id, 'blocked', {
-              reason: earlierFailed
-                ? `Not reached because "${earlierFailed.title}" failed`
-                : 'Not attempted before finish',
+            const attributedFailureNote =
+              reach.stats?.lastBlockedReason || reach.stats?.lastNonMetDetail
+            memory.transition(i.id, reach.stats && !reach.stats.lastBlockedReason ? 'failed' : 'blocked', {
+              reason:
+                attributedFailureNote ||
+                (earlierFailed
+                  ? `Not reached because "${earlierFailed.title}" failed`
+                  : 'Not attempted before finish'),
               force: true,
             })
             continue
@@ -1453,9 +1591,10 @@ export async function runAutonomous(
           }
 
           if (
-            reach.latestStepPassed ||
-            reach.contentPageReached ||
-            (reach.isNavOrContent && reach.delayedNavLanded && !finishVisibleErr)
+            !reach.allAttributedNonMet &&
+            (reach.latestStepPassed ||
+              reach.contentPageReached ||
+              (reach.isNavOrContent && reach.delayedNavLanded && !finishVisibleErr))
           ) {
             memory.transition(i.id, 'passed', {
               ...(reach.lastSid && reach.latestStepPassed ? { stepId: reach.lastSid } : {}),
@@ -1471,7 +1610,10 @@ export async function runAutonomous(
           const ownDetail =
             (reach.lastOutcome && reach.lastOutcome.verdict !== 'met'
               ? reach.lastOutcome.detail
-              : undefined) || memory.getLastNonMetDetailForItem(i)
+              : undefined) ||
+            reach.stats?.lastBlockedReason ||
+            reach.stats?.lastNonMetDetail ||
+            memory.getLastNonMetDetailForItem(i)
           const isGenericNonMet =
             !ownDetail || /UI state did not change|skipped\s*[—-]\s*already tried/i.test(ownDetail)
           const blockNote =
@@ -1480,6 +1622,9 @@ export async function runAutonomous(
               : ownDetail || 'Not confirmed passed before finish'
           memory.transition(i.id, 'blocked', { reason: blockNote, force: true })
         }
+        if (reconcileHonestItemStatuses()) {
+          hadForceBlockedItems = true
+        }
         emitStepThought()
         const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
           detectEmptySections: isCompleteProfileGoal,
@@ -1487,8 +1632,20 @@ export async function runAutonomous(
         const finishSummary = opts.vault.scrub(
           finishAction.type === 'finish' ? finishAction.summary : 'Finished'
         )
+        const finishTargetItem = decision.checklistItemId
+          ? memory.item(decision.checklistItemId)
+          : undefined
+        const finishItemNotPassed = Boolean(finishTargetItem && finishTargetItem.status !== 'passed')
+        const finishDecision: AgentDecision = finishItemNotPassed
+          ? { ...decision, checklistItemId: undefined }
+          : decision
+        const finishHasIncompleteItems =
+          hasSiteServerError ||
+          hadForceBlockedItems ||
+          memory.scope.items.some((i) => i.status === 'blocked' || i.status === 'failed')
+        const finishStepInternal = finishItemNotPassed || finishHasIncompleteItems
         const verify: VerifyOutcome = {
-          verdict: 'met',
+          verdict: finishStepInternal ? 'unclear' : 'met',
           detail: opts.vault.scrub(
             finishAction.type === 'finish' ? finishAction.summary : 'Completed'
           ),
@@ -1504,24 +1661,24 @@ export async function runAutonomous(
             detail: opts.vault.scrub(iss.detail).slice(0, 1000),
             source: 'model',
             stepId,
-            checklistItemId: decision.checklistItemId,
+            checklistItemId: finishDecision.checklistItemId,
             url: post.url,
             fingerprint: post.fingerprint,
             evidence: {},
           }))
         await emitUniqueFindings(finishModelFindings)
         stepOutcomeById.set(stepId, {
-        verdict: verify.verdict,
-        detail: verify.detail,
-        url: post.url,
-      })
+          verdict: verify.verdict,
+          detail: verify.detail,
+          url: post.url,
+        })
 
-      memory.record(
+        memory.record(
           obs.fingerprint,
           [finishAction],
           post.fingerprint,
           verify.verdict,
-          decision,
+          finishDecision,
           stepId,
           post.url,
           opts.config.budget.maxStepsPerItem,
@@ -1529,20 +1686,21 @@ export async function runAutonomous(
             skipItemUpdates: true,
             actionSummaries: [finishSummary],
             detail: verify.detail,
+            internal: finishStepInternal,
           }
         )
         await hooks.onStep?.({
           stepId,
           index: stepIndex,
-          decision,
+          decision: finishDecision,
           actionSummaries: [finishSummary],
           blockedReasons: [],
           verify,
           preUrl: obs.url,
           postUrl: post.url,
           durationMs: Date.now() - stepStart,
-          internal: false,
-          executedActionsCount: 1,
+          internal: finishStepInternal,
+          executedActionsCount: finishStepInternal ? 0 : 1,
         })
         await hooks.onChecklist?.(memory.scope)
         await hooks.onBudget?.(budget.snapshot())
@@ -2004,6 +2162,13 @@ export async function runAutonomous(
           barrierNote(actionIdx, `policy blocked ${action.type}`)
           break
         }
+        if (verdict.kind === 'allow' && verdict.autoApprovedReason) {
+          approvedDestructiveForAction = true
+          actionSummaries.push(`[Policy] ${verdict.autoApprovedReason}`)
+          if (hasCreatedRecordInRun || /created in this run/i.test(verdict.autoApprovedReason)) {
+            lastDeleteTargetedCreatedRecord = true
+          }
+        }
         if (verdict.kind === 'needs_approval') {
           let approved = false
           if (hooks.onApprovalNeeded) {
@@ -2193,9 +2358,13 @@ export async function runAutonomous(
           const isDisabledProgressionBtn =
             isProgressionSubmitClick && /disabled/i.test(`${scrubbedErr} ${res.summary || ''}`)
           const isStalePostMutationDisable = mutatedInTurn && /\bDISABLED\b/.test(scrubbedErr)
+          const isSelectOcclusionFailure =
+            action.type === 'select' &&
+            /occlud|intercept|pointer\s*events|timeout|did not stick|remained/i.test(scrubbedErr)
           if (
             !isDisabledProgressionBtn &&
             !isStalePostMutationDisable &&
+            !isSelectOcclusionFailure &&
             !/Secret placeholder not configured/i.test(res.error || '') &&
             /DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)
           ) {
@@ -2255,6 +2424,26 @@ export async function runAutonomous(
             if (targetEl?.inDialog || currentObs.dialogs.length > 0) {
               filledFieldInDialog = true
             }
+            if (
+              action.type === 'fill' &&
+              typeof action.value === 'string' &&
+              !action.valueRef &&
+              !isLoginPromptVisible(currentObs) &&
+              !isSearchOrFilterControl &&
+              targetEl &&
+              !isPasswordInputElement(targetEl)
+            ) {
+              const trimmedVal = action.value.trim()
+              if (
+                trimmedVal.length >= 3 &&
+                trimmedVal.length <= 120 &&
+                /\b(title|name|slug|heading|album|video|post|article|subject|label)\b/i.test(
+                  `${targetEl.name || ''} ${targetEl.actionHint || ''}`
+                )
+              ) {
+                pendingCreatedRecordDrafts.add(trimmedVal)
+              }
+            }
           }
           auth.captureRegistrationFill(currentObs, action, targetEl)
           if (action.type === 'click' || action.type === 'upload') {
@@ -2276,6 +2465,7 @@ export async function runAutonomous(
           }
           if (action.type === 'upload') {
             memory.hasUploadedImage = true
+            memory.hasUploadedFileInRun = true
             if (!/^Opened upload dialog/i.test(res.summary || '')) {
               uploadedDirectlyInTurn = true
               uploadedTargetKeyInTurn = currentUploadKey
@@ -2512,8 +2702,16 @@ export async function runAutonomous(
         windowStart > 0 && windowEnd >= windowStart
           ? activeTelemetry.window(windowStart, windowEnd, origin)
           : []
+      const activeChecklistItem = decision.checklistItemId
+        ? memory.item(decision.checklistItemId)
+        : undefined
       const verifyCtx: VerifyContext = {
         ...(submissionCtx || {}),
+        isDestructiveItem: Boolean(
+          activeChecklistItem &&
+            (activeChecklistItem.risk === 'destructive' ||
+              inferItemKind(activeChecklistItem) === 'destructive')
+        ),
         isPostRegLoginVerify: auth.isPostRegLoginVerify,
         isRegistrationGoal,
         baseOrigin: origin,
@@ -2779,6 +2977,12 @@ export async function runAutonomous(
           containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
           label: submissionCtx?.submitLabel || 'Submit',
         })
+        hasCreatedRecordInRun = true
+        for (const draft of pendingCreatedRecordDrafts) {
+          createdRecordHints.add(draft)
+        }
+        createdRecordHints.add(runDemoHandle)
+        pendingCreatedRecordDrafts.clear()
         await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
       } else if (confirmedPostRegLoginInTurn) {
         memory.recordFormSubmission({
@@ -3211,6 +3415,19 @@ export async function runAutonomous(
         detail: verify.detail,
         url: post.url,
       })
+      if (decision.checklistItemId) {
+        const prevStats = itemStepStats.get(decision.checklistItemId) ?? { met: 0, nonMet: 0 }
+        if (executedActions.length > 0 && verify.verdict === 'met') {
+          prevStats.met += 1
+        } else {
+          prevStats.nonMet += 1
+          prevStats.lastNonMetDetail = verify.detail || scrubbedActionSummaries[0] || prevStats.lastNonMetDetail
+          if (scrubbedBlockedReasons[0]) {
+            prevStats.lastBlockedReason = scrubbedBlockedReasons[0]
+          }
+        }
+        itemStepStats.set(decision.checklistItemId, prevStats)
+      }
 
       const unlockZeroStandardChecksKey =
         ranZeroStandardChecks && shouldSkipLockZeroStandardChecks
@@ -3435,8 +3652,15 @@ export async function runAutonomous(
       prevObs = obs
       obs = post
       latestObs = post
+      recordBrokenImages(post)
+      if (!capturedPostAuthSiteSignals && auth.isVerifiedAuthenticated) {
+        capturedPostAuthSiteSignals = true
+        await recordSiteSignals(activePage)
+      }
 
       const hasRemainingEmptyProfileSections = hasRemainingEmptySections(post)
+
+      reconcileHonestItemStatuses()
 
       const allItemsTerminal =
         memory.scope.items.length > 0 &&
@@ -3504,8 +3728,33 @@ export async function runAutonomous(
         pendingNotes.push('No state change over recent steps; switch to another checklist item or path.')
       }
     }
+    if (reconcileHonestItemStatuses()) {
+      await hooks.onChecklist?.(memory.scope)
+    }
   } finally {
     session.context.off('page', onNewPage)
+    try {
+      if (!activePage.isClosed()) {
+        const lastSnap = siteSignalsList[siteSignalsList.length - 1]
+        if (!lastSnap || lastSnap.url !== activePage.url()) {
+          await recordSiteSignals(activePage)
+        }
+      }
+      const safeCookies = await captureSafeCookieFlags(session.context)
+      const mergedNetwork = mergeSiteTelemetry(
+        allTelemetries.map((t) => t.getSiteTelemetry())
+      )
+      siteInfo = buildSiteInfoSummary({
+        targetUrl: opts.startUrl || opts.policy.baseUrl,
+        network: mergedNetwork,
+        signalsList: siteSignalsList,
+        cookies: safeCookies,
+        brokenImages: runBrokenImages,
+        vault: opts.vault,
+      })
+    } catch {
+      // Never block cleanup or report persistence if Site Info extraction fails
+    }
     const nonSaveReasons = new Set<string>([
       'auth_lost',
       'llm_failure',
@@ -3530,5 +3779,6 @@ export async function runAutonomous(
     recordedSteps,
     ...(llmError ? { error: llmError } : {}),
     videoPath,
+    ...(siteInfo ? { siteInfo } : {}),
   }
 }

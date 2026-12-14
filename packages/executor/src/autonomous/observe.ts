@@ -416,13 +416,25 @@ async function observeFrameElements(
           res = true
         } else {
           const s = window.getComputedStyle(el)
-          if (
+          const r = el.getBoundingClientRect()
+          const isStyledZeroOpacitySelect =
+            el.tagName === 'SELECT' &&
             s.display !== 'none' &&
             s.visibility !== 'hidden' &&
-            parseFloat(s.opacity || '1') > 0.05
+            r.width > 1 &&
+            r.height > 1 &&
+            Boolean(el.parentElement) &&
+            !isCollapsedAncestor(el)
+          if (
+            isStyledZeroOpacitySelect ||
+            (s.display !== 'none' &&
+              s.visibility !== 'hidden' &&
+              parseFloat(s.opacity || '1') > 0.05 &&
+              r.width > 1 &&
+              r.height > 1 &&
+              !isCollapsedAncestor(el))
           ) {
-            const r = el.getBoundingClientRect()
-            res = r.width > 1 && r.height > 1 && !isCollapsedAncestor(el)
+            res = true
           }
         }
         visCache.set(el, res)
@@ -1798,7 +1810,13 @@ async function observeFrameElements(
           const topEl = sentinelDom?.deepElementFromPoint
             ? sentinelDom.deepElementFromPoint(cx, cy)
             : document.elementFromPoint(cx, cy)
-          occluded = Boolean(topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el))
+          const isSiblingSelectOverlay =
+            tag === 'select' &&
+            Boolean(topEl && el.parentElement && el.parentElement.contains(topEl)) &&
+            !topEl?.closest('[role="dialog"], [aria-modal="true"], .modal.show, .swal2-container')
+          occluded = Boolean(
+            topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el) && !isSiblingSelectOverlay
+          )
         }
 
         const roleAttr = el.getAttribute('role') || ''

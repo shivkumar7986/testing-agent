@@ -1,5 +1,5 @@
 import type { StatusValue } from '@/components/domain/StatusBadge'
-import type { RunOverviewSummary } from '@testing-agent/shared'
+import type { ReportSummary, RunOverviewSummary, SiteInfoSummary } from '@testing-agent/shared'
 
 export interface StepLog {
   id: string
@@ -82,8 +82,9 @@ export interface Run {
   } | null
   terminationReason?: string | null
   overview?: RunOverviewSummary | null
+  siteInfo?: SiteInfoSummary | null
   videoUrl?: string | null
-  report?: { id: string } | null
+  report?: { id: string; summary?: ReportSummary | null } | null
   findings?: Array<{
     id: string
     stepId?: string | null
