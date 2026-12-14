@@ -1,3 +1,24 @@
+/**
+ * @file Browser Session Launcher, Secret Vault, URL Resolution, and Network Security Guard (`@web-tester/executor`)
+ *
+ * **Purpose:**
+ * Provides the Playwright browser/context lifecycle (`launchSession`), in-memory credential vault with secret
+ * scrubbing (`SecretVault`), origin-aware network route guard (`installGuard`), target URL resolver (`resolveTargetUrl`),
+ * and re-exports the core runners and DOM observer.
+ *
+ * **Key Contents:**
+ * - Types: `Policy`, `RunOptions`.
+ * - `SecretVault`: Stores secret key/value pairs in a private `#m` map, resolves `{{secret:...}}` placeholders, and scrubs secret values to `[secret]`.
+ * - URL & network utilities: `resolveTargetUrl`, `installGuard`, `resolveViewport` (internal).
+ * - Session management: `launchSession` (launches Chromium, injects DOM helpers & password masking CSS, streams CDP screencasts, tracks main-frame HTTP status, and optionally persists authenticated `storageState`).
+ * - Re-exports: `submitLoginForm` (`./inspect`), `assertSafeTarget`/`UnsafeTargetError` (`./safeTarget`), `./standardsRunner`, `./autonomousRunner`, and `observe`/`serializeObservation` (`./autonomous/observe`).
+ *
+ * **How It Works:**
+ * Runners call `launchSession(policy, opts)` to spin up an isolated Playwright context with service workers blocked,
+ * init scripts injected, and `installGuard` enforcing allowed hosts and read-only/allowlisted HTTP mutations.
+ * On close, `launchSession` stops screencasts, conditionally verifies whether the page is authenticated before
+ * invoking `onSaveStorageState`, and returns the recorded video path if enabled.
+ */
 import fs from 'node:fs'
 import path from 'node:path'
 import { chromium, type BrowserContext, type Request } from 'playwright'
@@ -5,6 +26,7 @@ import { DOM_HELPERS_INIT_SCRIPT } from './autonomous/domHelpers'
 export { submitLoginForm } from './inspect'
 export { assertSafeTarget, UnsafeTargetError } from './safeTarget'
 
+/** Host allowlist and HTTP mutation policy enforced on all browser requests by `installGuard`. */
 export type Policy = {
   baseUrl: string
   allowedHosts: string[]
@@ -12,6 +34,7 @@ export type Policy = {
   allowedMutations: { method: string; path: string }[]
 }
 
+/** Configuration options for launching a browser session and handling auth/streaming callbacks. */
 export type RunOptions = {
   runId?: string
   stepTimeoutMs?: number
@@ -31,19 +54,51 @@ export type RunOptions = {
 
 // ─────────────────────────── SECRET VAULT ───────────────────────────────────
 // Secrets live only here. Output passes through scrub().
+/**
+ * In-memory credential store resolving `{{secret:...}}` templates and redacting sensitive values from logs/telemetry.
+ */
 export class SecretVault {
   #m = new Map<string, string>()
 
+  /**
+   * Registers a secret value under both its exact key and lowercase alias.
+   *
+   * **Working:**
+   * Stores `(key, value)` and `(key.toLowerCase(), value)` in the private `#m` map for case-insensitive lookups.
+   *
+   * @param key - Secret identifier (e.g., `'admin.password'`).
+   * @param value - Raw secret string.
+   */
   set(key: string, value: string) {
     this.#m.set(key, value)
     // Also register lowercase variant so "Admin.username" matches "admin.username"
     this.#m.set(key.toLowerCase(), value)
   }
 
+  /**
+   * Checks whether a secret key exists in the vault (case-insensitively).
+   *
+   * **Working:**
+   * Checks `#m.has(key)` or `#m.has(key.toLowerCase())`.
+   *
+   * @param key - Secret identifier to look up.
+   * @returns `true` if registered in the vault.
+   */
   has(key: string): boolean {
     return this.#m.has(key) || this.#m.has(key.toLowerCase())
   }
 
+  /**
+   * Replaces all `{{secret:...}}` placeholders in `text` with their stored secret values.
+   *
+   * **Working:**
+   * 1. Returns `text` immediately if it contains no `{{secret:`.
+   * 2. Replaces each registered `{{secret:k}}` token via `replaceAll`.
+   * 3. If unresolved `{{secret:...}}` placeholders remain, throws a descriptive error listing missing and available keys.
+   *
+   * @param text - Template string containing optional `{{secret:...}}` placeholders.
+   * @returns String with all placeholders substituted.
+   */
   resolve(text: string): string {
     if (!text.includes('{{secret:')) return text
     let out = text
@@ -60,6 +115,15 @@ export class SecretVault {
     return out
   }
 
+  /**
+   * Masks registered secret values inside output text with `'[secret]'`.
+   *
+   * **Working:**
+   * Iterates over `#m` and replaces any non-empty value belonging to a `.password` key or having length `>= 6` with `'[secret]'`.
+   *
+   * @param text - Outbound log, summary, or error text.
+   * @returns Scrubbed string safe for storage and UI display.
+   */
   scrub(text: string): string {
     let out = text
     for (const [k, v] of this.#m) {
@@ -71,6 +135,15 @@ export class SecretVault {
     return out
   }
 
+  /**
+   * Reverse-looks up the registered vault key whose stored value exactly equals `value`.
+   *
+   * **Working:**
+   * Returns `undefined` for blank strings; otherwise scans `#m` and returns the first matching key.
+   *
+   * @param value - Raw value to match against vault entries.
+   * @returns Matching secret key name, or `undefined`.
+   */
   keyFor(value: string): string | undefined {
     if (!value || !value.trim()) return undefined
     for (const [k, v] of this.#m) {
@@ -79,9 +152,29 @@ export class SecretVault {
     return undefined
   }
 
+  /**
+   * Prevents accidental secret leakage if the vault instance is serialized with `JSON.stringify`.
+   *
+   * **Working:**
+   * Returns the static placeholder string `'[secret vault]'`.
+   *
+   * @returns Redacted string marker.
+   */
   toJSON() { return '[secret vault]' }
 }
 
+/**
+ * Resolves a relative path or absolute URL against a configured `base` URL, preserving any base path prefix.
+ *
+ * **Working:**
+ * 1. Returns absolute `http(s)://` URLs unchanged.
+ * 2. Normalizes `base` pathname and prepends it to `relOrAbs` when `basePath` is non-root and not already prefixed.
+ * 3. Collapses duplicate slashes and resolves against `baseUrl.origin`.
+ *
+ * @param relOrAbs - Relative path (e.g., `'/dashboard'`) or full URL.
+ * @param base - Website base URL.
+ * @returns Fully qualified target URL string.
+ */
 export function resolveTargetUrl(relOrAbs: string, base: string): string {
   const trimmed = (relOrAbs || '/').trim()
   if (/^https?:\/\//i.test(trimmed)) return trimmed
@@ -103,6 +196,20 @@ const normHost = (h: string) => h.toLowerCase().replace(/^127\.0\.0\.1/, 'localh
 const normHostname = (h: string) =>
   h.toLowerCase().replace(/:\d+$/, '').replace(/^127\.0\.0\.1$/, 'localhost')
 
+/**
+ * Installs a Playwright wildcard `context.route` network interceptor enforcing protocol, host allowlist, and read-only mutation rules.
+ *
+ * **Working:**
+ * 1. Normalizes `127.0.0.1` to `localhost` across `p.allowedHosts`.
+ * 2. Aborts non-`http:`/`https:` schemes (`blocked_scheme`).
+ * 3. Allows read-only static assets (`stylesheet`, `font`, `image`, `media`, `script`) from CDNs, while blocking non-allowlisted hosts (`blocked_host`).
+ * 4. When `p.readOnly` is true, aborts non-`GET`/`HEAD`/`OPTIONS` requests (`blocked_method`) unless `(method, path)` matches `p.allowedMutations`.
+ *
+ * @param context - Active Playwright `BrowserContext`.
+ * @param p - Target `Policy` specifying allowed hosts and mutation rules.
+ * @param blocked - Output array recording human-readable descriptions of blocked requests.
+ * @returns Promise resolving once the route interceptor is registered.
+ */
 export async function installGuard(context: BrowserContext, p: Policy, blocked: string[]) {
   const allowed = new Set(p.allowedHosts.map(normHost))
   const allowedHostnames = new Set(p.allowedHosts.map(normHostname))
@@ -134,6 +241,15 @@ const safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_')
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
+/**
+ * Maps a named viewport preset (`'desktop'`, `'tablet'`, `'mobile'`) to concrete pixel dimensions.
+ *
+ * **Working:**
+ * Switches on `preset`, returning `768x1024` for `'tablet'`, `390x844` for `'mobile'`, and `1280x800` by default.
+ *
+ * @param preset - Optional viewport preset name.
+ * @returns `{ width, height }` dimensions in pixels.
+ */
 function resolveViewport(preset?: 'desktop' | 'tablet' | 'mobile'): { width: number; height: number } {
   switch (preset) {
     case 'tablet':
@@ -145,6 +261,20 @@ function resolveViewport(preset?: 'desktop' | 'tablet' | 'mobile'): { width: num
   }
 }
 
+/**
+ * Launches a guarded Chromium Playwright session with DOM init scripts, optional video/CDP screencast streaming, and clean teardown.
+ *
+ * **Working:**
+ * 1. Creates the screenshot/video directory (`shotDir`) and launches Chromium (`PLAYWRIGHT_HEADLESS`, `CHROMIUM_PATH`).
+ * 2. Opens a `BrowserContext` with blocked service workers, custom viewport/user-agent, optional video recording, and restored `storageState`.
+ * 3. Injects `__name` polyfill, `navigator.webdriver` masking, `DOM_HELPERS_INIT_SCRIPT`, password masking CSS, and `installGuard`.
+ * 4. Attaches optional CDP `Page.startScreencast` (plus 2.2s screenshot fallback) and main-frame HTTP document status tracking (`lastDocStatus`).
+ * 5. Returns `{ browser, context, page, blocked, shotDir, stepTimeout, lastDocStatus, close }`, where `close` verifies non-login state before persisting `storageState`, closes context/browser, and returns `videoPath`.
+ *
+ * @param policy - Network/origin `Policy` enforced on the browser context.
+ * @param opts - Optional session settings (`runId`, `stepTimeoutMs`, `shotDir`, `onFrame`, `storageState`, `recordVideo`, `viewport`).
+ * @returns Active Playwright session handles and cleanup helper.
+ */
 export async function launchSession(
   policy: Policy,
   opts: Pick<RunOptions, 'runId' | 'stepTimeoutMs' | 'shotDir' | 'onFrame' | 'storageState' | 'recordVideo' | 'viewport'> = {}

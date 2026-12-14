@@ -1,3 +1,24 @@
+/**
+ * @file Modular System Prompts for Test Scope Drafting and Per-Step Agent Decisions
+ *
+ * **Purpose:**
+ * Defines the system prompt templates used by `scope.ts` and `decide.ts`, plus `buildDecideSystemPrompt`
+ * which dynamically composes core rules with contextual guidance for overlays, forms, and list/navigation pages.
+ *
+ * **Key Contents:**
+ * - `SCOPE_SYSTEM_PROMPT`: Instructs the LLM to draft an atomic, risk-classified `TestScope` checklist.
+ * - `CORE_DECIDE_PROMPT`: Base Observe -> Think -> Act -> Verify rules, action schema reference, credential/OTP rules, and QA defect hunting guidelines.
+ * - `MODAL_MODULE_PROMPT`: Overlay/popup interaction and image-crop confirmation rules.
+ * - `FORM_MODULE_PROMPT`: Sequential form batching, validation-first execution, registration, preview screens, and multi-section profile rules.
+ * - `LIST_NAV_MODULE_PROMPT`: Tab/sidebar navigation, filter reset, pagination, and row/gallery audit rules.
+ * - `buildDecideSystemPrompt`: Context-aware prompt composer attaching only relevant modules to minimize token overhead.
+ *
+ * **How It Works:**
+ * `draftTestScope` passes `SCOPE_SYSTEM_PROMPT`, while `decideStep` calls `buildDecideSystemPrompt` with
+ * `hasOverlay`, `hasForm`, and `pageType` flags from the live DOM observation so the model receives targeted instructions.
+ */
+
+/** System prompt guiding initial `TestScope` checklist generation in `draftTestScope`. */
 export const SCOPE_SYSTEM_PROMPT = `You are a senior QA engineer drafting a structured Test Scope checklist for an autonomous browser testing agent.
 Given a goal and a region-grouped live observation (with PAGE_TYPE, [HEADER], [SIDEBAR], [TABS], [MAIN], [MODAL]), return ONE JSON object matching TestScope:
 {
@@ -41,6 +62,7 @@ Rules:
    - "destructive": delete, remove, deactivate, revoke, or logout checks (risk="destructive").
    - "other": only if none of the above fit.`
 
+/** Core system prompt shared across every step-decision turn in `decideStep`. */
 export const CORE_DECIDE_PROMPT = `You are an autonomous QA browser testing agent operating in an Observe -> Think -> Act -> Verify loop.
 Return ONE JSON object matching AgentDecision:
 {
@@ -97,6 +119,7 @@ Core Rules:
    - Action-Tied Errors (category: "console_network" or "functional"): Visible error toasts/banners or action-triggered 4xx/5xx/network failures (still obeying Rule 15 — never blame unrelated earlier init background errors on a later form submit).
    - Quality & Anti-Noise Guardrails: Only log defects backed by concrete evidence visible in the observation/screenshot (exact text, control name, URL, or count) — NEVER invent or guess unseen bugs. Do not log the same defect repeatedly across turns once already reported. Logging "info"/"minor"/"major" reportedIssues must NOT prevent continuing remaining checklist items unless the bug actually blocks the flow.`
 
+/** Conditional prompt module appended when `[POPUP]` or `[MODAL]` overlays are open. */
 export const MODAL_MODULE_PROMPT = `
 Overlay / Popup Guidance:
 - An overlay or floating popup is currently open ([POPUP] or [MODAL]). Interact with it first before background controls.
@@ -104,6 +127,7 @@ Overlay / Popup Guidance:
 - When an image crop / upload confirmation modal is open, click its primary confirm button (shown in OVERLAY confirm=eX, e.g. "Add Image", "Crop", "Save", "Apply") — NEVER click close/cancel/#closebutton unless dismissing an unwanted popup.
 - If an unexpected modal blocks the page, close it via OVERLAY close=eX or press { "type": "press", "key": "Escape" } — never retry a skipped close button.`
 
+/** Conditional prompt module appended when forms or dedicated auth/wizard flows are active. */
 export const FORM_MODULE_PROMPT = `
 Form, Progressive & Multi-Stage Guidance:
 1. SEQUENTIAL BLOCK BATCHING: Work strictly top-to-bottom (left-to-right per row). Batch 4-6 contiguous text/email/password/number/textarea fills in ONE turn, stopping only when you hit a dropdown (select), checkbox/radio, or file upload. Always fill "Password" and "Confirm Password" in the SAME turn with the EXACT same string (e.g. "QaPass123!").
@@ -139,6 +163,7 @@ Form, Progressive & Multi-Stage Guidance:
    - When submitting a create/add form, if the submitted unique identifier/URL (e.g., video URL, email, slug, or title+URL) already existed in the list — or a duplicate submission succeeds without any warning, rejection, or deduplication — log a concrete defect in "reportedIssues" (category: "form_validation", severity: "major") for missing duplicate-entry prevention.
    - Do NOT merge a pending post-submit verification item (e.g., "Verify New ... in List") into the submit click turn. Once submission redirects/returns to the listing page (or closes the modal) and a separate verification checklist item is pending, mark the submit item "passed", switch checklistItemId to that verification item, inspect the rendered record/list for accuracy and visual or data-integrity defects (duplicate records/URLs, broken thumbnails, permanent placeholders like "--:--" / "undefined" / "NaN", empty fields, mismatched counts — logging any found in "reportedIssues"), mark that verification item "passed" with concrete observed evidence, and only then call "finish".`
 
+/** Conditional prompt module appended on non-dedicated-form pages to guide tabs, filters, pagination, and table audits. */
 export const LIST_NAV_MODULE_PROMPT = `
 Navigation, Tables & Page Exploration Guidance:
 - Use [TABS], [SIDEBAR], and [HEADER] to understand active sections and switch views.
@@ -149,6 +174,19 @@ Navigation, Tables & Page Exploration Guidance:
 - When verifying a newly created record in a table, if it does not appear immediately, check filter dropdowns (e.g. Status="All") or search before marking failed.
 - Check SCROLL ([footer_below], [footer_in_view], [at_bottom]) when testing lower page sections; use scroll or press End instead of clicking carousel arrows.`
 
+/**
+ * Assembles the effective system prompt for `decideStep` by combining `CORE_DECIDE_PROMPT` with relevant contextual modules.
+ *
+ * **Working:**
+ * 1. Always starts with `CORE_DECIDE_PROMPT`.
+ * 2. Identifies dedicated form/auth pages (`form_progressive`, `auth`, `form_single`, `form_wizard`).
+ * 3. Appends `FORM_MODULE_PROMPT` when `opts.hasForm` or on dedicated form/auth pages.
+ * 4. Appends `LIST_NAV_MODULE_PROMPT` when not on a dedicated form/auth page.
+ * 5. Appends `MODAL_MODULE_PROMPT` whenever `opts.hasOverlay` is `true`, then joins sections with newlines.
+ *
+ * @param opts - Current page flags (`hasOverlay`, `hasForm`, and optional `pageType`).
+ * @returns Combined system prompt string.
+ */
 export function buildDecideSystemPrompt(opts: {
   hasOverlay: boolean
   hasForm: boolean

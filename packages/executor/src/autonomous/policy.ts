@@ -1,6 +1,24 @@
+/**
+ * @file Pre-Action Safety, Scope Boundary, and Destructive Action Policy Gate
+ *
+ * **Purpose:**
+ * Evaluates every planned `AgentAction` against origin/scope boundaries, `formValidation` mode, malformed action
+ * payloads, and destructive-action guardrails (`block`, `ask_approval`, `allow`) before execution.
+ *
+ * **Key Contents:**
+ * - `PolicyVerdict`: Discriminated verdict union (`allow`, `block`, `needs_approval`).
+ * - `isDestructiveText` & `normOrigin` (internal): Classifies destructive labels (excluding benign filter/form/sort resets) and normalizes origins.
+ * - `ActionPolicy`: Class enforcing origin/scope containment and destructive confirmation gating via `check(action, obs, item)`.
+ *
+ * **How It Works:**
+ * `runAutonomous` constructs `ActionPolicy(safety, scope, origin, loginPath, formValidation)` and calls `check()`
+ * before every action in a step batch. Non-mutating navigation/prompt actions pass immediately; `navigate` and
+ * external links enforce origin/path-prefix containment; and destructive actions or checklist items consult `gateDestructive`.
+ */
 import type { AgentAction, ChecklistItem, SafetyConfig, TestScope } from '@testing-agent/shared'
 import type { Observation } from './observe'
 
+/** Decision returned by `ActionPolicy.check` indicating whether an action can run, is blocked, or needs operator approval. */
 export type PolicyVerdict =
   | { kind: 'allow' }
   | { kind: 'block'; reason: string }
@@ -12,16 +30,43 @@ const DESTRUCTIVE =
 const BENIGN_RESET_RE =
   /\b(?:reset|remove)\s+(?:filters?|search|form|view|sorting|sort|selection|fields?|table|zoom|layout|password)\b/i
 
+/**
+ * Tests whether a UI label or dialog title describes a destructive operation after stripping benign UI reset phrases.
+ *
+ * **Working:**
+ * Removes matches of `BENIGN_RESET_RE` (e.g., `"reset filters"`, `"remove selection"`) and tests against `DESTRUCTIVE`.
+ *
+ * @param s - Element label, option text, or dialog heading.
+ * @returns `true` if the text indicates a destructive action.
+ */
 function isDestructiveText(s: string): boolean {
   return DESTRUCTIVE.test(s.replace(BENIGN_RESET_RE, ''))
 }
 
+/**
+ * Normalizes a URL origin by lowercasing, stripping `www.`, and mapping `127.0.0.1` to `localhost`.
+ *
+ * @param raw - Absolute URL string.
+ * @returns Canonical origin string.
+ */
 function normOrigin(raw: string): string {
   const u = new URL(raw)
   return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
 }
 
+/**
+ * Policy evaluator enforcing host/path-scope isolation, `formValidation` mode, and destructive-action gating.
+ */
 export class ActionPolicy {
+  /**
+   * Creates an `ActionPolicy` bound to the run's safety config, drafted `TestScope`, target origin, and options.
+   *
+   * @param cfg - `SafetyConfig` specifying destructive mode and allowlists.
+   * @param scope - Active `TestScope` defining permitted `pathPrefixes`.
+   * @param origin - Base website origin URL.
+   * @param loginPath - Optional configured login pathname permitted even outside `pathPrefixes`.
+   * @param formValidation - Form validation mode (`'auto'`, `'always'`, or `'off'`).
+   */
   constructor(
     private cfg: SafetyConfig,
     private scope: TestScope,
@@ -30,6 +75,17 @@ export class ActionPolicy {
     private formValidation: 'auto' | 'always' | 'off' = 'auto'
   ) {}
 
+  /**
+   * Resolves the policy verdict for a destructive action or checklist item according to `SafetyConfig`.
+   *
+   * **Working:**
+   * Allows immediately if `cfg.allowDestructive`, `destructiveMode === 'allow'`, or `item.id` is in `cfg.allowedDestructive`;
+   * otherwise returns `needs_approval` when `destructiveMode === 'ask_approval'` or `block` when `'block'`.
+   *
+   * @param label - Human-readable label of the control or option.
+   * @param item - Optional active `ChecklistItem`.
+   * @returns `PolicyVerdict`.
+   */
   private gateDestructive(label: string, item?: ChecklistItem): PolicyVerdict {
     const mode = this.cfg.allowDestructive ? 'allow' : (this.cfg.destructiveMode ?? 'ask_approval')
     if (mode === 'allow') return { kind: 'allow' }
@@ -47,6 +103,21 @@ export class ActionPolicy {
     }
   }
 
+  /**
+   * Evaluates a planned `AgentAction` against the current `Observation` and active `ChecklistItem`.
+   *
+   * **Working:**
+   * 1. Permits control/navigation/prompt actions (`finish`, `goBack`, `scroll`, `listMore`, `request_credentials`, `request_otp`).
+   * 2. Blocks `standardChecks` when `formValidation === 'off'`.
+   * 3. Validates `navigate` paths against `this.origin`, `this.loginPath`, and `this.scope.pathPrefixes`.
+   * 4. Validates target `agentId` existence, exclusive `value`/`valueRef` on `fill`, same-origin external links on `click`,
+   *    and routes destructive labels, confirmation dialogs, or destructive checklist items through `gateDestructive`.
+   *
+   * @param a - Planned `AgentAction`.
+   * @param obs - Current DOM `Observation`.
+   * @param item - Optional active `ChecklistItem`.
+   * @returns `PolicyVerdict` (`allow`, `block`, or `needs_approval`).
+   */
   check(a: AgentAction, obs: Observation, item?: ChecklistItem): PolicyVerdict {
     if (
       a.type === 'finish' ||

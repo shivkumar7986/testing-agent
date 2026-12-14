@@ -1,3 +1,22 @@
+/**
+ * @file Post-Run Executive Overview Summarizer and Deterministic Fallback Builder
+ *
+ * **Purpose:**
+ * Generates the plain-English `RunOverviewSummary` presented on the report Overview tab after an autonomous run ends,
+ * combining LLM synthesis (`summarizeRun`) with a deterministic, zero-hallucination fallback (`buildFallbackRunOverview`).
+ *
+ * **Key Contents:**
+ * - Input interfaces: `SummarizeRunStepInput`, `SummarizeRunFindingInput`, `SummarizeRunInput`.
+ * - `SUMMARY_SYSTEM_PROMPT`: Plain-language executive summarization rules for `RunOverviewSummary`.
+ * - Helpers: `shortPath`, `truncateWords`, `cleanText`, `reasonToPlainText`, `dedupeActionableFindings`.
+ * - Core functions: `buildFallbackRunOverview` (deterministic heuristic overview) and `summarizeRun` (LLM-backed with strict verdict locking and fallback recovery).
+ *
+ * **How It Works:**
+ * `summarizeRun` first computes a deterministic `fallback` via `buildFallbackRunOverview`. It then locks the run's
+ * outcome (`passed` vs. non-passed) based strictly on checklist items and terminal status—excluding noisy passive
+ * `init`/console/accessibility findings from flipping a passing verdict—and requests `RunOverviewSummary` from the LLM
+ * with a 20s timeout, falling back cleanly if the LLM call fails or times out.
+ */
 import {
   RunOverviewSummary,
   type ModelRoutingConfig,
@@ -5,6 +24,7 @@ import {
 } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
 
+/** Condensed step data passed into `summarizeRun` and `buildFallbackRunOverview`. */
 export interface SummarizeRunStepInput {
   stepId?: string
   status: string
@@ -19,6 +39,7 @@ export interface SummarizeRunStepInput {
   errorMessage?: string | null
 }
 
+/** Condensed finding record passed into `summarizeRun` and `dedupeActionableFindings`. */
 export interface SummarizeRunFindingInput {
   stepId?: string | null
   category: string
@@ -27,6 +48,7 @@ export interface SummarizeRunFindingInput {
   detail: string
 }
 
+/** Complete post-run telemetry payload required to synthesize a `RunOverviewSummary`. */
 export interface SummarizeRunInput {
   goal: string
   websiteName?: string
@@ -42,6 +64,7 @@ export interface SummarizeRunInput {
   signal?: AbortSignal
 }
 
+/** System prompt instructing the LLM to generate a concise, jargon-free `RunOverviewSummary`. */
 export const SUMMARY_SYSTEM_PROMPT = `You are a QA lead writing a short, crystal-clear test run summary for a non-technical product owner or developer.
 Return ONE JSON object matching the RunOverviewSummary schema:
 {
@@ -68,6 +91,15 @@ Rules:
 5. Distinguish clearly between a real website bug (e.g. broken button, 500 error on submit, missing validation, login failure) vs an unverified check (missing credentials, OTP verification, CAPTCHA, budget reached). Always describe blocked, skipped, or pending checks explicitly as "could not be tested" + the reason — NEVER frame them as product failures.
 6. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending.`
 
+/**
+ * Formats a full URL down to its pathname plus truncated query string for readable summaries.
+ *
+ * **Working:**
+ * Parses `rawUrl` with `new URL`, returning `pathname + search.slice(0, 40)` (or a fallback slice/label if invalid or missing).
+ *
+ * @param rawUrl - Optional full URL string.
+ * @returns Compact path display string.
+ */
 function shortPath(rawUrl?: string): string {
   if (!rawUrl) return 'the target page'
   try {
@@ -78,6 +110,16 @@ function shortPath(rawUrl?: string): string {
   }
 }
 
+/**
+ * Truncates `text` to `max` characters cleanly at word boundaries and appends `'...'`.
+ *
+ * **Working:**
+ * Returns `text` unchanged if `<= max`; otherwise cuts at `max - 3`, backs up to the last space past 55% of `max`, strips trailing punctuation, and appends `'...'`.
+ *
+ * @param text - Input text to truncate.
+ * @param max - Maximum allowed output length.
+ * @returns Truncated string with ellipsis when shortened.
+ */
 function truncateWords(text: string, max: number): string {
   if (text.length <= max) return text
   const cut = text.slice(0, Math.max(1, max - 3))
@@ -86,6 +128,16 @@ function truncateWords(text: string, max: number): string {
   return `${cleanCut.replace(/[,;:\-–—\s]+$/, '')}...`
 }
 
+/**
+ * Strips internal agent/checklist IDs (`e12`, `chk-2`), collapses whitespace, and word-truncates text for non-technical readers.
+ *
+ * **Working:**
+ * Replaces `/\be\d{1,4}\b/g` with `'the control'` and `/\bchk-\d+\b/gi` with `'the test check'`, normalizes spaces, and invokes `truncateWords`.
+ *
+ * @param s - Raw step or checklist text.
+ * @param max - Maximum length (default `180`).
+ * @returns Sanitized plain-English string.
+ */
 function cleanText(s?: string | null, max = 180): string {
   const normalized = String(s || '')
     .replace(/\be\d{1,4}\b/g, 'the control')
@@ -95,6 +147,15 @@ function cleanText(s?: string | null, max = 180): string {
   return truncateWords(normalized, max)
 }
 
+/**
+ * Maps a `TerminationReason` code to a user-friendly explanation sentence.
+ *
+ * **Working:**
+ * Switches on known `TerminationReason` values (`goal_complete`, `budget_*`, `stuck`, `auth_lost`, etc.) with a generic default message.
+ *
+ * @param reason - Optional termination reason identifier.
+ * @returns Plain-English explanation of why the run ended.
+ */
 function reasonToPlainText(reason?: string | null): string {
   switch (reason) {
     case 'goal_complete':
@@ -137,6 +198,17 @@ const SEV_PRIORITY: Record<string, number> = {
   minor: 2,
 }
 
+/**
+ * Filters out `'info'`-level findings and removes duplicate browser console resource errors that mirror an already-recorded HTTP status finding.
+ *
+ * **Working:**
+ * 1. Drops entries with `severity === 'info'`.
+ * 2. Collects status codes from findings titled `HTTP <status>`.
+ * 3. Filters out `Console error: Failed to load resource: ... status of <code>` entries whose status code is already present in `httpCodes`.
+ *
+ * @param findings - Raw list of findings from the run.
+ * @returns Deduplicated actionable findings list.
+ */
 export function dedupeActionableFindings(
   findings: SummarizeRunFindingInput[]
 ): SummarizeRunFindingInput[] {
@@ -154,6 +226,18 @@ export function dedupeActionableFindings(
   })
 }
 
+/**
+ * Deterministically builds a `RunOverviewSummary` purely from checklist statuses, step trace, termination reason, and findings.
+ *
+ * **Working:**
+ * 1. Partition checklist items into passed, failed, blocked/unresolved, and skipped buckets and derive `verdict` (`passed`, `cancelled`, `error`, `failed`, `partial`, `blocked`).
+ * 2. Collect up to 4 plain-English `achieved` bullets from passed checklist items (or passed steps).
+ * 3. When passed, returns a positive overview noting any critical background findings count.
+ * 4. When non-passed, locates the failing/blocked step and highest-priority direct finding to populate `issue` (`why`, `where`, `how`), `headline`, `plainSummary`, and actionable `nextSteps`.
+ *
+ * @param input - Full run outcome, scope, steps, and findings.
+ * @returns Deterministic `RunOverviewSummary` with `generatedBy: 'fallback'`.
+ */
 export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewSummary {
   const items = input.scope?.items ?? []
   const passedItems = items.filter((i) => i.status === 'passed')
@@ -415,6 +499,19 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   }
 }
 
+/**
+ * Generates an AI-authored `RunOverviewSummary` for a completed run, enforcing strict verdict locking and falling back deterministically on error.
+ *
+ * **Working:**
+ * 1. Precomputes `fallback = buildFallbackRunOverview(input)`.
+ * 2. Determines `passedRun` strictly from checklist counts (or `finalStatus` if no scope) and formats checklist, step window (up to 24 steps), and direct failure findings (excluding passive init/console/a11y noise).
+ * 3. Sends an XML-formatted summary request with `<locked_outcome>` to `provider.generateStructured` under a 20s combined abort timeout.
+ * 4. Post-enforces `verdict`, `goalAchieved`, `issue` omission on passed runs, and normalized `nextSteps`, returning `generatedBy: 'ai'`—or `fallback` if generation fails.
+ *
+ * @param provider - Active LLM provider (`OllamaProvider` or `GeminiProvider`).
+ * @param input - Run summary input data.
+ * @returns Final `RunOverviewSummary` ready for persistence and UI rendering.
+ */
 export async function summarizeRun(
   provider: LLMProvider,
   input: SummarizeRunInput

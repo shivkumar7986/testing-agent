@@ -1,3 +1,24 @@
+/**
+ * @file Live DOM & Shadow-DOM Observer, Layout/Challenge Scanner, and Prompt Serializer
+ *
+ * **Purpose:**
+ * Extracts a structured, region-grouped `Observation` of the active Playwright `Page` (plus same-origin iframes),
+ * stamping interactive controls with `[data-agent-id]`, summarizing forms/tables/dialogs/alerts/empty-sections/layout-issues,
+ * computing exact & structural state fingerprints, serializing compact LLM-ready text (`serializeObservation`),
+ * and capturing masked Set-of-Mark JPEG screenshots (`captureMaskedVisionJpeg`).
+ *
+ * **Key Contents:**
+ * - Modal selectors & types: `EXPLICIT_MODAL_SELECTOR`, `FALLBACK_MODAL_SELECTOR`, `PageType`, `ElementRegion`, `ElementWidget`, `LayoutIssue`, `ObservedElement`, `ObservedFormSummary`, `ChallengeInfo`, `Observation`.
+ * - Settlement & frame traversal: `waitForAnimationsSettled`, `computeFramePath` (internal), `observeFrameElements` (internal).
+ * - Core observer & helpers: `observe`, `FORWARD_SUBMIT_BTN_RE`, `EDIT_PROFILE_BTN_RE`, `isClickableObservedElement`, `formatElementLine` (internal), `serializeObservation`, `wantsVision`, `captureMaskedVisionJpeg`.
+ *
+ * **How It Works:**
+ * `observe()` waits for DOM readiness and finite CSS animations, scans the main frame (`includeSummary: true`) and
+ * same-origin child iframes (`includeSummary: false`), scrubs any secret values via `SecretVault`, drains step telemetry,
+ * computes `fingerprint` (full UI state) and `structuralFp` (route + dialog + form structure), and surfaces unchecked
+ * consent checkboxes and validation hints. `serializeObservation()` formats the result into bounded region blocks
+ * (`[POPUP]`, `[MODAL]`, `[OVERLAY]`, `[TABS]`, `[MAIN]`, `[SIDEBAR]`, `[HEADER]`, `[FOOTER]`) for `decideStep`.
+ */
 import crypto from 'node:crypto'
 import type { Frame, Page } from 'playwright'
 import type { EmptySectionGap } from '@testing-agent/shared'
@@ -6,6 +27,7 @@ import type { TelemetryCollector, TelemetrySnapshot } from './telemetry'
 
 export type { EmptySectionGap }
 
+/** CSS selector matching explicit, high-confidence modal/drawer/alertdialog containers. */
 export const EXPLICIT_MODAL_SELECTOR = [
   '[role="dialog"][aria-modal="true"]',
   '[role="alertdialog"]',
@@ -21,6 +43,7 @@ export const EXPLICIT_MODAL_SELECTOR = [
   '.offcanvas.show',
 ].join(',')
 
+/** Secondary CSS selector matching generic modal/popup/dialog classes evaluated with visibility/z-index heuristics. */
 export const FALLBACK_MODAL_SELECTOR = [
   '[role="dialog"]',
   '.modal',
@@ -30,6 +53,7 @@ export const FALLBACK_MODAL_SELECTOR = [
   '[class*="dialog" i]',
 ].join(',')
 
+/** High-level UI classification of the observed page used to tailor LLM system prompts. */
 export type PageType =
   | 'auth'
   | 'crud_list'
@@ -41,6 +65,7 @@ export type PageType =
   | 'settings'
   | 'landing'
 
+/** Semantic layout bucket assigned to each observed interactive element. */
 export type ElementRegion =
   | 'popup'
   | 'modal'
@@ -51,6 +76,7 @@ export type ElementRegion =
   | 'header'
   | 'footer'
 
+/** Specialized widget type inferred for inputs, selects, rich-text editors, OTP groups, and file triggers. */
 export type ElementWidget =
   | 'native_select'
   | 'custom_select'
@@ -69,6 +95,7 @@ export type ElementWidget =
   | 'textarea'
   | 'text'
 
+/** Automated layout or visual defect detected during DOM observation. */
 export type LayoutIssue = {
   kind: 'horizontal_overflow' | 'text_clipping' | 'element_overlap' | 'zero_size_svg'
   severity: 'major' | 'minor'
@@ -76,6 +103,7 @@ export type LayoutIssue = {
   detail: string
 }
 
+/** Descriptor for a single interactive DOM element stamped with `[data-agent-id]`. */
 export interface ObservedElement {
   id: string
   tag: string
@@ -117,6 +145,7 @@ export interface ObservedElement {
   sig: string
 }
 
+/** Aggregated state of a visible `<form>` or inferred page/modal form container. */
 export interface ObservedFormSummary {
   id: string
   fields: string[]
@@ -130,12 +159,14 @@ export interface ObservedFormSummary {
   nextBtn?: { id: string; name: string; enabled: boolean }
 }
 
+/** Anti-bot or CAPTCHA challenge metadata detected on the page. */
 export interface ChallengeInfo {
   detected: boolean
   kind: 'recaptcha' | 'hcaptcha' | 'turnstile' | 'cloudflare' | 'bot_challenge'
   detail: string
 }
 
+/** Complete structured snapshot of the current page state, interactive elements, forms, tables, and telemetry. */
 export interface Observation {
   url: string
   pathname: string
@@ -235,6 +266,15 @@ export async function waitForAnimationsSettled(page: Page, maxMs = 1400): Promis
     .catch(() => { })
 }
 
+/**
+ * Computes the ancestor `iframe` CSS selector chain from the main frame down to `frame`.
+ *
+ * **Working:**
+ * Walks `curr.parentFrame()` upward, inspecting each frame element's `id`, `name`, `title`, or `src` to build a unique selector array.
+ *
+ * @param frame - Target Playwright child `Frame`.
+ * @returns Ordered array of iframe CSS selectors from outermost to innermost.
+ */
 async function computeFramePath(frame: Frame): Promise<string[]> {
   const pathParts: string[] = []
   let curr: Frame | null = frame
@@ -263,6 +303,24 @@ async function computeFramePath(frame: Frame): Promise<string[]> {
   return pathParts
 }
 
+/**
+ * Evaluates a single frame in-browser to collect visible interactive elements, forms, tables, alerts, layout issues,
+ * empty profile sections, and anti-bot challenges, stamping each element with `data-agent-id`.
+ *
+ * **Working:**
+ * 1. Detects active modal dialogs (unwrapping full-screen backdrops) and floating popups (`[role="listbox"]`, Select2, MUI, Radix).
+ * 2. Collects interactive controls, shadow-DOM hosts (`__sentinelDom.queryDeep`), hidden file inputs paired with visible triggers/dropzones, and modal media thumbnails.
+ * 3. Assigns semantic regions, collapses excessive table row controls, resolves accessible labels/constraints/errors, groups OTP boxes, and disambiguates duplicate generic buttons.
+ * 4. When `includeSummary` is true, extracts headings, alerts, `ObservedFormSummary[]`, tables, broken images, `pageType`, scroll state, optional `emptySections`, `layoutIssues`, and `challenge` info.
+ *
+ * @param frame - Playwright `Frame` to inspect.
+ * @param startIdx - Starting numeric suffix for generated `eN` agent IDs.
+ * @param framePath - Ancestor iframe selector chain (`[]` for main frame).
+ * @param includeSummary - Whether to extract full page summaries (true for main frame, false for child iframes).
+ * @param detectEmptySections - Whether to scan for empty profile sections and blank inline-edit fields.
+ * @param expandRegion - Optional region (`'main'` or `'sidebar'`) requesting an expanded element budget.
+ * @returns Raw frame observation payload plus `nextIdx`.
+ */
 async function observeFrameElements(
   frame: Frame,
   startIdx: number,
@@ -3675,6 +3733,21 @@ async function observeFrameElements(
   )
 }
 
+/**
+ * Captures a complete `Observation` of the Playwright `Page` and its same-origin iframes.
+ *
+ * **Working:**
+ * 1. Waits for `domcontentloaded`, `<body>`, and CSS animation settlement (unless `opts.skipSettle`).
+ * 2. Runs `observeFrameElements` on the main frame and up to the `elementCap` (150, or 240 when `expandRegion` is set) across same-origin child frames, recording cross-origin frame origins.
+ * 3. Scrubs element values, body sample, section summaries, validation hints, and dialog text through `vault` when provided.
+ * 4. Drains `telemetry`, computes SHA-1 `fingerprint` and `structuralFp`, and extracts unchecked consent checkbox candidates and visible validation hints.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param telemetry - Page `TelemetryCollector` instance.
+ * @param vault - Optional `SecretVault` for masking secret values.
+ * @param opts - Optional flags (`detectEmptySections`, `skipSettle`, `expandRegion`).
+ * @returns Structured `Observation`.
+ */
 export async function observe(
   page: Page,
   telemetry: TelemetryCollector,
@@ -3878,12 +3951,20 @@ export async function observe(
   }
 }
 
+/** Regex matching final forward-submission button labels prioritized over secondary edit buttons. */
 export const FORWARD_SUBMIT_BTN_RE =
   /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:registration|profile|submission|(?:&|and)\s+(?:register|submit|continue)))?|complete\s+registration|create\s+account)$/i
 
+/** Regex matching secondary edit-profile buttons deprioritized on preview/review screens. */
 export const EDIT_PROFILE_BTN_RE =
   /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i
 
+/**
+ * Checks whether an `ObservedElement` represents a clickable button, link, menuitem, or submit control.
+ *
+ * @param e - Observed DOM element.
+ * @returns `true` if the element is clickable.
+ */
 export function isClickableObservedElement(e: ObservedElement): boolean {
   if (/\btype=submit\b/i.test(e.actionHint || '')) return true
   if (e.widget) return false
@@ -3895,6 +3976,13 @@ export function isClickableObservedElement(e: ObservedElement): boolean {
   return tag === 'button' || tag === 'a'
 }
 
+/**
+ * Formats a single `ObservedElement` into a compact, angle-bracket-escaped line for LLM observation prompts.
+ *
+ * @param e - Observed DOM element.
+ * @param lockedClickIds - Optional set of `agentId`s currently locked to mark `[ALREADY_TRIED_SKIP]`.
+ * @returns Indented observation line string.
+ */
 function formatElementLine(e: ObservedElement, lockedClickIds?: Set<string>): string {
   const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const otpMatch = e.actionHint?.match(/\botpLen=(\d+)/)
@@ -3940,6 +4028,18 @@ function formatElementLine(e: ObservedElement, lockedClickIds?: Set<string>): st
   return `  ${e.id} ${e.role} "${esc(e.name)}"${flags ? ` ${flags}` : ''}`
 }
 
+/**
+ * Serializes a structured `Observation` into a compact, region-grouped text block for `decideStep` and `draftTestScope`.
+ *
+ * **Working:**
+ * Emits page metadata (`PAGE_TYPE`, `URL`, `TITLE`), headings/breadcrumbs, `PAGE_TEXT`, `PAGE_SECTIONS`, `CHALLENGE`,
+ * `PROGRESSIVE_GATE`, `SCROLL`, `OVERLAY`, `TABLES`, `FORM_STATUS`, `DISABLED_HINTS`, `EMPTY_SECTIONS`, `TRUNCATED`,
+ * and elements grouped under `[POPUP]`..`[FOOTER]` (filtering already-confirmed upload triggers from `missing_required`).
+ *
+ * @param obs - Structured `Observation` object.
+ * @param opts - Optional confirmed upload signatures/flags and locked-click IDs.
+ * @returns Multi-line observation string.
+ */
 export function serializeObservation(
   obs: Observation,
   opts?: {
@@ -4133,6 +4233,13 @@ export function serializeObservation(
   return lines.join('\n')
 }
 
+/**
+ * Determines whether a screenshot should be captured and attached to the next `decideStep` LLM call.
+ *
+ * @param visionMode - Configured run vision policy (`'off'`, `'on_demand'`, or `'always'`).
+ * @param providerHasVision - Whether the active `LLMProvider` supports multimodal image inputs.
+ * @returns `true` if vision screenshots should be sent.
+ */
 export function wantsVision(
   visionMode: 'off' | 'on_demand' | 'always',
   providerHasVision: boolean,
@@ -4144,6 +4251,13 @@ export function wantsVision(
   return true
 }
 
+/**
+ * Injects temporary Set-of-Mark red `[eN]` badges over visible `[data-agent-id]` elements, captures a JPEG screenshot
+ * with password/masked fields obscured by Playwright `mask`, and removes the badge overlay in `finally`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @returns Base64-encoded JPEG string, or `undefined` if screenshot capture fails.
+ */
 export async function captureMaskedVisionJpeg(page: Page): Promise<string | undefined> {
   try {
     await page

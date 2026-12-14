@@ -1,6 +1,33 @@
+/**
+ * @file Deterministic Login Form Auto-Submission Helper
+ *
+ * **Purpose:**
+ * Locates and submits standard single-step or two-step (email-first, then password) login forms within a page or modal
+ * without touching header, navigation, or footer chrome inputs.
+ *
+ * **Key Contents:**
+ * - `submitLoginForm`: Scopes to the active login form or modal, fills username/email, handles two-step Continue/Next
+ *   transitions if the password field is not yet visible, fills the password, and clicks the form submit button.
+ *
+ * **How It Works:**
+ * Called by `AuthController` during initial auto-login or credential-prompt replay, narrowing locators to the
+ * enclosing `<form>` or modal dialog before dispatching `fill` and `click` with navigation settlement.
+ */
 import type { Locator, Page } from 'playwright'
 
-/** Shared helper to fill and submit a standard login form scoped to its form/modal container. */
+/**
+ * Fills and submits a standard single-step or two-step login form scoped to its form/modal container.
+ *
+ * **Working:**
+ * 1. Resolves the tightest login container (`form:has(input[type="password"]:visible)`, visible modal dialog, non-chrome form, or `page`).
+ * 2. Waits for and fills the visible email/username input (excluding header/nav/footer chrome when root-scoped).
+ * 3. If no password input is visible yet, clicks `Continue`/`Next`/submit to advance a two-step login flow and waits for the password field.
+ * 4. Re-scopes `submitScope` to the password field's enclosing `<form>` or active modal, fills `opts.password`, and clicks the submit button while waiting for navigation/DOM settlement.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param opts - Login credentials (`username`, `password`), optional `submitLabel`, and navigation `timeoutMs` (default `8000`).
+ * @returns Promise resolving after the login submission click and initial DOM settlement complete.
+ */
 export async function submitLoginForm(
   page: Page,
   opts: { username: string; password: string; submitLabel?: string; timeoutMs?: number }

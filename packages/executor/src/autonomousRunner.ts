@@ -1,3 +1,24 @@
+/**
+ * @file Main Autonomous QA Execution Loop (`runAutonomous`) and Scope Session Opener
+ *
+ * **Purpose:**
+ * Orchestrates the Observe -> Think -> Act -> Verify autonomous browser testing loop, connecting Playwright
+ * sessions, DOM observation, LLM step decisions, safety policies, budget tracking, interactive auth/OTP/approval
+ * prompts, form validation checks, passive defect detectors, and replayable step capture.
+ *
+ * **Key Contents:**
+ * - Event & contract types: `AutonomousStepEvent`, `AutonomousThoughtEvent`, `AutonomousPointerEvent`, `AutonomousHooks`, `LaunchedSession`, `AutonomousRunOptions`, `AutonomousRunResult`.
+ * - Session helpers: `safeObserve`, `gotoWithFallback`, `normalizeRoutePath`, `normOrigin`, `summarizePlannedActions`, `isUtilityOrFooterForm`.
+ * - `openSessionForScope`: Launches a browser session, navigates to `startUrl`, runs initial auto-login if configured, and observes the page for scope drafting.
+ * - `runAutonomous`: Runs the main loop until checklist completion, budget exhaustion, challenge block, site server error, auth loss, stall, or cancellation.
+ *
+ * **How It Works:**
+ * Starting from either a freshly launched session or `preparedSession`, `runAutonomous` initializes `ActionPolicy`,
+ * `Budget`, `RunMemory`, `FrontierCache`, and `AuthController`. Each iteration checks cancellation/budget/challenges/auth,
+ * formats the observation (and masked JPEG screenshot when vision is requested), invokes `decideStep`, enforces
+ * mid-form/registration/upload/policy guardrails, executes actions via `act`, re-observes and verifies expectations
+ * via `verifyExpectation`, emits deduplicated findings and step telemetry, and persists verified `storageState` on exit.
+ */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -66,6 +87,7 @@ import {
   type VerifyOutcome,
 } from './autonomous/verify'
 
+/** Telemetry payload emitted to `hooks.onStep` after each autonomous turn completes. */
 export interface AutonomousStepEvent {
   stepId: string
   index: number
@@ -81,6 +103,7 @@ export interface AutonomousStepEvent {
   executedActionsCount?: number
 }
 
+/** Real-time thought and planned-action preview emitted to `hooks.onThought` prior to executing actions. */
 export interface AutonomousThoughtEvent {
   stepId: string
   thought: string
@@ -89,6 +112,7 @@ export interface AutonomousThoughtEvent {
   ts: number
 }
 
+/** Normalized viewport pointer coordinates emitted to `hooks.onPointer` for live UI cursor overlays. */
 export interface AutonomousPointerEvent {
   xPct: number
   yPct: number
@@ -97,6 +121,7 @@ export interface AutonomousPointerEvent {
   ts: number
 }
 
+/** Callback hooks wired by `apps/api` for live UI updates, findings persistence, approvals, credentials, OTP, and cancellation. */
 export interface AutonomousHooks {
   onStep?: (ev: AutonomousStepEvent) => Promise<void> | void
   onThought?: (payload: AutonomousThoughtEvent) => void
@@ -126,8 +151,10 @@ export interface AutonomousHooks {
   shouldCancel?: () => Promise<boolean> | boolean
 }
 
+/** Resolved return shape of `launchSession`. */
 export type LaunchedSession = Awaited<ReturnType<typeof launchSession>>
 
+/** Complete runtime configuration, policy, credentials, provider, and optional pre-warmed session for `runAutonomous`. */
 export interface AutonomousRunOptions {
   runId: string
   runNumber?: number
@@ -159,6 +186,7 @@ export interface AutonomousRunOptions {
   }
 }
 
+/** Final output returned by `runAutonomous` containing updated scope, budget snapshot, termination reason, recorded steps, and video path. */
 export interface AutonomousRunResult {
   scope: TestScope
   budget: BudgetSnapshot
@@ -168,6 +196,18 @@ export interface AutonomousRunResult {
   videoPath?: string
 }
 
+/**
+ * Runs `observe()` with a single retry if a concurrent navigation destroyed the page execution context.
+ *
+ * **Working:**
+ * Calls `observe(...)`; if an error matches `/execution context was destroyed|cannot find context/i`, waits for `domcontentloaded` + 300ms and retries once.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param telemetry - Page telemetry tracker.
+ * @param vault - Optional `SecretVault` for scrubbing secrets from observations.
+ * @param opts - Observation options (`detectEmptySections`, `skipSettle`, `expandRegion`).
+ * @returns Structured DOM `Observation`.
+ */
 async function safeObserve(
   page: Page,
   telemetry: ReturnType<typeof attachTelemetry>,
@@ -187,6 +227,16 @@ async function safeObserve(
   }
 }
 
+/**
+ * Navigates `page` to `target` with `domcontentloaded`, falling back to `waitUntil: 'commit'` if `domcontentloaded` times out.
+ *
+ * **Working:**
+ * Attempts `page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs })`; on timeout errors, retries with `waitUntil: 'commit'` (15s) plus a brief `domcontentloaded` wait.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param target - Destination URL.
+ * @param timeoutMs - Initial navigation timeout in milliseconds (default `30_000`).
+ */
 async function gotoWithFallback(page: Page, target: string, timeoutMs = 30_000): Promise<void> {
   try {
     await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
@@ -197,6 +247,16 @@ async function gotoWithFallback(page: Page, target: string, timeoutMs = 30_000):
   }
 }
 
+/**
+ * Normalizes a relative or absolute URL to a lowercase, trailing-slash-stripped pathname for route comparison.
+ *
+ * **Working:**
+ * Resolves `rawHref` against `currentUrl`, collapses duplicate slashes, trims trailing slashes, and lowercases (falling back to string splitting on invalid URLs).
+ *
+ * @param rawHref - Candidate href or URL string.
+ * @param currentUrl - Base page URL used for resolving relative paths.
+ * @returns Normalized pathname (e.g., `'/user/profile'`).
+ */
 function normalizeRoutePath(rawHref: string, currentUrl: string): string {
   try {
     const u = new URL(rawHref, currentUrl)
@@ -206,11 +266,31 @@ function normalizeRoutePath(rawHref: string, currentUrl: string): string {
   }
 }
 
+/**
+ * Normalizes a URL's origin by lowercasing, stripping `www.`, and mapping `127.0.0.1` to `localhost`.
+ *
+ * **Working:**
+ * Parses `raw` via `new URL(raw)` and formats `${protocol}//${normalizedHost}`.
+ *
+ * @param raw - Absolute URL string.
+ * @returns Canonical origin string for same-origin popup/tab checks.
+ */
 function normOrigin(raw: string): string {
   const u = new URL(raw)
   return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
 }
 
+/**
+ * Converts planned `AgentAction` objects into concise, secret-scrubbed human-readable labels for `onThought` live streaming.
+ *
+ * **Working:**
+ * Looks up element names/hints in `obs.elements`, replaces sensitive `fill` values (`valueRef`, password inputs, or secret-like labels) with `([secret])`, and scrubs remaining strings via `vault.scrub`.
+ *
+ * @param actions - Planned actions from `AgentDecision`.
+ * @param obs - Current DOM `Observation`.
+ * @param vault - `SecretVault` instance for redacting secret substrings.
+ * @returns Array of human-readable planned action strings.
+ */
 function summarizePlannedActions(
   actions: AgentAction[],
   obs: Observation,
@@ -280,6 +360,20 @@ const CONTACT_NEWSLETTER_FORM_RE =
 const UPLOAD_ERR_RE =
   /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required|minimum\s+\d+\s+(?:image|photo|file)|at\s+least\s+\d+\s+(?:image|photo|file)|(?:image|photo|file)s?\s+(?:are|is)\s+required/i
 
+/**
+ * Determines whether a detected form is an unrelated footer/contact/newsletter utility form rather than the user's primary target form.
+ *
+ * **Working:**
+ * 1. Treats forms without `submitId` or background forms behind an open modal as utility forms.
+ * 2. Returns `false` if `goalAndTitle` explicitly mentions contact/newsletter/inquiry testing.
+ * 3. Checks `submitEl.region === 'footer'`, contact/newsletter metadata patterns, and enclosing DOM `<footer>`/heading ancestry.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param obs - Current DOM `Observation`.
+ * @param form - Candidate form entry from `obs.forms`.
+ * @param goalAndTitle - Combined task goal and title text.
+ * @returns `true` if the form should be ignored by auto-validation reminders.
+ */
 async function isUtilityOrFooterForm(
   page: Page,
   obs: Observation,
@@ -348,6 +442,20 @@ async function isUtilityOrFooterForm(
     .catch(() => false)
 }
 
+/**
+ * Opens a browser session, navigates to `startUrl`, optionally performs auto-login, and captures the initial `Observation` for scope drafting.
+ *
+ * **Working:**
+ * 1. Launches a Playwright session via `launchSession` (video recording off unless specified).
+ * 2. Attaches telemetry and navigates to `resolveTargetUrl(startUrl, policy.baseUrl)`.
+ * 3. Runs `attemptAutoLoginOnce(session.page, opts.autoAuth)`; if login succeeded, re-navigates to `target`.
+ * 4. Captures and serializes the initial `Observation` so `draftTestScope` can build a grounded checklist (re-usable via `preparedSession`).
+ *
+ * @param policy - Network/origin `Policy`.
+ * @param startUrl - Initial route or URL to inspect.
+ * @param opts - Optional session, auth, vault, and frame-streaming options.
+ * @returns Session handles, telemetry, resolved URL, serialized observation text, structured `Observation`, and `autoLoggedIn` flag.
+ */
 export async function openSessionForScope(
   policy: Policy,
   startUrl: string,
@@ -405,6 +513,24 @@ export async function openSessionForScope(
   }
 }
 
+/**
+ * Executes the complete autonomous browser QA testing loop from initial observation to termination.
+ *
+ * **Working:**
+ * 1. Reuses `opts.preparedSession` or launches a fresh guarded session, navigating to `startUrl` and running initial auto-login if configured.
+ * 2. Initializes `ActionPolicy`, `Budget`, `RunMemory`, `FrontierCache`, `AuthController`, and new-tab/popup same-origin routing (`onNewPage`).
+ * 3. Runs passive initial detectors (`runDetectors(obs, 'init')`) and enters the main loop:
+ *    - Checks cancellation, budget exhaustion, CAPTCHA/bot challenges, and passive auth/session loss.
+ *    - Updates `FrontierCache`, injects validation/completion reminders, and calls `decideStep` (with masked screenshot if `wantsVision`).
+ *    - Validates `finish` requests against unfinished registration, preview screens, remaining empty profile sections, open items, and server errors.
+ *    - Executes 1–8 actions through safety, policy, approval, secret, and mid-form/duplicate-upload/preview guardrails via `act`.
+ *    - Re-observes, runs `verifyExpectation`, reconciles post-action auth/registration retries, records `RecordedStep` & `RunMemory`, emits screenshots/findings/hooks, and checks stall/terminal conditions.
+ * 4. Closes the session (saving `storageState` only when authenticated and not terminated by auth/challenge/error) and returns `AutonomousRunResult`.
+ *
+ * @param opts - Run configuration, scope, policy, vault, LLM provider, and optional `preparedSession`.
+ * @param hooks - Optional event and human-in-the-loop prompt callbacks.
+ * @returns `AutonomousRunResult` with final checklist scope, budget usage, `TerminationReason`, `recordedSteps`, optional `error`, and `videoPath`.
+ */
 export async function runAutonomous(
   opts: AutonomousRunOptions,
   hooks: AutonomousHooks = {}

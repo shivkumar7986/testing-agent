@@ -1,7 +1,29 @@
+/**
+ * @file Autonomous Agent Action, Scope, Decision, Finding, and Prompt Schemas
+ *
+ * **Purpose:**
+ * Defines the canonical Zod schemas and inferred TypeScript contracts governing autonomous browser runs,
+ * LLM step decisions, test scope checklists, execution findings, human-in-the-loop prompts, and run termination reasons.
+ *
+ * **Key Contents:**
+ * - Element & action schemas: `AgentId`, `AgentAction`, `AgentExpect`, `AgentActionWire`, `AgentDecisionWire`, `AgentDecision`.
+ * - Planning & checklist schemas: `ChecklistItemKind`, `ChecklistItem`, `TestScope`.
+ * - Issue & telemetry schemas: `FindingCategory`, `FindingSeverity`, `ModelReportedIssue`, `Finding`, `RecordedLocator`, `RecordedStep`.
+ * - Run configuration schemas: `AutonomousBudget`, `SafetyConfig`, `ModelRoutingConfig`, `AutonomousConfig`.
+ * - Interactive prompt contracts: `ApprovalPrompt`, `SavedCredentialOption`, `CredentialPrompt`, `CredentialResponse`, `OtpPrompt`, `OtpResponse`.
+ * - Lifecycle & gap models: `CapturedRegistrationCredential`, `EmptySectionGap`, `TerminationReason`.
+ *
+ * **How It Works:**
+ * `packages/ai` validates structured LLM JSON outputs against `TestScope`, `AgentDecision`, and `AgentDecisionWire`
+ * (using flat wire schemas for Gemini compatibility before strict union parsing), while `packages/executor`,
+ * `apps/api`, and `apps/web` exchange `AutonomousConfig`, `Finding`, `RecordedStep`, and prompt payloads using these types.
+ */
 import { z } from 'zod'
 
+/** Short synthetic DOM element identifier assigned during observation (e.g., `e1`, `e42`). */
 export const AgentId = z.string().regex(/^e\d{1,5}$/)
 
+/** Strict discriminated union of all executable browser, form-audit, and interactive auth actions. */
 export const AgentAction = z.discriminatedUnion('type', [
   z.object({ type: z.literal('click'), agentId: AgentId }),
   z.object({
@@ -35,6 +57,7 @@ export const AgentAction = z.discriminatedUnion('type', [
 ])
 export type AgentAction = z.infer<typeof AgentAction>
 
+/** Expected observable post-action outcome verified after a step batch completes. */
 export const AgentExpect = z.object({
   kind: z.enum([
     'url_changes',
@@ -51,6 +74,7 @@ export const AgentExpect = z.object({
 })
 export type AgentExpect = z.infer<typeof AgentExpect>
 
+/** Functional classification of a test scope checklist item. */
 export const ChecklistItemKind = z.enum([
   'navigation',
   'content',
@@ -62,6 +86,7 @@ export const ChecklistItemKind = z.enum([
 ])
 export type ChecklistItemKind = z.infer<typeof ChecklistItemKind>
 
+/** Single verifiable test objective within a `TestScope` checklist, tracking status, risk, and evidence step IDs. */
 export const ChecklistItem = z.object({
   id: z.string(),
   area: z.enum([
@@ -84,6 +109,7 @@ export const ChecklistItem = z.object({
 })
 export type ChecklistItem = z.infer<typeof ChecklistItem>
 
+/** Structured autonomous test plan defining the goal, start path, allowed URL prefixes, and checklist items. */
 export const TestScope = z.object({
   goal: z.string(),
   startPath: z.string(),
@@ -94,12 +120,15 @@ export const TestScope = z.object({
 })
 export type TestScope = z.infer<typeof TestScope>
 
+/** High-level domain category of a detected or model-reported defect. */
 export const FindingCategory = z.enum(['functional', 'form_validation', 'console_network', 'ui_accessibility'])
 export type FindingCategory = z.infer<typeof FindingCategory>
 
+/** Severity tier for defects and anomalies surfaced during a run. */
 export const FindingSeverity = z.enum(['critical', 'major', 'minor', 'info'])
 export type FindingSeverity = z.infer<typeof FindingSeverity>
 
+/** Issue payload reported directly by the LLM decision step when observing functional or UI defects. */
 export const ModelReportedIssue = z.object({
   category: FindingCategory,
   severity: FindingSeverity,
@@ -108,6 +137,7 @@ export const ModelReportedIssue = z.object({
 })
 export type ModelReportedIssue = z.infer<typeof ModelReportedIssue>
 
+/** Validated single-turn LLM decision specifying reasoning, 1-8 actions, post-step expectation, checklist updates, and issues. */
 export const AgentDecision = z.object({
   thought: z.string().max(300),
   checklistItemId: z.string().optional(),
@@ -126,6 +156,10 @@ export const AgentDecision = z.object({
 })
 export type AgentDecision = z.infer<typeof AgentDecision>
 
+/**
+ * Flat object representation of `AgentAction` used for structured LLM JSON generation schemas
+ * (such as Gemini `responseJsonSchema`) that do not support `discriminatedUnion` natively.
+ */
 export const AgentActionWire = z.object({
   type: z.enum([
     'click',
@@ -162,10 +196,12 @@ export const AgentActionWire = z.object({
   length: z.number().int().optional(),
 })
 
+/** Wire-format `AgentDecision` schema substituting `AgentActionWire` before strict `AgentDecision` parsing. */
 export const AgentDecisionWire = AgentDecision.extend({
   actions: z.array(AgentActionWire).min(1).max(8),
 })
 
+/** Deduplicated defect or anomaly recorded by a passive detector, step verifier, or LLM decision. */
 export const Finding = z.object({
   id: z.string(),
   category: FindingCategory,
@@ -187,6 +223,7 @@ export const Finding = z.object({
 })
 export type Finding = z.infer<typeof Finding>
 
+/** Step, wall-clock, per-item, and optional token ceilings bounding an autonomous run. */
 export const AutonomousBudget = z.object({
   maxSteps: z.number().int().default(60),
   maxStepsPerItem: z.number().int().default(8),
@@ -195,6 +232,7 @@ export const AutonomousBudget = z.object({
 })
 export type AutonomousBudget = z.infer<typeof AutonomousBudget>
 
+/** Destructive and mutating action guardrails controlling blocking, approval prompts, and allowlists. */
 export const SafetyConfig = z.object({
   allowDestructive: z.boolean().default(false),
   destructiveMode: z.enum(['block', 'ask_approval', 'allow']).default('ask_approval'),
@@ -203,6 +241,7 @@ export const SafetyConfig = z.object({
 })
 export type SafetyConfig = z.infer<typeof SafetyConfig>
 
+/** Optional per-phase model overrides for scope drafting, step decisions, summaries, and vision calls. */
 export const ModelRoutingConfig = z.object({
   scope: z.string().optional(),
   step: z.string().optional(),
@@ -211,6 +250,7 @@ export const ModelRoutingConfig = z.object({
 })
 export type ModelRoutingConfig = z.infer<typeof ModelRoutingConfig>
 
+/** Top-level configuration governing an autonomous test run's goal, budget, safety, vision, viewport, and form audit mode. */
 export const AutonomousConfig = z.object({
   goal: z.string().min(3).max(500),
   startPath: z.string().optional(),
@@ -224,6 +264,7 @@ export const AutonomousConfig = z.object({
 })
 export type AutonomousConfig = z.infer<typeof AutonomousConfig>
 
+/** Resilient Playwright selector descriptor persisted with recorded steps for deterministic replay/export. */
 export const RecordedLocator = z.discriminatedUnion('strategy', [
   z.object({
     strategy: z.literal('role'),
@@ -237,6 +278,7 @@ export const RecordedLocator = z.discriminatedUnion('strategy', [
 ])
 export type RecordedLocator = z.infer<typeof RecordedLocator>
 
+/** Replayable step record capturing the executed action, locator, expectation verdict, mutation flag, and video timestamp. */
 export const RecordedStep = z.object({
   stepId: z.string(),
   url: z.string(),
@@ -250,6 +292,7 @@ export const RecordedStep = z.object({
 })
 export type RecordedStep = z.infer<typeof RecordedStep>
 
+/** Human-in-the-loop prompt requesting operator approval before executing a destructive action. */
 export const ApprovalPrompt = z.object({
   approvalId: z.string(),
   runId: z.string(),
@@ -264,6 +307,7 @@ export const ApprovalPrompt = z.object({
 })
 export type ApprovalPrompt = z.infer<typeof ApprovalPrompt>
 
+/** Non-sensitive summary of a stored website credential presented in a `CredentialPrompt`. */
 export const SavedCredentialOption = z.object({
   id: z.string(),
   roleName: z.string(),
@@ -271,6 +315,7 @@ export const SavedCredentialOption = z.object({
 })
 export type SavedCredentialOption = z.infer<typeof SavedCredentialOption>
 
+/** Real-time prompt asking the user to select, enter, or skip login/registration credentials during a paused run. */
 export const CredentialPrompt = z.object({
   requestId: z.string(),
   runId: z.string(),
@@ -292,6 +337,7 @@ export const CredentialPrompt = z.object({
 })
 export type CredentialPrompt = z.infer<typeof CredentialPrompt>
 
+/** Operator reply resolving a `CredentialPrompt` (saved selection, custom credentials, dummy data, or cancel). */
 export const CredentialResponse = z.object({
   action: z.enum(['use_saved', 'use_custom', 'use_dummy', 'cancel']),
   credentialId: z.string().optional(),
@@ -302,6 +348,7 @@ export const CredentialResponse = z.object({
 })
 export type CredentialResponse = z.infer<typeof CredentialResponse>
 
+/** Real-time prompt requesting a one-time verification/MFA code from the operator during an auth challenge. */
 export const OtpPrompt = z.object({
   requestId: z.string(),
   runId: z.string(),
@@ -317,12 +364,14 @@ export const OtpPrompt = z.object({
 })
 export type OtpPrompt = z.infer<typeof OtpPrompt>
 
+/** Operator reply submitting an OTP code or cancelling an `OtpPrompt`. */
 export const OtpResponse = z.object({
   action: z.enum(['submit', 'cancel']),
   code: z.string().trim().min(1).max(16).optional(),
 })
 export type OtpResponse = z.infer<typeof OtpResponse>
 
+/** Newly registered account credentials captured during a registration flow for optional persistence. */
 export interface CapturedRegistrationCredential {
   username: string
   password: string
@@ -330,6 +379,7 @@ export interface CapturedRegistrationCredential {
   sourceUrl: string
 }
 
+/** Detected empty UI section paired with an optional create/populate CTA element (`triggerId`/`triggerLabel`). */
 export interface EmptySectionGap {
   section: string
   indicator: string
@@ -337,6 +387,7 @@ export interface EmptySectionGap {
   triggerLabel?: string
 }
 
+/** Exhaustive enumeration of terminal exit reasons explaining why an autonomous run stopped. */
 export const TerminationReason = z.enum([
   'goal_complete',
   'finished_with_open_items',

@@ -1,3 +1,25 @@
+/**
+ * @file Unified LLM Provider Layer, Structured Generation Engine, and Retry Pipeline (`@web-tester/ai`)
+ *
+ * **Purpose:**
+ * Implements the provider-agnostic `LLMProvider` abstraction (`OllamaProvider` and `GeminiProvider`),
+ * model routing resolution, automatic exponential/rate-limit backoff retries, Gemini multi-key failover,
+ * and schema-validated structured JSON generation with single-turn repair.
+ *
+ * **Key Contents:**
+ * - Core contracts: `ChatMsg`, `ChatOptions`, `ChatResponse`, `LLMCapabilities`, `StructuredRequest`, `StructuredResult`, `LLMProvider`.
+ * - Routing & JSON helpers: `resolveModel`, `extractJson`, `GenerationError`, `GenerationErrorCode`.
+ * - Provider implementations: `OllamaProvider`, `GeminiProvider` (with `GeminiKeyEntry`, `GeminiUsageEvent`, `GeminiProviderOptions`, `GeminiModelsResult`).
+ * - Internal resilience & schema helpers: `parseRateLimitDelayMs`, `withRetry`, `normalizeChatOpts`, `isSupportedGeminiChatModel`, `simplifyForGeminiSchema`, `clampStr`, `clampStructuredOutput`, `runStructuredGeneration`.
+ * - Re-exports all autonomous agent modules from `./agent`.
+ *
+ * **How It Works:**
+ * Callers invoke `provider.generateStructured(req)` or `provider.chat(messages, opts)`. `runStructuredGeneration`
+ * converts the target Zod schema (or `wireSchema`) into JSON Schema, strips unsupported keywords for Gemini,
+ * resolves phase-specific or vision models via `resolveModel`, clamps oversized string/array fields, parses with Zod,
+ * and performs one automatic repair turn if initial validation fails. Underlying HTTP calls run inside `withRetry`
+ * and (for Gemini) rotate across healthy API keys while tracking rate-limit cooldowns and usage telemetry.
+ */
 import {
   type ModelRoutingConfig,
   type ProviderKind,
@@ -46,6 +68,20 @@ export interface StructuredRequest<T> {
   signal?: AbortSignal
 }
 
+/**
+ * Selects the effective model name for a structured LLM request based on routing rules and image presence.
+ *
+ * **Working:**
+ * 1. If `hasImages` is `true` and `routing.vision` is configured, returns `routing.vision`.
+ * 2. Otherwise, if a phase-specific override `routing[purpose]` exists, returns it.
+ * 3. Falls back to `fallbackModel` (or `undefined` so the provider uses its default model).
+ *
+ * @param routing - Optional per-phase model routing table (`scope`, `step`, `summary`, `vision`).
+ * @param purpose - Pipeline stage issuing the request.
+ * @param hasImages - Whether inline visual screenshot data is attached to the request.
+ * @param fallbackModel - Optional explicit model override when no routing entry matches.
+ * @returns Resolved model identifier, or `undefined` to defer to the provider's `defaultModel`.
+ */
 export function resolveModel(
   routing: ModelRoutingConfig | undefined,
   purpose: 'scope' | 'step' | 'summary',
@@ -71,6 +107,17 @@ export interface LLMProvider {
   listModels(): Promise<string[]>
 }
 
+/**
+ * Extracts and parses a JSON object from raw LLM text output, tolerating Markdown code fences or surrounding prose.
+ *
+ * **Working:**
+ * 1. Trims whitespace and strips leading ```` ```json ```` / trailing ```` ``` ```` fences.
+ * 2. Attempts a direct `JSON.parse` on the cleaned string.
+ * 3. On failure, slices from the first `{` to the last `}` and parses that substring, or throws `SyntaxError` if none exists.
+ *
+ * @param text - Raw text returned by an LLM chat completion.
+ * @returns Parsed JavaScript value extracted from the JSON payload.
+ */
 export function extractJson(text: string): unknown {
   const trimmed = text
     .trim()
@@ -86,6 +133,7 @@ export function extractJson(text: string): unknown {
   }
 }
 
+/** Standardized error classification codes emitted by LLM providers and structured generation. */
 export type GenerationErrorCode =
   | 'SCHEMA_REPAIR_EXHAUSTED'
   | 'PROVIDER_AUTH'
@@ -96,9 +144,19 @@ export type GenerationErrorCode =
   | 'TIMEOUT'
   | 'PROVIDER_ERROR'
 
+/** Typed error thrown when LLM generation fails due to provider HTTP status, safety blocks, truncation, or exhausted schema repair. */
 export class GenerationError extends Error {
   readonly code: GenerationErrorCode
 
+  /**
+   * Creates a typed `GenerationError`.
+   *
+   * **Working:**
+   * Passes `message` to `Error`, sets `this.name = 'GenerationError'`, and attaches the machine-readable `code`.
+   *
+   * @param code - Standardized `GenerationErrorCode` classifying the failure.
+   * @param message - Human-readable diagnostic detail.
+   */
   constructor(code: GenerationErrorCode, message: string) {
     super(message)
     this.name = 'GenerationError'
@@ -106,6 +164,17 @@ export class GenerationError extends Error {
   }
 }
 
+/**
+ * Parses an upstream rate-limit error string to determine an appropriate cooldown delay in milliseconds.
+ *
+ * **Working:**
+ * 1. Matches `"retry in/after Xs"` or `"retryDelay": "Xs"` patterns in `msg`.
+ * 2. Converts matched seconds to ms, adds a 1s buffer, and clamps between `5_000` ms and `35_000` ms.
+ * 3. Defaults to `16_000` ms when no explicit retry duration is present.
+ *
+ * @param msg - Raw or parsed error detail from the LLM provider.
+ * @returns Cooldown duration in milliseconds.
+ */
 function parseRateLimitDelayMs(msg: string): number {
   const m = msg.match(/retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s/i) || msg.match(/"retryDelay"\s*:\s*"(\d+)s"/i)
   if (m) {
@@ -114,6 +183,20 @@ function parseRateLimitDelayMs(msg: string): number {
   return 16_000
 }
 
+/**
+ * Executes an async operation with abort-aware retries for transient errors (`err.retryable === true`).
+ *
+ * **Working:**
+ * 1. Checks `signal?.throwIfAborted()` before each attempt and invokes `fn()`.
+ * 2. Re-throws immediately on `AbortError`, non-retryable errors, or once `attempt >= maxRetries`.
+ * 3. Computes wait time using `parseRateLimitDelayMs` for `PROVIDER_RATE_LIMIT` or capped exponential backoff with jitter (`<= 8000` ms).
+ * 4. Sleeps in an abort-listener-wrapped timer before retrying.
+ *
+ * @param fn - Async operation to execute.
+ * @param signal - Optional `AbortSignal` to cancel in-flight or waiting retries immediately.
+ * @param maxRetries - Maximum retry attempts after the initial call (defaults to `3`).
+ * @returns Resolved result of `fn()`.
+ */
 async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal, maxRetries = 3): Promise<T> {
   let attempt = 0
   while (true) {
@@ -145,10 +228,22 @@ async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal, maxRetri
   }
 }
 
+/**
+ * Normalizes flexible `chat()` options (either a model name string or a `ChatOptions` object) into a `ChatOptions` object.
+ *
+ * **Working:**
+ * Wraps a string argument as `{ model: opts }` or returns `opts ?? {}`.
+ *
+ * @param opts - Optional `ChatOptions` object or shorthand model name string.
+ * @returns Normalized `ChatOptions` object.
+ */
 function normalizeChatOpts(opts?: ChatOptions | string): ChatOptions {
   return typeof opts === 'string' ? { model: opts } : (opts ?? {})
 }
 
+/**
+ * Local/self-hosted Ollama `LLMProvider` implementation using the `/api/chat` and `/api/tags` HTTP endpoints.
+ */
 export class OllamaProvider implements LLMProvider {
   readonly kind: ProviderKind = 'ollama'
   readonly capabilities: LLMCapabilities = {
@@ -159,15 +254,46 @@ export class OllamaProvider implements LLMProvider {
   private baseUrl: string
   private defaultModel: string
 
+  /**
+   * Initializes an `OllamaProvider` targeting a specific Ollama server URL and default model tag.
+   *
+   * **Working:**
+   * Stores `baseUrl` and `defaultModel` while deriving vision support and context window size from `OLLAMA_VISION_MODEL` and `OLLAMA_NUM_CTX`.
+   *
+   * @param baseUrl - Base HTTP URL of the Ollama server (e.g., `http://127.0.0.1:11434`).
+   * @param defaultModel - Default Ollama model tag used when a call omits `opts.model`.
+   */
   constructor(baseUrl: string, defaultModel: string) {
     this.baseUrl = baseUrl
     this.defaultModel = defaultModel
   }
 
+  /**
+   * Generates a Zod-validated structured JSON response via `runStructuredGeneration`.
+   *
+   * **Working:**
+   * Delegates directly to `runStructuredGeneration(this, req)`.
+   *
+   * @param req - Structured generation parameters, prompts, and target Zod schema.
+   * @returns Validated data payload and accumulated token usage.
+   */
   async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResult<T>> {
     return runStructuredGeneration(this, req)
   }
 
+  /**
+   * Sends a non-streaming chat completion request to Ollama's `/api/chat` endpoint with JSON formatting and automatic retries.
+   *
+   * **Working:**
+   * 1. Normalizes options, strips any `ollama/` prefix from the model name, and configures timeout/context limits.
+   * 2. Attaches base64 images to the final user message when vision capability is enabled.
+   * 3. POSTs to `/api/chat` inside `withRetry`, flagging network failures and HTTP 5xx responses as `retryable: true`.
+   * 4. Returns message content along with `prompt_eval_count` and `eval_count` token metrics.
+   *
+   * @param messages - Ordered conversation messages (`system`, `user`, `assistant`).
+   * @param optsOrModel - Optional `ChatOptions` or model override string.
+   * @returns Normalized `ChatResponse` containing model output text and token counts.
+   */
   async chat(messages: ChatMsg[], optsOrModel?: ChatOptions | string): Promise<ChatResponse> {
     const opts = normalizeChatOpts(optsOrModel)
     const model = (opts.model || this.defaultModel).replace(/^ollama\//, '')
@@ -229,6 +355,14 @@ export class OllamaProvider implements LLMProvider {
     }, opts.signal)
   }
 
+  /**
+   * Probes Ollama server reachability via `GET /api/tags` with a 5-second timeout.
+   *
+   * **Working:**
+   * Measures round-trip latency to `/api/tags`, returning `{ ok, latencyMs, detail }` without throwing on network errors.
+   *
+   * @returns Health status, elapsed latency in ms, and status detail string.
+   */
   async health() {
     const start = Date.now()
     try {
@@ -239,6 +373,14 @@ export class OllamaProvider implements LLMProvider {
     }
   }
 
+  /**
+   * Fetches locally installed model tags from Ollama's `/api/tags` endpoint.
+   *
+   * **Working:**
+   * Queries `/api/tags` with a 5s timeout; returns an empty array on non-OK HTTP status or maps `data.models[].name`.
+   *
+   * @returns Array of installed Ollama model names.
+   */
   async listModels(): Promise<string[]> {
     const res = await fetch(`${this.baseUrl}/api/tags`, { signal: AbortSignal.timeout(5000) })
     if (!res.ok) return []
@@ -282,6 +424,17 @@ const GEMINI_FALLBACK_MODELS = [
   'gemini-pro-latest',
 ]
 
+/**
+ * Filters a raw Gemini `/v1beta/models` catalog entry down to supported general-purpose `gemini-*` chat models.
+ *
+ * **Working:**
+ * 1. Verifies `supportedGenerationMethods` includes `'generateContent'`.
+ * 2. Strips any `models/` prefix and requires a `'gemini-'` prefix.
+ * 3. Excludes specialized non-chat variants (`tts`, `image`, `audio`, `embedding`, `robotics`, `native-audio`, `computer-use`).
+ *
+ * @param m - Raw model descriptor returned by the Google Generative Language API.
+ * @returns Normalized model name string if compatible, or `null` otherwise.
+ */
 function isSupportedGeminiChatModel(m: any): string | null {
   const methods = m?.supportedGenerationMethods
   if (!Array.isArray(methods) || !methods.includes('generateContent')) return null
@@ -291,6 +444,10 @@ function isSupportedGeminiChatModel(m: any): string | null {
   return name
 }
 
+/**
+ * Google Gemini `LLMProvider` implementation supporting native JSON Schema output, multimodal vision,
+ * multi-key rotation/cooldown failover, and per-request usage telemetry hooks.
+ */
 export class GeminiProvider implements LLMProvider {
   readonly kind: ProviderKind = 'gemini'
   readonly capabilities: LLMCapabilities = {
@@ -304,6 +461,17 @@ export class GeminiProvider implements LLMProvider {
   private cooldownUntil = new Map<string, number>()
   private disabledKeys = new Set<string>()
 
+  /**
+   * Initializes a `GeminiProvider` with either a single API key string or an ordered list of main/backup `GeminiKeyEntry` slots.
+   *
+   * **Working:**
+   * Trims and filters non-empty API keys (assigning `id: 'main'` for a single string key), stores `defaultModel`,
+   * and registers the optional `opts.onUsage` callback.
+   *
+   * @param apiKeyOrKeys - Single Gemini API key string or array of `{ id, key }` entries.
+   * @param defaultModel - Default Gemini model identifier used when requests omit `model`.
+   * @param opts - Optional provider hooks such as `onUsage` telemetry reporting.
+   */
   constructor(
     apiKeyOrKeys: string | GeminiKeyEntry[],
     defaultModel: string,
@@ -321,6 +489,14 @@ export class GeminiProvider implements LLMProvider {
     this.onUsage = opts?.onUsage
   }
 
+  /**
+   * Safely dispatches a `GeminiUsageEvent` to `this.onUsage`, swallowing synchronous or asynchronous hook errors.
+   *
+   * **Working:**
+   * Invokes `this.onUsage(ev)` inside a `try/catch` and attaches a no-op `.catch()` if a Promise is returned.
+   *
+   * @param ev - Usage event payload recording key ID, token counts, model, and request status.
+   */
   private emitUsage(ev: GeminiUsageEvent) {
     if (!this.onUsage) return
     try {
@@ -333,6 +509,16 @@ export class GeminiProvider implements LLMProvider {
     }
   }
 
+  /**
+   * Returns non-disabled API keys ordered by availability (immediately ready keys first, otherwise earliest cooldown expiry).
+   *
+   * **Working:**
+   * 1. Excludes keys flagged in `this.disabledKeys` due to authentication failures.
+   * 2. Prefers keys whose `cooldownUntil` timestamp is `<= Date.now()`.
+   * 3. If all enabled keys are cooling down, sorts them ascending by `cooldownUntil`.
+   *
+   * @returns Ordered candidate `GeminiKeyEntry` array for the next request attempt.
+   */
   private getOrderedCandidateKeys(): GeminiKeyEntry[] {
     const now = Date.now()
     const enabled = this.keys.filter((k) => !this.disabledKeys.has(k.id))
@@ -343,10 +529,32 @@ export class GeminiProvider implements LLMProvider {
     )
   }
 
+  /**
+   * Generates a Zod-validated structured JSON response via `runStructuredGeneration`.
+   *
+   * **Working:**
+   * Delegates directly to `runStructuredGeneration(this, req)`.
+   *
+   * @param req - Structured generation parameters, prompts, and target Zod schema.
+   * @returns Validated data payload and accumulated token usage.
+   */
   async generateStructured<T>(req: StructuredRequest<T>): Promise<StructuredResult<T>> {
     return runStructuredGeneration(this, req)
   }
 
+  /**
+   * Executes a Gemini `generateContent` request with native JSON output, optional inline JPEG images, key rotation, and retries.
+   *
+   * **Working:**
+   * 1. Separates any `system` prompt into `systemInstruction` and maps user/assistant messages (attaching `inlineData` images to the final user turn).
+   * 2. Iterates through `getOrderedCandidateKeys()` inside `withRetry(..., 2)`.
+   * 3. On HTTP errors, classifies auth failures (disabling that key), rate limits (setting per-key `cooldownUntil`), 5xx errors (rotating/retrying), or fatal 4xx errors; emits usage telemetry for each outcome.
+   * 4. Validates safety/block feedback and `MAX_TOKENS` truncation, filters out internal `thought` parts, and returns concatenated text plus token usage.
+   *
+   * @param messages - Conversation messages (`system`, `user`, `assistant`).
+   * @param optsOrModel - Optional `ChatOptions` (including `jsonSchema` and `images`) or model string.
+   * @returns Normalized `ChatResponse` with output text and prompt/candidate+thought token totals.
+   */
   async chat(messages: ChatMsg[], optsOrModel?: ChatOptions | string): Promise<ChatResponse> {
     if (this.keys.length === 0) throw new GenerationError('PROVIDER_AUTH', 'Gemini API key not configured')
     const opts = normalizeChatOpts(optsOrModel)
@@ -529,6 +737,16 @@ export class GeminiProvider implements LLMProvider {
     )
   }
 
+  /**
+   * Checks health across all configured Gemini API keys in parallel via `GET /v1beta/models`.
+   *
+   * **Working:**
+   * 1. Returns `{ ok: false, detail: 'Missing API key' }` immediately when no keys are configured.
+   * 2. Probes `/v1beta/models` (5s timeout) concurrently for every key slot.
+   * 3. Reports `ok: true` if at least one key succeeds, noting whether the main key or a backup key is active.
+   *
+   * @returns Aggregated health flag, elapsed latency in ms, and human-readable key status detail.
+   */
   async health() {
     const start = Date.now()
     if (this.keys.length === 0) return { ok: false, latencyMs: 0, detail: 'Missing API key' }
@@ -561,6 +779,16 @@ export class GeminiProvider implements LLMProvider {
     return { ok: false, latencyMs, detail: results[0]?.detail || 'Connection failed' }
   }
 
+  /**
+   * Lists supported Gemini chat models along with the catalog resolution source (`live`, `fallback`, or `unconfigured`).
+   *
+   * **Working:**
+   * 1. Returns `GEMINI_FALLBACK_MODELS` with `source: 'unconfigured'` if no API keys exist.
+   * 2. Queries `/v1beta/models` across all keys in parallel, filtering results with `isSupportedGeminiChatModel`.
+   * 3. Returns deduplicated live models (`source: 'live'`) when non-empty, or `GEMINI_FALLBACK_MODELS` (`source: 'fallback'`) on failure.
+   *
+   * @returns `GeminiModelsResult` containing model names and resolution source.
+   */
   async listModelsDetailed(): Promise<GeminiModelsResult> {
     if (this.keys.length === 0) {
       return { models: GEMINI_FALLBACK_MODELS, source: 'unconfigured' }
@@ -592,12 +820,30 @@ export class GeminiProvider implements LLMProvider {
     return { models: GEMINI_FALLBACK_MODELS, source: 'fallback' }
   }
 
+  /**
+   * Convenience wrapper returning just the array of available Gemini chat model names.
+   *
+   * **Working:**
+   * Calls `this.listModelsDetailed()` and returns `res.models`.
+   *
+   * @returns Array of Gemini model name strings.
+   */
   async listModels(): Promise<string[]> {
     const res = await this.listModelsDetailed()
     return res.models
   }
 }
 
+/**
+ * Recursively strips JSON Schema keywords unsupported by Gemini's `responseJsonSchema` validator.
+ *
+ * **Working:**
+ * Traverses arrays and plain objects, omitting `$schema`, `additionalProperties`, `maxItems`, `minItems`,
+ * `maxLength`, `minLength`, `pattern`, and `default` while preserving structural types, properties, and enums.
+ *
+ * @param node - Arbitrary JSON Schema node produced by `zodToJsonSchema`.
+ * @returns Sanitized JSON Schema node accepted by Gemini `generationConfig.responseJsonSchema`.
+ */
 function simplifyForGeminiSchema(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(simplifyForGeminiSchema)
   if (!node || typeof node !== 'object') return node
@@ -620,6 +866,17 @@ function simplifyForGeminiSchema(node: unknown): unknown {
   return out
 }
 
+/**
+ * Truncates a string value cleanly on a word boundary when possible so it fits within `max` characters.
+ *
+ * **Working:**
+ * Coerces `val` to a string, returns as-is if `<= max`, or cuts at `max` and backs up to the last space
+ * if that space falls past 55% of `max`.
+ *
+ * @param val - Input value to coerce and clamp.
+ * @param max - Maximum allowed character length.
+ * @returns Clamped string of length `<= max`.
+ */
 function clampStr(val: unknown, max: number): string {
   const s = typeof val === 'string' ? val : String(val ?? '')
   if (s.length <= max) return s
@@ -628,6 +885,17 @@ function clampStr(val: unknown, max: number): string {
   return lastSpace > max * 0.55 ? cut.slice(0, lastSpace).trimEnd() : cut
 }
 
+/**
+ * Mutates a raw parsed LLM JSON object in-place to enforce string length caps, array bounds, and path sanity
+ * before strict Zod validation runs (compensating for constraints stripped by `simplifyForGeminiSchema`).
+ *
+ * **Working:**
+ * Sanitizes `startPath` (defaulting invalid values to `'/'`) and clamps known fields across `AgentDecision`,
+ * `TestScope`, and `RunOverviewSummary` (`thought`, `expect.text`, `actions`, `itemUpdates`, `reportedIssues`,
+ * `items`, `headline`, `plainSummary`, `nextStep`, `achieved`, and `issue`).
+ *
+ * @param raw - Parsed JSON object returned by `extractJson`.
+ */
 function clampStructuredOutput(raw: any): void {
   if (!raw || typeof raw !== 'object') return
   if (typeof raw.startPath === 'string') {
@@ -694,6 +962,19 @@ function clampStructuredOutput(raw: any): void {
   }
 }
 
+/**
+ * Executes a schema-guided LLM call with normalization, Zod validation, and up to one automatic self-repair turn.
+ *
+ * **Working:**
+ * 1. Converts `req.wireSchema ?? req.schema` to JSON Schema (`$refStrategy: 'none'`), simplifying keywords when `provider.kind === 'gemini'`.
+ * 2. Resolves the target model via `resolveModel` and runs up to 2 attempts (`attempt = 0` includes images; `attempt = 1` sends validation errors for JSON repair).
+ * 3. Parses JSON via `extractJson`, normalizes common `select` action field aliases (`value`/`label`/`text` -> `option`), applies `clampStructuredOutput`, and validates against `req.schema.safeParse`.
+ * 4. Returns `{ data, usage }` on success or throws `GenerationError('SCHEMA_REPAIR_EXHAUSTED', ...)` after two failed attempts.
+ *
+ * @param provider - Active `LLMProvider` instance (`OllamaProvider` or `GeminiProvider`).
+ * @param req - Structured generation request descriptor.
+ * @returns Validated output matching `req.schema` and summed input/output token counts.
+ */
 async function runStructuredGeneration<T>(
   provider: LLMProvider,
   req: StructuredRequest<T>

@@ -1,5 +1,24 @@
+/**
+ * @file Playwright Console, PageError, Native Dialog, and HTTP Request Telemetry Collector
+ *
+ * **Purpose:**
+ * Attaches listeners to a Playwright `Page` to capture console errors, uncaught page errors, native browser
+ * `alert`/`confirm` dialogs (auto-dismissing destructive confirms unless approved), and same-origin/third-party HTTP telemetry.
+ *
+ * **Key Contents:**
+ * - Interfaces: `TelemetryRequestEntry`, `TelemetrySnapshot`, `TelemetryCollector`.
+ * - `normalizeOrigin`: Canonicalizes URLs by protocol + lowercase host (normalizing `www.` and `127.0.0.1`).
+ * - `attachTelemetry`: Registers `dialog`, `console`, `pageerror`, `request`, `response`, and `requestfailed` listeners
+ *   and returns `drain()`, `window()`, and `setApprovedDestructiveWindow()`.
+ *
+ * **How It Works:**
+ * `autonomousRunner.ts` attaches telemetry per active page. Before executing an action, it calls `drain()` to reset
+ * per-step buffers, toggles `setApprovedDestructiveWindow(true)` around approved destructive clicks, and queries
+ * `window(start, end, origin)` after execution to inspect `fetch`/`xhr`/`document` responses tied to that action.
+ */
 import type { Page, Request } from 'playwright'
 
+/** Recorded network request metadata stored in the rolling `requestLog` ring buffer. */
 export interface TelemetryRequestEntry {
   method: string
   url: string
@@ -9,6 +28,7 @@ export interface TelemetryRequestEntry {
   startedAt: number
 }
 
+/** Per-step buffered telemetry returned and cleared by `TelemetryCollector.drain()`. */
 export interface TelemetrySnapshot {
   consoleErrors: string[]
   failedRequests: Array<{
@@ -22,12 +42,22 @@ export interface TelemetrySnapshot {
   dialogMessages: string[]
 }
 
+/** Handle exposing step-level telemetry draining, time-windowed request queries, and destructive dialog approval state. */
 export interface TelemetryCollector {
   drain(): TelemetrySnapshot
   window(startMs: number, endMs: number, baseOrigin?: string): TelemetryRequestEntry[]
   setApprovedDestructiveWindow(active: boolean): void
 }
 
+/**
+ * Normalizes an HTTP(S) URL string to its canonical `protocol//host` origin (`www.` stripped, `127.0.0.1` -> `localhost`).
+ *
+ * **Working:**
+ * Parses `urlStr`, rejects non-HTTP(S) schemes, normalizes host, and returns `''` on invalid URLs.
+ *
+ * @param urlStr - URL string to normalize.
+ * @returns Canonical origin string, or `''` if invalid or non-HTTP(S).
+ */
 export function normalizeOrigin(urlStr: string): string {
   try {
     const u = new URL(urlStr)
@@ -47,6 +77,20 @@ const DESTRUCTIVE_DIALOG_RE =
 
 const MAX_REQUEST_LOG = 300
 
+/**
+ * Attaches console, pageerror, dialog, and network listeners to a Playwright `Page` and returns a `TelemetryCollector`.
+ *
+ * **Working:**
+ * 1. Maintains a bounded (`MAX_REQUEST_LOG = 300`) ring buffer of `TelemetryRequestEntry` records indexed via a `WeakMap<Request, TelemetryRequestEntry>`.
+ * 2. Handles native `dialog` events: accepts `alert` and non-destructive `confirm` dialogs (or destructive ones during `approvedDestructiveWindow`), dismissing others and logging their text.
+ * 3. Captures `console.error` (ignoring `ERR_BLOCKED_BY_CLIENT` from `installGuard`) and uncaught `pageerror` events.
+ * 4. Records HTTP `>= 400` responses and non-aborted `requestfailed` (`status = 0`) events into `failedRequests`.
+ * 5. Exposes `drain()` (returns and clears buffers), `window(startMs, endMs, overrideOrigin)` (queries same-origin `fetch`/`xhr`/`document` requests), and `setApprovedDestructiveWindow()`.
+ *
+ * @param page - Playwright `Page` to instrument.
+ * @param baseOrigin - Optional baseline origin used to compute `sameOrigin` flags.
+ * @returns `TelemetryCollector` interface bound to `page`.
+ */
 export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryCollector {
   let consoleErrors: string[] = []
   let failedRequests: TelemetrySnapshot['failedRequests'] = []

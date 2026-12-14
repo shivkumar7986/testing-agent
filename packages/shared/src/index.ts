@@ -1,23 +1,47 @@
+/**
+ * @file Shared Core Schemas, API Contracts, and Utility Helpers (`@web-tester/shared`)
+ *
+ * **Purpose:**
+ * Centralizes cross-package Zod validation schemas, TypeScript domain types, secret-key normalization,
+ * and AI provider summary interfaces shared between `packages/ai`, `packages/executor`, `apps/api`, and `apps/web`.
+ *
+ * **Key Contents:**
+ * - Core enums: `PlatformRoleSchema`, `EnvironmentSchema`, `ProviderKindSchema`, `PrioritySchema`.
+ * - REST request schemas: `LoginBodySchema`, `CreateWebsiteSchema`, `UpdateWebsiteSchema`, `CreateTaskSchema`.
+ * - Helper function: `secretKey` for normalizing role names into safe secret identifiers.
+ * - Provider DTOs: `ProviderKeySummary`, `GeminiUsageSummary`, `AiProviderSummary`, `GeminiModelsResponse`.
+ * - Re-exports all autonomous agent and run overview contracts from `./agent` and `./overview`.
+ *
+ * **How It Works:**
+ * Consumers import runtime Zod schemas to validate incoming API payloads or configuration objects,
+ * while inferring static TypeScript types from those schemas to maintain end-to-end type alignment.
+ */
 import { z } from 'zod'
 import { AutonomousConfig } from './agent'
 
+/** Supported user roles within the testing platform. */
 export const PlatformRoleSchema = z.enum(['admin', 'qa_lead', 'qa_engineer'])
 export type PlatformRole = z.infer<typeof PlatformRoleSchema>
 
+/** Target deployment environments for registered websites. */
 export const EnvironmentSchema = z.enum(['dev', 'staging', 'qa', 'production'])
 export type Environment = z.infer<typeof EnvironmentSchema>
 
+/** Supported LLM provider backends. */
 export const ProviderKindSchema = z.enum(['ollama', 'gemini'])
 export type ProviderKind = z.infer<typeof ProviderKindSchema>
 
+/** Standard task and rule priority levels. */
 export const PrioritySchema = z.enum(['high', 'medium', 'low'])
 export type Priority = z.infer<typeof PrioritySchema>
 
+/** Validation schema for platform user login credentials. */
 export const LoginBodySchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
 })
 
+/** Validation schema for registering a new target website. */
 export const CreateWebsiteSchema = z.object({
   name: z.string().min(2).max(150),
   baseUrl: z.string().url().max(255),
@@ -27,10 +51,15 @@ export const CreateWebsiteSchema = z.object({
   isInternal: z.boolean().optional().default(false),
 })
 
+/** Validation schema for partially updating an existing website, including archive status. */
 export const UpdateWebsiteSchema = CreateWebsiteSchema.partial().extend({
   status: z.enum(['active', 'archived']).optional(),
 })
 
+/**
+ * Validation schema for creating a testing task.
+ * Ensures at least one goal source (`prompt`, `instruction`, or `autonomousConfig.goal`) has >= 5 trimmed characters.
+ */
 export const CreateTaskSchema = z
   .object({
     websiteId: z.string().uuid(),
@@ -57,6 +86,17 @@ export const CreateTaskSchema = z
     }
   })
 
+/**
+ * Normalizes a human-readable role name into a safe, lowercase slug used for secret references (e.g., `secret:<slug>.username`).
+ *
+ * **Working:**
+ * 1. Trims surrounding whitespace and lowercases `roleName`.
+ * 2. Replaces contiguous non-alphanumeric characters (except `_` and `-`) with `-`.
+ * 3. Strips leading or trailing hyphens, falling back to `'user'` if the resulting slug is empty.
+ *
+ * @param roleName - Raw role label (e.g., `"QA Lead"` or `"Dispatcher"`).
+ * @returns Sanitized secret namespace key (e.g., `"qa-lead"` or `"user"`).
+ */
 export function secretKey(roleName: string): string {
   return (
     roleName
@@ -67,6 +107,7 @@ export function secretKey(roleName: string): string {
   )
 }
 
+/** Masked API key metadata and daily usage counters for an AI provider key slot. */
 export interface ProviderKeySummary {
   id: string
   role: 'main' | 'backup'
@@ -78,6 +119,7 @@ export interface ProviderKeySummary {
   lastError?: string
 }
 
+/** Aggregated daily request and token quota metrics for Gemini API usage. */
 export interface GeminiUsageSummary {
   dateKey: string
   totalRequests: number
@@ -86,6 +128,7 @@ export interface GeminiUsageSummary {
   resetsAt: string
 }
 
+/** Public configuration and health summary of a configured AI provider (`ollama` or `gemini`). */
 export interface AiProviderSummary {
   id: string
   kind: ProviderKind
@@ -100,6 +143,7 @@ export interface AiProviderSummary {
   usage?: GeminiUsageSummary
 }
 
+/** Available Gemini model list paired with the resolution source (`live`, `fallback`, or `unconfigured`). */
 export interface GeminiModelsResponse {
   models: string[]
   source: 'live' | 'fallback' | 'unconfigured'

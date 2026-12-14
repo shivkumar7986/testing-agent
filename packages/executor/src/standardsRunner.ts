@@ -1,7 +1,29 @@
+/**
+ * @file Deterministic Form Validation Standards Suite (`standardChecks`)
+ *
+ * **Purpose:**
+ * Executes a non-destructive, automated 10-rule form validation and accessibility audit against the active
+ * page or modal form (`STD-EMPTY`, `STD-PWD-MASK`, `STD-CASE-POLICY`, `STD-MIN-MAX`, `STD-EMAIL`,
+ * `STD-NUMBER-DATE`, `STD-SPACES`, `STD-FILE-TYPE`, `STD-SEMANTIC`, and `STD-WRONG-CREDS`).
+ *
+ * **Key Contents:**
+ * - `StandardCheckResult`: Per-rule outcome payload emitted via `onStep` and returned from `runFormStandardChecks`.
+ * - Page/control helpers: `visibleLocator`, `safeFill`, `safeBlur`, `safeInputValue`, `safeSelectIndex`, `safeSetChecked`, `isSubmitControlDisabled`.
+ * - Feedback exports: `readVisiblePageErrors`, `readVisiblePageError` (delegating to `collectFeedback`).
+ * - Form analysis & validation harness: `detectForm`, `restampStdControls`, `ensureFormAlive`, `dismissAlertPopup`, `checkSubmissionBlocked`, `dummyForField`, `fillValidBaseline`, `runFormStandardChecks`.
+ *
+ * **How It Works:**
+ * `runFormStandardChecks` inventories visible fields, selects, checkboxes, files, and the primary submit control via
+ * `detectForm` (stamping `[data-std-id]` handles). While mutating checks run, a temporary Playwright route handler
+ * intercepts and aborts live same-origin `POST`/`PUT`/`PATCH`/`DELETE` submissions so invalid test data never persists
+ * on the backend. After the 30s-bounded checks finish, `restoreOrResetControls` restores original values/files and
+ * reloads if stuck overlays or navigation occurred.
+ */
 import type { Page, Route } from 'playwright'
 import { EXPLICIT_MODAL_SELECTOR, FALLBACK_MODAL_SELECTOR } from './autonomous/observe'
 import { collectFeedback } from './autonomous/verify'
 
+/** Result record for a single deterministic rule executed by `runFormStandardChecks`. */
 export interface StandardCheckResult {
   ruleId: string
   ruleName: string
@@ -89,10 +111,31 @@ interface BaselineContext {
 const FILL_TIMEOUT_MS = 1500
 const BLUR_TIMEOUT_MS = 1000
 
+/**
+ * Returns a Playwright locator targeting the first visible element matching `selector`.
+ *
+ * **Working:**
+ * Chains `.locator('visible=true').first()` onto `page.locator(selector)`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param selector - CSS or `[data-std-id]` selector string.
+ * @returns Scoped visible-first `Locator`.
+ */
 function visibleLocator(page: Page, selector: string) {
   return page.locator(selector).locator('visible=true').first()
 }
 
+/**
+ * Fills a form input/textarea safely and dispatches `input`, `keyup`, and `change` events so reactive frameworks update state.
+ *
+ * **Working:**
+ * Uses `visibleLocator(page, selector).fill(...)` within `FILL_TIMEOUT_MS`, then dispatches bubbling DOM events; returns `false` on timeout/error.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param selector - Target element selector.
+ * @param value - Text value to fill.
+ * @returns `true` if filling succeeded; `false` otherwise.
+ */
 async function safeFill(page: Page, selector: string, value: string): Promise<boolean> {
   try {
     const loc = visibleLocator(page, selector)
@@ -110,16 +153,46 @@ async function safeFill(page: Page, selector: string, value: string): Promise<bo
   }
 }
 
+/**
+ * Blurs a form control to trigger `onBlur` validation handlers without throwing on stale elements.
+ *
+ * **Working:**
+ * Calls `visibleLocator(page, selector).blur({ timeout: BLUR_TIMEOUT_MS })` and catches errors.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param selector - Target element selector.
+ */
 async function safeBlur(page: Page, selector: string): Promise<void> {
   await visibleLocator(page, selector).blur({ timeout: BLUR_TIMEOUT_MS }).catch(() => {})
 }
 
+/**
+ * Reads the current `.inputValue()` of a visible input or textarea, returning `''` if unavailable.
+ *
+ * **Working:**
+ * Invokes `visibleLocator(page, selector).inputValue({ timeout: BLUR_TIMEOUT_MS })` with a `''` fallback.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param selector - Target element selector.
+ * @returns Current input value string.
+ */
 async function safeInputValue(page: Page, selector: string): Promise<string> {
   return visibleLocator(page, selector)
     .inputValue({ timeout: BLUR_TIMEOUT_MS })
     .catch(() => '')
 }
 
+/**
+ * Selects an `<option>` by index on a `<select>` element, falling back to prototype value setter + DOM events if Playwright fails.
+ *
+ * **Working:**
+ * Attempts `loc.selectOption({ index })`; on failure, sets `sel.options[idx].value` via `HTMLSelectElement.prototype` descriptor and dispatches `input`/`change`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param selector - Target `<select>` selector.
+ * @param index - Zero-based option index to select.
+ * @returns `true` if selection succeeded; `false` on negative index or error.
+ */
 async function safeSelectIndex(page: Page, selector: string, index: number): Promise<boolean> {
   if (index < 0) return false
   try {
@@ -142,6 +215,17 @@ async function safeSelectIndex(page: Page, selector: string, index: number): Pro
   }
 }
 
+/**
+ * Sets a checkbox's checked state, falling back to prototype setter + `input`/`change` events if Playwright's `setChecked` fails.
+ *
+ * **Working:**
+ * Calls `loc.setChecked(checked)` and on catch updates `inp.checked` via `HTMLInputElement.prototype` descriptor when different.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param selector - Target checkbox selector.
+ * @param checked - Desired boolean checked state.
+ * @returns `true` on success; `false` on error.
+ */
 async function safeSetChecked(page: Page, selector: string, checked: boolean): Promise<boolean> {
   try {
     const loc = visibleLocator(page, selector)
@@ -163,6 +247,16 @@ async function safeSetChecked(page: Page, selector: string, checked: boolean): P
   }
 }
 
+/**
+ * Checks whether a submit control is disabled via native `.disabled`, `aria-disabled="true"`, `.disabled` class, or `pointer-events: none`.
+ *
+ * **Working:**
+ * Evaluates disabled indicators in the browser on `visibleLocator(page, submitSelector)`, returning `false` on error.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param submitSelector - Selector for the form's submit button/input.
+ * @returns `true` if the submit control appears disabled.
+ */
 async function isSubmitControlDisabled(page: Page, submitSelector: string): Promise<boolean> {
   return visibleLocator(page, submitSelector)
     .evaluate(
@@ -177,15 +271,48 @@ async function isSubmitControlDisabled(page: Page, submitSelector: string): Prom
     .catch(() => false)
 }
 
+/**
+ * Collects currently visible error banners/alerts/messages from the page using `collectFeedback`.
+ *
+ * **Working:**
+ * Awaits `collectFeedback(page)` and returns its `.errors` array.
+ *
+ * @param page - Active Playwright `Page`.
+ * @returns Array of visible error message strings.
+ */
 export async function readVisiblePageErrors(page: Page): Promise<string[]> {
   return (await collectFeedback(page)).errors
 }
 
+/**
+ * Returns the first visible error message on the page, or `null` if none are present.
+ *
+ * **Working:**
+ * Calls `readVisiblePageErrors(page)` and returns `list[0] || null`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @returns Top visible error string, or `null`.
+ */
 export async function readVisiblePageError(page: Page): Promise<string | null> {
   const list = await readVisiblePageErrors(page)
   return list[0] || null
 }
 
+/**
+ * Inspects the DOM to locate the active target form (or highest-z-index modal), stamp controls with `[data-std-id]`,
+ * classify field kinds, resolve labels/constraints, identify the primary submit button, and summarize semantic inventory.
+ *
+ * **Working:**
+ * 1. Clears prior `[data-std-id]` attributes and locates any open modal (`EXPLICIT_MODAL_SELECTOR` / `FALLBACK_MODAL_SELECTOR` / heuristic overlays).
+ * 2. Resolves `targetForm` while excluding search/nav chrome forms and unrelated "Change Password" cards (unless the goal asks to change password).
+ * 3. Catalogs visible editable inputs/textareas (`fields`), `<select>` controls (`selects`), checkboxes (`checkboxes`), and visible-step file inputs (`files`).
+ * 4. Identifies the primary `submitEl` (skipping OAuth links, auth-switch anchors, and draft/cancel buttons) and builds `SemanticInventory`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param formAgentId - Optional `[data-agent-id]` hint identifying the target form or submit button.
+ * @param goal - Optional task goal text (used to decide whether password-change sections are in scope).
+ * @returns Discovered form metadata, stamped control descriptors, submit selectors, and `SemanticInventory`.
+ */
 async function detectForm(
   page: Page,
   formAgentId?: string,
@@ -1057,6 +1184,15 @@ async function detectForm(
   )
 }
 
+/**
+ * Re-applies `[data-std-id]` attributes using fallback selectors after a React/framework re-render or reload.
+ *
+ * **Working:**
+ * Evaluates in the page and sets `data-std-id` on elements found via non-pseudo `fallbackSelector` values.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param controls - List of `{ stdId, fallbackSelector }` pairs collected during `detectForm`.
+ */
 async function restampStdControls(
   page: Page,
   controls: Array<{ stdId: string; fallbackSelector: string }>
@@ -1072,6 +1208,17 @@ async function restampStdControls(
     .catch(() => {})
 }
 
+/**
+ * Verifies that the inspected form's controls remain mounted and visible, re-stamping `[data-std-id]` handles if needed.
+ *
+ * **Working:**
+ * Checks `fields[0].selector` visibility; if absent, runs `restampStdControls` and re-checks `fields[0]` and remaining fields in the DOM.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param fields - Detected form fields.
+ * @param restampList - Complete list of stamped control descriptors for re-stamping.
+ * @returns `true` if the form is still alive/visible; `false` if unmounted.
+ */
 async function ensureFormAlive(
   page: Page,
   fields: FormField[],
@@ -1102,6 +1249,14 @@ async function ensureFormAlive(
     .catch(() => false)
 }
 
+/**
+ * Dismisses SweetAlert2, jConfirm, or `[role="alertdialog"]` popups triggered during negative validation tests.
+ *
+ * **Working:**
+ * Clicks a visible Cancel/Close button first if present, falling back to the primary confirm button inside the alert dialog.
+ *
+ * @param page - Active Playwright `Page`.
+ */
 async function dismissAlertPopup(page: Page): Promise<void> {
   const safeCancelLoc = page
     .locator(
@@ -1123,6 +1278,23 @@ async function dismissAlertPopup(page: Page): Promise<void> {
   await page.waitForTimeout(150).catch(() => {})
 }
 
+/**
+ * Triggers form submission (or blurs if disabled) and polls for validation feedback, live network interception, or unintended navigation.
+ *
+ * **Working:**
+ * 1. Snapshots pre-submit dialogs and control visual errors (`runSnapEval('pre')`).
+ * 2. Clicks `submitSelector` if enabled (otherwise blurs `targetSelector`).
+ * 3. Polls up to `maxPollMs` for: intercepted mutating network requests, URL navigation, validation alert dialogs,
+ *    native HTML5 validity / `aria-invalid` / inline error text / red border-outline classes, new page errors, or newly disabled submit.
+ * 4. Returns `{ ok: true }` if validation blocked submission, or `{ ok: false }` (reloading/backing out if needed) if the form submitted or advanced despite invalid input.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param submitSelector - Selector for the form's submit control.
+ * @param targetSelector - Selector for the specific control currently under test.
+ * @param startUrl - Baseline page URL prior to testing.
+ * @param opts - Optional baseline context, modal flags, polling wait budget, and network-interception consumer.
+ * @returns Verification result indicating whether invalid input was properly blocked (`ok`), reason text, and recovery flags.
+ */
 async function checkSubmissionBlocked(
   page: Page,
   submitSelector: string,
@@ -1755,6 +1927,15 @@ async function checkSubmissionBlocked(
   }
 }
 
+/**
+ * Generates realistic, constraint-compliant dummy values tailored to a `FormField`'s kind, min/max attributes, and label.
+ *
+ * **Working:**
+ * Switches on `f.kind` (`email`, `password`, `phone`, `date`, `number`, `url`, `textarea`, `text`), honoring `minLength`, `maxLength`, `minAttr`, and `maxAttr` hints.
+ *
+ * @param f - Detected `FormField` descriptor.
+ * @returns Valid synthetic test value string.
+ */
 function dummyForField(f: FormField): string {
   switch (f.kind) {
     case 'email':
@@ -1805,6 +1986,23 @@ function dummyForField(f: FormField): string {
   }
 }
 
+/**
+ * Populates all detected form fields, placeholder selects, and required checkboxes with valid baseline values and captures baseline errors/submit state.
+ *
+ * **Working:**
+ * 1. Fills each field with `dummyForField(f)` and aborts early (`formAlive: false`) if no fields could be filled.
+ * 2. Selects a valid non-placeholder option for placeholder `<select>` controls and checks required unchecked checkboxes.
+ * 3. Waits 200ms and records `submitDisabledAtBaseline` and `baselineErrors`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param fields - Detected editable fields.
+ * @param selects - Detected `<select>` controls.
+ * @param checkboxes - Detected checkboxes.
+ * @param touchedSelects - Set tracking modified `<select>` selectors for cleanup.
+ * @param touchedCheckboxes - Set tracking modified checkbox selectors for cleanup.
+ * @param submitSelector - Form submit control selector.
+ * @returns `BaselineContext` snapshot.
+ */
 async function fillValidBaseline(
   page: Page,
   fields: FormField[],
@@ -1843,6 +2041,32 @@ async function fillValidBaseline(
   return { submitDisabledAtBaseline, baselineErrors, formAlive: true }
 }
 
+/**
+ * Runs the 10-rule deterministic form validation and semantic accessibility suite against the active form on `page`.
+ *
+ * **Working:**
+ * 1. Calls `detectForm(page, formAgentId, goal)` and returns `[]` if no fields/selects or submit button exist.
+ * 2. Installs a temporary Playwright route interceptor (`guardMutations`) that aborts live same-origin `POST`/`PUT`/`PATCH`/`DELETE` submissions during negative tests.
+ * 3. Sequentially runs up to a 30s deadline:
+ *    - `STD-EMPTY`: All-empty submit + per-field required checks across inputs, selects, and checkboxes.
+ *    - `STD-PWD-MASK`: Verifies password inputs retain `type="password"`.
+ *    - `STD-CASE-POLICY`: Tests password confirm-case mismatch and lower/uppercase text/email handling.
+ *    - `STD-MIN-MAX`: Tests `minlength`/short password/phone rejection and `maxlength` enforcement.
+ *    - `STD-EMAIL`: Tests invalid email, non-numeric phone, and invalid URL rejection.
+ *    - `STD-NUMBER-DATE`: Tests out-of-range numbers and min/max dates.
+ *    - `STD-SPACES`: Tests whitespace-only rejection on text/email fields.
+ *    - `STD-FILE-TYPE`: Snapshots existing files, tests `.txt` rejection on image/PDF inputs, and checks `accept` attribute.
+ *    - `STD-SEMANTIC`: Audits accessible labels/placeholders across form inputs.
+ *    - `STD-WRONG-CREDS`: On dedicated empty login forms, verifies bogus credentials are rejected.
+ * 4. Restores original values/selections/files (or reloads `startUrl` / clears stuck loading overlays), removes `[data-std-*]` markers, unroutes the interceptor, and returns all `StandardCheckResult` records.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param onStep - Optional callback invoked as each rule finishes.
+ * @param formAgentId - Optional `[data-agent-id]` hint targeting a specific form/submit control.
+ * @param resetByReload - When `true`, reloads `startUrl` for non-modal non-prefilled forms instead of resetting controls in-place.
+ * @param goal - Optional task goal text.
+ * @returns Array of `StandardCheckResult` items produced during the audit.
+ */
 export async function runFormStandardChecks(
   page: Page,
   onStep?: (res: StandardCheckResult) => Promise<void> | void,

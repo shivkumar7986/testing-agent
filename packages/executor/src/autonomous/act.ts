@@ -1,3 +1,24 @@
+/**
+ * @file Autonomous Playwright Action Executor (`act`) and Settlement Utilities
+ *
+ * **Purpose:**
+ * Translates validated `AgentAction` instructions (`click`, `fill`, `select`, `check`, `upload`, `hover`,
+ * `press`, `scroll`, `navigate`, `goBack`, `standardChecks`, `listMore`, `request_credentials`, `request_otp`, `finish`)
+ * into resilient Playwright browser interactions with shadow/iframe handle resolution, pointer ripple feedback,
+ * synthetic PNG/PDF file generation, and post-action/post-submit settlement detection.
+ *
+ * **Key Contents:**
+ * - File payload generators (internal): `crc32`, `pngChunk`, `buildDemoPng`, `buildDemoPdf`.
+ * - Handle & locator helpers: `resolveHandle` (internal), `captureRobustLocator`, `waitForElementStable`, `waitForLoaderOverlayAndClick`, `diagnoseInterceptor`.
+ * - Settlement & option matching: `waitForActionSettled`, `waitForCascadingOrProgressiveChange`, `hasVisibleLoader`, `collectVisibleFeedbackTexts`, `waitForPostSubmitSettled`, `normalizeDateInput`, `matchOptionTiered`, `runScopedStandardChecks`, `emitPointerFeedback`.
+ * - Public types & entrypoints: `ActResult`, `ActPointerPayload`, `ActOptions`, `act` (wraps `executeAction`).
+ *
+ * **How It Works:**
+ * `act` resolves the target element by `[data-agent-id]` (or role+name fallback) across `framePath`, emits optional
+ * live pointer/ripple telemetry, dispatches the action with retry/overlay diagnostics for clicks, tiered matching
+ * for native and custom comboboxes, multi-strategy file-chooser/dropzone handling for uploads, and waits for DOM,
+ * animation, or post-submit network/loader settlement before returning an `ActResult`.
+ */
 import { deflateSync } from 'node:zlib'
 import type { FrameLocator, Locator, Page, Request } from 'playwright'
 import type { AgentAction, RecordedLocator } from '@testing-agent/shared'
@@ -11,6 +32,12 @@ import {
   type ObservedElement,
 } from './observe'
 
+/**
+ * Computes the standard IEEE 802.3 CRC-32 checksum for a PNG chunk buffer.
+ *
+ * @param buf - Concatenated PNG chunk type and payload bytes.
+ * @returns Unsigned 32-bit CRC checksum.
+ */
 function crc32(buf: Buffer): number {
   let c = 0xffffffff
   for (let i = 0; i < buf.length; i++) {
@@ -20,6 +47,13 @@ function crc32(buf: Buffer): number {
   return (c ^ 0xffffffff) >>> 0
 }
 
+/**
+ * Wraps raw payload bytes into a length-prefixed, CRC-checked PNG chunk.
+ *
+ * @param type - 4-character ASCII PNG chunk type (e.g., `'IHDR'`, `'IDAT'`, `'IEND'`).
+ * @param data - Chunk payload buffer.
+ * @returns Complete PNG chunk buffer.
+ */
 function pngChunk(type: string, data: Buffer): Buffer {
   const len = Buffer.alloc(4)
   len.writeUInt32BE(data.length, 0)
@@ -29,6 +63,13 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([len, typeBuf, data, crc])
 }
 
+/**
+ * Generates a valid solid-blue 24-bit RGB PNG buffer in memory for automated image upload tests.
+ *
+ * @param width - Image width in pixels (default `256`).
+ * @param height - Image height in pixels (default `256`).
+ * @returns Complete PNG file buffer.
+ */
 function buildDemoPng(width = 256, height = 256): Buffer {
   const ihdr = Buffer.alloc(13)
   ihdr.writeUInt32BE(width, 0)
@@ -56,6 +97,11 @@ function buildDemoPng(width = 256, height = 256): Buffer {
   ])
 }
 
+/**
+ * Generates a valid single-page PDF 1.4 resume buffer in memory for PDF/document upload tests.
+ *
+ * @returns Complete PDF file buffer.
+ */
 function buildDemoPdf(): Buffer {
   const textLines = [
     'QA Demo Resume',
@@ -109,6 +155,7 @@ function buildDemoPdf(): Buffer {
 const DEMO_PDF = buildDemoPdf()
 let demoImageSeq = 0
 
+/** Outcome returned by `act()` describing staleness, errors, captured replay locator, settlement flags, and summary. */
 export interface ActResult {
   stale: boolean
   error?: string
@@ -124,6 +171,15 @@ export interface ActResult {
   summary: string
 }
 
+/**
+ * Resolves a Playwright `Locator` for an observed `agentId` across any nested iframe `framePath`,
+ * falling back to an exact `getByRole(role, { name })` match if the `[data-agent-id]` attribute was dropped.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param agentId - Target synthetic element ID (e.g., `'e12'`).
+ * @param elInfo - Optional `ObservedElement` metadata carrying `framePath`, `role`, and `name`.
+ * @returns Unique `Locator` if found, or `null` when stale/missing.
+ */
 async function resolveHandle(
   page: Page,
   agentId: string,
@@ -151,6 +207,16 @@ async function resolveHandle(
   return null
 }
 
+/**
+ * Extracts a durable `RecordedLocator` (`role`, `testid`, `label`, or `css`) from a resolved Playwright `Locator`.
+ *
+ * **Working:**
+ * Prefers semantic `role` + `name` when available on `el`, then `data-testid`, `aria-label`, and finally `#id` / `[name]` / tag CSS selector.
+ *
+ * @param locator - Active Playwright `Locator` for the target element.
+ * @param el - Optional `ObservedElement` metadata.
+ * @returns `RecordedLocator` descriptor, or `undefined` if inspection fails.
+ */
 export async function captureRobustLocator(
   locator: Locator,
   el?: ObservedElement
@@ -200,6 +266,17 @@ const SEARCH_ACTION_RE = /\b(search|filter|find|go)\b/i
 const MODAL_CLOSE_LABEL_RE =
   /\b(close|cancel|dismiss|add\s*image|crop|save\s*image|apply\s*(?:crop|filter|changes)|done)\b|×|✕/i
 
+/**
+ * Classifies whether a click target represents a final form submission rather than navigation, auth login, search, or wizard progression.
+ *
+ * **Working:**
+ * Excludes crop/alert dialogs, login labels, href-backed registration links, search/cancel/preview/apply-now buttons,
+ * wizard `Continue`/`Next` buttons, and matches native submits or explicit submission verbs (`FINAL_SUBMIT_EXPLICIT_RE`).
+ *
+ * @param label - Normalized button/link label text.
+ * @param meta - DOM metadata describing enclosing form/modal/wizard context.
+ * @returns `true` if clicking the control should trigger post-submit waiting and verification.
+ */
 function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   if (meta.inCropOrAlertDialog) return false
   if (AUTH_LOGIN_LABEL_RE.test(label)) return false
@@ -228,6 +305,14 @@ function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
 
 type ElementBoundingBox = { x: number; y: number; width: number; height: number }
 
+/**
+ * Scrolls an element into view and polls its bounding box until coordinates stabilize within 2px or `maxWaitMs` expires.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param locator - Target `Locator`.
+ * @param maxWaitMs - Maximum stabilization poll window in milliseconds (default `350`).
+ * @returns Stabilized bounding box, or `null` if invisible/unmounted.
+ */
 async function waitForElementStable(
   page: Page,
   locator: Locator,
@@ -276,6 +361,15 @@ async function waitForElementStable(
 
 const LOADER_OVERLAY_RE = /\b(loader|loading|spinner|preloader|busy|progress|overlay-loader)\b/i
 
+/**
+ * Waits up to 4 seconds for a transient loading overlay intercepting `loc` to disappear, then retries the click.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param loc - Target `Locator` to click.
+ * @param label - Human-readable control label for diagnostics.
+ * @param initialInterceptor - Initial CSS/tag description returned by `diagnoseInterceptor`.
+ * @returns `{ clicked, interceptor, blockedResult? }` indicating click success or persistent loader block.
+ */
 async function waitForLoaderOverlayAndClick(
   page: Page,
   loc: Locator,
@@ -316,6 +410,12 @@ async function waitForLoaderOverlayAndClick(
   return { clicked: false, interceptor }
 }
 
+/**
+ * Hit-tests the center of `loc` via `document.elementFromPoint` to identify any overlapping element intercepting clicks.
+ *
+ * @param loc - Target `Locator`.
+ * @returns Tag/id/class/text description of the intercepting element, or `''` if unobstructed.
+ */
 async function diagnoseInterceptor(loc: Locator): Promise<string> {
   return loc
     .evaluate((el) => {
@@ -336,6 +436,12 @@ async function diagnoseInterceptor(loc: Locator): Promise<string> {
     .catch(() => '')
 }
 
+/**
+ * Waits for `domcontentloaded`, a 260ms DOM `MutationObserver` quiet window (capped at `maxMs`), and CSS animation settlement.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param maxMs - Maximum wait duration in milliseconds (default `2200`).
+ */
 async function waitForActionSettled(page: Page, maxMs = 2200) {
   await page.waitForLoadState('domcontentloaded', { timeout: maxMs }).catch(() => {})
   await page
@@ -364,6 +470,13 @@ async function waitForActionSettled(page: Page, maxMs = 2200) {
   await waitForAnimationsSettled(page, 1200)
 }
 
+/**
+ * Polls briefly after a `<select>` or combobox change to detect cascading dropdown option reloads or newly revealed fields.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param preSnapshot - Pre-selection visible control count and select signature string.
+ * @param maxMs - Maximum polling window in milliseconds (default `1800`).
+ */
 async function waitForCascadingOrProgressiveChange(
   page: Page,
   preSnapshot: { controlCount: number; selectSignature: string },
@@ -399,6 +512,12 @@ async function waitForCascadingOrProgressiveChange(
   await waitForActionSettled(page, detectedChange ? 1200 : 600)
 }
 
+/**
+ * Checks whether any visible spinner, progressbar, preloader, loader image, or busy button/text is active on the page.
+ *
+ * @param page - Active Playwright `Page`.
+ * @returns `true` if a loading indicator is currently visible.
+ */
 async function hasVisibleLoader(page: Page): Promise<boolean> {
   return page
     .evaluate(
@@ -487,6 +606,12 @@ async function hasVisibleLoader(page: Page): Promise<boolean> {
 const POST_SUBMIT_FEEDBACK_SEL =
   '[role="alert"], [role="status"], .alert-danger, .alert-error, .alert-success, .invalid-feedback, .error-message, .form-error, .text-danger, .text-success, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast, .swal2-popup, .ant-message-notice, .el-message__content'
 
+/**
+ * Reads normalized visible alert, toast, and inline error/success strings from the page for post-submit polling.
+ *
+ * @param page - Active Playwright `Page`.
+ * @returns Array of visible feedback strings with length `>= 4`.
+ */
 async function collectVisibleFeedbackTexts(page: Page): Promise<string[]> {
   return page
     .evaluate((sel) => {
@@ -505,6 +630,17 @@ async function collectVisibleFeedbackTexts(page: Page): Promise<string[]> {
     .catch(() => [] as string[])
 }
 
+/**
+ * Waits for post-submission navigation, in-flight mutating XHR/fetch requests, and loading overlays to settle.
+ *
+ * **Working:**
+ * Polls for visible loaders, active request counts, URL transitions, or newly appearing feedback text up to `maxLoaderWaitMs`,
+ * then settles animations and returns `{ sawLoader, stillLoading, waitedMs }`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param watch - Callbacks tracking navigation, in-flight requests, start URL, and baseline feedback texts.
+ * @returns Loader presence, stuck-loader flag, and elapsed wait time in ms.
+ */
 async function waitForPostSubmitSettled(
   page: Page,
   watch?: {
@@ -603,6 +739,12 @@ async function waitForPostSubmitSettled(
   }
 }
 
+/**
+ * Normalizes varied date strings (`YYYY/MM/DD`, `DD/MM/YYYY`, `MM/DD/YYYY`, or JS-parseable dates) into ISO `YYYY-MM-DD` for `<input type="date">`.
+ *
+ * @param val - Raw date string.
+ * @returns ISO `YYYY-MM-DD` string when parseable, or the trimmed original string.
+ */
 function normalizeDateInput(val: string): string {
   const trimmed = val.trim()
   const ymd = trimmed.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:$|T|\s)/)
@@ -635,10 +777,24 @@ type OptionMatchResult<T extends { text: string; value?: string }> =
   | { kind: 'ambiguous'; matches: T[] }
   | { kind: 'none' }
 
+/**
+ * Collapses whitespace, trims, and lowercases an option string for case-insensitive tiered option matching.
+ *
+ * @param s - Raw option text or value.
+ * @returns Normalized string.
+ */
 function normOptStr(s: string): string {
   return s.replace(/\s+/g, ' ').trim().toLowerCase()
 }
 
+/**
+ * Matches a requested dropdown/combobox option using four strict-to-lenient tiers:
+ * exact raw -> exact normalized -> unique startsWith -> unique includes.
+ *
+ * @param candidates - Available option items (`{ text, value? }`).
+ * @param query - Desired option label or value.
+ * @returns `{ kind: 'match', item }`, `{ kind: 'ambiguous', matches }`, or `{ kind: 'none' }`.
+ */
 function matchOptionTiered<T extends { text: string; value?: string }>(
   candidates: T[],
   query: string
@@ -680,6 +836,20 @@ type ModalStandardChecksProbe =
       winScroll: { x: number; y: number }
     }
 
+/**
+ * Runs `runFormStandardChecks` scoped strictly to the topmost open modal when a modal is active, restoring scroll offsets afterward.
+ *
+ * **Working:**
+ * 1. Probes for a visible modal dialog and locates its primary submit control (stamping a temporary `[data-agent-id]` if needed) while saving scroll positions.
+ * 2. Delegates directly to `runFormStandardChecks` when no modal is open.
+ * 3. When a modal has a submit control, runs `runFormStandardChecks` targeted to that modal control and restores temporary attributes and scroll positions in `finally`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param onStandardCheck - Optional per-rule result callback.
+ * @param formAgentId - Optional `[data-agent-id]` of the form submit button.
+ * @param goal - Optional task goal text.
+ * @returns `ActResult` containing `standardChecks` results.
+ */
 async function runScopedStandardChecks(
   page: Page,
   onStandardCheck?: (res: StandardCheckResult) => Promise<void> | void,
@@ -1050,6 +1220,7 @@ async function runScopedStandardChecks(
   }
 }
 
+/** Normalized viewport pointer coordinates emitted prior to executing a UI control action. */
 export type ActPointerPayload = {
   xPct: number
   yPct: number
@@ -1058,6 +1229,7 @@ export type ActPointerPayload = {
   ts: number
 }
 
+/** Optional callbacks and hints passed to `act()` and `executeAction()`. */
 export interface ActOptions {
   afterMutation?: boolean
   goal?: string
@@ -1065,6 +1237,16 @@ export interface ActOptions {
   onFrame?: (dataUrl: string) => Promise<void> | void
 }
 
+/**
+ * Captures an optional pre-action JPEG frame, emits normalized pointer coordinates, and renders a transient click ripple in-page.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param locator - Target `Locator`.
+ * @param kind - Interaction category (`'click'`, `'fill'`, or `'select'`).
+ * @param label - Secret-scrubbed element label.
+ * @param onPointer - Optional live cursor telemetry callback.
+ * @param onFrame - Optional live frame streaming callback.
+ */
 async function emitPointerFeedback(
   page: Page,
   locator: Locator,
@@ -1161,6 +1343,21 @@ async function emitPointerFeedback(
   }
 }
 
+/**
+ * Public entrypoint executing a single `AgentAction` against the page, catching unexpected errors and scrubbing secrets.
+ *
+ * **Working:**
+ * Delegates to `executeAction(...)` inside a `try/catch`; on error, extracts the first error line, masks secrets via `vault.scrub`, and returns a non-stale failed `ActResult`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param action - Validated `AgentAction` to execute.
+ * @param obs - Current DOM `Observation`.
+ * @param baseUrl - Website base URL for relative `navigate` resolution.
+ * @param vault - `SecretVault` for resolving `valueRef` and scrubbing error messages.
+ * @param onStandardCheck - Optional callback receiving each `StandardCheckResult` during `standardChecks`.
+ * @param actOpts - Optional pointer, frame, mutation, and goal options.
+ * @returns `ActResult` describing outcome, locator, settlement, and summary.
+ */
 export async function act(
   page: Page,
   action: AgentAction,
@@ -1183,6 +1380,23 @@ export async function act(
   }
 }
 
+/**
+ * Dispatches an `AgentAction` to its Playwright execution strategy (navigation, scroll, press, standardChecks, click, upload, hover, check, select, or fill).
+ *
+ * **Working:**
+ * 1. Handles non-element actions (`finish`, `request_credentials`, `request_otp`, `goBack`, `navigate`, `scroll`, `standardChecks`, `listMore`, `press`).
+ * 2. Resolves element handles for `click`, `hover`, `fill`, `select`, `check`, and `upload`, returning `{ stale: true }` if missing.
+ * 3. Executes action-specific resilience: dropdown/label/loader/force fallbacks for `click`, file-chooser/dropzone/DragEvent strategies for `upload`, tiered option matching + cascading waits for `select`, and OTP-group / contenteditable / readonly / progressive-reveal support for `fill`.
+ *
+ * @param page - Active Playwright `Page`.
+ * @param action - Target `AgentAction`.
+ * @param obs - Current DOM `Observation`.
+ * @param baseUrl - Website base URL.
+ * @param vault - `SecretVault` for secret resolution and scrubbing.
+ * @param onStandardCheck - Optional standard-check callback.
+ * @param actOpts - Optional `ActOptions`.
+ * @returns Detailed `ActResult`.
+ */
 async function executeAction(
   page: Page,
   action: AgentAction,

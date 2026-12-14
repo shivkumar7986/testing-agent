@@ -1,13 +1,54 @@
+/**
+ * @file Passive Runtime, Network, Broken-Media, Accessibility, and Layout Defect Detectors
+ *
+ * **Purpose:**
+ * Inspects a captured `Observation` to emit structured, fingerprinted `Finding` records for console errors,
+ * failed HTTP requests, broken images, clickable non-semantic elements, unlabeled form inputs, and layout anomalies.
+ *
+ * **Key Contents:**
+ * - `makeFp` (internal): Generates stable 16-char SHA-1 deduplication fingerprints keyed by category, base path, and message prefix.
+ * - `runDetectors`: Scans `obs.telemetry`, `obs.brokenImages`, `obs.elements`, and `obs.layoutIssues` to produce `Finding[]`.
+ *
+ * **How It Works:**
+ * Called once on initial page load (`stepId = 'init'`) in `autonomousRunner.ts` and after every step inside
+ * `verifyExpectation`, classifying severity (`critical` for 5xx, `major` for console/same-origin 4xx, `minor` for
+ * broken images/static/400/409/422, and `info` for third-party 4xx and accessibility advisories).
+ */
 import crypto from 'node:crypto'
 import type { Finding } from '@testing-agent/shared'
 import type { Observation } from './observe'
 import { normalizeOrigin } from './telemetry'
 
+/**
+ * Computes a deterministic 16-character SHA-1 fingerprint for deduplicating passive findings across steps.
+ *
+ * **Working:**
+ * Strips query parameters from `url`, concatenates `${category}|${cleanUrl}|${msg.slice(0, 120)}`, and slices the SHA-1 hex digest.
+ *
+ * @param category - Detector sub-tag (e.g., `'console'`, `'http'`, `'img'`).
+ * @param url - Page URL where the defect was observed.
+ * @param msg - Diagnostic message or identifier.
+ * @returns 16-character hex fingerprint string.
+ */
 function makeFp(category: string, url: string, msg: string): string {
   const cleanUrl = url.split('?')[0]
   return crypto.createHash('sha1').update(`${category}|${cleanUrl}|${msg.slice(0, 120)}`).digest('hex').slice(0, 16)
 }
 
+/**
+ * Runs passive defect detectors against a single DOM `Observation` and returns newly synthesized `Finding` items.
+ *
+ * **Working:**
+ * 1. Maps `obs.telemetry.consoleErrors` to `'console_network'` (`major`) findings.
+ * 2. Maps `obs.telemetry.failedRequests` to `'console_network'` findings with severity based on status (`>=500` -> `critical`, third-party 4xx -> `info`, static/400/409/422/0 -> `minor`, other -> `major`).
+ * 3. Maps `obs.brokenImages` (`naturalWidth=0`) to `'ui_accessibility'` (`minor`) findings.
+ * 4. Emits up to 5 `'info'` accessibility advisories for clickable non-semantic elements (excluding `<label>`, raw IDs, and long cards) and one summary finding for unlabeled enabled form inputs.
+ * 5. Forwards pre-computed `obs.layoutIssues` as `'ui_accessibility'` findings.
+ *
+ * @param obs - Captured page `Observation`.
+ * @param stepId - Optional step identifier (`'init'` or `'step_NNN'`) attached to emitted findings.
+ * @returns Array of detected `Finding` objects.
+ */
 export function runDetectors(obs: Observation, stepId?: string): Finding[] {
   const findings: Finding[] = []
 

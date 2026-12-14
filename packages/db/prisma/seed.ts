@@ -1,3 +1,20 @@
+/**
+ * @file Idempotent Database Seed Script
+ *
+ * **Purpose:**
+ * Populates the database with a default admin user, default AI provider records (`ollama` and `gemini`),
+ * and starter target websites complete with configs, roles, modules, business rules, and draft tasks.
+ *
+ * **Key Contents:**
+ * - `SeedSiteInput`: Declarative shape describing a website, its version-1 configuration, roles, modules, rules, and tasks.
+ * - `ensureWebsite`: Idempotently creates a website, its current `WebsiteConfig`, and any missing tasks by title.
+ * - `main`: Entry routine that upserts the admin user and AI providers, iterates over `sites`, and logs completion.
+ *
+ * **How It Works:**
+ * Loads root `.env` variables, hashes the default admin password with Argon2, upserts core platform entities
+ * (`user`, `aiProvider`), and runs `ensureWebsite` per seed definition so repeated executions never create duplicates.
+ * Disconnects `prisma` cleanly in a `finally` block.
+ */
 import path from 'node:path'
 import dotenv from 'dotenv'
 import argon2 from 'argon2'
@@ -6,6 +23,7 @@ dotenv.config({ path: path.resolve(__dirname, '../../../.env') })
 
 import { prisma, type Environment, type Priority, type ProviderKind } from '../src/index'
 
+/** Declarative seed specification for a target website, its initial `WebsiteConfig`, and starter draft tasks. */
 interface SeedSiteInput {
   name: string
   baseUrl: string
@@ -42,6 +60,20 @@ interface SeedSiteInput {
   }>
 }
 
+/**
+ * Idempotently ensures a website, its initial `WebsiteConfig` (with nested roles, modules, and active rules),
+ * and its starter draft tasks exist in the database.
+ *
+ * **Working:**
+ * 1. Looks up the website by compound unique key `(baseUrl, environment)` and creates it if absent.
+ * 2. Checks for an active (`isCurrent: true`) `WebsiteConfig`; if missing, creates version `1` with nested roles, modules, and rules.
+ * 3. Iterates over `input.tasks`, skipping any task whose `(websiteId, title)` already exists.
+ * 4. Resolves the target role case-insensitively (defaulting to the first configured role) and inserts missing tasks in `'draft'` status.
+ *
+ * @param adminId - User ID of the seeded platform administrator recorded as `createdById`.
+ * @param input - Complete declarative website, config, and task seed definition.
+ * @returns Promise that resolves once the website, config, and tasks are ensured.
+ */
 async function ensureWebsite(adminId: string, input: SeedSiteInput) {
   let website = await prisma.website.findUnique({
     where: {
@@ -118,6 +150,16 @@ async function ensureWebsite(adminId: string, input: SeedSiteInput) {
   }
 }
 
+/**
+ * Executes the end-to-end idempotent database seeding workflow.
+ *
+ * **Working:**
+ * 1. Hashes the default admin password via `argon2.hash` and upserts `admin@testingagent.ai`.
+ * 2. Upserts the `ollama` and `gemini` `aiProvider` configuration rows using environment fallbacks.
+ * 3. Defines starter websites (`Logistics Portal`, `Local SentinelQA App`, `SIT-CRM`) and passes each to `ensureWebsite`.
+ *
+ * @returns Promise that resolves when all seed records have been persisted.
+ */
 async function main() {
   const passwordHash = await argon2.hash('Admin@12345')
 
