@@ -377,11 +377,66 @@ async function detectForm(
       const hintEl = hintId ? document.querySelector(`[data-agent-id="${CSS.escape(hintId)}"]`) : null
       const hintForm = hintEl?.closest('form') || null
 
+      const isBackdropOrSidebar = (node: Element): boolean => {
+        if (
+          node.matches(
+            'html, body, header, nav, footer, aside, main, [role="main"], [role="navigation"], [role="banner"], [role="contentinfo"], #root, #app, #__next'
+          ) ||
+          Boolean(node.closest('header, nav, footer, aside')) ||
+          Boolean(node.querySelector('main, [role="main"]'))
+        ) {
+          return true
+        }
+        const cls = typeof node.className === 'string' ? node.className : ''
+        const meta = `${cls} ${node.id || ''}`
+        if (
+          /(?:^|[-_\s])(sidebar|side-?bar|sidenav|side-?nav|nav-?drawer|backdrop|modal-?backdrop|overlay-?backdrop|toast|toaster|snackbar)(?:$|[-_\s])/i.test(
+            meta
+          )
+        ) {
+          return true
+        }
+        if (
+          /(?:^|[-_\s])drawer(?:$|[-_\s])/i.test(meta) &&
+          !node.matches('[role="dialog"], [aria-modal="true"]')
+        ) {
+          return true
+        }
+        return false
+      }
       const isDialogVis = (m: Element) => {
+        if (isBackdropOrSidebar(m)) return false
         if (!isVisibleEl(m)) return false
-        if (m.getAttribute('aria-hidden') === 'true') return false
+        if (window.getComputedStyle(m).pointerEvents === 'none') return false
+        let cur: Element | null = m
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) return false
+          if (
+            cur.hasAttribute('hidden') ||
+            cur.classList.contains('d-none') ||
+            cur.classList.contains('hidden')
+          ) {
+            return false
+          }
+          const cs = window.getComputedStyle(cur)
+          if (
+            cs.display === 'none' ||
+            cs.visibility === 'hidden' ||
+            parseFloat(cs.opacity || '1') <= 0.05
+          ) {
+            return false
+          }
+          cur = cur.parentElement
+        }
         const r = m.getBoundingClientRect()
-        return r.width > 180 && r.height > 120 && r.bottom > 0 && r.top < window.innerHeight
+        return (
+          r.width > 180 &&
+          r.height > 120 &&
+          r.bottom > 0 &&
+          r.top < window.innerHeight &&
+          r.right > 0 &&
+          r.left < window.innerWidth
+        )
       }
 
       let modalCandidates = Array.from(document.querySelectorAll(explicitSel)).filter(isDialogVis)
@@ -452,19 +507,6 @@ async function detectForm(
           })
       }
 
-      let activeModal: Element | null = null
-      if (modalCandidates.length > 0) {
-        let bestZ = -Infinity
-        for (const m of modalCandidates) {
-          const z = parseInt(window.getComputedStyle(m).zIndex || '0', 10)
-          const effZ = Number.isFinite(z) ? z : 0
-          if (effZ >= bestZ) {
-            bestZ = effZ
-            activeModal = m
-          }
-        }
-      }
-
       const NAV_HEADER_CHROME_SEL =
         'header, nav, [role="banner"], [role="navigation"], [role="search"], .navbar, .header, .site-header, .top-header, .main-header'
       const PAGE_CHROME_EXCLUDE_SEL =
@@ -500,8 +542,6 @@ async function detectForm(
           return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
         }).length
 
-      let targetForm: Element | null = null
-      let excludeChromeControls = false
       const findHintContainer = (el: Element): Element | null => {
         let cur: Element | null = el.parentElement
         while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -578,7 +618,16 @@ async function detectForm(
       const shouldSkipForm = (f: Element | null) =>
         Boolean(f && !allowPasswordChangeForm && isPasswordChangeContainer(f))
 
-      if (activeModal) {
+      const inspectScope = (activeModal: Element | null) => {
+        for (const old of Array.from(document.querySelectorAll('[data-std-id]'))) {
+          old.removeAttribute('data-std-id')
+        }
+        stdCounter = 0
+
+        let targetForm: Element | null = null
+        let excludeChromeControls = false
+
+        if (activeModal) {
         const modalForms = Array.from(activeModal.querySelectorAll('form')).filter(
           (f) => isVisibleEl(f) && !shouldSkipForm(f)
         )
@@ -1068,8 +1117,14 @@ async function detectForm(
 
       const isSubmitText = (b: Element) => {
         if (isDisallowedAuthAnchor(b)) return false
-        return /\b(sign\s*in|log\s*in|login|sign\s*up|register|join(?:\s+\w+)?|get\s*started|submit|save|create|verify|preview|next|continue)\b/i.test(
-          getSubmitControlText(b)
+        const txt = getSubmitControlText(b)
+        return (
+          /\b(sign\s*in|log\s*in|login|sign\s*up|register|join(?:\s+\w+)?|get\s*started|submit|save|create|update|publish|verify|preview|next|continue)\b/i.test(
+            txt
+          ) ||
+          /^\s*add(?:\s+(?:post|category|new(?:\s+\w+)?|item|entry|record|user|member|blog|article|page|product|list|skill|skills|education|experience|service|award))?\s*$/i.test(
+            txt
+          )
         )
       }
 
@@ -1165,20 +1220,53 @@ async function detectForm(
         else if (stxt) submitFallbackSelector = `${scopePrefix}${stag}:has-text("${stxt.slice(0, 40)}")`
       }
 
-      return {
-        pageName,
-        formName,
-        fields,
-        selects,
-        checkboxes,
-        files,
-        submitSelector,
-        submitStdId,
-        submitFallbackSelector,
-        inModal: Boolean(activeModal),
-        isLoginContainer: isLoginFormOrModal,
-        inventory,
+        return {
+          pageName,
+          formName,
+          fields,
+          selects,
+          checkboxes,
+          files,
+          submitSelector,
+          submitStdId,
+          submitFallbackSelector,
+          inModal: Boolean(activeModal),
+          isLoginContainer: isLoginFormOrModal,
+          inventory,
+        }
       }
+
+      if (modalCandidates.length > 0) {
+        const sortedModals = modalCandidates
+          .map((el, idx) => ({
+            el,
+            idx,
+            hasHint: Boolean(hintEl && el.contains(hintEl)),
+            z: (() => {
+              const parsed = parseInt(window.getComputedStyle(el).zIndex || '0', 10)
+              return Number.isFinite(parsed) ? parsed : 0
+            })(),
+          }))
+          .sort((a, b) => {
+            if (a.hasHint !== b.hasHint) return a.hasHint ? -1 : 1
+            if (b.z !== a.z) return b.z - a.z
+            return b.idx - a.idx
+          })
+
+        for (const { el: candidateModal } of sortedModals) {
+          const modalRes = inspectScope(candidateModal)
+          const hasInteractiveControls =
+            modalRes.fields.length > 0 ||
+            modalRes.selects.length > 0 ||
+            modalRes.checkboxes.length > 0 ||
+            modalRes.files.length > 0
+          if (hasInteractiveControls && modalRes.submitSelector) {
+            return modalRes
+          }
+        }
+      }
+
+      return inspectScope(null)
     },
     { hintId: formAgentId || null, explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR, goalText: goal || '' }
   )

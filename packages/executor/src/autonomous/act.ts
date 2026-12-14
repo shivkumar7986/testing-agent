@@ -826,7 +826,6 @@ function matchOptionTiered<T extends { text: string; value?: string }>(
 
 type ModalStandardChecksProbe =
   | { hasModal: false }
-  | { hasModal: true; foundSubmit: false }
   | {
       hasModal: true
       foundSubmit: true
@@ -837,12 +836,12 @@ type ModalStandardChecksProbe =
     }
 
 /**
- * Runs `runFormStandardChecks` scoped strictly to the topmost open modal when a modal is active, restoring scroll offsets afterward.
+ * Runs `runFormStandardChecks` scoped strictly to the topmost open modal when a visible modal contains form controls and a submit button, falling back to main-page `runFormStandardChecks` otherwise.
  *
  * **Working:**
- * 1. Probes for a visible modal dialog and locates its primary submit control (stamping a temporary `[data-agent-id]` if needed) while saving scroll positions.
- * 2. Delegates directly to `runFormStandardChecks` when no modal is open.
- * 3. When a modal has a submit control, runs `runFormStandardChecks` targeted to that modal control and restores temporary attributes and scroll positions in `finally`.
+ * 1. Probes for a visible modal dialog containing interactive form controls and a primary submit control (stamping a temporary `[data-agent-id]` if needed) while saving scroll positions.
+ * 2. Delegates directly to `runFormStandardChecks` when no visible open modal contains form controls and a submit button.
+ * 3. When a modal has form controls and a submit control, runs `runFormStandardChecks` targeted to that modal control and restores temporary attributes and scroll positions in `finally`.
  *
  * @param page - Active Playwright `Page`.
  * @param onStandardCheck - Optional per-rule result callback.
@@ -861,10 +860,40 @@ async function runScopedStandardChecks(
       ({ explicitSel, fallbackSel, requestedId }): ModalStandardChecksProbe => {
         const fieldSel =
           'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
+        const isBackdropOrSidebar = (node: Element): boolean => {
+          if (
+            node.matches(
+              'html, body, header, nav, footer, aside, main, [role="main"], [role="navigation"], [role="banner"], [role="contentinfo"], #root, #app, #__next'
+            ) ||
+            Boolean(node.closest('header, nav, footer, aside')) ||
+            Boolean(node.querySelector('main, [role="main"]'))
+          ) {
+            return true
+          }
+          const cls = typeof node.className === 'string' ? node.className : ''
+          const meta = `${cls} ${node.id || ''}`
+          if (
+            /(?:^|[-_\s])(sidebar|side-?bar|sidenav|side-?nav|nav-?drawer|backdrop|modal-?backdrop|overlay-?backdrop|toast|toaster|snackbar)(?:$|[-_\s])/i.test(
+              meta
+            )
+          ) {
+            return true
+          }
+          if (
+            /(?:^|[-_\s])drawer(?:$|[-_\s])/i.test(meta) &&
+            !node.matches('[role="dialog"], [aria-modal="true"]')
+          ) {
+            return true
+          }
+          return false
+        }
         const isDialogVis = (el: Element): boolean => {
+          if (isBackdropOrSidebar(el)) return false
+          const elStyle = window.getComputedStyle(el)
+          if (elStyle.pointerEvents === 'none') return false
           let cur: Element | null = el
           while (cur && cur !== document.body && cur !== document.documentElement) {
-            if (cur.getAttribute('aria-hidden') === 'true') return false
+            if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) return false
             if (
               cur.hasAttribute('hidden') ||
               cur.classList.contains('d-none') ||
@@ -883,24 +912,18 @@ async function runScopedStandardChecks(
             cur = cur.parentElement
           }
           const r = el.getBoundingClientRect()
-          return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
+          return (
+            r.width > 120 &&
+            r.height > 80 &&
+            r.bottom > 0 &&
+            r.top < window.innerHeight &&
+            r.right > 0 &&
+            r.left < window.innerWidth
+          )
         }
         const getEffZ = (d: Element): number => {
           const z = parseInt(window.getComputedStyle(d).zIndex || '0', 10)
           return Number.isFinite(z) ? z : 0
-        }
-        const pickTop = (list: Element[]): Element => {
-          let maxZ = -Infinity
-          for (const d of list) {
-            const effZ = getEffZ(d)
-            if (effZ > maxZ) maxZ = effZ
-          }
-          const topLayer = list.filter((d) => getEffZ(d) === maxZ)
-          const withFields = topLayer.filter((d) =>
-            Boolean(d.querySelector('form') || d.querySelector(fieldSel))
-          )
-          const pool = withFields.length > 0 ? withFields : topLayer
-          return pool[pool.length - 1]
         }
 
         const requiredModalSel =
@@ -947,75 +970,10 @@ async function runScopedStandardChecks(
           return { hasModal: false }
         }
 
-        const topDialog = pickTop(dialogs)
-        const isDisplayedInModal = (el: Element | null): boolean => {
-          if (!el || (el !== topDialog && !topDialog.contains(el))) return false
-          const footerEl = el.closest('footer')
-          if (footerEl && footerEl !== topDialog && !topDialog.contains(footerEl)) return false
-          let cur: Element | null = el
-          while (cur) {
-            if (cur.getAttribute('aria-hidden') === 'true') return false
-            if (
-              cur.hasAttribute('hidden') ||
-              cur.classList.contains('d-none') ||
-              cur.classList.contains('hidden')
-            ) {
-              return false
-            }
-            const s = window.getComputedStyle(cur)
-            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
-              return false
-            }
-            if (cur === topDialog) break
-            cur = cur.parentElement
-          }
-          if (window.getComputedStyle(el).display === 'contents') {
-            return el.children.length > 0
-          }
-          const r = el.getBoundingClientRect()
-          return r.width > 0 && r.height > 0
-        }
-
-        const modalForms = Array.from(topDialog.querySelectorAll('form')).filter((f) =>
-          isDisplayedInModal(f)
-        )
-
-        const requestedEl = requestedId
-          ? Array.from(topDialog.querySelectorAll(`[data-agent-id="${CSS.escape(requestedId)}"]`)).find(
-              (el) => isDisplayedInModal(el)
-            ) || null
-          : null
-
-        let formContainer: Element = topDialog
-        if (modalForms.length > 0) {
-          const requestedForm = requestedEl?.closest('form')
-          if (requestedForm && modalForms.includes(requestedForm)) {
-            formContainer = requestedForm
-          } else {
-            let bestForm = modalForms[0]
-            let bestCount = -1
-            for (const f of modalForms) {
-              const cnt = Array.from(f.querySelectorAll(fieldSel)).filter(isDisplayedInModal).length
-              if (cnt > bestCount) {
-                bestCount = cnt
-                bestForm = f
-              }
-            }
-            formContainer = bestForm
-          }
-        } else {
-          const containerFields = Array.from(formContainer.querySelectorAll(fieldSel)).filter(
-            isDisplayedInModal
-          )
-          if (containerFields.length === 0) {
-            return { hasModal: true, foundSubmit: false }
-          }
-        }
-
         const nonSubmitRe =
           /\b(close|cancel|dismiss|back|previous|reset|clear|remove|delete|upload|browse|choose\s*file)\b|×|✕/i
         const submitLabelRe =
-          /\b(submit|apply|save|send|register|confirm|create|update|continue|next|finish|post|request)\b/i
+          /\b(submit|apply|save|send|register|confirm|create|update|continue|next|finish|post|publish|request)\b|^\s*add(?:\s+(?:post|category|new(?:\s+\w+)?|item|entry|record|user|member|blog|article|page|product|list|video|album|skill|skills|education|experience|service|award))?\s*$/i
         const getBtnLabel = (btn: Element): string =>
           (btn instanceof HTMLInputElement
             ? btn.value || ''
@@ -1023,139 +981,223 @@ async function runScopedStandardChecks(
           )
             .replace(/\s+/g, ' ')
             .trim()
-        const isEligibleBtn = (btn: Element): boolean => {
-          if (!isDisplayedInModal(btn)) return false
-          if (btn.closest('.modal-header, [data-dismiss="modal"], [data-bs-dismiss="modal"]')) return false
-          if (btn.classList.contains('close') || btn.classList.contains('btn-close')) return false
-          return !nonSubmitRe.test(getBtnLabel(btn))
-        }
 
-        const pickSubmitFromScope = (scope: Element): Element | null => {
-          const explicitSubmits = Array.from(
-            scope.querySelectorAll('button[type="submit"], input[type="submit"]')
-          ).filter(isEligibleBtn)
-          if (explicitSubmits.length > 0) return explicitSubmits[explicitSubmits.length - 1]
+        const sortedDialogs = dialogs
+          .map((el, idx) => ({
+            el,
+            idx,
+            hasReq: Boolean(
+              requestedId && el.querySelector(`[data-agent-id="${CSS.escape(requestedId)}"]`)
+            ),
+            z: getEffZ(el),
+          }))
+          .sort((a, b) => {
+            if (a.hasReq !== b.hasReq) return a.hasReq ? -1 : 1
+            if (b.z !== a.z) return b.z - a.z
+            return b.idx - a.idx
+          })
 
-          const defaultSubmits = Array.from(
-            scope.querySelectorAll('button:not([type="button"]):not([type="reset"])')
-          ).filter(isEligibleBtn)
-          const labeledDefaults = defaultSubmits.filter((el) => submitLabelRe.test(getBtnLabel(el)))
-          if (labeledDefaults.length > 0) return labeledDefaults[labeledDefaults.length - 1]
+        for (const { el: topDialog } of sortedDialogs) {
+          const isDisplayedInModal = (el: Element | null): boolean => {
+            if (!el || (el !== topDialog && !topDialog.contains(el))) return false
+            const footerEl = el.closest('footer')
+            if (footerEl && footerEl !== topDialog && !topDialog.contains(footerEl)) return false
+            let cur: Element | null = el
+            while (cur) {
+              if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) return false
+              if (
+                cur.hasAttribute('hidden') ||
+                cur.classList.contains('d-none') ||
+                cur.classList.contains('hidden')
+              ) {
+                return false
+              }
+              const s = window.getComputedStyle(cur)
+              if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+                return false
+              }
+              if (cur === topDialog) break
+              cur = cur.parentElement
+            }
+            if (window.getComputedStyle(el).display === 'contents') {
+              return el.children.length > 0
+            }
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }
 
-          const labeledSubmits = Array.from(
-            scope.querySelectorAll('button, input[type="button"], [role="button"], a.btn, a[class*="btn"]')
-          ).filter((el) => isEligibleBtn(el) && submitLabelRe.test(getBtnLabel(el)))
-          if (labeledSubmits.length > 0) return labeledSubmits[labeledSubmits.length - 1]
+          const modalForms = Array.from(topDialog.querySelectorAll('form')).filter((f) =>
+            isDisplayedInModal(f)
+          )
 
-          if (defaultSubmits.length > 0) return defaultSubmits[defaultSubmits.length - 1]
+          const requestedEl = requestedId
+            ? Array.from(topDialog.querySelectorAll(`[data-agent-id="${CSS.escape(requestedId)}"]`)).find(
+                (el) => isDisplayedInModal(el)
+              ) || null
+            : null
 
-          return null
-        }
+          let formContainer: Element = topDialog
+          if (modalForms.length > 0) {
+            const requestedForm = requestedEl?.closest('form')
+            if (requestedForm && modalForms.includes(requestedForm)) {
+              formContainer = requestedForm
+            } else {
+              let bestForm = modalForms[0]
+              let bestCount = -1
+              for (const f of modalForms) {
+                const cnt = Array.from(f.querySelectorAll(fieldSel)).filter(isDisplayedInModal).length
+                if (cnt > bestCount) {
+                  bestCount = cnt
+                  bestForm = f
+                }
+              }
+              formContainer = bestForm
+            }
+          }
 
-        let submitBtn: Element | null = null
-        if (
-          requestedEl &&
-          requestedEl.matches('button, input[type="submit"], input[type="button"], [role="button"]') &&
-          isEligibleBtn(requestedEl)
-        ) {
-          const isExplicitOrLabeled =
-            requestedEl.matches(
-              'button[type="submit"], input[type="submit"], button:not([type="button"]):not([type="reset"])'
-            ) || submitLabelRe.test(getBtnLabel(requestedEl))
-          if (isExplicitOrLabeled) submitBtn = requestedEl
-        }
-        if (!submitBtn) {
-          submitBtn = pickSubmitFromScope(formContainer)
-        }
-        if (!submitBtn && formContainer !== topDialog) {
-          const formId = formContainer.getAttribute('id')
-          if (formId) {
-            const linked = Array.from(
-              topDialog.querySelectorAll(`[form="${CSS.escape(formId)}"]`)
-            ).find(isEligibleBtn)
-            if (linked) submitBtn = linked
+          const containerFields = Array.from(formContainer.querySelectorAll(fieldSel)).filter(
+            isDisplayedInModal
+          )
+          if (containerFields.length === 0) {
+            continue
+          }
+
+          const isEligibleBtn = (btn: Element): boolean => {
+            if (!isDisplayedInModal(btn)) return false
+            if (btn.closest('.modal-header, [data-dismiss="modal"], [data-bs-dismiss="modal"]')) return false
+            if (btn.classList.contains('close') || btn.classList.contains('btn-close')) return false
+            return !nonSubmitRe.test(getBtnLabel(btn))
+          }
+
+          const pickSubmitFromScope = (scope: Element): Element | null => {
+            const explicitSubmits = Array.from(
+              scope.querySelectorAll('button[type="submit"], input[type="submit"]')
+            ).filter(isEligibleBtn)
+            if (explicitSubmits.length > 0) return explicitSubmits[explicitSubmits.length - 1]
+
+            const defaultSubmits = Array.from(
+              scope.querySelectorAll('button:not([type="button"]):not([type="reset"])')
+            ).filter(isEligibleBtn)
+            const labeledDefaults = defaultSubmits.filter((el) => submitLabelRe.test(getBtnLabel(el)))
+            if (labeledDefaults.length > 0) return labeledDefaults[labeledDefaults.length - 1]
+
+            const labeledSubmits = Array.from(
+              scope.querySelectorAll('button, input[type="button"], [role="button"], a.btn, a[class*="btn"]')
+            ).filter((el) => isEligibleBtn(el) && submitLabelRe.test(getBtnLabel(el)))
+            if (labeledSubmits.length > 0) return labeledSubmits[labeledSubmits.length - 1]
+
+            if (defaultSubmits.length > 0) return defaultSubmits[defaultSubmits.length - 1]
+
+            return null
+          }
+
+          let submitBtn: Element | null = null
+          if (
+            requestedEl &&
+            requestedEl.matches('button, input[type="submit"], input[type="button"], [role="button"]') &&
+            isEligibleBtn(requestedEl)
+          ) {
+            const isExplicitOrLabeled =
+              requestedEl.matches(
+                'button[type="submit"], input[type="submit"], button:not([type="button"]):not([type="reset"])'
+              ) || submitLabelRe.test(getBtnLabel(requestedEl))
+            if (isExplicitOrLabeled) submitBtn = requestedEl
           }
           if (!submitBtn) {
-            submitBtn = pickSubmitFromScope(topDialog)
+            submitBtn = pickSubmitFromScope(formContainer)
           }
-        }
-        if (!submitBtn) {
-          return { hasModal: true, foundSubmit: false }
-        }
-
-        const scrollToken = `std-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
-        const savedScrolls: Array<{ attr: string; top: number; left: number }> = []
-        const seenScrollEls = new Set<Element>()
-        let scrollNode: Element | null = submitBtn
-        while (scrollNode && scrollNode !== document.documentElement) {
-          if (
-            !seenScrollEls.has(scrollNode) &&
-            (scrollNode.scrollHeight > scrollNode.clientHeight + 2 ||
-              scrollNode.scrollWidth > scrollNode.clientWidth + 2)
-          ) {
-            seenScrollEls.add(scrollNode)
-            const attrVal = `${scrollToken}-${savedScrolls.length}`
-            scrollNode.setAttribute('data-agent-std-scroll', attrVal)
-            savedScrolls.push({
-              attr: attrVal,
-              top: scrollNode.scrollTop,
-              left: scrollNode.scrollLeft,
-            })
-          }
-          scrollNode = scrollNode.parentElement
-        }
-        const winScroll = { x: window.scrollX || 0, y: window.scrollY || 0 }
-
-        submitBtn.scrollIntoView({
-          block: 'center',
-          inline: 'nearest',
-          behavior: 'instant' as ScrollBehavior,
-        })
-        const btnRect = submitBtn.getBoundingClientRect()
-        const dlgRect = topDialog.getBoundingClientRect()
-        const visBottom = Math.min(
-          window.innerHeight,
-          dlgRect.bottom > 0 ? dlgRect.bottom : window.innerHeight
-        )
-        const visTop = Math.max(0, dlgRect.top)
-        if (btnRect.bottom > visBottom || btnRect.top < visTop) {
-          let cur: Element | null = submitBtn.parentElement
-          while (cur && cur !== document.documentElement) {
-            const cs = window.getComputedStyle(cur)
-            if (
-              (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cur === topDialog) &&
-              cur.scrollHeight > cur.clientHeight + 2
-            ) {
-              const cRect = cur.getBoundingClientRect()
-              const rNow = submitBtn.getBoundingClientRect()
-              const targetBottom = Math.min(window.innerHeight, cRect.bottom) - 16
-              const targetTop = Math.max(0, cRect.top) + 16
-              if (rNow.bottom > targetBottom) {
-                cur.scrollTop += rNow.bottom - targetBottom
-              } else if (rNow.top < targetTop) {
-                cur.scrollTop -= targetTop - rNow.top
-              }
+          if (!submitBtn && formContainer !== topDialog) {
+            const formId = formContainer.getAttribute('id')
+            if (formId) {
+              const linked = Array.from(
+                topDialog.querySelectorAll(`[form="${CSS.escape(formId)}"]`)
+              ).find(isEligibleBtn)
+              if (linked) submitBtn = linked
             }
-            cur = cur.parentElement
+            if (!submitBtn) {
+              submitBtn = pickSubmitFromScope(topDialog)
+            }
+          }
+          if (!submitBtn) {
+            continue
+          }
+
+          const scrollToken = `std-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+          const savedScrolls: Array<{ attr: string; top: number; left: number }> = []
+          const seenScrollEls = new Set<Element>()
+          let scrollNode: Element | null = submitBtn
+          while (scrollNode && scrollNode !== document.documentElement) {
+            if (
+              !seenScrollEls.has(scrollNode) &&
+              (scrollNode.scrollHeight > scrollNode.clientHeight + 2 ||
+                scrollNode.scrollWidth > scrollNode.clientWidth + 2)
+            ) {
+              seenScrollEls.add(scrollNode)
+              const attrVal = `${scrollToken}-${savedScrolls.length}`
+              scrollNode.setAttribute('data-agent-std-scroll', attrVal)
+              savedScrolls.push({
+                attr: attrVal,
+                top: scrollNode.scrollTop,
+                left: scrollNode.scrollLeft,
+              })
+            }
+            scrollNode = scrollNode.parentElement
+          }
+          const winScroll = { x: window.scrollX || 0, y: window.scrollY || 0 }
+
+          submitBtn.scrollIntoView({
+            block: 'center',
+            inline: 'nearest',
+            behavior: 'instant' as ScrollBehavior,
+          })
+          const btnRect = submitBtn.getBoundingClientRect()
+          const dlgRect = topDialog.getBoundingClientRect()
+          const visBottom = Math.min(
+            window.innerHeight,
+            dlgRect.bottom > 0 ? dlgRect.bottom : window.innerHeight
+          )
+          const visTop = Math.max(0, dlgRect.top)
+          if (btnRect.bottom > visBottom || btnRect.top < visTop) {
+            let cur: Element | null = submitBtn.parentElement
+            while (cur && cur !== document.documentElement) {
+              const cs = window.getComputedStyle(cur)
+              if (
+                (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cur === topDialog) &&
+                cur.scrollHeight > cur.clientHeight + 2
+              ) {
+                const cRect = cur.getBoundingClientRect()
+                const rNow = submitBtn.getBoundingClientRect()
+                const targetBottom = Math.min(window.innerHeight, cRect.bottom) - 16
+                const targetTop = Math.max(0, cRect.top) + 16
+                if (rNow.bottom > targetBottom) {
+                  cur.scrollTop += rNow.bottom - targetBottom
+                } else if (rNow.top < targetTop) {
+                  cur.scrollTop -= targetTop - rNow.top
+                }
+              }
+              cur = cur.parentElement
+            }
+          }
+
+          let scopedAgentId = submitBtn.getAttribute('data-agent-id') || ''
+          let stampedTempId = false
+          if (!scopedAgentId) {
+            scopedAgentId = `__modal_std_${scrollToken}`
+            submitBtn.setAttribute('data-agent-id', scopedAgentId)
+            stampedTempId = true
+          }
+
+          return {
+            hasModal: true,
+            foundSubmit: true,
+            scopedAgentId,
+            stampedTempId,
+            savedScrolls,
+            winScroll,
           }
         }
 
-        let scopedAgentId = submitBtn.getAttribute('data-agent-id') || ''
-        let stampedTempId = false
-        if (!scopedAgentId) {
-          scopedAgentId = `__modal_std_${scrollToken}`
-          submitBtn.setAttribute('data-agent-id', scopedAgentId)
-          stampedTempId = true
-        }
-
-        return {
-          hasModal: true,
-          foundSubmit: true,
-          scopedAgentId,
-          stampedTempId,
-          savedScrolls,
-          winScroll,
-        }
+        return { hasModal: false }
       },
       {
         explicitSel: EXPLICIT_MODAL_SELECTOR,
@@ -1168,14 +1210,6 @@ async function runScopedStandardChecks(
   if (!modalProbe.hasModal) {
     const checks = await runFormStandardChecks(page, onStandardCheck, formAgentId, false, goal)
     return { stale: false, standardChecks: checks, summary: `Ran ${checks.length} form standard checks` }
-  }
-
-  if (!modalProbe.foundSubmit) {
-    return {
-      stale: false,
-      standardChecks: [],
-      summary: 'Ran 0 form standard checks (no submit button inside active modal)',
-    }
   }
 
   await page.waitForTimeout(120).catch(() => {})
