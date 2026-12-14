@@ -31,6 +31,28 @@ export interface DraftScopeInput {
   signal?: AbortSignal
 }
 
+const ADMIN_START_PATH_RE =
+  /^\/(admin|panel|cms|dashboard|manage|backend|wp-admin|cp|control-panel)(?:\/([a-z0-9_-]+))?(?:\/|$)/i
+
+const PUBLIC_FRONTEND_GOAL_RE =
+  /\b(public(?:\s+\w+)?|front[- ]?end|live\s+(?:site|website|page|post|blog|article|url|view)|visit\s+site|view\s+(?:site|live|post|page|article|blog|on\s+(?:site|frontend|website))|published\s+(?:post|page|blog|article|content|view)|preview|short\s*codes?\s+render|render(?:ed|ing)\s+on\s+(?:the\s+)?(?:public|site|website|frontend|page|post))\b/i
+
+const NON_PUBLIC_RESOURCE_RE =
+  /^(?:login|logout|sign[-_]?in|sign[-_]?out|auth|settings|config|users|roles|permissions|delete|destroy|purge)$/i
+
+function normalizePrefixPath(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || /[{}\s]/.test(trimmed)) return null
+  const withoutQuery = trimmed.split(/[?#]/)[0] || ''
+  const withSlash = withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`
+  return withSlash.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+}
+
+function isPrefixCovered(prefixes: string[], targetPath: string): boolean {
+  if (prefixes.includes('/')) return true
+  return prefixes.some((p) => targetPath === p || targetPath.startsWith(`${p}/`))
+}
+
 /**
  * Normalizes a candidate start path, rejecting empty strings or paths containing braces/whitespace.
  *
@@ -104,11 +126,48 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
       : rawItems
   const items = filteredItems.length > 0 ? filteredItems : rawItems
 
+  const finalStartPath = isValidStartPath ? candidate : fallback
+  const cleanStartPathname = normalizePrefixPath(finalStartPath) ?? '/'
+
+  const normalizedPrefixes: string[] = []
+  for (const rawPrefix of res.data.pathPrefixes ?? []) {
+    const cleanPrefix = normalizePrefixPath(rawPrefix)
+    if (cleanPrefix && !normalizedPrefixes.includes(cleanPrefix)) {
+      normalizedPrefixes.push(cleanPrefix)
+    }
+  }
+  if (!isPrefixCovered(normalizedPrefixes, cleanStartPathname)) {
+    normalizedPrefixes.unshift(cleanStartPathname)
+  }
+
+  const adminMatch = ADMIN_START_PATH_RE.exec(cleanStartPathname)
+  if (adminMatch) {
+    const resourceSeg = adminMatch[2]
+    const scopeIntentText = [
+      input.goal,
+      ...items.map((it) => `${it.title} ${it.scenarios.join(' ')}`),
+    ].join(' ')
+    const publicResourceMentioned = Boolean(
+      resourceSeg && new RegExp(`/${resourceSeg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\b|/)`, 'i').test(input.goal)
+    )
+    if (
+      resourceSeg &&
+      !NON_PUBLIC_RESOURCE_RE.test(resourceSeg) &&
+      (PUBLIC_FRONTEND_GOAL_RE.test(scopeIntentText) || publicResourceMentioned)
+    ) {
+      const publicResourcePrefix = `/${resourceSeg}`
+      if (!isPrefixCovered(normalizedPrefixes, publicResourcePrefix)) {
+        normalizedPrefixes.push(publicResourcePrefix)
+      }
+    }
+  }
+
   return {
     ...res,
     data: {
       ...res.data,
-      startPath: isValidStartPath ? candidate : fallback,
+      startPath: finalStartPath,
+      pathPrefixes: normalizedPrefixes,
       items,
     },
   }

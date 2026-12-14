@@ -244,6 +244,11 @@ export async function captureRobustLocator(
   }
 }
 
+function normActOrigin(raw: string): string {
+  const u = new URL(raw)
+  return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
+}
+
 interface ClickSubmitMeta {
   isNativeSubmit: boolean
   isLinkWithHref?: boolean
@@ -251,6 +256,8 @@ interface ClickSubmitMeta {
   formFieldCount: number
   inCropOrAlertDialog: boolean
   hasWizardIndicator: boolean
+  newTabHref?: string
+  isModalOrToggleAnchor?: boolean
 }
 
 const AUTH_LOGIN_LABEL_RE = /\b(log\s*in|sign\s*in)\b/i
@@ -1691,6 +1698,36 @@ async function executeAction(
                 !rawHref.startsWith('#') &&
                 !/^(javascript|mailto|tel):/i.test(rawHref)
             )
+            const navAnchor = (
+              tag === 'a' ? el : el.closest('a') || el.querySelector('a[href]')
+            ) as HTMLAnchorElement | null
+            const navRawHref = (navAnchor?.getAttribute('href') || '').trim()
+            const navTarget = (navAnchor?.getAttribute('target') || '').trim()
+            const isModalOrToggleAnchor = Boolean(
+              navAnchor &&
+                (navAnchor.hasAttribute('data-toggle') ||
+                  navAnchor.hasAttribute('data-bs-toggle') ||
+                  navAnchor.hasAttribute('data-target') ||
+                  navAnchor.hasAttribute('data-bs-target') ||
+                  navAnchor.hasAttribute('data-remote') ||
+                  navAnchor.hasAttribute('data-fancybox'))
+            )
+            const opensNewTab = Boolean(
+              navTarget && !['_self', '_parent', '_top'].includes(navTarget.toLowerCase())
+            )
+            let newTabHref = ''
+            if (
+              opensNewTab &&
+              navRawHref &&
+              !navRawHref.startsWith('#') &&
+              !/^(javascript|mailto|tel|blob|data):/i.test(navRawHref)
+            ) {
+              try {
+                newTabHref = new URL(navRawHref, window.location.href).href
+              } catch {
+                newTabHref = ''
+              }
+            }
             const form = el.closest('form')
             let inForm = Boolean(form)
             let formFieldCount = countVisibleFields(
@@ -1745,6 +1782,8 @@ async function executeAction(
               formFieldCount,
               inCropOrAlertDialog,
               hasWizardIndicator: hasDomWizardIndicator,
+              ...(newTabHref ? { newTabHref } : {}),
+              ...(isModalOrToggleAnchor ? { isModalOrToggleAnchor } : {}),
             }
           })
           .catch(() => ({
@@ -1754,6 +1793,8 @@ async function executeAction(
             formFieldCount: 0,
             inCropOrAlertDialog: false,
             hasWizardIndicator: false,
+            newTabHref: undefined,
+            isModalOrToggleAnchor: false,
           }))
 
         if (obs.pageType === 'form_wizard' || Boolean(obs.wizardStep)) {
@@ -1798,6 +1839,40 @@ async function executeAction(
             summary: `Click "${label}" skipped (disabled)`,
           }
         }
+        const allowedNormOrigin = (() => {
+          try {
+            return normActOrigin(baseUrl || obs.url)
+          } catch {
+            return ''
+          }
+        })()
+        const preClickUrl = page.url()
+        let sameOriginNewTabHref = ''
+        if (clickMeta.newTabHref) {
+          try {
+            const parsedNewTab = new URL(clickMeta.newTabHref)
+            const isHttp = parsedNewTab.protocol === 'http:' || parsedNewTab.protocol === 'https:'
+            if (!isHttp || (allowedNormOrigin && normActOrigin(parsedNewTab.origin) !== allowedNormOrigin)) {
+              return {
+                stale: false,
+                error: `Off-origin external link click blocked (${parsedNewTab.origin})`,
+                summary: `Click "${label}" blocked (external origin)`,
+              }
+            }
+            sameOriginNewTabHref = parsedNewTab.href
+            if (!elInfo?.framePath?.length && !clickMeta.isModalOrToggleAnchor) {
+              await loc
+                .evaluate((el) => {
+                  const a = el.tagName.toLowerCase() === 'a' ? el : el.closest('a') || el.querySelector('a[href]')
+                  if (a) a.setAttribute('target', '_self')
+                })
+                .catch(() => {})
+            }
+          } catch {
+            // ignore malformed newTabHref
+          }
+        }
+
         let sawNavEvent = false
         let resolveNav: (() => void) | null = null
         const navPromise = isSubmission
@@ -1865,6 +1940,11 @@ async function executeAction(
           page.on('requestfinished', onRequestDone)
           page.on('requestfailed', onRequestDone)
         }
+        let openedPopup: Page | null = null
+        const onPopup = (popupPage: Page) => {
+          openedPopup = popupPage
+        }
+        page.on('popup', onPopup)
 
         await emitPointerFeedback(page, loc, 'click', pointerLabel, actOpts?.onPointer, actOpts?.onFrame)
 
@@ -2044,8 +2124,86 @@ async function executeAction(
             if (!clicked) throw clickErr
           }
 
+          if (!openedPopup && sameOriginNewTabHref && page.url() === preClickUrl) {
+            await page.waitForTimeout(150).catch(() => {})
+          }
+
+          if (openedPopup) {
+            const popupPage: Page = openedPopup
+            let popupUrl = ''
+            try {
+              const urlDeadline = Date.now() + 4500
+              while (Date.now() < urlDeadline) {
+                popupUrl = popupPage.url()
+                if (popupUrl && popupUrl !== 'about:blank') break
+                await popupPage.waitForTimeout(100).catch(() => {})
+              }
+              await popupPage.waitForLoadState('domcontentloaded', { timeout: 3500 }).catch(() => {})
+              popupUrl = popupPage.url() || popupUrl
+            } finally {
+              await popupPage.close().catch(() => {})
+              await page.bringToFront().catch(() => {})
+            }
+
+            const effectiveUrl =
+              popupUrl && popupUrl !== 'about:blank' ? popupUrl : sameOriginNewTabHref
+            if (effectiveUrl) {
+              try {
+                const parsedPopup = new URL(effectiveUrl)
+                const isHttp = parsedPopup.protocol === 'http:' || parsedPopup.protocol === 'https:'
+                if (
+                  !isHttp ||
+                  (allowedNormOrigin && normActOrigin(parsedPopup.origin) !== allowedNormOrigin)
+                ) {
+                  return {
+                    stale: false,
+                    error: `Off-origin external link click blocked (${parsedPopup.origin})`,
+                    summary: `Click "${label}" blocked (external popup)`,
+                  }
+                }
+                if (page.url() !== parsedPopup.href) {
+                  await page.goto(parsedPopup.href, { waitUntil: 'domcontentloaded', timeout: 25_000 })
+                }
+                await waitForActionSettled(page)
+                return {
+                  stale: false,
+                  locator: captured,
+                  framePath: elInfo?.framePath,
+                  alreadySettled: true,
+                  summary: `Clicked "${label}"`,
+                }
+              } catch {
+                // ignore malformed popup URL
+              }
+            }
+          }
+
           if (!isSubmission) {
             await waitForActionSettled(page)
+            if (sameOriginNewTabHref && !clickMeta.isModalOrToggleAnchor && page.url() === preClickUrl) {
+              const postDialogCount = await page
+                .evaluate(
+                  ({ explicitSel, fallbackSel }) =>
+                    Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)).filter((el) => {
+                      if (el.getAttribute('aria-hidden') === 'true') return false
+                      const s = window.getComputedStyle(el)
+                      const r = el.getBoundingClientRect()
+                      return (
+                        s.display !== 'none' &&
+                        s.visibility !== 'hidden' &&
+                        parseFloat(s.opacity || '1') > 0.05 &&
+                        r.width > 120 &&
+                        r.height > 80
+                      )
+                    }).length,
+                  { explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR }
+                )
+                .catch(() => 0)
+              if (postDialogCount <= obs.dialogs.length) {
+                await page.goto(sameOriginNewTabHref, { waitUntil: 'domcontentloaded', timeout: 25_000 })
+                await waitForActionSettled(page)
+              }
+            }
           }
 
           if (obs.dialogs.length === 0 && /\b(apply(?:\s+now)?|login|log\s*in|sign\s*in)\b/i.test(label)) {
@@ -2254,6 +2412,7 @@ async function executeAction(
             summary: `Clicked "${label}"`,
           }
         } finally {
+          page.off('popup', onPopup)
           if (trackReqs) {
             page.off('domcontentloaded', onNavEvent)
             page.off('load', onNavEvent)

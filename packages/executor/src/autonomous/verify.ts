@@ -1090,6 +1090,7 @@ export async function verifyExpectation(
   let met = false
   let detail = ''
   let nativeValidityCache: NativeValidityCheck | undefined
+  let openedConfirmOverlayOnRowsChange = false
 
   const isRegRoutePre = /regist|sign[-_]?up|create[-_]?account/i.test(pre.pathname || '')
   const isAuthViewPre =
@@ -1436,10 +1437,69 @@ export async function verifyExpectation(
         break
       }
       case 'rows_change': {
+        const hasTables = pre.tables.length > 0 || post.tables.length > 0
         const preRows = pre.tables.map((t) => t.rowCount).join(',')
         const postRows = post.tables.map((t) => t.rowCount).join(',')
-        met = preRows !== postRows || post.fingerprint !== pre.fingerprint
-        detail = met ? `Table rows updated (${preRows} -> ${postRows})` : 'Table rows unchanged'
+        const preTotalRows = pre.tables.reduce((sum, t) => sum + t.rowCount, 0)
+        const postTotalRows = post.tables.reduce((sum, t) => sum + t.rowCount, 0)
+        const rowCountChanged = preRows !== postRows
+        const rowsDecreased = hasTables && postTotalRows < preTotalRows
+
+        const tableSampleSig = (o: Observation) =>
+          o.tables
+            .map((t) =>
+              t.sampleRows
+                .map((r) => r.map((c) => c.replace(/\s+/g, ' ').trim().toLowerCase()).join('|'))
+                .join('||')
+            )
+            .join('###')
+        const tableContentChanged = hasTables && tableSampleSig(pre) !== tableSampleSig(post)
+
+        const mainNonOverlaySig = (o: Observation) =>
+          o.elements
+            .filter((e) => !e.inDialog && e.region === 'main')
+            .map((e) => `${e.role}|${e.name}|${e.hrefPath || ''}|${e.actionHint || ''}`)
+            .join(';')
+        const mainContentChanged = mainNonOverlaySig(pre) !== mainNonOverlaySig(post)
+
+        const openedNewDialog = post.dialogs.length > pre.dialogs.length
+        const hasConfirmBtns = (o: Observation) => {
+          const scopeEls = o.elements.filter((e) => e.inDialog || e.region === 'modal' || e.region === 'popup')
+          const hasYes = scopeEls.some((e) => /\b(yes|confirm|ok|proceed|delete)\b/i.test(e.name || ''))
+          const hasCancel = scopeEls.some((e) => /\b(no|cancel|close)\b/i.test(e.name || ''))
+          return hasYes && hasCancel
+        }
+        const openedConfirmPopup =
+          !openedNewDialog &&
+          post.hasFloatingPopup &&
+          !pre.hasFloatingPopup &&
+          hasConfirmBtns(post)
+
+        const isDeleteAction = Boolean(
+          ctx?.actionSummaries?.some((s) =>
+            /\b(?:Clicked|Selected)\s+"[^"]*\b(?:delete|remove|trash|destroy|purge)\b[^"]*"/i.test(s)
+          ) || /\b(?:delete|remove|trash|destroy|purge)\b/i.test(ctx?.submitLabel || '')
+        )
+
+        if ((openedNewDialog || openedConfirmPopup) && !rowsDecreased && !tableContentChanged) {
+          met = false
+          openedConfirmOverlayOnRowsChange = true
+          const dlgTitle = post.dialogs[0]?.title || 'Confirmation dialog'
+          detail = `Confirmation overlay opened ("${dlgTitle}") — rows did not decrease yet (${preRows || 'list'} -> ${postRows || 'list'}); confirm the dialog to complete deletion`
+        } else if (isDeleteAction && !rowsDecreased && !tableContentChanged && !mainContentChanged) {
+          met = false
+          detail = hasTables
+            ? `Rows did not decrease (${preRows} -> ${postRows}) and visible table rows remained unchanged — deletion not completed`
+            : 'List items did not decrease or change — deletion not completed'
+        } else if (hasTables) {
+          met = rowCountChanged || tableContentChanged || mainContentChanged
+          detail = met
+            ? `Table rows updated (${preRows} -> ${postRows})`
+            : `Table rows unchanged (${preRows} -> ${postRows})`
+        } else {
+          met = mainContentChanged
+          detail = met ? 'List items updated' : 'List items unchanged'
+        }
         break
       }
       case 'state_toggles':
@@ -2111,6 +2171,10 @@ export async function verifyExpectation(
     /\b(success|thank|submitted|confirmed|registered)\b/i.test(expect.text || '') &&
     verdict === 'unclear'
   ) {
+    verdict = 'not_met'
+  }
+
+  if (expect.kind === 'rows_change' && !openedConfirmOverlayOnRowsChange && verdict === 'unclear') {
     verdict = 'not_met'
   }
 

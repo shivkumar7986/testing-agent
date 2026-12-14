@@ -30,6 +30,18 @@ const DESTRUCTIVE =
 const BENIGN_RESET_RE =
   /\b(?:reset|remove)\s+(?:filters?|search|form|view|sorting|sort|selection|fields?|table|zoom|layout|password)\b/i
 
+const ADMIN_ROOT_PATH_RE =
+  /^\/(admin|panel|cms|dashboard|manage|backend|wp-admin|cp|control-panel)(?:\/|$)/i
+
+const PUBLIC_FRONTEND_SCOPE_RE =
+  /\b(public(?:\s+\w+)?|front[- ]?end|live\s+(?:site|website|page|post|blog|article|url|view)|visit\s+site|view\s+(?:site|live|post|page|article|blog|on\s+(?:site|frontend|website))|published\s+(?:post|page|blog|article|content|view)|preview|short\s*codes?\s+render|render(?:ed|ing)\s+on\s+(?:the\s+)?(?:public|site|website|frontend|page|post))\b/i
+
+const AUTH_ESCAPE_NAV_RE =
+  /^\/(?:(?:admin|panel|cms|dashboard|manage|backend|wp-admin|cp|control-panel|auth|account|user|users)\/)?(?:log[-_]?out|sign[-_]?out)(?:\/|$)/i
+
+const DESTRUCTIVE_ACTION_NAV_RE =
+  /(?:^|\/)(?:[a-z0-9]+_delete|delete_[a-z0-9]+|destroy_[a-z0-9]+|[a-z0-9]+_destroy)(?:\/|$)|\/(?:delete|destroy|purge|remove)\/(?:\d+|[0-9a-f-]{8,})(?:\/|$)/i
+
 /**
  * Tests whether a UI label or dialog title describes a destructive operation after stripping benign UI reset phrases.
  *
@@ -137,6 +149,8 @@ export class ActionPolicy {
       }
     }
 
+    const itemIsDestructive = Boolean(item && (item.risk === 'destructive' || item.kind === 'destructive'))
+
     if (a.type === 'navigate') {
       try {
         const u = new URL(a.path, obs.url)
@@ -147,15 +161,45 @@ export class ActionPolicy {
         const normLogin = this.loginPath
           ? this.loginPath.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
           : undefined
+        const normStart =
+          (this.scope.startPath || '')
+            .split(/[?#]/)[0]
+            .replace(/\/{2,}/g, '/')
+            .replace(/\/+$/, '') || '/'
         const isLoginRoute = Boolean(normLogin && normTarget === normLogin)
+
+        if (
+          (AUTH_ESCAPE_NAV_RE.test(normTarget) || DESTRUCTIVE_ACTION_NAV_RE.test(normTarget)) &&
+          normTarget !== normStart &&
+          !isLoginRoute
+        ) {
+          if (itemIsDestructive) {
+            return this.gateDestructive(u.pathname, item)
+          }
+          return {
+            kind: 'block',
+            reason: `Navigation "${u.pathname}" blocked (out-of-bounds logout or destructive path)`,
+          }
+        }
+
         const allowsAll = this.scope.pathPrefixes.some((p) => p.trim() === '/')
-        const inScope =
-          allowsAll ||
-          isLoginRoute ||
-          this.scope.pathPrefixes.some((p) => {
-            const clean = p.replace(/\/{2,}/g, '/').replace(/\/+$/, '')
-            return clean ? normTarget === clean || normTarget.startsWith(`${clean}/`) : true
-          })
+        const matchesPrefix = this.scope.pathPrefixes.some((p) => {
+          const clean = p.replace(/\/{2,}/g, '/').replace(/\/+$/, '')
+          return clean ? normTarget === clean || normTarget.startsWith(`${clean}/`) : true
+        })
+
+        const scopePaths = [this.scope.startPath, ...this.scope.pathPrefixes]
+        const hasAdminScope = scopePaths.some((p) => ADMIN_ROOT_PATH_RE.test((p || '').trim()))
+        const scopeText = [
+          this.scope.goal || '',
+          ...(this.scope.items || []).map((it) => `${it.title} ${(it.scenarios || []).join(' ')}`),
+          item?.title || '',
+        ].join(' ')
+        const wantsPublicFrontend = PUBLIC_FRONTEND_SCOPE_RE.test(scopeText)
+        const targetIsAdminRoute = ADMIN_ROOT_PATH_RE.test(normTarget)
+        const allowsSameOriginFrontend = !targetIsAdminRoute && (hasAdminScope || wantsPublicFrontend)
+
+        const inScope = allowsAll || isLoginRoute || matchesPrefix || allowsSameOriginFrontend
         if (!inScope) {
           return { kind: 'block', reason: `Navigation "${u.pathname}" left allowed scope` }
         }
@@ -164,8 +208,6 @@ export class ActionPolicy {
       }
       return { kind: 'allow' }
     }
-
-    const itemIsDestructive = Boolean(item && (item.risk === 'destructive' || item.kind === 'destructive'))
 
     if (a.type === 'standardChecks') {
       const submitEl = obs.elements.find((e) => e.id === a.formAgentId)
@@ -192,9 +234,12 @@ export class ActionPolicy {
       if (a.type === 'click') {
         if (el.role === 'link') {
           const urlMatch = (el.actionHint || '').match(/https?:\/\/[^\s"'<>]+/i)
-          if (urlMatch) {
+          const rawLinkCandidate =
+            urlMatch?.[0] ||
+            (el.hrefPath && /^https?:\/\//i.test(el.hrefPath.trim()) ? el.hrefPath.trim() : '')
+          if (rawLinkCandidate) {
             try {
-              const targetUrl = new URL(urlMatch[0])
+              const targetUrl = new URL(rawLinkCandidate)
               if (normOrigin(targetUrl.origin) !== normOrigin(this.origin)) {
                 return {
                   kind: 'block',
@@ -202,7 +247,7 @@ export class ActionPolicy {
                 }
               }
             } catch {
-              // ignore malformed URL inside hint
+              // ignore malformed URL inside hint/hrefPath
             }
           }
         }
