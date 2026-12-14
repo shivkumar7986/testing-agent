@@ -682,16 +682,143 @@ async function observeFrameElements(
 
       const seen = new Set<Element>()
       const candidates: Array<{ el: Element; fromPopup: boolean }> = []
+      const modalMediaThumbnails = new Set<Element>()
+      const blockedBrokenThumbnails = new Set<Element>()
+      const dropzoneTextRe =
+        /drag\s*(?:&|and)\s*drop.*(?:image|photo|file|here)|drop\s+(?:your\s+)?(?:image|photo|file)s?\s+here/i
 
       const collect = (root: Element | ShadowRoot | null, fromPopup: boolean) => {
         if (!root) return
+        const inModalContext = Boolean(activeDialog) && !fromPopup
         if (root instanceof Element && !seen.has(root) && isVis(root) && isEditableRoot(root)) {
           seen.add(root)
           candidates.push({ el: root, fromPopup })
         }
 
+        if (inModalContext) {
+          const thumbExcludedHostSelector =
+            '.dropzone, [class*="dropzone" i], .dz-clickable, [data-dropzone], .croppie-container, .cropper-container'
+          const isClickableThumbNode = (node: Element): boolean => {
+            const roleAttr = (node.getAttribute('role') || '').toLowerCase()
+            if (roleAttr === 'button' || roleAttr === 'option') return true
+            if (node.hasAttribute('onclick')) return true
+            return window.getComputedStyle(node).cursor === 'pointer'
+          }
+          const hasNestedThumbControl = (node: Element): boolean =>
+            Array.from(
+              node.querySelectorAll('a, button, select, textarea, input:not([type="hidden"])')
+            ).some(
+              (ctrl) =>
+                isVis(ctrl) ||
+                (ctrl.tagName === 'INPUT' && (ctrl.getAttribute('type') || '').toLowerCase() === 'file')
+            )
+          const isExcludedThumbHost = (el: Element): boolean => {
+            const host = el.closest(thumbExcludedHostSelector)
+            return Boolean(host && host !== root && root.contains(host))
+          }
+          const isSingleThumbWrapper = (cur: Element, targetImg: HTMLImageElement): boolean => {
+            if (!['DIV', 'LI', 'FIGURE', 'SPAN'].includes(cur.tagName)) return false
+            if (!isVis(cur)) return false
+            if (cur.matches(thumbExcludedHostSelector)) return false
+            if (hasNestedThumbControl(cur)) return false
+            if (cur.querySelector('h1, h2, h3, h4, h5, h6, form, table')) return false
+            const txt = norm(cur.textContent || '')
+            if (txt.length > 100 || dropzoneTextRe.test(txt)) return false
+            const thumbImgs = Array.from(cur.querySelectorAll('img')).filter((im) => {
+              if (im === targetImg) return true
+              const hIm = im as HTMLImageElement
+              const cs = window.getComputedStyle(im)
+              if (hIm.complete && hIm.naturalWidth === 0 && cs.display !== 'none' && cs.visibility !== 'hidden') {
+                return true
+              }
+              if (!isVis(im)) return false
+              const r = im.getBoundingClientRect()
+              return r.width >= 40 && r.height >= 40
+            })
+            return thumbImgs.length === 1 && thumbImgs[0] === targetImg
+          }
+
+          for (const rawImg of Array.from(root.querySelectorAll('img'))) {
+            const img = rawImg as HTMLImageElement
+            let hasControlAncestor = false
+            for (let p: Element | null = img.parentElement; p && p !== root; p = p.parentElement) {
+              if (['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL'].includes(p.tagName)) {
+                hasControlAncestor = true
+                break
+              }
+            }
+            if (hasControlAncestor || isExcludedThumbHost(img)) continue
+
+            const imgStyle = window.getComputedStyle(img)
+            const isBrokenImg =
+              img.complete &&
+              img.naturalWidth === 0 &&
+              imgStyle.display !== 'none' &&
+              imgStyle.visibility !== 'hidden'
+            if (isBrokenImg) {
+              blockedBrokenThumbnails.add(img)
+              for (let cur: Element | null = img.parentElement; cur && cur !== root; cur = cur.parentElement) {
+                if (!['DIV', 'LI', 'FIGURE', 'SPAN'].includes(cur.tagName)) break
+                if (
+                  hasNestedThumbControl(cur) ||
+                  cur.matches(thumbExcludedHostSelector) ||
+                  cur.querySelector('h1, h2, h3, h4, h5, h6, form, table') ||
+                  norm(cur.textContent || '').length > 100
+                ) {
+                  break
+                }
+                const hasOtherValidThumb = Array.from(cur.querySelectorAll('img')).some((im) => {
+                  if (im === img) return false
+                  const hIm = im as HTMLImageElement
+                  if (hIm.complete && hIm.naturalWidth === 0) return false
+                  if (!isVis(im)) return false
+                  const ir = im.getBoundingClientRect()
+                  return ir.width >= 40 && ir.height >= 40
+                })
+                if (hasOtherValidThumb) break
+                if (isClickableThumbNode(cur)) {
+                  blockedBrokenThumbnails.add(cur)
+                }
+              }
+              continue
+            }
+
+            if (!isVis(img)) continue
+            const imgRect = img.getBoundingClientRect()
+            if (imgRect.width < 40 || imgRect.height < 40) continue
+
+            let bestWrapper: Element | null = null
+            for (let cur: Element | null = img.parentElement; cur && cur !== root; cur = cur.parentElement) {
+              if (!isSingleThumbWrapper(cur, img)) break
+              if (isClickableThumbNode(cur)) {
+                bestWrapper = cur
+              }
+            }
+
+            const thumbTarget = bestWrapper || (isClickableThumbNode(img) ? img : null)
+            if (thumbTarget && !seen.has(thumbTarget)) {
+              seen.add(thumbTarget)
+              candidates.push({ el: thumbTarget, fromPopup })
+              modalMediaThumbnails.add(thumbTarget)
+            }
+          }
+        }
+
         const pushIfCandidate = (el: Element, fromMatch: boolean) => {
           if (seen.has(el)) return
+          if (inModalContext) {
+            if (blockedBrokenThumbnails.has(el)) return
+            let anc: Element | null = el.parentElement
+            while (anc && anc !== root) {
+              if (modalMediaThumbnails.has(anc) || blockedBrokenThumbnails.has(anc)) return
+              anc = anc.parentElement
+            }
+            if (modalMediaThumbnails.size > 0 && ['DIV', 'SPAN', 'LI', 'FIGURE'].includes(el.tagName)) {
+              for (const thumb of modalMediaThumbnails) {
+                if (el.contains(thumb)) return
+              }
+            }
+          }
           if (!isVis(el)) return
           const hasVisibleNestedControl = Array.from(
             el.querySelectorAll('a, button, select, textarea, input:not([type="hidden"])')
@@ -734,7 +861,9 @@ async function observeFrameElements(
           pushIfCandidate(el, true)
         }
 
-        const pointerCandidates = Array.from(root.querySelectorAll('div, span, a, label, li'))
+        const pointerCandidates = Array.from(
+          root.querySelectorAll(inModalContext ? 'div, span, a, label, li, figure' : 'div, span, a, label, li')
+        )
         for (const el of pointerCandidates) {
           pushIfCandidate(el, false)
         }
@@ -893,8 +1022,6 @@ async function observeFrameElements(
         }
 
         // Generic visible dropzone scan (handles Dropzone.js with body-level input.dz-hidden-input and custom drag-and-drop divs)
-        const dropzoneTextRe =
-          /drag\s*(?:&|and)\s*drop.*(?:image|photo|file|here)|drop\s+(?:your\s+)?(?:image|photo|file)s?\s+here/i
         const isNavAnchorEl = (el: Element): boolean => {
           const a = (el.tagName.toLowerCase() === 'a' ? el : el.closest('a')) as HTMLAnchorElement | null
           if (!a) return false
@@ -1043,6 +1170,26 @@ async function observeFrameElements(
           if (!seen.has(el)) {
             seen.add(el)
             candidates.push({ el, fromPopup: false })
+          }
+        }
+      }
+
+      if (modalMediaThumbnails.size > 0 && fileTriggerMap.size > 0) {
+        const fileTriggers = Array.from(fileTriggerMap.keys())
+        const droppedThumbIcons = new Set<Element>()
+        for (const thumb of Array.from(modalMediaThumbnails)) {
+          if (fileTriggerMap.has(thumb)) {
+            modalMediaThumbnails.delete(thumb)
+          } else if (fileTriggers.some((ft) => ft.contains(thumb) || thumb.contains(ft))) {
+            modalMediaThumbnails.delete(thumb)
+            droppedThumbIcons.add(thumb)
+          }
+        }
+        if (droppedThumbIcons.size > 0) {
+          for (let i = candidates.length - 1; i >= 0; i--) {
+            if (droppedThumbIcons.has(candidates[i].el)) {
+              candidates.splice(i, 1)
+            }
           }
         }
       }
@@ -1314,17 +1461,66 @@ async function observeFrameElements(
 
       pushBucket('popup', 40)
       if (activeDialog) {
-        let modalList = prioritizeForwardOverEdit(buckets.modal)
-        if (buckets.modal.length > 110) {
-          const sortedModal = prioritizeForwardOverEdit(sortMainSmart(buckets.modal))
+        const modalRect = activeDialog.getBoundingClientRect()
+        const nonThumbModal: Element[] = []
+        const thumbModal: Element[] = []
+        for (const el of buckets.modal) {
+          if (modalMediaThumbnails.has(el)) thumbModal.push(el)
+          else nonThumbModal.push(el)
+        }
+
+        const isThumbInModalView = (el: Element): boolean => {
+          const r = el.getBoundingClientRect()
+          if (
+            r.bottom <= Math.max(0, modalRect.top) ||
+            r.top >= Math.min(window.innerHeight, modalRect.bottom) ||
+            r.right <= Math.max(0, modalRect.left) ||
+            r.left >= Math.min(window.innerWidth, modalRect.right)
+          ) {
+            return false
+          }
+          let cur: Element | null = el.parentElement
+          while (cur && cur !== activeDialog) {
+            const cs = window.getComputedStyle(cur)
+            if (
+              (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'hidden') &&
+              cur.scrollHeight > cur.clientHeight + 2
+            ) {
+              const cr = cur.getBoundingClientRect()
+              if (r.bottom <= cr.top || r.top >= cr.bottom) return false
+            }
+            cur = cur.parentElement
+          }
+          return true
+        }
+
+        const sortedThumbs = thumbModal.slice().sort((a, b) => {
+          const va = isThumbInModalView(a) ? 0 : 1
+          const vb = isThumbInModalView(b) ? 0 : 1
+          if (va !== vb) return va - vb
+          const ra = a.getBoundingClientRect()
+          const rb = b.getBoundingClientRect()
+          if (Math.abs(ra.top - rb.top) > 10) return ra.top - rb.top
+          return ra.left - rb.left
+        })
+        const keptThumbs = sortedThumbs.slice(0, 12)
+        if (sortedThumbs.length > keptThumbs.length) {
+          truncatedRegions.modal =
+            (truncatedRegions.modal || 0) + (sortedThumbs.length - keptThumbs.length)
+        }
+
+        let modalList = prioritizeForwardOverEdit(nonThumbModal)
+        if (nonThumbModal.length > 110) {
+          const sortedModal = prioritizeForwardOverEdit(sortMainSmart(nonThumbModal))
           const finalSubmits = sortedModal.filter(isFinalSubmitButton)
           const nonFinal = sortedModal.filter((el) => !isFinalSubmitButton(el))
           const keptNonFinal = new Set(nonFinal.slice(0, Math.max(0, 110 - finalSubmits.length)))
           const keptFinal = new Set(finalSubmits)
           modalList = sortedModal.filter((el) => keptNonFinal.has(el) || keptFinal.has(el))
-          truncatedRegions.modal = (truncatedRegions.modal || 0) + (buckets.modal.length - modalList.length)
+          truncatedRegions.modal =
+            (truncatedRegions.modal || 0) + (nonThumbModal.length - modalList.length)
         }
-        for (const el of modalList) {
+        for (const el of [...modalList, ...keptThumbs]) {
           orderedWithRegion.push({ el, region: 'modal' })
         }
       } else {
@@ -1473,6 +1669,39 @@ async function observeFrameElements(
       const agentElMap = new Map<string, Element>()
       const sigCounts = new Map<string, number>()
       let idx = initIdx
+      let galleryImgIdx = 1
+
+      const cleanThumbLabel = (raw: string | null | undefined): string => {
+        const t = norm(raw || '')
+        if (!t || t.length < 2 || t.length > 50) return ''
+        if (/^(?:https?:\/\/|data:|blob:|\/)/i.test(t) || t.includes('/')) return ''
+        if (/^\d+(?:\s*[x×]\s*\d+)?$/i.test(t) || /^\d+(?:\.\d+)?\s*(?:kb|mb|gb|bytes?)$/i.test(t)) return ''
+        if (
+          /^(?:image|img|photo|picture|pic|thumbnail|thumb|media|gallery|preview|avatar|untitled|upload|file|select|selected|choose|chosen|active|✓|✔|×)(?:\s*#?\d+)?$/i.test(
+            t
+          )
+        ) {
+          return ''
+        }
+        if (/^(?:gallery|media|uploaded|library)\s+(?:image|photo|picture|thumbnail)(?:\s*#?\d+)?$/i.test(t)) {
+          return ''
+        }
+        if (/^\d{6,}/.test(t)) return ''
+        if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(t)) return ''
+        if (/\b[0-9a-f]{12,}\b/i.test(t)) return ''
+        if (/\.(?:jpe?g|png|webp|gif|svg|avif|bmp|tiff?)$/i.test(t)) {
+          const stem = t.replace(/\.[a-z0-9]+$/i, '')
+          if (
+            /\d{4,}|[0-9a-f]{8,}|^(?:img|image|photo|pic|file|upload|media|screenshot|dsc|pxl)[-_]?\d+/i.test(
+              stem
+            )
+          ) {
+            return ''
+          }
+        }
+        if (/\d{6,}/.test(t) || /(?:^|[-_])[0-9a-f]{10,}(?:[-_]|$)/i.test(t)) return ''
+        return t
+      }
 
       const totalFinalSubmits = orderedWithRegion.filter((x) => isFinalSubmitButton(x.el)).length
       let seenFinalSubmits = 0
@@ -1487,6 +1716,7 @@ async function observeFrameElements(
         const tag = el.tagName.toLowerCase()
         const typeAttr = (el.getAttribute('type') || '').toLowerCase()
         const isFileTrigger = fileTriggerMap.has(el) || el.getAttribute('data-agent-dropzone') === 'true'
+        const isModalMediaThumb = modalMediaThumbnails.has(el) && !isFileTrigger
         if (tag === 'input' && typeAttr === 'hidden') continue
         if (tag === 'input' && typeAttr === 'file' && !isVis(el) && !isFileTrigger) continue
 
@@ -1519,7 +1749,11 @@ async function observeFrameElements(
 
         const role = isFileTrigger
           ? 'file'
-          : roleAttr ||
+          : isModalMediaThumb
+            ? roleAttr === 'option' || roleAttr === 'button'
+              ? roleAttr
+              : 'button'
+            : roleAttr ||
           (isContentEditable
             ? 'textbox'
             : tag === 'a'
@@ -1542,6 +1776,7 @@ async function observeFrameElements(
 
         let widget: ElementWidget | undefined
         if (isFileTrigger) widget = 'file_trigger'
+        else if (isModalMediaThumb) widget = undefined
         else if (otpLen) widget = 'otp_group'
         else if (isContentEditable) widget = 'richtext'
         else if (tag === 'select') widget = 'native_select'
@@ -1700,25 +1935,50 @@ async function observeFrameElements(
           return cleanFallbackHeading
         })()
 
-        let name = firstNonEmpty(
-          isFileTrigger ? fileTriggerMap.get(el) : '',
-          el.getAttribute('aria-label'),
-          ariaLabelledByText,
-          el.getAttribute('title'),
-          isInputButton ? inp.value : '',
-          forLabel,
-          parentLabel,
-          siblingOrWrapperLabel,
-          containerLabel,
-          resolvedPlaceholderOrHeading,
-          tag === 'select' ? (el as HTMLSelectElement).options[0]?.text : el.textContent,
-          humanizeId(inp.name || ''),
-          humanizeId(idAttr),
-          iconName ? `icon:${iconName}` : ''
-        ).slice(0, 80)
+        let name = ''
+        if (isModalMediaThumb) {
+          const thumbImg = (
+            tag === 'img'
+              ? el
+              : Array.from(el.querySelectorAll('img')).find((im) => {
+                  if (!isVis(im)) return false
+                  const r = im.getBoundingClientRect()
+                  return r.width >= 40 && r.height >= 40
+                }) || el.querySelector('img')
+          ) as HTMLImageElement | null
+          const thumbLabel = firstNonEmpty(
+            cleanThumbLabel(el.getAttribute('aria-label')),
+            cleanThumbLabel(ariaLabelledByText),
+            cleanThumbLabel(el.getAttribute('title')),
+            cleanThumbLabel(el.getAttribute('alt')),
+            thumbImg ? cleanThumbLabel(thumbImg.getAttribute('aria-label')) : '',
+            thumbImg ? cleanThumbLabel(thumbImg.getAttribute('title')) : '',
+            thumbImg ? cleanThumbLabel(thumbImg.getAttribute('alt')) : '',
+            tag !== 'img' ? cleanThumbLabel(el.textContent) : ''
+          )
+          name = (thumbLabel || `Gallery image ${galleryImgIdx++}`).slice(0, 80)
+        } else {
+          name = firstNonEmpty(
+            isFileTrigger ? fileTriggerMap.get(el) : '',
+            el.getAttribute('aria-label'),
+            ariaLabelledByText,
+            el.getAttribute('title'),
+            isInputButton ? inp.value : '',
+            forLabel,
+            parentLabel,
+            siblingOrWrapperLabel,
+            containerLabel,
+            resolvedPlaceholderOrHeading,
+            tag === 'select' ? (el as HTMLSelectElement).options[0]?.text : el.textContent,
+            humanizeId(inp.name || ''),
+            humanizeId(idAttr),
+            iconName ? `icon:${iconName}` : ''
+          ).slice(0, 80)
+        }
 
         const rawVisibleText = norm(el.textContent || '')
         const isGenericEditTrigger =
+          !isModalMediaThumb &&
           !isInputButton &&
           tag !== 'input' &&
           tag !== 'select' &&
@@ -1791,6 +2051,7 @@ async function observeFrameElements(
           !el.getAttribute('title') &&
           !isFileTrigger &&
           !isContentEditable &&
+          !isModalMediaThumb &&
           ['div', 'span', 'a', 'li'].includes(tag)
         ) {
           continue
@@ -2045,12 +2306,15 @@ async function observeFrameElements(
                   : undefined
         const resolvedSelected = el.hasAttribute('aria-selected')
           ? el.getAttribute('aria-selected') === 'true'
-          : (tag === 'label' || role === 'tab' || role === 'option') && !linkedInput && hasActiveClass
+          : (tag === 'label' || role === 'tab' || role === 'option' || isModalMediaThumb) &&
+              !linkedInput &&
+              hasActiveClass
             ? true
             : undefined
 
         const toggleCls =
           tag === 'label' ||
+            isModalMediaThumb ||
             ['checkbox', 'radio', 'option', 'tab', 'switch'].includes(role) ||
             el.hasAttribute('aria-pressed') ||
             el.hasAttribute('aria-checked')
