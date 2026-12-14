@@ -911,6 +911,9 @@ export async function verifyExpectation(
   const newSuccesses = postSuccesses.filter((s) => !preSuccessSet.has(normFeedbackMsg(s)))
 
   const pageError = newErrors[0] || postErrors[0] || null
+  const sameOriginFailedReqs = post.telemetry.failedRequests.filter((r) =>
+    isSameOriginFailedReq(r, baseOriginNorm)
+  )
 
   let met = false
   let detail = ''
@@ -1178,6 +1181,70 @@ export async function verifyExpectation(
           met = foundNow
           detail = met ? `Visible text "${expect.text || 'update'}" confirmed` : `Expected "${expect.text}" not visible`
         }
+        if (!met && needle.trim().length > 0) {
+          const preAlertSet = new Set(pre.alerts.map(normFeedbackMsg))
+          const newAlerts = post.alerts.filter((a) => {
+            const norm = normFeedbackMsg(a)
+            return Boolean(norm) && !preAlertSet.has(norm)
+          })
+          if (
+            newAlerts.length > 0 &&
+            newErrors.length === 0 &&
+            sameOriginFailedReqs.length === 0
+          ) {
+            const alertErrorGuardRe =
+              /\b(error|fail(?:ed|ure)?|invalid|required|denied|unable|cannot|can'?t|not\s+(?:found|valid|allowed|available|updated|saved|created|added|deleted|removed|published|submitted|completed|confirmed)|forbidden|unauthorized|expired)\b/i
+            const positiveConfirmationRe =
+              /\b(success(?:fully)?|updated|saved|created|added|deleted|removed|published|submitted|completed|confirmed|thank\s+you|thanks)\b/i
+            const stopWords = new Set([
+              'the',
+              'and',
+              'for',
+              'has',
+              'have',
+              'had',
+              'been',
+              'was',
+              'were',
+              'are',
+              'will',
+              'your',
+              'you',
+              'with',
+              'from',
+              'this',
+              'that',
+            ])
+            const candidateAlerts = newAlerts.filter((a) => !alertErrorGuardRe.test(a))
+            if (candidateAlerts.length > 0 && !alertErrorGuardRe.test(needle)) {
+              const rawNeedleTokens: string[] = needle.match(/[a-z0-9]{3,}/g) ?? []
+              const needleTokens = Array.from(
+                new Set(rawNeedleTokens.filter((w) => !stopWords.has(w)))
+              )
+              const needleIsPositive = positiveConfirmationRe.test(needle)
+              const matchedAlert = candidateAlerts.find((alert) => {
+                const alertLower = alert.toLowerCase()
+                if (needleTokens.length >= 2) {
+                  const alertWords: string[] = alertLower.match(/[a-z0-9]+/g) ?? []
+                  const allTokensMatch = needleTokens.every((tok) =>
+                    alertWords.some(
+                      (w) => w === tok || w.startsWith(tok) || (w.length >= 5 && tok.startsWith(w))
+                    )
+                  )
+                  if (allTokensMatch) return true
+                }
+                if (needleIsPositive && positiveConfirmationRe.test(alertLower)) {
+                  return true
+                }
+                return false
+              })
+              if (matchedAlert) {
+                met = true
+                detail = `Confirmed via alert: "${matchedAlert.replace(/\s+/g, ' ').trim()}"`
+              }
+            }
+          }
+        }
         break
       }
       case 'text_disappears': {
@@ -1303,10 +1370,6 @@ export async function verifyExpectation(
       }
     }
   }
-
-  const sameOriginFailedReqs = post.telemetry.failedRequests.filter((r) =>
-    isSameOriginFailedReq(r, baseOriginNorm)
-  )
 
   // Recognize clean in-page AJAX login / overlay completion when URL stays on the same route
   if (!met && !ctx?.isSubmission && expect.kind === 'url_changes') {
