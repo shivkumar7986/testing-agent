@@ -1,22 +1,6 @@
-/**
- * @file Post-Run Executive Overview Summarizer and Deterministic Fallback Builder
- *
- * **Purpose:**
- * Generates the plain-English `RunOverviewSummary` presented on the report Overview tab after an autonomous run ends,
- * combining LLM synthesis (`summarizeRun`) with a deterministic, zero-hallucination fallback (`buildFallbackRunOverview`).
- *
- * **Key Contents:**
- * - Input interfaces: `SummarizeRunStepInput`, `SummarizeRunFindingInput`, `SummarizeRunInput`.
- * - `SUMMARY_SYSTEM_PROMPT`: Plain-language executive summarization rules for `RunOverviewSummary`.
- * - Helpers: `shortPath`, `truncateWords`, `cleanText`, `reasonToPlainText`, `dedupeActionableFindings`.
- * - Core functions: `buildFallbackRunOverview` (deterministic heuristic overview) and `summarizeRun` (LLM-backed with strict verdict locking and fallback recovery).
- *
- * **How It Works:**
- * `summarizeRun` first computes a deterministic `fallback` via `buildFallbackRunOverview`. It then locks the run's
- * outcome (`passed` vs. non-passed) based strictly on checklist items and terminal status—excluding noisy passive
- * `init`/console/accessibility findings from flipping a passing verdict—and requests `RunOverviewSummary` from the LLM
- * with a 20s timeout, falling back cleanly if the LLM call fails or times out.
- */
+// Synthesizes the post-run `RunOverviewSummary` via LLM with strict verdict locking and a deterministic fallback.
+// Edit this file when adjusting overview summary prompts, error text cleanup, or fallback verdict heuristics.
+
 import {
   RunOverviewSummary,
   type ModelRoutingConfig,
@@ -24,6 +8,8 @@ import {
   type TokenCallEntry,
 } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
+
+// --- Types ---
 
 /** Condensed step data passed into `summarizeRun` and `buildFallbackRunOverview`. */
 export interface SummarizeRunStepInput {
@@ -67,6 +53,8 @@ export interface SummarizeRunInput {
   onUsage?: (entry: TokenCallEntry) => void
 }
 
+// --- Prompt ---
+
 /** System prompt instructing the LLM to generate a concise, jargon-free `RunOverviewSummary`. */
 export const SUMMARY_SYSTEM_PROMPT = `You are a QA lead writing a short, crystal-clear test run summary for a non-technical product owner or developer.
 Return ONE JSON object matching the RunOverviewSummary schema:
@@ -94,15 +82,9 @@ Rules:
 5. Distinguish clearly between a real website bug (e.g. broken button, 500 error on submit, missing validation, login failure) vs an unverified check (missing credentials, OTP verification, CAPTCHA, budget reached). Always describe blocked, skipped, or pending checks explicitly as "could not be tested" + the reason — NEVER frame them as product failures.
 6. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending.`
 
-/**
- * Formats a full URL down to its pathname plus truncated query string for readable summaries.
- *
- * **Working:**
- * Parses `rawUrl` with `new URL`, returning `pathname + search.slice(0, 40)` (or a fallback slice/label if invalid or missing).
- *
- * @param rawUrl - Optional full URL string.
- * @returns Compact path display string.
- */
+// --- Helpers ---
+
+/** Shortens a URL to `pathname + truncated query` for readable summary text. */
 function shortPath(rawUrl?: string): string {
   if (!rawUrl) return 'the target page'
   try {
@@ -113,16 +95,7 @@ function shortPath(rawUrl?: string): string {
   }
 }
 
-/**
- * Truncates `text` to `max` characters cleanly at word boundaries and appends `'...'`.
- *
- * **Working:**
- * Returns `text` unchanged if `<= max`; otherwise cuts at `max - 3`, backs up to the last space past 55% of `max`, strips trailing punctuation, and appends `'...'`.
- *
- * @param text - Input text to truncate.
- * @param max - Maximum allowed output length.
- * @returns Truncated string with ellipsis when shortened.
- */
+/** Truncates text cleanly on a word boundary when possible and appends `'...'`. */
 function truncateWords(text: string, max: number): string {
   if (text.length <= max) return text
   const cut = text.slice(0, Math.max(1, max - 3))
@@ -131,16 +104,7 @@ function truncateWords(text: string, max: number): string {
   return `${cleanCut.replace(/[,;:\-–—\s]+$/, '')}...`
 }
 
-/**
- * Strips internal agent/checklist IDs (`e12`, `chk-2`), collapses whitespace, and word-truncates text for non-technical readers.
- *
- * **Working:**
- * Replaces `/\be\d{1,4}\b/g` with `'the control'` and `/\bchk-\d+\b/gi` with `'the test check'`, normalizes spaces, and invokes `truncateWords`.
- *
- * @param s - Raw step or checklist text.
- * @param max - Maximum length (default `180`).
- * @returns Sanitized plain-English string.
- */
+/** Unwraps serialized Zod/JSON validation error arrays into plain English for summary output. */
 function formatReadableErrorText(raw?: string | null): string | undefined {
   if (!raw) return undefined
   const trimmed = String(raw).trim()
@@ -162,6 +126,7 @@ function formatReadableErrorText(raw?: string | null): string | undefined {
         }
       }
     } catch {
+      // Fallback regex extraction when a JSON error array was truncated mid-string
       const msgMatch = trimmed.match(/"message"\s*:\s*"([^"]+)"/)
       const pathMatch = trimmed.match(/"path"\s*:\s*\[\s*"([^"]+)"/)
       if (msgMatch?.[1]) {
@@ -175,6 +140,7 @@ function formatReadableErrorText(raw?: string | null): string | undefined {
   return trimmed
 }
 
+/** Strips internal agent/checklist IDs (`e12`, `chk-2`), collapses whitespace, and word-truncates text. */
 function cleanText(s?: string | null, max = 180): string {
   const normalized = String(s || '')
     .replace(/\be\d{1,4}\b/g, 'the control')
@@ -184,15 +150,7 @@ function cleanText(s?: string | null, max = 180): string {
   return truncateWords(normalized, max)
 }
 
-/**
- * Maps a `TerminationReason` code to a user-friendly explanation sentence.
- *
- * **Working:**
- * Switches on known `TerminationReason` values (`goal_complete`, `budget_*`, `stuck`, `auth_lost`, etc.) with a generic default message.
- *
- * @param reason - Optional termination reason identifier.
- * @returns Plain-English explanation of why the run ended.
- */
+/** Maps a `TerminationReason` code to a plain-English explanation sentence. */
 function reasonToPlainText(reason?: string | null): string {
   switch (reason) {
     case 'goal_complete':
@@ -235,17 +193,7 @@ const SEV_PRIORITY: Record<string, number> = {
   minor: 2,
 }
 
-/**
- * Filters out `'info'`-level findings and removes duplicate browser console resource errors that mirror an already-recorded HTTP status finding.
- *
- * **Working:**
- * 1. Drops entries with `severity === 'info'`.
- * 2. Collects status codes from findings titled `HTTP <status>`.
- * 3. Filters out `Console error: Failed to load resource: ... status of <code>` entries whose status code is already present in `httpCodes`.
- *
- * @param findings - Raw list of findings from the run.
- * @returns Deduplicated actionable findings list.
- */
+/** Drops `'info'` findings and deduplicates console resource errors already captured as `HTTP <code>` findings. */
 export function dedupeActionableFindings(
   findings: SummarizeRunFindingInput[]
 ): SummarizeRunFindingInput[] {
@@ -263,18 +211,9 @@ export function dedupeActionableFindings(
   })
 }
 
-/**
- * Deterministically builds a `RunOverviewSummary` purely from checklist statuses, step trace, termination reason, and findings.
- *
- * **Working:**
- * 1. Partition checklist items into passed, failed, blocked/unresolved, and skipped buckets and derive `verdict` (`passed`, `cancelled`, `error`, `failed`, `partial`, `blocked`).
- * 2. Collect up to 4 plain-English `achieved` bullets from passed checklist items (or passed steps).
- * 3. When passed, returns a positive overview noting any critical background findings count.
- * 4. When non-passed, locates the failing/blocked step and highest-priority direct finding to populate `issue` (`why`, `where`, `how`), `headline`, `plainSummary`, and actionable `nextSteps`.
- *
- * @param input - Full run outcome, scope, steps, and findings.
- * @returns Deterministic `RunOverviewSummary` with `generatedBy: 'fallback'`.
- */
+// --- Deterministic Fallback ---
+
+/** Deterministically builds a `RunOverviewSummary` from checklist statuses, step trace, and findings (`generatedBy: 'fallback'`). */
 export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewSummary {
   const items = input.scope?.items ?? []
   const passedItems = items.filter((i) => i.status === 'passed')
@@ -287,9 +226,9 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   const allChecksPassed =
     items.length > 0
       ? failedItems.length === 0 &&
-        blockedItems.length === 0 &&
-        skippedItems.length === 0 &&
-        passedItems.length > 0
+      blockedItems.length === 0 &&
+      skippedItems.length === 0 &&
+      passedItems.length > 0
       : input.finalStatus === 'passed'
   const isPassed = !isCancelled && !isError && allChecksPassed
 
@@ -332,19 +271,18 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
     const nextSteps =
       criticalCount > 0
         ? [
-            'Review the critical background issue(s) under the Issues tab before shipping.',
-            'Re-run this flow once the critical error is fixed to confirm a clean pass.',
-          ]
+          'Review the critical background issue(s) under the Issues tab before shipping.',
+          'Re-run this flow once the critical error is fixed to confirm a clean pass.',
+        ]
         : ['No blocking issues were found — review tested checks or share this report anytime.']
     return {
       verdict: 'passed',
       goalAchieved: true,
       headline: cleanText(`Goal completed — all ${verifiedCount} check(s) passed${site}.`, 160),
       plainSummary: cleanText(
-        `The test ran end-to-end for "${cleanText(input.goal, 140)}" and completed successfully. ${
-          passedItems.length > 0
-            ? `All ${passedItems.length} planned test check(s) passed.`
-            : 'Every executed step met its expected outcome.'
+        `The test ran end-to-end for "${cleanText(input.goal, 140)}" and completed successfully. ${passedItems.length > 0
+          ? `All ${passedItems.length} planned test check(s) passed.`
+          : 'Every executed step met its expected outcome.'
         }${criticalSuffix}`,
         480
       ),
@@ -410,8 +348,8 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   const trimmedNote = firstProblemItem?.note?.trim() || ''
   const usableItemNote =
     trimmedNote &&
-    !/^successfully\b/i.test(trimmedNote) &&
-    !(hasRealStepFailure && /^not attempted before finish$/i.test(trimmedNote))
+      !/^successfully\b/i.test(trimmedNote) &&
+      !(hasRealStepFailure && /^not attempted before finish$/i.test(trimmedNote))
       ? firstProblemItem?.note
       : undefined
 
@@ -419,18 +357,18 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
 
   const why = cleanText(
     readableTerminationDetail ||
-      (isStuckOrBudget
-        ? lastFailedStep?.blockedReasons?.[0] || reasonToPlainText(input.terminationReason)
-        : undefined) ||
-      usableItemNote ||
-      (firstProblemItem?.status === 'skipped' || firstProblemItem?.status === 'blocked'
-        ? `"${firstProblemItem.title}" could not be tested during this run.`
-        : undefined) ||
-      lastFailedStep?.blockedReasons?.[0] ||
-      formatReadableErrorText(lastFailedStep?.errorMessage) ||
-      lastFailedStep?.detail ||
-      topDirectFinding?.title ||
-      reasonToPlainText(input.terminationReason),
+    (isStuckOrBudget
+      ? lastFailedStep?.blockedReasons?.[0] || reasonToPlainText(input.terminationReason)
+      : undefined) ||
+    usableItemNote ||
+    (firstProblemItem?.status === 'skipped' || firstProblemItem?.status === 'blocked'
+      ? `"${firstProblemItem.title}" could not be tested during this run.`
+      : undefined) ||
+    lastFailedStep?.blockedReasons?.[0] ||
+    formatReadableErrorText(lastFailedStep?.errorMessage) ||
+    lastFailedStep?.detail ||
+    topDirectFinding?.title ||
+    reasonToPlainText(input.terminationReason),
     300
   )
 
@@ -449,15 +387,14 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
 
   const how = recentBeforeFail.length
     ? cleanText(
-        `The test performed: ${recentBeforeFail.join(' -> ')}. Then it could not finish cleanly because: ${
-          usableItemNote ||
-          lastFailedStep?.blockedReasons?.[0] ||
-          lastFailedStep?.errorMessage ||
-          lastFailedStep?.detail ||
-          why
-        }`,
-        380
-      )
+      `The test performed: ${recentBeforeFail.join(' -> ')}. Then it could not finish cleanly because: ${usableItemNote ||
+      lastFailedStep?.blockedReasons?.[0] ||
+      lastFailedStep?.errorMessage ||
+      lastFailedStep?.detail ||
+      why
+      }`,
+      380
+    )
     : cleanText(reasonToPlainText(input.terminationReason), 380)
 
   const statusVerb =
@@ -482,12 +419,11 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   )
 
   const plainSummary = cleanText(
-    `${
-      isPartialOrBlockedOnly
-        ? `${passedItems.length} of ${items.length} check(s) passed; ${notTestedItems.length} check(s) could not be tested (${cleanText(why, 180)}).`
-        : passedItems.length > 0
-          ? `${passedItems.length} of ${items.length} check(s) passed, and ${failedItems.length} check(s) failed.`
-          : 'The test could not complete the requested goal.'
+    `${isPartialOrBlockedOnly
+      ? `${passedItems.length} of ${items.length} check(s) passed; ${notTestedItems.length} check(s) could not be tested (${cleanText(why, 180)}).`
+      : passedItems.length > 0
+        ? `${passedItems.length} of ${items.length} check(s) passed, and ${failedItems.length} check(s) failed.`
+        : 'The test could not complete the requested goal.'
     }${isPartialOrBlockedOnly ? '' : ` ${why}`}`,
     480
   )
@@ -538,19 +474,9 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
   }
 }
 
-/**
- * Generates an AI-authored `RunOverviewSummary` for a completed run, enforcing strict verdict locking and falling back deterministically on error.
- *
- * **Working:**
- * 1. Precomputes `fallback = buildFallbackRunOverview(input)`.
- * 2. Determines `passedRun` strictly from checklist counts (or `finalStatus` if no scope) and formats checklist, step window (up to 24 steps), and direct failure findings (excluding passive init/console/a11y noise).
- * 3. Sends an XML-formatted summary request with `<locked_outcome>` to `provider.generateStructured` under a 20s combined abort timeout.
- * 4. Post-enforces `verdict`, `goalAchieved`, `issue` omission on passed runs, and normalized `nextSteps`, returning `generatedBy: 'ai'`—or `fallback` if generation fails.
- *
- * @param provider - Active LLM provider (`OllamaProvider` or `GeminiProvider`).
- * @param input - Run summary input data.
- * @returns Final `RunOverviewSummary` ready for persistence and UI rendering.
- */
+// --- Main Flow ---
+
+/** Synthesizes an AI `RunOverviewSummary` with strict verdict locking, falling back cleanly on timeout or error. */
 export async function summarizeRun(
   provider: LLMProvider,
   input: SummarizeRunInput
@@ -558,6 +484,7 @@ export async function summarizeRun(
   const fallback = buildFallbackRunOverview(input)
 
   try {
+    // Lock run outcome strictly to checklist/terminal status so passive audit findings cannot flip a pass
     const scopeItems = input.scope?.items ?? []
     const passedCount = scopeItems.filter((i) => i.status === 'passed').length
     const failedCount = scopeItems.filter((i) => i.status === 'failed').length
@@ -573,10 +500,10 @@ export async function summarizeRun(
       !isError &&
       (scopeItems.length > 0
         ? failedCount === 0 &&
-          blockedCount === 0 &&
-          skippedCount === 0 &&
-          unresolvedCount === 0 &&
-          passedCount > 0
+        blockedCount === 0 &&
+        skippedCount === 0 &&
+        unresolvedCount === 0 &&
+        passedCount > 0
         : input.finalStatus === 'passed')
 
     const checklistLines = scopeItems.map(
@@ -596,25 +523,25 @@ export async function summarizeRun(
       input.steps.length <= 24
         ? input.steps.map((s, idx) => formatStepLine(s, idx + 1))
         : [
-            ...input.steps.slice(0, 6).map((s, idx) => formatStepLine(s, idx + 1)),
-            `... (${input.steps.length - 24} middle step(s) omitted) ...`,
-            ...input.steps
-              .slice(-18)
-              .map((s, idx) => formatStepLine(s, input.steps.length - 18 + idx + 1)),
-          ]
+          ...input.steps.slice(0, 6).map((s, idx) => formatStepLine(s, idx + 1)),
+          `... (${input.steps.length - 24} middle step(s) omitted) ...`,
+          ...input.steps
+            .slice(-18)
+            .map((s, idx) => formatStepLine(s, input.steps.length - 18 + idx + 1)),
+        ]
 
     // Only pass direct step-related findings on failed/blocked runs (never on passed runs, and never passive init/a11y noise)
     const relevantFailureFindings = passedRun
       ? []
       : dedupeActionableFindings(input.findings)
-          .filter(
-            (f) =>
-              f.stepId !== 'init' &&
-              f.category !== 'ui_accessibility' &&
-              f.category !== 'console_network'
-          )
-          .slice(0, 5)
-          .map((f) => `- [${f.severity}/${f.category}] ${f.title}: ${cleanText(f.detail, 140)}`)
+        .filter(
+          (f) =>
+            f.stepId !== 'init' &&
+            f.category !== 'ui_accessibility' &&
+            f.category !== 'console_network'
+        )
+        .slice(0, 5)
+        .map((f) => `- [${f.severity}/${f.category}] ${f.title}: ${cleanText(f.detail, 140)}`)
 
     const lockedDirective = passedRun
       ? `<locked_outcome verdict="passed" goalAchieved="true">All ${passedCount || input.steps.length} planned Test Checks passed. Write a positive headline, plainSummary, and achieved list about what succeeded for the goal. Omit "issue" completely and do NOT mention passive console or audit bugs.</locked_outcome>`
@@ -640,6 +567,7 @@ export async function summarizeRun(
       .filter(Boolean)
       .join('\n\n')
 
+    // Bound summary generation to 20s so post-run reporting never stalls; any failure returns `fallback`
     const timeoutSig = AbortSignal.timeout(20_000)
     const combinedSignal = input.signal
       ? AbortSignal.any([input.signal, timeoutSig])

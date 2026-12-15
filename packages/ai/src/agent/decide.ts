@@ -1,20 +1,6 @@
-/**
- * @file Per-Step Autonomous Agent Decision Engine
- *
- * **Purpose:**
- * Formats the current test checklist, recent step trace, budget counters, hints, runtime notes, and live DOM
- * observation (plus optional annotated screenshot) into a structured LLM prompt that produces the next `AgentDecision`.
- *
- * **Key Contents:**
- * - `DecideContext`: Complete per-turn input context supplied by `autonomousRunner.ts`.
- * - `decideStep`: Builds the modular system prompt and XML-tagged user prompt, then invokes `provider.generateStructured`.
- *
- * **How It Works:**
- * Serializes `ctx.scope.items` and `ctx.recentSteps` into concise text blocks, wraps all contextual signals in semantic
- * XML tags (`<goal>`, `<budget>`, `<checklist>`, `<recent_steps>`, `<findings>`, `<hints>`, `<notes>`, `<observation>`),
- * selects only the relevant prompt modules via `buildDecideSystemPrompt`, and validates the LLM output against
- * `AgentDecision` (using `AgentDecisionWire` for wire-level JSON Schema compatibility).
- */
+// Builds the per-step prompt context and requests the next validated `AgentDecision` from the LLM.
+// Edit this file when changing what runtime state, history, or screenshot data is passed to step decisions.
+
 import {
   AgentDecision,
   AgentDecisionWire,
@@ -25,6 +11,8 @@ import {
 import type { LLMProvider } from '../index'
 import type { AgentHint, StepSummary } from './memory'
 import { buildDecideSystemPrompt } from './prompts'
+
+// --- Types ---
 
 /** Per-turn state, observation, budget, and routing context consumed by `decideStep`. */
 export interface DecideContext {
@@ -51,19 +39,9 @@ export interface DecideContext {
   onUsage?: (entry: TokenCallEntry) => void
 }
 
-/**
- * Queries the configured `LLMProvider` for the next validated `AgentDecision` in the Observe -> Think -> Act -> Verify loop.
- *
- * **Working:**
- * 1. Formats all checklist items (`status`, `id`, `risk`, `title`, `scenarios`) and recent step outcomes (`verdict`, `detail`/`diff`).
- * 2. Assembles the XML-structured user message including goal, optional login path, form validation mode, budget remaining, recent findings (last 10), hints, notes, and DOM observation text.
- * 3. Builds a context-tailored system prompt via `buildDecideSystemPrompt` (`hasOverlay`, `hasForm`, `pageType`).
- * 4. Calls `provider.generateStructured` with `AgentDecision` / `AgentDecisionWire` (attaching the JPEG screenshot when `provider.capabilities.vision` is true) at `temperature: 0.1`.
- *
- * @param provider - Active LLM provider (`OllamaProvider` or `GeminiProvider`).
- * @param ctx - Current step context including scope, observation, memory history, and optional screenshot.
- * @returns Promise resolving to `StructuredResult<AgentDecision>` (validated decision + token usage).
- */
+// --- Main Flow ---
+
+/** Formats checklist, step history, and live observation into XML tags and asks the LLM for the next `AgentDecision`. */
 export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
   const checklistText = ctx.scope.items
     .map((i) => {
@@ -74,16 +52,16 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
 
   const recentText = ctx.recentSteps.length
     ? ctx.recentSteps
-        .map((s) => {
-          const outcomeNote =
-            s.detail && (s.verdict !== 'met' || s.detail !== s.diff)
-              ? ` (${s.detail})`
-              : s.diff
-                ? ` [${s.diff}]`
-                : ''
-          return `${s.stepId}: ${s.actions.join('; ')} -> ${s.verdict}${outcomeNote}`
-        })
-        .join('\n')
+      .map((s) => {
+        const outcomeNote =
+          s.detail && (s.verdict !== 'met' || s.detail !== s.diff)
+            ? ` (${s.detail})`
+            : s.diff
+              ? ` [${s.diff}]`
+              : ''
+        return `${s.stepId}: ${s.actions.join('; ')} -> ${s.verdict}${outcomeNote}`
+      })
+      .join('\n')
     : '(none yet)'
 
   const userContent = [
@@ -93,6 +71,7 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     `<budget stepsLeft="${ctx.stepsLeft}" msLeft="${ctx.msLeft}" triedActions="${ctx.triedActionsCount}"/>`,
     `<checklist>\n${checklistText}\n</checklist>`,
     `<recent_steps>\n${recentText}\n</recent_steps>`,
+    // Cap to the latest 10 finding titles to avoid bloating step prompts
     ctx.findingTitles.length ? `<findings>\n${ctx.findingTitles.slice(-10).join('\n')}\n</findings>` : '',
     ctx.hints.length ? `<hints>${ctx.hints.join(', ')}</hints>` : '',
     ctx.notes.length ? `<notes>\n${ctx.notes.join('\n')}\n</notes>` : '',
@@ -112,6 +91,7 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     system: systemPrompt,
     messages: [{ role: 'user', content: userContent }],
     schema: AgentDecision,
+    // Use simplified wire schema for JSON Schema generation while validating with full AgentDecision
     wireSchema: AgentDecisionWire,
     images:
       ctx.screenshotBase64 && provider.capabilities.vision

@@ -1,34 +1,12 @@
-/**
- * @file Action Key Serialization and Untried DOM Frontier Cache
- *
- * **Purpose:**
- * Encodes and decodes composite `(fingerprint, actionType, target, extra)` action keys and tracks which
- * enabled, unoccluded interactive elements remain untried for each observed structural DOM fingerprint.
- *
- * **Key Contents:**
- * - `ACTION_KEY_SEP`: ASCII Unit Separator (`\u001f`) delimiter used for collision-free action keys.
- * - `formatActionKey` & `parseActionKey`: Serializer and parser (with legacy `|` key fallback) for tried-action keys.
- * - Interfaces: `CachedFrontier`, `FrontierElement`, `FrontierObservation`.
- * - `FrontierCache`: Per-fingerprint map tracking untried element IDs, signatures, and last visited step index.
- *
- * **How It Works:**
- * `RunMemory` formats tried actions via `formatActionKey` and stores them in `triedActionKeys`. On every browser
- * observation, `FrontierCache.update` filters enabled, non-occluded elements against `triedActionKeys` (parsed via
- * `parseActionKey`) so the runner knows which interactive controls on a page state have not yet been exercised.
- */
+// Action key serialization and per-fingerprint tracking of untried interactive DOM controls.
+// Edit this file when changing action deduplication keys or how `FrontierCache` filters untried elements.
+
+// --- Action Key Helpers ---
 
 /** ASCII Unit Separator (`\u001f`) joining segments in composite action keys. */
 export const ACTION_KEY_SEP = '\u001f'
 
-/**
- * Serializes a DOM state fingerprint, action type, target identifier/signature, and optional value metadata into a single lookup key.
- *
- * **Working:**
- * Joins `[fp, type, target, extra ?? '']` using `ACTION_KEY_SEP` (`\u001f`).
- *
- * @param parts - Structured key components (`fp`, `type`, `target`, and optional `extra`).
- * @returns Delimited composite action key string.
- */
+/** Encodes a fingerprint, action type, target, and optional extra metadata into a single lookup key. */
 export function formatActionKey(parts: {
   fp: string
   type: string
@@ -38,17 +16,7 @@ export function formatActionKey(parts: {
   return [parts.fp, parts.type, parts.target, parts.extra ?? ''].join(ACTION_KEY_SEP)
 }
 
-/**
- * Parses a composite action key back into `{ fp, type, target, extra }`, supporting both `ACTION_KEY_SEP` and legacy `|` formats.
- *
- * **Working:**
- * 1. If `key` contains `ACTION_KEY_SEP`, splits on `\u001f` and validates that `fp` and `type` are non-empty.
- * 2. Otherwise falls back to legacy pipe-delimited (`fp|type|target=val`) parsing, stripping any `=val` or `:val` suffix from `target`.
- * 3. Returns `null` if the string does not match a valid key structure.
- *
- * @param key - Serialized action key from `triedActionKeys`.
- * @returns Parsed `{ fp, type, target, extra }` tuple, or `null` when malformed.
- */
+/** Decodes a composite action key into `{ fp, type, target, extra }`, supporting legacy `|` keys as fallback. */
 export function parseActionKey(
   key: string
 ): { fp: string; type: string; target: string; extra: string } | null {
@@ -57,6 +25,7 @@ export function parseActionKey(
     if (!fp || !type) return null
     return { fp, type, target, extra }
   }
+  // Legacy pipe-delimited format (`fp|type|target=val`) kept for backward compatibility
   const first = key.indexOf('|')
   if (first < 0) return null
   const fp = key.slice(0, first)
@@ -67,6 +36,8 @@ export function parseActionKey(
   const targetPart = rest.slice(second + 1).split(/[=:]/)[0]
   return { fp, type, target: targetPart, extra: '' }
 }
+
+// --- Types ---
 
 export interface CachedFrontier {
   fingerprint: string
@@ -91,28 +62,16 @@ export interface FrontierObservation {
   elements: FrontierElement[]
 }
 
-/**
- * Tracks untried interactive elements per structural DOM fingerprint across an autonomous run.
- */
+// --- Frontier Cache ---
+
+/** Tracks untried interactive elements per structural DOM fingerprint across an autonomous run. */
 export class FrontierCache {
   private readonly states = new Map<string, CachedFrontier>()
 
-  /**
-   * Computes and caches the remaining untried, enabled, non-occluded elements for an observation's structural fingerprint.
-   *
-   * **Working:**
-   * 1. Selects `obs.structuralFp || obs.fingerprint` as the state key.
-   * 2. Filters `obs.elements` (including clickable non-semantic controls) to those that are enabled, unoccluded, and absent from `triedKeys`.
-   * 3. Stores and returns the updated `CachedFrontier` snapshot with `lastVisitedStep = stepIndex`.
-   *
-   * @param obs - Current DOM observation containing fingerprint(s) and interactive elements.
-   * @param triedKeys - Set of serialized action keys already attempted during the run.
-   * @param stepIndex - Numeric index of the current execution step.
-   * @returns Newly stored `CachedFrontier` entry for the page state.
-   */
+  /** Recomputes and caches enabled, unoccluded, untried controls for the observation's structural fingerprint. */
   update(obs: FrontierObservation, triedKeys: Set<string>, stepIndex: number): CachedFrontier {
     const fp = obs.structuralFp || obs.fingerprint
-    // Include clickable non-semantic controls (div/span buttons) so modern/custom UIs stay visible in frontier
+    // Include clickable non-semantic controls (div/span buttons) so custom UIs stay visible in frontier
     const untriedEls = obs.elements.filter(
       (e) =>
         e.state.enabled &&
@@ -129,45 +88,16 @@ export class FrontierCache {
     return entry
   }
 
-  /**
-   * Retrieves the cached frontier snapshot for a given structural or full DOM fingerprint.
-   *
-   * **Working:**
-   * Performs a direct `Map.get(fingerprint)` lookup on `this.states`.
-   *
-   * @param fingerprint - Structural or observation fingerprint key.
-   * @returns Matching `CachedFrontier` if previously visited, or `undefined`.
-   */
+  /** Returns the cached frontier snapshot for a DOM fingerprint, if visited. */
   get(fingerprint: string): CachedFrontier | undefined {
     return this.states.get(fingerprint)
   }
 
-  /**
-   * Returns the list of untried element signatures recorded for a given DOM fingerprint.
-   *
-   * **Working:**
-   * Looks up `fingerprint` in `this.states` and returns `untriedElementSigs` (defaulting to `[]`).
-   *
-   * @param fingerprint - Structural or observation fingerprint key.
-   * @returns Array of untried element signature strings.
-   */
+  /** Returns untried element signatures recorded for a DOM fingerprint. */
   getUntriedFrontier(fingerprint: string): string[] {
     return this.states.get(fingerprint)?.untriedElementSigs ?? []
   }
 
-  /**
-   * Checks whether an element (`sig` or `id`) has already been targeted under fingerprint `fp` in `triedKeys`.
-   *
-   * **Working:**
-   * Iterates `triedKeys`, parses each entry with `parseActionKey`, and returns `true` when `parsed.fp === fp`
-   * and `parsed.target` matches either `sig` or `id`.
-   *
-   * @param fp - Active structural/observation fingerprint.
-   * @param sig - Stable structural signature of the candidate element.
-   * @param id - Ephemeral `agentId` (`eN`) of the candidate element.
-   * @param triedKeys - Set of serialized action keys attempted so far.
-   * @returns `true` if the element was already targeted on this fingerprint; `false` otherwise.
-   */
   private hasTriedElement(fp: string, sig: string, id: string, triedKeys: Set<string>): boolean {
     for (const key of triedKeys) {
       const parsed = parseActionKey(key)

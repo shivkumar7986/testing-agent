@@ -1,22 +1,6 @@
-/**
- * @file Autonomous Run State, Checklist State Machine, and Guardrail Memory
- *
- * **Purpose:**
- * Maintains the mutable per-run memory (`RunMemory`), checklist item classification (`inferItemKind`),
- * form/dialog container signature builder (`buildContainerSig`), and strict state-transition guardrails
- * preventing premature passes, duplicate zero-change actions, and unrecoverable stall loops.
- *
- * **Key Contents:**
- * - Types & interfaces: `StepSummary`, `AgentHint`, `SubmissionLedgerEntry`, `TransitionOptions`.
- * - Helper functions: `buildContainerSig`, `inferItemKind`, `stepNumericIndex` (internal).
- * - `RunMemory`: Tracks visited DOM fingerprints, tried action keys, click locks with TTL, validation/submission ledgers,
- *   evidence step IDs, stall counters, and checklist status transitions.
- *
- * **How It Works:**
- * Initialized with a cloned `TestScope` at the start of an autonomous run. After each browser step,
- * `RunMemory.record` logs step outcomes, updates zero-change action locks, enforces per-item step limits,
- * validates model-proposed `itemUpdates` via `applyItemUpdates`, and advances stall detection (`checkStall`).
- */
+// Mutable per-run memory: checklist state machine, action/click locks, validation/submission ledgers, and stall detection.
+// Edit this file when tuning checklist pass/block guardrails, item kind inference, or stall thresholds.
+
 import type {
   AgentAction,
   AgentDecision,
@@ -26,6 +10,8 @@ import type {
   TestScope,
 } from '@testing-agent/shared'
 import { formatActionKey } from './cache'
+
+// --- Types ---
 
 /** Condensed summary of a single executed step fed into recent-step LLM context. */
 export interface StepSummary {
@@ -41,6 +27,23 @@ export interface StepSummary {
 /** Runtime guardrail signal surfaced to the LLM when the runner detects loops or blocks. */
 export type AgentHint = 'stuck' | 'stale_handle' | 'policy_block'
 
+/** Ledger entry recording a confirmed form submission on a specific container. */
+export interface SubmissionLedgerEntry {
+  stepId: string
+  containerSig: string
+  label: string
+}
+
+/** Options controlling checklist status transitions in `RunMemory.transition`. */
+export interface TransitionOptions {
+  stepId?: string
+  reason?: string
+  force?: boolean
+  internal?: boolean
+}
+
+// --- Helpers ---
+
 const LEGACY_FORM_VALIDATION_RE =
   /\b(validat\w*|invalid\s+(?:format|input|email|password|data|creds?|credentials)|empty\s+(?:form|field|submit|submission)|required\s+field|negative\s+(?:test|check|case|validat\w*)|form\s+error|validation\s+error|shows?\s+(?:validation\s+)?errors?)\b/i
 const LEGACY_FORM_SUBMIT_RE =
@@ -50,19 +53,7 @@ const EXPLICIT_UPLOAD_REQ_RE =
 const INTERACTIVE_ACTION_ITEM_RE =
   /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site))\b/i
 
-/**
- * Builds a canonical container signature pairing the page pathname with the active dialog title, form ID, or `'main'`.
- *
- * **Working:**
- * 1. Normalizes `pathname` to `'/'` when empty.
- * 2. Picks the trimmed `dialogTitle`, `formId`, or `'main'` fallback.
- * 3. Returns `${p}|${scope}` for keying validation and form-submission ledgers.
- *
- * @param pathname - URL pathname of the current page.
- * @param dialogTitle - Optional open modal/dialog heading.
- * @param formId - Optional form DOM identifier.
- * @returns Composite container signature string.
- */
+/** Builds a canonical `pathname|scope` key for tracking per-form validation and submission state. */
 export function buildContainerSig(
   pathname: string,
   dialogTitle?: string | null,
@@ -73,18 +64,7 @@ export function buildContainerSig(
   return `${p}|${scope}`
 }
 
-/**
- * Infers a checklist item's semantic `ChecklistItemKind` from its explicit `kind` or legacy title/scenarios/risk heuristics.
- *
- * **Working:**
- * 1. Returns `item.kind` immediately if already set to a value other than `'other'`.
- * 2. Checks destructive risk, error-page checks (`404`/`403`/`500`), and auth keywords (excluding profile/registration).
- * 3. Matches form-validation vs. mutating form-submit patterns, navigation verbs, and safe content/layout checks.
- * 4. Defaults to `'other'` if no specific pattern matches.
- *
- * @param item - Checklist item slice containing `title`, `scenarios`, `risk`, `area`, and optional `kind`.
- * @returns Resolved `ChecklistItemKind`.
- */
+/** Resolves a checklist item's semantic kind, falling back to title/scenario/risk heuristics when unset or `'other'`. */
 export function inferItemKind(
   item: Pick<ChecklistItem, 'title' | 'scenarios' | 'risk' | 'area'> & {
     kind?: ChecklistItemKind
@@ -143,40 +123,16 @@ export function inferItemKind(
   return 'other'
 }
 
-/**
- * Extracts the numeric sequence number from a step ID string (e.g., `'step-12'` -> `12`).
- *
- * **Working:**
- * Matches the first digit group in `stepId` and converts it to a number, returning `0` if absent.
- *
- * @param stepId - Optional step identifier.
- * @returns Parsed numeric step index, or `0`.
- */
+/** Extracts the numeric step index from a step ID (e.g., `'step-12'` -> `12`). */
 function stepNumericIndex(stepId?: string): number {
   if (!stepId) return 0
   const m = stepId.match(/(\d+)/)
   return m ? Number(m[1]) : 0
 }
 
-/** Ledger entry recording a confirmed form submission on a specific container. */
-export interface SubmissionLedgerEntry {
-  stepId: string
-  containerSig: string
-  label: string
-}
+// --- Run Memory ---
 
-/** Options controlling checklist status transitions in `RunMemory.transition`. */
-export interface TransitionOptions {
-  stepId?: string
-  reason?: string
-  force?: boolean
-  internal?: boolean
-}
-
-/**
- * Mutable per-run state container tracking scope checklist progress, action deduplication,
- * validation/submission ledgers, failure counts, and stall detection.
- */
+/** Tracks checklist progress, action/click locks, validation/submission ledgers, and stall state for a run. */
 export class RunMemory {
   readonly scope: TestScope
   readonly visitedFingerprints = new Set<string>()
@@ -214,104 +170,46 @@ export class RunMemory {
   hasCompletedLogin = false
   hasMutatedNonAuthForm = false
 
-  /**
-   * Initializes `RunMemory` with a deep clone of the drafted `TestScope`.
-   *
-   * **Working:**
-   * Clones `scope` via `structuredClone` so checklist mutations stay isolated to this run.
-   *
-   * @param scope - Initial `TestScope` containing goal, start path, and checklist items.
-   */
   constructor(scope: TestScope) {
     this.scope = structuredClone(scope)
   }
 
-  /**
-   * Indicates whether `standardChecks` or validation verification has run on at least one container.
-   *
-   * **Working:**
-   * Checks `this.validationRuns.size > 0`.
-   *
-   * @returns `true` if any container validation run was recorded.
-   */
+  // -- Validation & Submission Ledgers --
+
+  /** True if validation checks ran on at least one form container during this run. */
   get hasRanValidationChecks(): boolean {
     return this.validationRuns.size > 0
   }
 
-  /**
-   * Indicates whether at least one form submission succeeded and no tracked containers are currently dirty.
-   *
-   * **Working:**
-   * Returns `true` when `submissionLedger` is non-empty and `dirtyFormContainers` is empty.
-   *
-   * @returns `true` if a clean form submission is on record.
-   */
+  /** True if at least one form submission succeeded and no tracked containers have unsaved edits. */
   get hasSubmittedForm(): boolean {
     return this.submissionLedger.length > 0 && this.dirtyFormContainers.size === 0
   }
 
-  /**
-   * Records that form validation checks were executed on `containerSig`.
-   *
-   * **Working:**
-   * Adds non-empty `containerSig` to `this.validationRuns`.
-   *
-   * @param containerSig - Container signature from `buildContainerSig`.
-   */
+  /** Marks `containerSig` as having completed form validation checks. */
   recordValidationRun(containerSig: string): void {
     if (containerSig) {
       this.validationRuns.add(containerSig)
     }
   }
 
-  /**
-   * Checks whether validation checks have been run for a specific container (or any container if omitted).
-   *
-   * **Working:**
-   * Looks up `containerSig` in `validationRuns` when provided, otherwise checks `validationRuns.size > 0`.
-   *
-   * @param containerSig - Optional container signature to check.
-   * @returns `true` if validated.
-   */
+  /** Checks whether `containerSig` (or any container when omitted) has been validated. */
   hasValidatedContainer(containerSig?: string): boolean {
     return containerSig ? this.validationRuns.has(containerSig) : this.validationRuns.size > 0
   }
 
-  /**
-   * Appends a confirmed form submission entry and clears its container from `dirtyFormContainers`.
-   *
-   * **Working:**
-   * Pushes `entry` onto `submissionLedger` and deletes `entry.containerSig` from `dirtyFormContainers`.
-   *
-   * @param entry - Submission ledger metadata (`stepId`, `containerSig`, `label`).
-   */
+  /** Records a confirmed form submission and clears its container's dirty flag. */
   recordFormSubmission(entry: SubmissionLedgerEntry): void {
     this.submissionLedger.push(entry)
     this.dirtyFormContainers.delete(entry.containerSig)
   }
 
-  /**
-   * Marks a form container as dirty after new edits so prior submissions no longer satisfy subsequent checks.
-   *
-   * **Working:**
-   * Adds `containerSig || 'main'` to `this.dirtyFormContainers`.
-   *
-   * @param containerSig - Optional container signature (defaults to `'main'`).
-   */
+  /** Marks a form container dirty after edits so earlier submissions no longer satisfy new checks. */
   invalidateFormSubmission(containerSig?: string): void {
     this.dirtyFormContainers.add(containerSig || 'main')
   }
 
-  /**
-   * Checks whether a specific container (or the run overall) has a clean, un-invalidated form submission.
-   *
-   * **Working:**
-   * When `containerSig` is provided, verifies a matching entry exists in `submissionLedger` and is not in `dirtyFormContainers`;
-   * otherwise returns `this.hasSubmittedForm`.
-   *
-   * @param containerSig - Optional container signature.
-   * @returns `true` if a clean submission exists.
-   */
+  /** Checks whether `containerSig` (or the run overall) has a clean, un-invalidated submission. */
   hasSubmittedContainer(containerSig?: string): boolean {
     if (containerSig) {
       return (
@@ -322,15 +220,7 @@ export class RunMemory {
     return this.hasSubmittedForm
   }
 
-  /**
-   * Retrieves the detail message from the most recent non-passing evidence step associated with `item`.
-   *
-   * **Working:**
-   * Walks `item.evidenceStepIds` in reverse order and returns the first `stepOutcomes` entry whose verdict is not `'met'` and has non-empty `detail`.
-   *
-   * @param item - Target `ChecklistItem`.
-   * @returns Diagnostic detail string, or `undefined` if none exists.
-   */
+  /** Returns the detail text from the latest non-passing evidence step linked to `item`. */
   getLastNonMetDetailForItem(item: ChecklistItem): string | undefined {
     const ids = item.evidenceStepIds || []
     for (let idx = ids.length - 1; idx >= 0; idx--) {
@@ -342,30 +232,13 @@ export class RunMemory {
     return undefined
   }
 
-  /**
-   * Finds a `ChecklistItem` in `this.scope.items` by ID.
-   *
-   * **Working:**
-   * Returns `undefined` when `id` is empty, otherwise searches `this.scope.items`.
-   *
-   * @param id - Checklist item identifier (e.g., `'chk-1'`).
-   * @returns Matching `ChecklistItem`, or `undefined`.
-   */
+  /** Finds a checklist item in `this.scope.items` by ID. */
   item(id?: string): ChecklistItem | undefined {
     if (!id) return undefined
     return this.scope.items.find((i) => i.id === id)
   }
 
-  /**
-   * Returns the first open (`pending` or `in_progress`) `form_validation` checklist item if the container has not yet been validated.
-   *
-   * **Working:**
-   * 1. Returns `undefined` immediately if `containerSig` (or any container when omitted) is already in `validationRuns`.
-   * 2. Scans `this.scope.items` for the first open item whose `inferItemKind(i)` is `'form_validation'`.
-   *
-   * @param containerSig - Optional active form/modal container signature.
-   * @returns Pending/in-progress validation item, or `undefined`.
-   */
+  /** Returns the first open `form_validation` item if `containerSig` has not yet been validated. */
   getOpenValidationItem(containerSig?: string): ChecklistItem | undefined {
     if (containerSig ? this.validationRuns.has(containerSig) : this.validationRuns.size > 0) {
       return undefined
@@ -377,20 +250,9 @@ export class RunMemory {
     )
   }
 
-  /**
-   * Builds a collision-free composite action key used to track repeated/zero-change/blocked actions.
-   *
-   * **Working:**
-   * 1. Keys `standardChecks` by `containerSig || fingerprint`.
-   * 2. Otherwise resolves the target (`elementSig`, `agentId`, `path`, or `region`) and optional value/option/checked/key/valueRef metadata.
-   * 3. Formats the segments with `formatActionKey`.
-   *
-   * @param fingerprint - Pre-action DOM state fingerprint.
-   * @param a - Candidate `AgentAction`.
-   * @param elementSig - Optional stable element signature from observation.
-   * @param containerSig - Optional active form/dialog container signature.
-   * @returns Delimited action key string.
-   */
+  // -- Action Deduplication & Click Locks --
+
+  /** Builds a collision-free action key for tracking repeated, zero-change, or blocked actions. */
   actionKey(fingerprint: string, a: AgentAction, elementSig?: string, containerSig?: string): string {
     if (a.type === 'standardChecks') {
       const sig = containerSig || fingerprint
@@ -419,12 +281,7 @@ export class RunMemory {
     return formatActionKey({ fp: fingerprint, type: a.type, target, extra })
   }
 
-  /**
-   * Expires click locks whose step TTL (`ttlSteps`) has elapsed so controls can be retried after page progress.
-   *
-   * **Working:**
-   * Iterates `clickLockMeta` and removes entries where `recordedStepCounter - lockedAtStep >= ttlSteps` from `clickLockMeta`, `triedActionKeys`, and `zeroChangeAttempts`.
-   */
+  /** Releases click locks whose step TTL has elapsed so controls can be retried after page progress. */
   private pruneExpiredClickLocks(): void {
     for (const [key, meta] of this.clickLockMeta.entries()) {
       if (this.recordedStepCounter - meta.lockedAtStep >= meta.ttlSteps) {
@@ -435,20 +292,7 @@ export class RunMemory {
     }
   }
 
-  /**
-   * Determines whether an action should be skipped because it was already tried/locked on the current state.
-   *
-   * **Working:**
-   * 1. Allows up to 8 consecutive `scroll` actions and never blocks `finish`, `goBack`, `request_credentials`, `request_otp`, or `listMore`.
-   * 2. Prunes expired click locks for `click` actions.
-   * 3. Checks membership of `this.actionKey(...)` in `triedActionKeys`.
-   *
-   * @param fingerprint - Current DOM state fingerprint.
-   * @param a - Candidate `AgentAction`.
-   * @param elementSig - Optional stable element signature.
-   * @param containerSig - Optional active container signature.
-   * @returns `true` if the action is locked/already tried.
-   */
+  /** Checks whether an action is currently locked on this page state (always allowing meta/navigation actions). */
   alreadyTried(fingerprint: string, a: AgentAction, elementSig?: string, containerSig?: string): boolean {
     if (a.type === 'scroll') return this.consecutiveScrolls >= 8
     if (
@@ -466,17 +310,7 @@ export class RunMemory {
     return this.triedActionKeys.has(this.actionKey(fingerprint, a, elementSig, containerSig))
   }
 
-  /**
-   * Immediately locks an action key in `triedActionKeys` (with a 3-step TTL metadata entry for clicks).
-   *
-   * **Working:**
-   * Computes `actionKey`, adds it to `triedActionKeys`, and records `clickLockMeta` when `a.type === 'click'`.
-   *
-   * @param fingerprint - Current DOM state fingerprint.
-   * @param a - Blocked or non-progressing `AgentAction`.
-   * @param elementSig - Optional stable element signature.
-   * @param containerSig - Optional active container signature.
-   */
+  /** Locks an action key immediately (click locks auto-expire after 3 steps). */
   markHardBlocked(fingerprint: string, a: AgentAction, elementSig?: string, containerSig?: string): void {
     const key = this.actionKey(fingerprint, a, elementSig, containerSig)
     this.triedActionKeys.add(key)
@@ -491,15 +325,7 @@ export class RunMemory {
     }
   }
 
-  /**
-   * Clears active click locks when the structural DOM, dialog state, or mutated form container changes.
-   *
-   * **Working:**
-   * 1. Prunes expired click locks first.
-   * 2. Iterates `clickLockMeta` and deletes locks when a dialog changed, the structural fingerprint moved away from the locked fingerprint, or the same container mutated.
-   *
-   * @param opts - Pre/post structural fingerprints, dialog change flag, and optional mutated container signature.
-   */
+  /** Clears click locks when the structural DOM, dialog state, or active form container changes. */
   invalidateClickLocks(opts: {
     preStructuralFp: string
     postStructuralFp: string
@@ -524,18 +350,7 @@ export class RunMemory {
     }
   }
 
-  /**
-   * Returns how many consecutive zero-change/non-met attempts have been recorded for a given action key.
-   *
-   * **Working:**
-   * Looks up `this.actionKey(...)` in `zeroChangeAttempts`, defaulting to `0`.
-   *
-   * @param fingerprint - Current DOM state fingerprint.
-   * @param a - Candidate `AgentAction`.
-   * @param elementSig - Optional stable element signature.
-   * @param containerSig - Optional active container signature.
-   * @returns Recorded zero-change attempt count.
-   */
+  /** Returns consecutive zero-change/non-met attempt count for an action key. */
   getZeroChangeAttempts(
     fingerprint: string,
     a: AgentAction,
@@ -545,61 +360,30 @@ export class RunMemory {
     return this.zeroChangeAttempts.get(this.actionKey(fingerprint, a, elementSig, containerSig)) ?? 0
   }
 
-  /**
-   * Appends a short runtime note onto the most recent `StepSummary` action list for LLM visibility.
-   *
-   * **Working:**
-   * If `recentSteps` is non-empty, pushes `[note: ${msg}]` onto the last entry's `actions` array.
-   *
-   * @param msg - Runtime note message.
-   */
+  // -- Checklist Transitions & Step Recording --
+
+  /** Appends a short runtime note to the latest `StepSummary` so the LLM sees it next turn. */
   note(msg: string) {
     if (this.recentSteps.length > 0) {
       this.recentSteps[this.recentSteps.length - 1].actions.push(`[note: ${msg}]`)
     }
   }
 
-  /**
-   * Adds a unique finding title to `this.findingTitles` for prompt context deduplication.
-   *
-   * **Working:**
-   * Pushes `title` only if it is not already present in `this.findingTitles`.
-   *
-   * @param title - Formatted `[category] title` finding label.
-   */
+  /** Adds a unique finding title to `findingTitles` for prompt deduplication. */
   addFindingTitle(title: string) {
     if (!this.findingTitles.includes(title)) {
       this.findingTitles.push(title)
     }
   }
 
-  /**
-   * Marks a step ID as passed in the internal step-outcome sets.
-   *
-   * **Working:**
-   * Adds `stepId` to `passedStepIds` and removes it from `failedStepIds` and `unclearStepIds`.
-   *
-   * @param stepId - Step identifier to mark as passed.
-   */
+  /** Marks `stepId` as passing and clears any failed/unclear tags on it. */
   markStepPassed(stepId: string) {
     this.passedStepIds.add(stepId)
     this.failedStepIds.delete(stepId)
     this.unclearStepIds.delete(stepId)
   }
 
-  /**
-   * Transitions a checklist item's status while enforcing evidence, monotonic-progress, and unblocking invariants.
-   *
-   * **Working:**
-   * 1. Resolves the item and attaches `opts.stepId` to `evidenceStepIds` (unless `opts.internal`).
-   * 2. Unless `opts.force` is true, blocks invalid transitions (e.g., reverting a passed auth/submit item back to `in_progress`, or unblocking a `blocked` item without a newer passing step).
-   * 3. Updates `status`, records `blockedAtStepIdx` when entering `'blocked'`, and updates/clears `note`.
-   *
-   * @param itemId - Target checklist item ID.
-   * @param to - Desired next `ChecklistItem['status']`.
-   * @param opts - Optional step ID, note reason, `force` bypass, and `internal` flag.
-   * @returns `true` if `item.status` actually changed; `false` otherwise.
-   */
+  /** Transitions a checklist item's status while enforcing evidence and monotonic-progress guards. */
   transition(
     itemId: string,
     to: ChecklistItem['status'],
@@ -614,6 +398,7 @@ export class RunMemory {
     }
 
     if (!opts.force) {
+      // Prevent reverting an already-passed auth/submit item back to `in_progress`
       if (item.status === 'passed' && to === 'in_progress') {
         if (opts.internal || !opts.stepId || !this.failedStepIds.has(opts.stepId)) {
           return false
@@ -625,6 +410,7 @@ export class RunMemory {
         if (keepPassed) return false
       }
 
+      // Only allow unblocking a `blocked` item to `passed` with a newer passing step and no later failure
       if (item.status === 'blocked' && to === 'passed') {
         const blockedIdx = this.blockedAtStepIdx.get(item.id) ?? 0
         const hasBlockingFailureAfter = item.evidenceStepIds.some(
@@ -670,16 +456,7 @@ export class RunMemory {
     return true
   }
 
-  /**
-   * Credits an interactive or automatic login flow as passed and transitions open `auth` checklist items to `in_progress`.
-   *
-   * **Working:**
-   * 1. Sets `hasCompletedLogin = true` and marks `stepId` passed.
-   * 2. Records a `'met'` `isNavOrAuth: true` outcome in `stepOutcomes`.
-   * 3. Transitions all pending/in-progress `auth` checklist items with `stepId` as evidence.
-   *
-   * @param stepId - Step identifier that completed authentication.
-   */
+  /** Credits a completed login step and moves open `auth` checklist items to `in_progress`. */
   creditLoginStep(stepId: string) {
     this.hasCompletedLogin = true
     this.markStepPassed(stepId)
@@ -696,26 +473,7 @@ export class RunMemory {
     }
   }
 
-  /**
-   * Records a completed execution step into run memory, updating action locks, checklist progress, stall counters, and recent-step history.
-   *
-   * **Working:**
-   * 1. Increments `recordedStepCounter`, prunes expired click locks, and updates `consecutiveNoOpSteps` and `consecutiveScrolls`.
-   * 2. Updates `zeroChangeAttempts` and `triedActionKeys` (locking actions after 2 non-progressing attempts, or immediately for `standardChecks`).
-   * 3. Tracks visited fingerprints, step verdicts (`passedStepIds`/`failedStepIds`/`unclearStepIds`), and `stepOutcomes`.
-   * 4. Advances the active `checklistItemId`, enforcing per-item step ceilings (`maxFormSteps` or `maxStepsPerItem`), and applies `decision.itemUpdates`.
-   * 5. Updates `consecutiveStalls` / `forcedChanges` and appends a capped `StepSummary` (max 10 entries) to `recentSteps`.
-   *
-   * @param preFingerprint - DOM fingerprint captured before the step.
-   * @param actions - Executed actions in the step.
-   * @param postFingerprint - DOM fingerprint captured after the step.
-   * @param verdict - Post-step expectation verdict (`'met'`, `'not_met'`, or `'unclear'`).
-   * @param decision - Full `AgentDecision` returned by the LLM.
-   * @param stepId - Step identifier (e.g., `'step-1'`).
-   * @param url - Page URL after the step.
-   * @param maxStepsPerItem - Base maximum step allowance per checklist item (default `8`).
-   * @param opts - Optional execution metadata (container signatures, action summaries, rejection notes, internal flag).
-   */
+  /** Records an executed step, updating action locks, checklist step budgets, stall counters, and recent history. */
   record(
     preFingerprint: string,
     actions: AgentAction[],
@@ -767,6 +525,7 @@ export class RunMemory {
       if (a.type === 'standardChecks') {
         this.triedActionKeys.add(key)
       } else if (!stateChanged || verdict !== 'met') {
+        // Lock an action after 2 consecutive zero-change or non-met attempts (3-step TTL for clicks)
         const nextCount = (this.zeroChangeAttempts.get(key) ?? 0) + 1
         this.zeroChangeAttempts.set(key, nextCount)
         if (nextCount >= 2) {
@@ -897,24 +656,7 @@ export class RunMemory {
     }
   }
 
-  /**
-   * Validates and applies LLM-requested checklist item status updates, rejecting unverified `'passed'` claims.
-   *
-   * **Working:**
-   * 1. For each update in `updates`, resolves the target item and its `inferItemKind`.
-   * 2. When `u.status === 'passed'`, enforces:
-   *    - Read-only `content`/`navigation` items with no evidence yet may adopt the latest passing nav/auth step.
-   *    - Latest evidence step must be passing with no newer/same failure or unclear verdict.
-   *    - Mutating `auth` items require `hasCompletedLogin`, a submission, or a nav/auth outcome.
-   *    - `form_submit` items require a clean `submissionLedger` entry and actual non-auth field mutation when fill/edit keywords apply.
-   *    - `form_validation` items require a recorded validation run on the active container.
-   * 3. Appends specific guidance to `rejectionNotes` for rejected updates; otherwise applies `transition` and counts accepted updates.
-   *
-   * @param updates - Array of checklist updates proposed by `AgentDecision.itemUpdates`.
-   * @param rejectionNotes - Output array collecting human-readable reasons for rejected `'passed'` updates.
-   * @param activeFormContainerSig - Optional container signature of the currently active form/modal.
-   * @returns Number of checklist items whose status changed.
-   */
+  /** Applies model-proposed `itemUpdates`, rejecting unverified `'passed'` claims and recording why in `rejectionNotes`. */
   applyItemUpdates(
     updates: AgentDecision['itemUpdates'],
     rejectionNotes: string[] = [],
@@ -971,10 +713,10 @@ export class RunMemory {
         )
         const hasOwnPassingLatest = Boolean(
           lastStepId &&
-            this.passedStepIds.has(lastStepId) &&
-            !this.failedStepIds.has(lastStepId) &&
-            !this.unclearStepIds.has(lastStepId) &&
-            !hasNewerOrSameFailure
+          this.passedStepIds.has(lastStepId) &&
+          !this.failedStepIds.has(lastStepId) &&
+          !this.unclearStepIds.has(lastStepId) &&
+          !hasNewerOrSameFailure
         )
 
         if (!hasOwnPassingLatest) {
@@ -1061,17 +803,9 @@ export class RunMemory {
     return accepted
   }
 
-  /**
-   * Evaluates consecutive no-op or zero-progress steps to determine whether the run should pivot or terminate as stuck.
-   *
-   * **Working:**
-   * 1. Returns `null` until `consecutiveNoOpSteps >= 3` or `consecutiveStalls >= 4`.
-   * 2. Resets the triggered counter, increments `forcedChanges`, and returns `'stuck'` if no-op threshold repeated twice.
-   * 3. Blocks `activeItemId` if it has `>= 2` failed attempts while `in_progress`.
-   * 4. Returns `'stuck'` if no open checklist items remain or `forcedChanges >= 4`; otherwise `'force_change'`.
-   *
-   * @returns `'stuck'`, `'force_change'`, or `null` when healthy progress continues.
-   */
+  // -- Stall & Findings Tracking --
+
+  /** Checks consecutive no-op or zero-progress steps and returns `'force_change'`, `'stuck'`, or `null`. */
   checkStall(): 'stuck' | 'force_change' | null {
     const noOpThresholdReached = this.consecutiveNoOpSteps >= 3
     if (!noOpThresholdReached && this.consecutiveStalls < 4) return null
@@ -1099,15 +833,7 @@ export class RunMemory {
     return 'force_change'
   }
 
-  /**
-   * Registers non-info, non-noise finding titles in `this.findingTitles` so the LLM avoids duplicate reporting.
-   *
-   * **Working:**
-   * Filters out `'info'` findings, `'Page error after action:'` wrappers, and passive non-semantic clickable notices,
-   * then calls `addFindingTitle` with `[category] title`.
-   *
-   * @param findings - Newly collected `Finding` objects from detectors, verifiers, or model output.
-   */
+  /** Registers non-info, non-noise finding titles in `findingTitles` so the LLM avoids duplicate reports. */
   recordFindings(findings: Finding[]) {
     for (const f of findings) {
       if (f.severity === 'info') continue

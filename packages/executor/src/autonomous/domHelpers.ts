@@ -1,22 +1,9 @@
-/**
- * @file Browser-Injected Shadow DOM & Editable Root Helper Init Script
- *
- * **Purpose:**
- * Defines `DOM_HELPERS_INIT_SCRIPT`, an idempotent IIFE injected via `context.addInitScript` on every page
- * to expose `window.__sentinelDom` utilities capable of piercing open Shadow DOM boundaries.
- *
- * **Key Contents:**
- * - `DOM_HELPERS_INIT_SCRIPT`: Registers `window.__sentinelDom` with:
- *   - `queryDeep(root, selector)`: Breadth-first selector query traversing light DOM and nested `shadowRoot` trees.
- *   - `deepElementFromPoint(x, y)`: Recursively resolves `elementFromPoint` through nested shadow roots (up to 16 hops).
- *   - `isEditableRoot(el)`: Checks whether `el` is a top-level `contentEditable` host rather than a nested editable child.
- *
- * **How It Works:**
- * `launchSession` injects `DOM_HELPERS_INIT_SCRIPT` before page scripts execute so `observe.ts` can inspect
- * shadow-encapsulated web components and occlusion hit-tests uniformly across frameworks.
- */
+// Browser init script exposing window.__sentinelDom helpers for piercing open Shadow DOM trees.
+// Edit this file when changing shadow-root querying, deep hit-testing, or contentEditable root checks.
 
-/** IIFE string injected into Playwright contexts via `addInitScript` to register `window.__sentinelDom`. */
+// --- Constants ---
+
+/** Idempotent IIFE injected via `context.addInitScript` to register `window.__sentinelDom`. */
 export const DOM_HELPERS_INIT_SCRIPT = `(function(){
   if (typeof window === 'undefined' || window.__sentinelDom) return;
 

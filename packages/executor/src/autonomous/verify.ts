@@ -1,23 +1,5 @@
-/**
- * @file Post-Step Expectation Verifier, Page Feedback Collector, and Submission Outcome Evaluator
- *
- * **Purpose:**
- * Evaluates whether an executed step satisfied the LLM's `AgentExpect` (`url_changes`, `dialog_opens`,
- * `dialog_closes`, `text_appears`, `text_disappears`, `rows_change`, `state_toggles`, `validation_error`, `no_change`),
- * inspects DOM/toast/HTTP feedback after form submissions (including HTTP-200 rejection banners and "coming soon"
- * feature-unavailable notices), and runs passive `runDetectors` on the post-action observation.
- *
- * **Key Contents:**
- * - Interfaces & regex constants: `PageFeedback`, `VerifyOutcome`, `VerifyContext`, `ACCOUNT_UNVERIFIED_RE`, `HTTP200_SUBMISSION_REJECTION_RE`, `FEATURE_UNAVAILABLE_RE`.
- * - Feedback & DOM helpers: `collectFeedback`, `findHttp200SubmissionRejection`, `findNewUnavailableNotice`, `checkNativeBrowserValidation`, `buildSemanticDiff`.
- * - `verifyExpectation`: Main post-step verifier returning `{ verdict, detail, diffSummary, findings, submissionVerified, hasNewPositiveFeedback }`.
- *
- * **How It Works:**
- * `autonomousRunner.ts` captures `preFeedback` before an action, runs `act()`, captures `post` and `postFeedback`,
- * and passes `windowRequests` plus context into `verifyExpectation`. It short-circuits for interactive prompts and
- * `standardChecks`, evaluates `expect.kind` with in-place/render fallbacks, checks submission HTTP statuses and hidden
- * HTTP-200 error banners, prevents silent-pass false positives when website errors appear, and returns the verdict.
- */
+// Post-step expectation verifier, visible feedback collector, and form-submission outcome evaluator.
+// Edit this file when adjusting expectation heuristics, HTTP-200 rejection detection, or false-pass/false-fail guards.
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
 import type { AgentExpect, Finding } from '@testing-agent/shared'
@@ -26,6 +8,8 @@ import { runDetectors } from './detectors'
 import type { Observation } from './observe'
 import { normalizeOrigin, type TelemetryRequestEntry } from './telemetry'
 
+// --- Types ---
+
 /** Categorized visible toast, alert, and inline feedback messages collected from the DOM. */
 export interface PageFeedback {
   errors: string[]
@@ -33,7 +17,7 @@ export interface PageFeedback {
   statuses: string[]
 }
 
-/** Result of `verifyExpectation` containing step verdict, diagnostic detail, semantic diff, findings, and submission evidence. */
+/** Result of `verifyExpectation` containing step verdict, diagnostic detail, semantic diff, findings, and submission flags. */
 export interface VerifyOutcome {
   verdict: 'met' | 'not_met' | 'unclear'
   detail: string
@@ -69,6 +53,8 @@ export interface VerifyContext {
   }
 }
 
+// --- Constants ---
+
 const POSITIVE_FEEDBACK_RE =
   /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
 
@@ -87,20 +73,13 @@ export const HTTP200_SUBMISSION_REJECTION_RE =
 export const FEATURE_UNAVAILABLE_RE =
   /\b(not\s+available\s+yet|coming\s+soon|will\s+be\s+back\s+soon|under\s+(?:construction|maintenance)|temporarily\s+unavailable|feature\s+is\s+(?:disabled|unavailable))\b/i
 
+// Exclude benign prompt links like "Already registered? Log in" from HTTP-200 duplicate rejection matching
 const BENIGN_ALREADY_PROMPT_RE =
   /^\s*already\s+registered\s*\?|\balready\s+registered\s*\?\s*(?:log\s*in|sign\s*in)|\bif\s+you(?:'ve|\s+have)?\s+already\s+(?:applied|registered|submitted)/i
 
-/**
- * Tests whether a raw text snippet is a candidate HTTP-200 rejection banner (e.g., duplicate email or bad captcha)
- * while ignoring account-unverified prompts and benign "Already registered? Log in" links.
- *
- * **Working:**
- * Normalizes whitespace, checks length bounds (`4..maxLen`), excludes `ACCOUNT_UNVERIFIED_RE` and `BENIGN_ALREADY_PROMPT_RE`, and matches `HTTP200_SUBMISSION_REJECTION_RE`.
- *
- * @param raw - Candidate message string.
- * @param maxLen - Maximum character length allowed (default `600`).
- * @returns `true` if `raw` represents a submission rejection.
- */
+// --- Helpers ---
+
+/** Returns true if a snippet looks like an HTTP-200 rejection banner (excluding unverified-account & login prompts). */
 function isHttp200RejectionText(raw: string, maxLen = 600): boolean {
   const txt = raw.replace(/\s+/g, ' ').trim()
   if (txt.length < 4 || txt.length > maxLen) return false
@@ -109,33 +88,14 @@ function isHttp200RejectionText(raw: string, maxLen = 600): boolean {
   return HTTP200_SUBMISSION_REJECTION_RE.test(txt)
 }
 
-/**
- * Normalizes an HTTP-200 rejection message via `formatSiteError`, falling back to a 220-char trimmed snippet.
- *
- * @param raw - Raw DOM or toast rejection text.
- * @returns Cleaned message string.
- */
+/** Normalizes an HTTP-200 rejection message via `formatSiteError` with a 220-char fallback. */
 function cleanHttp200RejectionMessage(raw: string): string {
   const cleaned = formatSiteError(raw)
   if (cleaned) return cleaned
   return raw.replace(/\s+/g, ' ').trim().slice(0, 220)
 }
 
-/**
- * Scans post-action feedback, body text diffs, explicit alert/toast selectors, and fixed/modal containers
- * for backend rejections returned inside HTTP 200 responses (e.g., duplicate email, invalid captcha).
- *
- * **Working:**
- * 1. Checks `postFeedback`, `post.alerts`, toasts, dialog messages, validation hints, and inline errors.
- * 2. Scans newly added sentences in `post.bodyTextSample` absent from `pre.bodyTextSample`.
- * 3. Runs a live DOM evaluation over alert/toast selectors and visible modal/fixed containers, prioritizing explicit/red-styled matches and newly opened modal matches.
- *
- * @param page - Active Playwright `Page`.
- * @param pre - Pre-action `Observation`.
- * @param post - Post-action `Observation`.
- * @param postFeedback - Post-action `PageFeedback`.
- * @returns Cleaned rejection message, or `null` if none detected.
- */
+/** Scans post-action feedback, body diffs, alerts, and modals for backend rejections returned inside HTTP 200 responses. */
 async function findHttp200SubmissionRejection(
   page: Page,
   pre: Observation,
@@ -362,23 +322,12 @@ async function findHttp200SubmissionRejection(
   return null
 }
 
-/**
- * Normalizes a feedback string by collapsing whitespace, trimming, and lowercasing for deduplication.
- *
- * @param s - Raw feedback message.
- * @returns Normalized comparison key.
- */
+/** Normalizes a feedback message for case-insensitive deduplication. */
 function normFeedbackMsg(s: string): string {
   return s.replace(/\s+/g, ' ').trim().toLowerCase()
 }
 
-/**
- * Formats and deduplicates up to `maxItems` site error messages into a concise string (`<= 220` chars).
- *
- * @param errors - Raw error message array.
- * @param maxItems - Maximum number of distinct messages to join (default `2`).
- * @returns Formatted error summary string.
- */
+/** Deduplicates and formats up to `maxItems` site error strings into a concise summary (`<= 220` chars). */
 function formatSiteErrors(errors: string[], maxItems = 2): string {
   const out: string[] = []
   const seen = new Set<string>()
@@ -396,18 +345,7 @@ function formatSiteErrors(errors: string[], maxItems = 2): string {
   return formatSiteError(out[0])
 }
 
-/**
- * Inspects the live DOM for visible alert banners, inline form errors, and toast notifications,
- * classifying each message into `errors`, `successes`, or `statuses`.
- *
- * **Working:**
- * Evaluates three selector groups (`explicitErrorSelectors`, `explicitSuccessSelectors`, `neutralSemanticSelectors`),
- * strips nested button/SVG chrome from semantic alerts, classifies messages via styling (`alert-danger`, `swal2-icon-success`, etc.)
- * and text heuristics (`positiveRe`, `errorHintRe`, `regEmailVerifyRe`), and returns up to 12 deduplicated entries per bucket.
- *
- * @param page - Active Playwright `Page`.
- * @returns `PageFeedback` containing `errors`, `successes`, and `statuses`.
- */
+/** Collects visible alert banners, inline form errors, and toasts from the DOM into `errors`, `successes`, and `statuses`. */
 export async function collectFeedback(page: Page): Promise<PageFeedback> {
   return page
     .evaluate(() => {
@@ -572,13 +510,7 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
     .catch(() => ({ errors: [], successes: [], statuses: [] }))
 }
 
-/**
- * Checks whether a failed network request (`status === 0` or `>= 400`) is a non-static same-origin request.
- *
- * @param req - Request record containing URL, status, and optional `sameOrigin`.
- * @param baseOriginNorm - Canonical origin string from `normalizeOrigin`.
- * @returns `true` if the failure occurred on a same-origin non-asset request.
- */
+/** Returns true if a failed request (`status === 0` or `>= 400`) is a non-static same-origin request. */
 function isSameOriginFailedReq(
   req: { url: string; status: number; sameOrigin?: boolean },
   baseOriginNorm: string
@@ -591,20 +523,7 @@ function isSameOriginFailedReq(
   return !reqOrigin || reqOrigin === baseOriginNorm
 }
 
-/**
- * Detects newly appeared "coming soon" / "not available yet" / "under maintenance" dialogs, alerts, or positioned overlays.
- *
- * **Working:**
- * 1. Compares `post.dialogs`, `post.alerts`, `dialogMessages`, and `postFeedback` against `pre` baselines for `FEATURE_UNAVAILABLE_RE`.
- * 2. Falls back to scanning visible modal/fixed/absolute DOM containers and filtering out text already known in `pre`.
- *
- * @param page - Active Playwright `Page`.
- * @param pre - Pre-action `Observation`.
- * @param post - Post-action `Observation`.
- * @param preFeedback - Optional pre-action `PageFeedback`.
- * @param postFeedback - Optional post-action `PageFeedback`.
- * @returns Matched unavailable-feature notice (`<= 220` chars), or `null`.
- */
+/** Detects newly appeared "coming soon" / "under maintenance" dialogs, alerts, or positioned overlays. */
 async function findNewUnavailableNotice(
   page: Page,
   pre: Observation,
@@ -730,18 +649,7 @@ async function findNewUnavailableNotice(
   return freshDomMatch ? freshDomMatch.slice(0, 220) : null
 }
 
-/**
- * Constructs a failing `VerifyOutcome` and attaches a major `functional` finding when an action triggers a feature-unavailable notice.
- *
- * @param label - Label of the clicked/submitted control.
- * @param noticeText - Extracted unavailable/coming-soon text.
- * @param postUrl - Current page URL.
- * @param postPathname - Current page pathname.
- * @param stepId - Current step identifier.
- * @param diffSummary - Semantic diff summary string.
- * @param findings - Mutable findings array to append to.
- * @returns Failing `VerifyOutcome` (`verdict: 'not_met'`, `submissionVerified: false`).
- */
+/** Builds a failing `VerifyOutcome` and attaches a major functional finding for feature-unavailable notices. */
 function buildFeatureUnavailableOutcome(
   label: string,
   noticeText: string,
@@ -774,29 +682,12 @@ function buildFeatureUnavailableOutcome(
   }
 }
 
-/**
- * Computes a deterministic 16-character SHA-1 fingerprint for verifier-emitted findings.
- *
- * @param tag - Verifier category tag (e.g., `'stuck-loader'`, `'submit-err'`).
- * @param pathname - Page pathname.
- * @param msg - Error or control label.
- * @returns 16-character hex fingerprint string.
- */
+/** Computes a deterministic 16-char SHA-1 fingerprint for verifier-emitted findings. */
 function makeFindingFp(tag: string, pathname: string, msg: string): string {
   return crypto.createHash('sha1').update(`${tag}|${pathname}|${msg.slice(0, 80)}`).digest('hex').slice(0, 16)
 }
 
-/**
- * Summarizes observable differences between pre-action and post-action `Observation` snapshots in one concise string.
- *
- * **Working:**
- * Checks pathname changes, opened/closed dialogs, new floating popups, new alerts, table row-count shifts,
- * and fingerprint updates; falls back to `'no visible UI change'` when identical.
- *
- * @param pre - Pre-action `Observation`.
- * @param post - Post-action `Observation`.
- * @returns Semicolon-separated diff summary.
- */
+/** Summarizes observable route, dialog, alert, table, and fingerprint diffs between `pre` and `post`. */
 function buildSemanticDiff(pre: Observation, post: Observation): string {
   const parts: string[] = []
   if (post.pathname !== pre.pathname) parts.push(`URL ${pre.pathname} -> ${post.pathname}`)
@@ -826,17 +717,7 @@ interface NativeValidityCheck {
 
 const NATIVE_VALIDATION_KEYWORD_RE = /required|fill out|please|invalid|error|validation/i
 
-/**
- * Checks whether an expected `validation_error` aligns with a detected HTML5 native browser constraint violation.
- *
- * **Working:**
- * Requires `expect.kind === 'validation_error'`; matches when `expect.text` is omitted, contains generic validation keywords,
- * or shares a substring with `nativeValidity.message`, `validationMessage`, or the invalid control's `label`.
- *
- * @param expect - Step's `AgentExpect`.
- * @param nativeValidity - Native form validity inspection result.
- * @returns `true` if native validation satisfies the expectation.
- */
+/** Returns true when a `validation_error` expectation aligns with a detected HTML5 native constraint failure. */
 function matchesNativeValidationExpectation(
   expect: AgentExpect,
   nativeValidity: NativeValidityCheck
@@ -865,17 +746,7 @@ function matchesNativeValidationExpectation(
   return false
 }
 
-/**
- * Evaluates HTML5 `form.checkValidity()` on the target form and extracts the first invalid visible field's label and `validationMessage`.
- *
- * **Working:**
- * Locates the form via `formElAgentId` (or the first visible modal/input-bearing form), runs `checkValidity()`,
- * and resolves the first failing input's label from `aria-label`, `name`, `placeholder`, `<label for>`, wrapping `<label>`, or sibling `<label>`.
- *
- * @param page - Active Playwright `Page`.
- * @param formElAgentId - Optional `[data-agent-id]` of the form or submit button.
- * @returns `NativeValidityCheck` result.
- */
+/** Evaluates HTML5 `form.checkValidity()` on the target form and returns the first invalid field's label and message. */
 async function checkNativeBrowserValidation(
   page: Page,
   formElAgentId?: string
@@ -953,24 +824,9 @@ async function checkNativeBrowserValidation(
     .catch(() => ({ hasForm: false, valid: true, message: '', label: '', validationMessage: '' }))
 }
 
-/**
- * Verifies a step's post-action outcome against `AgentExpect`, live DOM/HTTP feedback, passive detectors, and submission rules.
- *
- * **Working:**
- * 1. Handles early exits for interactive prompt turns (`ctx.promptResult`), `standardChecks`, and zero-action blocked turns (`executedActionsCount === 0`).
- * 2. Runs passive `runDetectors(post, stepId)` and diffs pre/post errors, successes, and same-origin failed requests.
- * 3. Evaluates `expect.kind` (`url_changes`, `dialog_opens`, `dialog_closes`, `text_appears`, `text_disappears`, `rows_change`, `state_toggles`, `validation_error`, `no_change`), including 450ms async-render retries and clean in-page/AJAX login/control-reveal fallbacks.
- * 4. When `ctx.isSubmission` is true, inspects `windowRequests`, stuck loaders, HTTP-200 rejection banners, feature-unavailable notices, unverified-account messages, JSON `{ success: false }` payloads, and native HTML5 validation to determine `submissionVerified` and `verdict`.
- * 5. Promotes un-errored DOM updates on non-submission steps to `'unclear'` instead of `'not_met'` (except explicit success-text expectations).
- *
- * @param page - Active Playwright `Page`.
- * @param expect - Expected post-step outcome from `AgentDecision`.
- * @param pre - Pre-action `Observation`.
- * @param post - Post-action `Observation`.
- * @param stepId - Current step identifier.
- * @param ctx - Optional `VerifyContext` supplying telemetry window, feedback baselines, and submission/prompt flags.
- * @returns `VerifyOutcome` with verdict, detail, diff summary, passive/verifier findings, and submission confirmation flags.
- */
+// --- Main Flow ---
+
+/** Verifies a step's post-action outcome against `AgentExpect`, DOM/HTTP feedback, passive detectors, and submission rules. */
 export async function verifyExpectation(
   page: Page,
   expect: AgentExpect,
@@ -1323,6 +1179,7 @@ export async function verifyExpectation(
           (preHasForgotPwdOnly && postHasPwdInput)
         const alreadyInPre = rawAlreadyInPre && !(preHasForgotPwdOnly && postHasPwdInput)
 
+        // Guard against false passes when the expected text was already on the page before the action
         if (foundNow && alreadyInPre) {
           const preFieldKeys = pre.formState.map((s) => s.split(':')[0]).join(',')
           const postFieldKeys = post.formState.map((s) => s.split(':')[0]).join(',')
@@ -1497,6 +1354,7 @@ export async function verifyExpectation(
           .toLowerCase()
         const targetTextStillPresent = Boolean(targetNeedle && postTableHaystack.includes(targetNeedle))
 
+        // Guard against false passes on delete actions when a confirm modal opened or the target row is still visible
         if ((openedNewDialog || openedConfirmPopup) && !rowsDecreased && (!tableContentChanged || isDeleteAction)) {
           met = false
           openedConfirmOverlayOnRowsChange = true
@@ -1578,6 +1436,7 @@ export async function verifyExpectation(
 
   await evaluateExpect()
 
+  // Brief 450ms retry catches late SPA navigations or async text renders on non-submission steps
   if (!met && !ctx?.isSubmission && (expect.kind === 'text_appears' || expect.kind === 'url_changes')) {
     await page.waitForTimeout(450).catch(() => {})
     const liveUrl = new URL(page.url())
@@ -1776,6 +1635,7 @@ export async function verifyExpectation(
       isAuthViewPre ||
       /\b(log\s*in|sign\s*in)\b/i.test(label)
 
+    // In post-reg login verification, an "account not verified yet" message confirms the account was created
     if (ctx.isPostRegLoginVerify || (ctx.isRegistrationGoal && isLoginFormPre)) {
       const has5xxServerError =
         failedSubmissionReqs.some((r) => r.status >= 500) ||
@@ -1932,6 +1792,7 @@ export async function verifyExpectation(
         hasNewPositiveFeedback: true,
       }
     } else {
+      // Catch HTTP-200 backend rejections (e.g., duplicate email / bad captcha) before accepting a 2xx submit
       const http200Rejection = await findHttp200SubmissionRejection(
         page,
         pre,
@@ -2144,6 +2005,7 @@ export async function verifyExpectation(
     }
   }
 
+  // Guard against false passes on state_toggles when the backend returned a 5xx or server-error banner
   let forcedServerError = false
   if (met && !ctx?.isSubmission && expect.kind === 'state_toggles') {
     const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
@@ -2165,6 +2027,7 @@ export async function verifyExpectation(
     }
   }
 
+  // Guard against silent passes when a click/Enter produced a new website error without navigating cleanly
   if (!ctx?.isSubmission && expect.kind !== 'validation_error') {
     const triggeredSubmitOrClick = Boolean(
       ctx?.actionSummaries?.some((s) => /\b(?:Clicked|Pressed\s+"Enter")\b/i.test(s))
@@ -2202,6 +2065,7 @@ export async function verifyExpectation(
     detail = `${detail} — however UI updated (${diffSummary})`
   }
 
+  // Never soften explicit success-text or unconfirmed rows_change failures into 'unclear'
   if (
     expect.kind === 'text_appears' &&
     /\b(success|thank|submitted|confirmed|registered)\b/i.test(expect.text || '') &&

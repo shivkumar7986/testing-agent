@@ -7,13 +7,18 @@ import {
   type TokenStage,
 } from '@testing-agent/shared'
 
+// --- Types ---
+
+/** Per-run in-memory token collector interface returned by `createUsageTracker`. */
 export interface UsageTracker {
   record: (entry: TokenCallEntry) => void
   getTotalTokens: () => number
   finalize: () => RunUsageSummary
 }
 
-// Create an in-memory token collector scoped to a single test run
+// --- Main Flow ---
+
+/** Creates an in-memory token collector scoped to a single test run. */
 export function createUsageTracker(): UsageTracker {
   const calls: TokenCallEntry[] = []
 

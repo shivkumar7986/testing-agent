@@ -1,22 +1,8 @@
-/**
- * @file Playwright Console, PageError, Native Dialog, and HTTP Request Telemetry Collector
- *
- * **Purpose:**
- * Attaches listeners to a Playwright `Page` to capture console errors, uncaught page errors, native browser
- * `alert`/`confirm` dialogs (auto-dismissing destructive confirms unless approved), and same-origin/third-party HTTP telemetry.
- *
- * **Key Contents:**
- * - Interfaces: `TelemetryRequestEntry`, `TelemetrySnapshot`, `TelemetryCollector`.
- * - `normalizeOrigin`: Canonicalizes URLs by protocol + lowercase host (normalizing `www.` and `127.0.0.1`).
- * - `attachTelemetry`: Registers `dialog`, `console`, `pageerror`, `request`, `response`, and `requestfailed` listeners
- *   and returns `drain()`, `window()`, and `setApprovedDestructiveWindow()`.
- *
- * **How It Works:**
- * `autonomousRunner.ts` attaches telemetry per active page. Before executing an action, it calls `drain()` to reset
- * per-step buffers, toggles `setApprovedDestructiveWindow(true)` around approved destructive clicks, and queries
- * `window(start, end, origin)` after execution to inspect `fetch`/`xhr`/`document` responses tied to that action.
- */
+// Attaches Playwright listeners for console errors, native dialogs, HTTP failures, and passive Site Info telemetry.
+// Edit this file when changing noisy console/network filters, dialog auto-handling, or allowlisted Site Info headers.
 import type { Page, Request } from 'playwright'
+
+// --- Types ---
 
 /** Recorded network request metadata stored in the rolling `requestLog` ring buffer. */
 export interface TelemetryRequestEntry {
@@ -68,7 +54,7 @@ export interface SiteTelemetryData {
   failedAssets: SiteFailedRequestRecord[]
 }
 
-/** Handle exposing step-level telemetry draining, time-windowed request queries, destructive dialog state, and passive site telemetry. */
+/** Handle exposing step-level telemetry draining, windowed request queries, dialog gating, and Site Info data. */
 export interface TelemetryCollector {
   drain(): TelemetrySnapshot
   window(startMs: number, endMs: number, baseOrigin?: string): TelemetryRequestEntry[]
@@ -77,28 +63,7 @@ export interface TelemetryCollector {
   requestMainDocRefresh(): void
 }
 
-/**
- * Normalizes an HTTP(S) URL string to its canonical `protocol//host` origin (`www.` stripped, `127.0.0.1` -> `localhost`).
- *
- * **Working:**
- * Parses `urlStr`, rejects non-HTTP(S) schemes, normalizes host, and returns `''` on invalid URLs.
- *
- * @param urlStr - URL string to normalize.
- * @returns Canonical origin string, or `''` if invalid or non-HTTP(S).
- */
-export function normalizeOrigin(urlStr: string): string {
-  try {
-    const u = new URL(urlStr)
-    if (!/^https?:$/i.test(u.protocol)) return ''
-    const host = u.host
-      .toLowerCase()
-      .replace(/^www\./, '')
-      .replace(/^127\.0\.0\.1(?=:|$)/, 'localhost')
-    return `${u.protocol.toLowerCase()}//${host}`
-  } catch {
-    return ''
-  }
-}
+// --- Constants ---
 
 const DESTRUCTIVE_DIALOG_RE =
   /\b(delete|remove|destroy|deactivate|archive|revoke|purge|terminate|log ?out|sign ?out|permanently)\b/i
@@ -108,7 +73,7 @@ const MAX_CONTENT_LENGTH_ENTRIES = 400
 const MAX_API_DURATIONS = 500
 const MAX_FAILED_ASSETS = 200
 
-/** Strict allowlist of non-sensitive response headers safe to store for Site Info diagnostics. */
+// Strict allowlist of non-sensitive response headers safe to retain for Site Info diagnostics
 const ALLOWED_SITE_HEADERS = new Set([
   'server',
   'x-powered-by',
@@ -131,6 +96,24 @@ const ALLOWED_SITE_HEADERS = new Set([
 
 const LOGIN_LIKE_URL_RE = /\/(?:log[-_]?in|sign[-_]?in|auth(?:\/|$)|oauth)(?:\/|$|\?)/i
 
+// --- Helpers ---
+
+/** Normalizes an http(s) URL to canonical `protocol//host` (`www.` stripped, `127.0.0.1` -> `localhost`). */
+export function normalizeOrigin(urlStr: string): string {
+  try {
+    const u = new URL(urlStr)
+    if (!/^https?:$/i.test(u.protocol)) return ''
+    const host = u.host
+      .toLowerCase()
+      .replace(/^www\./, '')
+      .replace(/^127\.0\.0\.1(?=:|$)/, 'localhost')
+    return `${u.protocol.toLowerCase()}//${host}`
+  } catch {
+    return ''
+  }
+}
+
+/** Strips query parameters and hash fragments from a URL so tokens/params are not stored in Site Info. */
 function stripUrlQuery(rawUrl: string): string {
   try {
     const u = new URL(rawUrl)
@@ -143,6 +126,7 @@ function stripUrlQuery(rawUrl: string): string {
   }
 }
 
+/** Returns true if a URL path looks like a login or OAuth route. */
 function isLoginLikeUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl)
@@ -152,20 +136,9 @@ function isLoginLikeUrl(rawUrl: string): boolean {
   }
 }
 
-/**
- * Attaches console, pageerror, dialog, and network listeners to a Playwright `Page` and returns a `TelemetryCollector`.
- *
- * **Working:**
- * 1. Maintains a bounded (`MAX_REQUEST_LOG = 300`) ring buffer of `TelemetryRequestEntry` records indexed via a `WeakMap<Request, TelemetryRequestEntry>`.
- * 2. Handles native `dialog` events: accepts `alert` and non-destructive `confirm` dialogs (or destructive ones during `approvedDestructiveWindow`), dismissing others and logging their text.
- * 3. Captures `console.error` (ignoring `ERR_BLOCKED_BY_CLIENT` from `installGuard`) and uncaught `pageerror` events.
- * 4. Records HTTP `>= 400` responses and non-aborted `requestfailed` (`status = 0`) events into `failedRequests`.
- * 5. Exposes `drain()` (returns and clears buffers), `window(startMs, endMs, overrideOrigin)` (queries same-origin `fetch`/`xhr`/`document` requests), and `setApprovedDestructiveWindow()`.
- *
- * @param page - Playwright `Page` to instrument.
- * @param baseOrigin - Optional baseline origin used to compute `sameOrigin` flags.
- * @returns `TelemetryCollector` interface bound to `page`.
- */
+// --- Main Flow ---
+
+/** Attaches console, pageerror, dialog, and network listeners to `page` and returns a `TelemetryCollector`. */
 export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryCollector {
   let consoleErrors: string[] = []
   let failedRequests: TelemetrySnapshot['failedRequests'] = []
@@ -300,6 +273,7 @@ export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryColle
           if (isHtmlDoc && isSameOriginDoc) {
             const fullUrl = res.url()
             const curIsLogin = isLoginLikeUrl(fullUrl)
+            // Upgrade captured mainDoc once the session moves from a login page to an app page
             const shouldCapture =
               !mainDoc ||
               (mainDocWasLogin && !curIsLogin) ||
@@ -388,6 +362,7 @@ export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryColle
   page.on('requestfailed', (req) => {
     const failure = req.failure()?.errorText || 'failed'
     const existing = reqMap.get(req)
+    // Ignore synthetic aborts from installGuard or cancelled navigations and drop them from requestLog
     if (failure.includes('net::ERR_BLOCKED_BY_CLIENT') || failure.includes('net::ERR_ABORTED')) {
       if (existing) {
         const idx = requestLog.indexOf(existing)

@@ -1,24 +1,13 @@
-/**
- * @file Passive Site Info Telemetry Extractor & Summary Builder
- *
- * **Purpose:**
- * Collects lightweight, non-blocking performance timings, factual technology fingerprints,
- * and security/readiness checks during an existing Playwright run (zero extra navigations,
- * zero `response.body()` reads, and zero cookie-value or credential exposure).
- *
- * **Key Contents:**
- * - `PageSiteSignals`: DOM + Performance API snapshot captured via `page.evaluate`.
- * - `SafeCookieMeta`: Cookie name and security flags ONLY (`httpOnly`, `secure`) — never values.
- * - `capturePageSiteSignals`: Non-blocking browser telemetry extraction.
- * - `captureSafeCookieFlags`: Non-blocking `context.cookies()` metadata extraction.
- * - `mergeSiteTelemetry`: Combines passive network telemetry across one or more pages/tabs.
- * - `buildSiteInfoSummary`: Deterministic assembler producing a validated `SiteInfoSummary`.
- */
+// Passive Site Info extractor and deterministic summary builder (timings, tech stack, and security readiness).
+// Edit this file when adding technology fingerprints, performance thresholds, or security/cookie checks.
 import type { BrowserContext, Page } from 'playwright'
 import type { SiteInfoSpeedStatus, SiteInfoSummary } from '@testing-agent/shared'
 import type { SecretVault } from '../index'
 import type { MainDocumentCapture, SiteFailedRequestRecord, SiteTelemetryData } from './telemetry'
 
+// --- Types ---
+
+/** DOM, Performance API, and framework fingerprint snapshot extracted from a live page. */
 export interface PageSiteSignals {
   url: string
   navUrl: string
@@ -68,10 +57,15 @@ export interface SafeCookieMeta {
   secure: boolean
 }
 
+// --- Constants ---
+
 const LOGIN_PATH_RE = /\/(?:log[-_]?in|sign[-_]?in|auth(?:\/|$)|oauth)(?:\/|$|\?)/i
 const SESSION_COOKIE_RE =
   /sess|sid|auth|token|jwt|login|laravel|ci_session|connect\.sid|phpsessid|jsessionid|asp\.net|remember/i
 
+// --- Helpers ---
+
+/** Strips query and hash segments from a URL for safe display and deduplication. */
 function stripQueryAndHash(rawUrl: string): string {
   try {
     const u = new URL(rawUrl)
@@ -84,6 +78,7 @@ function stripQueryAndHash(rawUrl: string): string {
   }
 }
 
+/** Returns true if a URL path resembles a login or OAuth endpoint. */
 function isLoginLikeUrl(rawUrl: string): boolean {
   try {
     return LOGIN_PATH_RE.test(new URL(rawUrl).pathname)
@@ -92,11 +87,9 @@ function isLoginLikeUrl(rawUrl: string): boolean {
   }
 }
 
-/**
- * Extracts `PerformanceNavigationTiming`, `PerformanceResourceTiming`, viewport metadata,
- * broken images, and factual DOM technology fingerprints from `page` in a single evaluate call.
- * Always non-blocking and returns `null` if the page is closed or navigation destroyed context.
- */
+// --- Capture ---
+
+/** Non-blocking extraction of page timings, viewport metadata, broken images, and DOM tech signals. */
 export async function capturePageSiteSignals(page: Page): Promise<PageSiteSignals | null> {
   try {
     if (page.isClosed()) return null
@@ -368,10 +361,7 @@ export async function capturePageSiteSignals(page: Page): Promise<PageSiteSignal
   }
 }
 
-/**
- * Reads cookie names and security flags (`httpOnly`, `secure`) from `context` without ever
- * retaining or exposing cookie values.
- */
+/** Reads cookie names and `httpOnly`/`secure` flags from `context` without ever retaining cookie values. */
 export async function captureSafeCookieFlags(context: BrowserContext): Promise<SafeCookieMeta[]> {
   try {
     const rawCookies = await context.cookies()
@@ -427,6 +417,9 @@ export function mergeSiteTelemetry(list: SiteTelemetryData[]): SiteTelemetryData
   }
 }
 
+// --- Detection Helpers ---
+
+/** Maps full page load duration to `fast` (<2s), `moderate` (<=3.5s), `slow`, or `unknown`. */
 function deriveSpeedStatus(fullLoadMs: number | null): SiteInfoSpeedStatus {
   if (fullLoadMs === null || !Number.isFinite(fullLoadMs) || fullLoadMs <= 0) return 'unknown'
   if (fullLoadMs < 2000) return 'fast'
@@ -808,10 +801,9 @@ function mergeTechSignals(signalsList: PageSiteSignals[]): PageSiteSignals['tech
   return merged
 }
 
-/**
- * Assembles a complete, secret-scrubbed `SiteInfoSummary` from passive network telemetry,
- * page performance/DOM snapshots, cookie flag metadata, and broken-image records.
- */
+// --- Main Flow ---
+
+/** Assembles a secret-scrubbed `SiteInfoSummary` from passive network, page, cookie, and broken-image data. */
 export function buildSiteInfoSummary(params: {
   targetUrl: string
   network: SiteTelemetryData

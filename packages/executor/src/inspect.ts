@@ -1,39 +1,17 @@
-/**
- * @file Deterministic Login Form Auto-Submission Helper
- *
- * **Purpose:**
- * Locates and submits standard single-step or two-step (email-first, then password) login forms within a page or modal
- * without touching header, navigation, or footer chrome inputs.
- *
- * **Key Contents:**
- * - `submitLoginForm`: Scopes to the active login form or modal, fills username/email, handles two-step Continue/Next
- *   transitions if the password field is not yet visible, fills the password, and clicks the form submit button.
- *
- * **How It Works:**
- * Called by `AuthController` during initial auto-login or credential-prompt replay, narrowing locators to the
- * enclosing `<form>` or modal dialog before dispatching `fill` and `click` with navigation settlement.
- */
+// Deterministic single-step and two-step login form auto-submission helper for AuthController.
+// Edit this file when adjusting login container scoping, input selectors, or submit button matching.
 import type { Locator, Page } from 'playwright'
 
-/**
- * Fills and submits a standard single-step or two-step login form scoped to its form/modal container.
- *
- * **Working:**
- * 1. Resolves the tightest login container (`form:has(input[type="password"]:visible)`, visible modal dialog, non-chrome form, or `page`).
- * 2. Waits for and fills the visible email/username input (excluding header/nav/footer chrome when root-scoped).
- * 3. If no password input is visible yet, clicks `Continue`/`Next`/submit to advance a two-step login flow and waits for the password field.
- * 4. Re-scopes `submitScope` to the password field's enclosing `<form>` or active modal, fills `opts.password`, and clicks the submit button while waiting for navigation/DOM settlement.
- *
- * @param page - Active Playwright `Page`.
- * @param opts - Login credentials (`username`, `password`), optional `submitLabel`, and navigation `timeoutMs` (default `8000`).
- * @returns Promise resolving after the login submission click and initial DOM settlement complete.
- */
+// --- Main Flow ---
+
+/** Fills and submits a standard single-step or two-step login form scoped to its form or modal container. */
 export async function submitLoginForm(
   page: Page,
   opts: { username: string; password: string; submitLabel?: string; timeoutMs?: number }
 ): Promise<void> {
   const timeoutMs = opts.timeoutMs ?? 8000
 
+  // Prefer the tightest visible container (password form -> modal -> non-chrome form -> page)
   const findLoginScope = async (): Promise<Locator | Page> => {
     const formWithPwd = page.locator('form:has(input[type="password"]:visible)').first()
     if ((await formWithPwd.count().catch(() => 0)) > 0) return formWithPwd
@@ -58,6 +36,7 @@ export async function submitLoginForm(
 
   let scope: Locator | Page = await findLoginScope()
   const isRootPageScope = scope === page
+  // Avoid matching header/nav/footer search bars or newsletter inputs when no tighter login container was found
   const excludeChrome = isRootPageScope ? ':not(header *):not(nav *):not(footer *)' : ''
 
   const userLoc = scope
@@ -73,6 +52,7 @@ export async function submitLoginForm(
 
   const passVisible = await passLoc.isVisible().catch(() => false)
   if (!passVisible) {
+    // Two-step login flow: advance past email/username screen and wait for the password field
     const nextBtn = scope
       .locator(
         `button:has-text("Continue")${excludeChrome}, button:has-text("Next")${excludeChrome}, button[type="submit"]${excludeChrome}, input[type="submit"]${excludeChrome}`
@@ -124,6 +104,7 @@ export async function submitLoginForm(
           .locator('visible=true')
           .first()
 
+  // Non-blocking navigation/load waits support both full reloads and SPA logins
   await Promise.all([
     page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {}),
     submitBtn.click({ timeout: 4000 }),

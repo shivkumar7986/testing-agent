@@ -1,22 +1,5 @@
-/**
- * @file Authentication, Registration, Split-Login, and OTP Lifecycle Controller
- *
- * **Purpose:**
- * Coordinates every authentication-related workflow during an autonomous run: login/registration/OTP screen detection,
- * initial auto-login, interactive credential and OTP user prompts (pausing run budget while waiting), secret rewriting
- * for `fill` actions, registration credential capture/persistence, and post-action auth/OTP/duplicate-email recovery.
- *
- * **Key Contents:**
- * - Types & hooks: `AuthState`, `AuthPromptHooks`, `AuthControllerOptions`.
- * - Detection & error helpers: `isPasswordInputElement`, `formatSiteError`, `generateDummyRegEmail`, `detectRegistrationCredentialError`, `extractVisibleFieldValidationError`, `detectDuplicateRegistrationEmailError`, `hasVisibleLogoutControl`, `isChangePasswordFormVisible`, `detectRequestedLoginFields`, `isLoginPromptVisible`, `isRegistrationPromptVisible`, `isOtpPromptVisible`, `inferRegistrationRoleName`, `attemptAutoLoginOnce`.
- * - `AuthController`: Stateful orchestrator managing login, registration, post-registration login verification, and OTP challenge states.
- *
- * **How It Works:**
- * `runAutonomous` invokes `auth.runInitialAutoLogin` on startup, `auth.handlePassiveObservation` before each decision,
- * `auth.rewriteFillAction` and `auth.ensureActiveSecretReady` before executing `fill` actions, `auth.captureRegistrationFill`
- * on successful registration inputs, and `auth.evaluatePostAction` after step verification to mark verified logins,
- * trigger credential/OTP retries, or report `auth_lost`.
- */
+// Stateful auth lifecycle controller for auto-login, credential/OTP prompts, secret rewriting, and registration capture.
+// Edit this file when changing login/signup/OTP screen detection, split-login flows, or credential retry rules.
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
 import type {
@@ -31,6 +14,8 @@ import { submitLoginForm } from '../inspect'
 import type { Budget } from './budget'
 import type { Observation } from './observe'
 import type { VerifyOutcome } from './verify'
+
+// --- Types ---
 
 /** Lifecycle states for login authentication during a run. */
 export type AuthState = 'unknown' | 'prompting' | 'attempting' | 'verified' | 'failed'
@@ -77,22 +62,14 @@ export interface AuthControllerOptions {
   onFrame?: RunOptions['onFrame']
 }
 
-/**
- * Checks whether an `ObservedElement` represents a password input control.
- *
- * @param e - Observed DOM element.
- * @returns `true` if `widget === 'password'` or a textbox whose label mentions `"password"`.
- */
+// --- Helpers ---
+
+/** Returns true if an `ObservedElement` is a password widget or password-labeled textbox. */
 export function isPasswordInputElement(e: Observation['elements'][number]): boolean {
   return e.widget === 'password' || (e.role === 'textbox' && /\bpassword\b/i.test(e.name || ''))
 }
 
-/**
- * Cleans and normalizes raw website error text (trimming symbols, fixing all-caps/sentence case, and clamping to 160 chars).
- *
- * @param raw - Raw DOM error, toast, or alert message.
- * @returns Clean, readable error string (or `''` if empty).
- */
+/** Cleans raw website error text (strips symbols/quotes, normalizes case, clamps to 160 chars). */
 export function formatSiteError(raw: string): string {
   let cleaned = String(raw || '')
     .replace(/[\r\n\t]+/g, ' ')
@@ -130,14 +107,12 @@ export function formatSiteError(raw: string): string {
   return cleaned
 }
 
-/**
- * Generates a unique disposable dummy email address (`qa.reg.<timestamp><rand>@example.com`) for fallback registration tests.
- *
- * @returns Unique synthetic `@example.com` email address.
- */
+/** Generates a unique disposable `@example.com` email address for fallback registration runs. */
 export function generateDummyRegEmail(): string {
   return `qa.reg.${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}@example.com`
 }
+
+// --- Constants ---
 
 export const DUPLICATE_EMAIL_ERROR_RE =
   /(?:email|account).*(?:already\s*(?:registered|exists|in\s*use|taken))|already\s*(?:registered|exists|in\s*use|taken).*(?:email|account)|this\s+email\s+is\s+already\s+registered|duplicate\s+email/i
@@ -151,17 +126,9 @@ export const PASSWORD_POLICY_ERROR_RE =
 const VISIBLE_FIELD_VALIDATION_RE =
   /(?:must\s+(?:have|be|contain|include)|minimum|at\s+least|is\s+required|invalid|already\s+(?:registered|exists|in\s*use|taken)|not\s+(?:be\s+)?less\s+than|too\s+short|do(?:es)?\s+not\s+match)/i
 
-/**
- * Scans an `Observation` and optional site errors for registration email (duplicate/invalid) or password-policy errors.
- *
- * **Working:**
- * Aggregates inline errors, constraint validation messages, alerts, validation hints, dialog messages, and matching
- * `bodyTextSample` segments, checking email-error regexes before password-policy regexes.
- *
- * @param obs - Current DOM `Observation`.
- * @param siteErrors - Optional extra error strings from `collectFeedback`.
- * @returns `{ field: 'email' | 'password', error }`, or `null` if none matched.
- */
+// --- Auth Screen & Error Detectors ---
+
+/** Scans an observation and optional site errors for registration email or password-policy errors. */
 export function detectRegistrationCredentialError(
   obs: Observation,
   siteErrors?: string[]
@@ -224,16 +191,7 @@ export function detectRegistrationCredentialError(
   return null
 }
 
-/**
- * Extracts the most relevant visible field validation or alert error message from an `Observation` and optional site errors.
- *
- * **Working:**
- * Checks direct error/alert/hint sources against `VISIBLE_FIELD_VALIDATION_RE`, then input names, then any non-empty direct error.
- *
- * @param obs - Current DOM `Observation`.
- * @param siteErrors - Optional extra error strings from `collectFeedback`.
- * @returns Formatted validation error message, or `null`.
- */
+/** Extracts the most relevant visible field validation or alert error message from an observation. */
 export function extractVisibleFieldValidationError(
   obs: Observation,
   siteErrors?: string[]
@@ -272,13 +230,7 @@ export function extractVisibleFieldValidationError(
   return null
 }
 
-/**
- * Convenience helper returning the formatted registration email error when `detectRegistrationCredentialError` matches `field === 'email'`.
- *
- * @param obs - Current DOM `Observation`.
- * @param siteErrors - Optional extra error strings from `collectFeedback`.
- * @returns Formatted email error string, or `null`.
- */
+/** Returns the formatted registration email error when `detectRegistrationCredentialError` matches `email`. */
 export function detectDuplicateRegistrationEmailError(
   obs: Observation,
   siteErrors?: string[]
@@ -292,12 +244,7 @@ const NON_AUTH_PATH_RE =
 const EXPLICIT_LOGIN_ROUTE_RE = /\/(log[-_]?in|sign[-_]?in|auth\/log[-_]?in)(?:\/|$|\?)/i
 const EXPLICIT_REG_ROUTE_RE = /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i
 
-/**
- * Checks whether a visible non-input logout/sign-out control is present in `obs.elements`.
- *
- * @param obs - Current DOM `Observation`.
- * @returns `true` if a logout button/link is visible.
- */
+/** Returns true if a visible non-input logout/sign-out control is present on the page. */
 export function hasVisibleLogoutControl(obs: Observation): boolean {
   return obs.elements.some(
     (e) =>
@@ -307,16 +254,7 @@ export function hasVisibleLogoutControl(obs: Observation): boolean {
   )
 }
 
-/**
- * Determines whether the visible password form is an authenticated "Change / Update Password" settings form rather than login/signup.
- *
- * **Working:**
- * Checks for `old`/`current`/`existing` password inputs paired with `new`/`confirm` inputs, or a "Change/Update Password" heading outside explicit login/registration routes.
- *
- * @param obs - Current DOM `Observation`.
- * @param scopeEls - Optional subset of elements (e.g., modal elements) to inspect.
- * @returns `true` if a change-password form is active.
- */
+/** Returns true when visible password inputs belong to a "Change/Update Password" settings form rather than login/signup. */
 export function isChangePasswordFormVisible(
   obs: Observation,
   scopeEls: Observation['elements'] = obs.elements
@@ -346,12 +284,7 @@ export function isChangePasswordFormVisible(
   return false
 }
 
-/**
- * Identifies which credential fields (`'email'`, `'password'`, or both) are currently visible on a login screen (supporting two-step login).
- *
- * @param obs - Current DOM `Observation`.
- * @returns Array containing `'email'`, `'password'`, or `['email', 'password']`.
- */
+/** Identifies which credential fields (`email`, `password`, or both) are currently visible on a login screen. */
 export function detectRequestedLoginFields(obs: Observation): Array<'email' | 'password'> {
   const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
   const scopeEls = obs.dialogs.length > 0 ? dialogEls : obs.elements
@@ -380,16 +313,7 @@ export function detectRequestedLoginFields(obs: Observation): Array<'email' | 'p
   return ['email', 'password']
 }
 
-/**
- * Determines whether a login screen or login modal is currently displayed on the page (handling both single-step and two-step flows).
- *
- * **Working:**
- * Excludes settings/change-password/logged-out/registration screens, then checks single-step password + login context
- * or two-step identifier input + Continue/Next/Sign-In CTA in a recognized login context.
- *
- * @param obs - Current DOM `Observation`.
- * @returns `true` if a login prompt is active.
- */
+/** Returns true if a single-step or two-step login screen or modal is currently displayed. */
 export function isLoginPromptVisible(obs: Observation): boolean {
   const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
   const dialogPwdCount = dialogEls.filter(isPasswordInputElement).length
@@ -418,6 +342,7 @@ export function isLoginPromptVisible(obs: Observation): boolean {
     )
   )
 
+  // Two-step login: email/identifier field + Continue/Next CTA inside a login route, modal, or heading context
   if (passwordCount === 0) {
     if ((isRegRoute || hasRegHeading) && !hasLoginModal) return false
     const hasLoginContext =
@@ -469,16 +394,7 @@ export function isLoginPromptVisible(obs: Observation): boolean {
   return obs.pageType === 'auth' || isLoginRoute || hasLoginModal || hasLoginSubmit
 }
 
-/**
- * Determines whether a registration / sign-up form or modal is currently displayed on the page.
- *
- * **Working:**
- * Excludes login modals, settings routes, logout states, and password-change/reset routes, then checks for registration
- * routes, explicit registration headings, or dual-password + identifier inputs.
- *
- * @param obs - Current DOM `Observation`.
- * @returns `true` if a registration form is active.
- */
+/** Returns true if a registration or sign-up form/modal is currently displayed. */
 export function isRegistrationPromptVisible(obs: Observation): boolean {
   const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
   const dialogHasInputs = dialogEls.some(
@@ -577,16 +493,7 @@ export function isRegistrationPromptVisible(obs: Observation): boolean {
   return true
 }
 
-/**
- * Detects whether a one-time verification code (OTP / 2FA) input or split `otp_group` widget is currently visible.
- *
- * **Working:**
- * Checks first for a grouped `otp_group` widget, then scans non-excluded textboxes matching OTP keywords/context
- * (ignoring CAPTCHA, security code, ZIP/postal, and CVV fields), extracting optional code `length` and `hint`.
- *
- * @param obs - Current DOM `Observation`.
- * @returns `{ visible, length?, hint? }`.
- */
+/** Detects whether a visible OTP / 2FA input or split `otp_group` widget is active (ignoring CAPTCHA/ZIP/CVV). */
 export function isOtpPromptVisible(obs: Observation): { visible: boolean; length?: number; hint?: string } {
   const scopeEls =
     obs.dialogs.length > 0
@@ -656,14 +563,7 @@ export function isOtpPromptVisible(obs: Observation): { visible: boolean; length
   return { visible: false }
 }
 
-/**
- * Infers a default saved-credential role name (`'Employer'`, `'Admin'`, or `'User'`) from goal, URL, and page title.
- *
- * @param goal - Task goal text.
- * @param url - Page URL where registration occurred.
- * @param title - Page title.
- * @returns Inferred role name string.
- */
+/** Infers a default saved-credential role name (`Employer`, `Admin`, or `User`) from goal, URL, and title. */
 export function inferRegistrationRoleName(goal: string, url: string, title: string): string {
   const blob = `${goal} ${url} ${title}`
   if (/\b(employer|recruiter)\b/i.test(blob)) return 'Employer'
@@ -671,17 +571,7 @@ export function inferRegistrationRoleName(goal: string, url: string, title: stri
   return 'User'
 }
 
-/**
- * Attempts a single automatic form login if `autoAuth` is configured and the page is currently showing a login form.
- *
- * **Working:**
- * Guards against running on non-login routes (edit/profile/settings/register), verifies a visible password input and
- * login route or submit button, invokes `submitLoginForm(page, autoAuth)`, and waits up to 3.5s for navigation or password-input disappearance.
- *
- * @param page - Active Playwright `Page`.
- * @param autoAuth - Optional pre-configured `{ loginUrl, username, password, submitLabel }` credentials.
- * @returns `{ attempted, loggedIn }`.
- */
+/** Attempts a single automatic form login if `autoAuth` is configured and a login form is visible. */
 export async function attemptAutoLoginOnce(
   page: Page,
   autoAuth?: RunOptions['autoAuth']
@@ -695,6 +585,7 @@ export async function attemptAutoLoginOnce(
   } catch {
     return { attempted: false, loggedIn: false }
   }
+  // Never auto-submit on profile/settings/change-password/registration pages that happen to render a password box
   if (/\/(add|edit|create|update|profile|account[-_]?setting|myaccount|settings?|change[-_]?password|update[-_]?password|reset[-_]?password|regist|sign[-_]?up)(\/|$)/i.test(currentPath)) {
     return { attempted: false, loggedIn: false }
   }
@@ -734,10 +625,9 @@ export async function attemptAutoLoginOnce(
   }
 }
 
-/**
- * Stateful controller orchestrating login, registration, post-registration verification, and OTP challenge workflows
- * across an autonomous test run.
- */
+// --- Main Flow ---
+
+/** Stateful controller orchestrating login, registration, post-reg login verification, and OTP challenge workflows. */
 export class AuthController {
   loginState: AuthState = 'unknown'
   regState: 'unknown' | 'prompting' | 'provided' | 'dummy' | 'completed' = 'unknown'
@@ -771,11 +661,6 @@ export class AuthController {
     saved: false,
   }
 
-  /**
-   * Initializes `AuthController` and derives `hasRegistrationGoal` from `opts.goal`.
-   *
-   * @param opts - Controller options including run metadata, vault, budget, and prompt hooks.
-   */
   constructor(private readonly opts: AuthControllerOptions) {
     this.hasRegistrationGoal =
       /\b(new\s+user|fresh\s+user|new\s+account|sign[\s-]*up|regist\w*|create\s+(?:an?\s+|new\s+)?account|join\s+(?:as|us|now))\b/i.test(
@@ -783,35 +668,23 @@ export class AuthController {
       )
   }
 
-  /**
-   * Marks the session as logged out mid-run and resets `loginState` to `'unknown'`.
-   */
+  /** Marks the session as logged out mid-run and resets `loginState` to `'unknown'`. */
   markLoggedOut(): void {
     this.loggedOutInRun = true
     this.loginState = 'unknown'
   }
 
-  /**
-   * Indicates whether authentication is currently verified without an active logout or dummy registration.
-   *
-   * @returns `true` when authenticated with real/saved credentials.
-   */
+  /** Returns true when authenticated with real/saved credentials (not logged out or dummy registration). */
   get isVerifiedAuthenticated(): boolean {
     return this.loginState === 'verified' && !this.loggedOutInRun && !this.usedDummyRegistration
   }
 
-  /**
-   * Indicates whether the runner is currently verifying a newly submitted registration via a follow-up login check.
-   *
-   * @returns `true` during post-registration login verification.
-   */
+  /** Returns true while verifying a newly registered account via a follow-up login check. */
   get isPostRegLoginVerify(): boolean {
     return this.postRegLoginVerify
   }
 
-  /**
-   * Copies captured or vaulted registration credentials into `login.*` and `active.*` vault keys and enters post-reg login verification mode.
-   */
+  /** Copies registration credentials into `login.*` and `active.*` vault keys and enters post-reg login verification mode. */
   enablePostRegLoginVerification(): void {
     const regUser = (
       (this.hasVaultSecret('reg.username')
@@ -845,19 +718,12 @@ export class AuthController {
     this.lastLoginFailureReason = ''
   }
 
-  /**
-   * Exits post-registration login verification mode once account creation is confirmed or resolved.
-   */
+  /** Exits post-registration login verification mode once account creation is resolved. */
   completePostRegLoginVerification(): void {
     this.postRegLoginVerify = false
   }
 
-  /**
-   * Synchronizes `AuthController` state when a pre-warmed `preparedSession` already attempted or completed auto-login.
-   *
-   * @param autoLoggedIn - Whether `openSessionForScope` succeeded in logging in.
-   * @param hadAutoAuth - Whether `autoAuth` credentials were provided.
-   */
+  /** Syncs controller state when a pre-warmed `preparedSession` already attempted or completed auto-login. */
   syncPreparedAutoLogin(autoLoggedIn: boolean, hadAutoAuth: boolean): void {
     this.autoLoginAttempted = hadAutoAuth || autoLoggedIn
     if (autoLoggedIn) {
@@ -865,12 +731,7 @@ export class AuthController {
     }
   }
 
-  /**
-   * Runs `attemptAutoLoginOnce` on startup if not already attempted and no user credentials were selected.
-   *
-   * @param page - Active Playwright `Page`.
-   * @returns `true` if initial auto-login succeeded.
-   */
+  /** Runs `attemptAutoLoginOnce` on startup if not yet attempted and no user credentials were selected. */
   async runInitialAutoLogin(page: Page): Promise<boolean> {
     if (this.autoLoginAttempted || this.userSelectedCredentials || !this.opts.autoAuth) {
       return false
@@ -920,14 +781,7 @@ export class AuthController {
     if (buf) this.opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
   }
 
-  /**
-   * Prompts the user for custom registration credentials (or dummy fallback) while pausing the run budget.
-   *
-   * @param page - Active Playwright `Page`.
-   * @param pendingNotes - Mutable prompt-notes array receiving readiness instructions for the LLM.
-   * @param customReason - Optional prompt reason override.
-   * @returns `'provided'`, `'dummy'`, or `'run_cancelled'`.
-   */
+  /** Prompts the user for custom registration credentials (or dummy fallback) while pausing the run budget. */
   async promptForRegistrationCreds(
     page: Page,
     pendingNotes: string[],
@@ -992,24 +846,12 @@ export class AuthController {
     return 'dummy'
   }
 
-  /**
-   * Delegates to `detectDuplicateRegistrationEmailError` to surface duplicate/invalid registration email errors.
-   *
-   * @param obs - Current DOM `Observation`.
-   * @param siteErrors - Optional feedback error list.
-   * @returns Formatted email error string, or `null`.
-   */
+  /** Delegates to `detectDuplicateRegistrationEmailError` to surface duplicate/invalid email errors. */
   detectDuplicateRegistrationEmail(obs: Observation, siteErrors?: string[]): string | null {
     return detectDuplicateRegistrationEmailError(obs, siteErrors)
   }
 
-  /**
-   * Delegates to `detectRegistrationCredentialError` to classify registration email vs. password errors.
-   *
-   * @param obs - Current DOM `Observation`.
-   * @param siteErrors - Optional feedback error list.
-   * @returns `{ field, error }` or `null`.
-   */
+  /** Delegates to `detectRegistrationCredentialError` to classify registration email vs. password errors. */
   detectRegistrationCredentialError(
     obs: Observation,
     siteErrors?: string[]
@@ -1017,26 +859,12 @@ export class AuthController {
     return detectRegistrationCredentialError(obs, siteErrors)
   }
 
-  /**
-   * Delegates to `extractVisibleFieldValidationError` to extract visible validation messages.
-   *
-   * @param obs - Current DOM `Observation`.
-   * @param siteErrors - Optional feedback error list.
-   * @returns Formatted validation error string, or `null`.
-   */
+  /** Delegates to `extractVisibleFieldValidationError` to extract visible validation messages. */
   extractVisibleFieldValidationError(obs: Observation, siteErrors?: string[]): string | null {
     return extractVisibleFieldValidationError(obs, siteErrors)
   }
 
-  /**
-   * Handles registration password-policy or duplicate-email errors by prompting the user (for custom credentials)
-   * or rotating to a stronger password / fresh dummy email in the vault.
-   *
-   * @param obs - Post-action `Observation`.
-   * @param siteErrors - Optional feedback error list.
-   * @param page - Optional Playwright `Page` for emitting a live screenshot before prompting.
-   * @returns Handling outcome including optional `newEmail`, `newPassword`, `note`, or `cancelledRun`.
-   */
+  /** Handles registration password-policy or duplicate-email errors by re-prompting or rotating dummy vault values. */
   async handleRegistrationCredentialError(
     obs: Observation,
     siteErrors?: string[],
@@ -1220,14 +1048,7 @@ export class AuthController {
     }
   }
 
-  /**
-   * Backward-compatible wrapper delegating duplicate registration email handling to `handleRegistrationCredentialError`.
-   *
-   * @param obs - Post-action `Observation`.
-   * @param siteErrors - Optional feedback error list.
-   * @param page - Optional Playwright `Page`.
-   * @returns Handling outcome object.
-   */
+  /** Backward-compatible wrapper delegating duplicate email recovery to `handleRegistrationCredentialError`. */
   async handleDuplicateRegistrationEmail(
     obs: Observation,
     siteErrors?: string[],
@@ -1242,16 +1063,7 @@ export class AuthController {
     return this.handleRegistrationCredentialError(obs, siteErrors, page)
   }
 
-  /**
-   * Prompts the user to select a saved account or enter login credentials (adapting to split email/password steps),
-   * populating vault secrets and pushing LLM instructions into `pendingNotes`.
-   *
-   * @param page - Active Playwright `Page`.
-   * @param pendingNotes - Mutable prompt-notes array for the next LLM step.
-   * @param customReason - Optional prompt message override.
-   * @param obs - Optional current `Observation` used to detect split-login fields.
-   * @returns `'ready'`, `'cancelled'`, or `'run_cancelled'`.
-   */
+  /** Prompts the user to pick a saved account or enter login credentials (supporting split email -> password flows). */
   async promptForLoginCreds(
     page: Page,
     pendingNotes: string[],
@@ -1333,15 +1145,7 @@ export class AuthController {
     return 'cancelled'
   }
 
-  /**
-   * Prompts the operator for an OTP / verification code while pausing the run budget.
-   *
-   * @param page - Active Playwright `Page`.
-   * @param curObs - Current DOM `Observation`.
-   * @param pendingNotes - Mutable prompt-notes array for the next LLM step.
-   * @param toolOpts - Optional hint, length, and reason overrides from `request_otp`.
-   * @returns `'ready'`, `'cancelled'`, or `'run_cancelled'`.
-   */
+  /** Prompts the user for an OTP / verification code while pausing the run budget. */
   async promptForOtpCode(
     page: Page,
     curObs: Observation,
@@ -1397,15 +1201,7 @@ export class AuthController {
     return 'cancelled'
   }
 
-  /**
-   * Inspects the current observation before `decideStep` to detect session loss, registration forms, login prompts, or OTP screens
-   * and trigger interactive prompts or inject vault readiness notes automatically.
-   *
-   * @param page - Active Playwright `Page`.
-   * @param obs - Current DOM `Observation`.
-   * @param pendingNotes - Mutable prompt-notes array for the next LLM step.
-   * @returns `'ok'`, `'cancelled'`, or `'auth_lost'`.
-   */
+  /** Inspects the live observation before `decideStep` to handle session loss, registration, login, and OTP prompts. */
   async handlePassiveObservation(
     page: Page,
     obs: Observation,
@@ -1514,6 +1310,7 @@ export class AuthController {
       }
     }
 
+    // Reset OTP retry state once the page leaves the route/dialog where the previous OTP prompt occurred
     const currentOtpKey = `${obs.pathname}|${obs.dialogs[0]?.title || 'main'}`
     if (this.otpPromptKey && currentOtpKey !== this.otpPromptKey && this.otpState !== 'idle') {
       this.otpState = 'idle'
@@ -1534,15 +1331,7 @@ export class AuthController {
     return 'ok'
   }
 
-  /**
-   * Executes an explicit LLM `{ type: 'request_credentials' }` tool action for login or registration.
-   *
-   * @param page - Active Playwright `Page`.
-   * @param purpose - `'login'` or `'registration'`.
-   * @param reason - Optional reason surfaced in the credential modal.
-   * @param pendingNotes - Mutable prompt-notes array.
-   * @returns Result summary, readiness boolean, and optional cancellation/block flags.
-   */
+  /** Handles an explicit LLM `{ type: 'request_credentials' }` tool call for login or registration. */
   async handleToolRequestCredentials(
     page: Page,
     purpose: 'login' | 'registration',
@@ -1605,15 +1394,7 @@ export class AuthController {
     }
   }
 
-  /**
-   * Executes an explicit LLM `{ type: 'request_otp' }` tool action.
-   *
-   * @param page - Active Playwright `Page`.
-   * @param obs - Current DOM `Observation`.
-   * @param toolOpts - Optional OTP length, hint, and reason.
-   * @param pendingNotes - Mutable prompt-notes array.
-   * @returns Result summary, readiness boolean, and optional cancellation/block flags.
-   */
+  /** Handles an explicit LLM `{ type: 'request_otp' }` tool call. */
   async handleToolRequestOtp(
     page: Page,
     obs: Observation,
@@ -1641,15 +1422,7 @@ export class AuthController {
     }
   }
 
-  /**
-   * Normalizes and rewrites `fill` actions on login, registration, and OTP fields to bind securely to vault `valueRef` secrets
-   * (while permitting fresh non-rejected registration email overrides).
-   *
-   * @param obs - Current DOM `Observation`.
-   * @param action - Planned `AgentAction`.
-   * @param targetEl - Optional resolved target `ObservedElement`.
-   * @returns Original or rewritten `AgentAction`.
-   */
+  /** Rewrites `fill` actions on login, registration, and OTP fields to bind securely to vault `valueRef` secrets. */
   rewriteFillAction(
     obs: Observation,
     action: AgentAction,
@@ -1809,15 +1582,7 @@ export class AuthController {
     return nextAction
   }
 
-  /**
-   * Ensures any `secret:*` `valueRef` referenced by a `fill` action is present in the vault before execution,
-   * prompting for missing registration or login credentials when possible.
-   *
-   * @param page - Active Playwright `Page`.
-   * @param action - Planned `AgentAction`.
-   * @param pendingNotes - Mutable prompt-notes array.
-   * @returns `{ ok, cancelledRun?, blockedReason? }`.
-   */
+  /** Ensures any `secret:*` `valueRef` referenced by a `fill` action exists in the vault, prompting if missing. */
   async ensureActiveSecretReady(
     page: Page,
     action: AgentAction,
@@ -1916,13 +1681,7 @@ export class AuthController {
     return { ok: false, blockedReason: `Missing vault secret "${action.valueRef}"` }
   }
 
-  /**
-   * Captures plaintext email/username/password values filled on registration screens so custom accounts can be saved after signup succeeds.
-   *
-   * @param obs - Current DOM `Observation`.
-   * @param action - Executed `AgentAction`.
-   * @param targetEl - Optional target `ObservedElement`.
-   */
+  /** Captures plaintext email/username/password filled on registration screens so custom accounts can be saved on success. */
   captureRegistrationFill(
     obs: Observation,
     action: AgentAction,
@@ -1970,13 +1729,7 @@ export class AuthController {
     }
   }
 
-  /**
-   * Emits `onRegistrationCredentialsCaptured` once a custom registration submission is confirmed, storing credentials in `active.*` vault keys.
-   *
-   * @param memory - Current `RunMemory` instance.
-   * @param sourceUrl - Registration page URL.
-   * @param pageTitle - Registration page title.
-   */
+  /** Emits `onRegistrationCredentialsCaptured` once a custom registration succeeds and caches credentials in `active.*`. */
   async maybeEmitCapturedRegistration(
     memory: RunMemory,
     sourceUrl: string,
@@ -2020,20 +1773,7 @@ export class AuthController {
     }
   }
 
-  /**
-   * Evaluates post-step auth/OTP transitions after `verifyExpectation`: credits verified logins, handles failed login/OTP retries,
-   * or terminates with `'auth_lost'` after repeated login failures.
-   *
-   * @param obs - Pre-action `Observation`.
-   * @param post - Post-action `Observation`.
-   * @param stepId - Current step identifier.
-   * @param verify - Post-step `VerifyOutcome`.
-   * @param flags - Turn flags (`attemptedLoginClickInTurn`, `attemptedOtpSubmitInTurn`).
-   * @param memory - Current `RunMemory`.
-   * @param pendingNotes - Mutable prompt-notes array.
-   * @param siteErrors - Optional feedback error list.
-   * @returns `'ok'` or `'auth_lost'`.
-   */
+  /** Evaluates post-step login and OTP transitions, crediting verified logins or returning `'auth_lost'` after repeated failures. */
   async evaluatePostAction(
     obs: Observation,
     post: Observation,

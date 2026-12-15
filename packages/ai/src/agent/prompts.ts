@@ -1,22 +1,7 @@
-/**
- * @file Modular System Prompts for Test Scope Drafting and Per-Step Agent Decisions
- *
- * **Purpose:**
- * Defines the system prompt templates used by `scope.ts` and `decide.ts`, plus `buildDecideSystemPrompt`
- * which dynamically composes core rules with contextual guidance for overlays, forms, and list/navigation pages.
- *
- * **Key Contents:**
- * - `SCOPE_SYSTEM_PROMPT`: Instructs the LLM to draft an atomic, risk-classified `TestScope` checklist.
- * - `CORE_DECIDE_PROMPT`: Base Observe -> Think -> Act -> Verify rules, action schema reference, credential/OTP rules, and QA defect hunting guidelines.
- * - `MODAL_MODULE_PROMPT`: Overlay/popup interaction and image-crop confirmation rules.
- * - `FORM_MODULE_PROMPT`: Sequential form batching, validation-first execution, registration, preview screens, and multi-section profile rules.
- * - `LIST_NAV_MODULE_PROMPT`: Tab/sidebar navigation, filter reset, pagination, and row/gallery audit rules.
- * - `buildDecideSystemPrompt`: Context-aware prompt composer attaching only relevant modules to minimize token overhead.
- *
- * **How It Works:**
- * `draftTestScope` passes `SCOPE_SYSTEM_PROMPT`, while `decideStep` calls `buildDecideSystemPrompt` with
- * `hasOverlay`, `hasForm`, and `pageType` flags from the live DOM observation so the model receives targeted instructions.
- */
+// System prompts for scope drafting and per-step agent decisions, plus contextual prompt assembly.
+// Edit this file when tuning QA agent instructions or form/modal/navigation guidance.
+
+// --- Scope Drafting Prompt ---
 
 /** System prompt guiding initial `TestScope` checklist generation in `draftTestScope`. */
 export const SCOPE_SYSTEM_PROMPT = `You are a senior QA engineer drafting a structured Test Scope checklist for an autonomous browser testing agent.
@@ -61,6 +46,8 @@ Rules:
    - "auth": login, sign-in, OTP/2FA verification, or authentication checks.
    - "destructive": delete, remove, deactivate, revoke, or logout checks (risk="destructive").
    - "other": only if none of the above fit.`
+
+// --- Step Decision Prompts ---
 
 /** Core system prompt shared across every step-decision turn in `decideStep`. */
 export const CORE_DECIDE_PROMPT = `You are an autonomous QA browser testing agent operating in an Observe -> Think -> Act -> Verify loop.
@@ -186,19 +173,9 @@ Navigation, Tables & Page Exploration Guidance:
 - DELETE & CONFIRMATION VERIFICATION: Clicking "Delete" inside a row Action menu commonly opens a confirmation modal/popup first. Always check for and confirm any confirmation dialog ("Delete" / "Yes" / "Confirm" / "OK"), and ONLY mark a delete checklist item "passed" after observing on the updated list/table that the deleted record's title/slug is actually absent (or total count decreased with the title gone). If the record still appears in the list after confirming deletion, mark the delete item "failed" and report a "functional" (severity: "major") bug in "reportedIssues".
 - Check SCROLL ([footer_below], [footer_in_view], [at_bottom]) when testing lower page sections; use scroll or press End instead of clicking carousel arrows.`
 
-/**
- * Assembles the effective system prompt for `decideStep` by combining `CORE_DECIDE_PROMPT` with relevant contextual modules.
- *
- * **Working:**
- * 1. Always starts with `CORE_DECIDE_PROMPT`.
- * 2. Identifies dedicated form/auth pages (`form_progressive`, `auth`, `form_single`, `form_wizard`).
- * 3. Appends `FORM_MODULE_PROMPT` when `opts.hasForm` or on dedicated form/auth pages.
- * 4. Appends `LIST_NAV_MODULE_PROMPT` when not on a dedicated form/auth page.
- * 5. Appends `MODAL_MODULE_PROMPT` whenever `opts.hasOverlay` is `true`, then joins sections with newlines.
- *
- * @param opts - Current page flags (`hasOverlay`, `hasForm`, and optional `pageType`).
- * @returns Combined system prompt string.
- */
+// --- Prompt Composer ---
+
+/** Combines `CORE_DECIDE_PROMPT` with only the contextual modules relevant to the current page state. */
 export function buildDecideSystemPrompt(opts: {
   hasOverlay: boolean
   hasForm: boolean

@@ -1,20 +1,6 @@
-/**
- * @file Autonomous Agent AI Submodule Barrel (`@web-tester/ai/agent`)
- *
- * **Purpose:**
- * Re-exports the complete autonomous QA reasoning pipeline — system prompts, run memory/state machine,
- * frontier exploration cache, test scope drafting, per-step decision making, and post-run executive summarization.
- *
- * **Key Contents:**
- * - Prompts: `SCOPE_SYSTEM_PROMPT`, `SUMMARY_SYSTEM_PROMPT`.
- * - Memory & checklist guardrails: `RunMemory`, `inferItemKind`, `buildContainerSig`, `StepSummary`, `AgentHint`, `SubmissionLedgerEntry`, `TransitionOptions`.
- * - Exploration cache: `FrontierCache`, `ACTION_KEY_SEP`, `formatActionKey`, `parseActionKey`, `CachedFrontier`, `FrontierElement`, `FrontierObservation`.
- * - LLM pipeline stages: `draftTestScope`, `DraftScopeInput`, `decideStep`, `DecideContext`, `summarizeRun`, `buildFallbackRunOverview`, `SummarizeRunInput`.
- *
- * **How It Works:**
- * Acts as the single internal barrel consumed by `packages/ai/src/index.ts` so `packages/executor` and `apps/api`
- * can import all AI planning, step-decision, memory, and summary primitives from `@testing-agent/ai`.
- */
+// Barrel re-exporting all autonomous agent modules (prompts, scope, step decisions, memory, cache, and summaries).
+// Edit this file when exposing a new agent module or symbol from `@testing-agent/ai`.
+
 export { SCOPE_SYSTEM_PROMPT } from './prompts'
 export {
   RunMemory,
