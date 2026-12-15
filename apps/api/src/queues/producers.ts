@@ -15,7 +15,9 @@ import {
   assertSafeTarget,
   resolveTargetUrl,
   SecretVault,
+  createUsageTracker,
   type Policy,
+  type UsageTracker,
 } from '@testing-agent/executor'
 import {
   AutonomousConfig,
@@ -25,6 +27,7 @@ import {
   type CredentialResponse,
   type OtpPrompt,
   type OtpResponse,
+  type RunUsageSummary,
   type SavedCredentialOption,
 } from '@testing-agent/shared'
 import { env } from '../config/env'
@@ -253,6 +256,16 @@ function createInProcessQueue<T>(
   }
 }
 
+// Safely finalize run token usage without ever blocking report persistence
+function safeFinalizeUsage(tracker: UsageTracker): RunUsageSummary | undefined {
+  try {
+    const summary = tracker.finalize()
+    return summary.totalCalls > 0 ? summary : undefined
+  } catch {
+    return undefined
+  }
+}
+
 async function executeAutonomousRun(params: {
   run: any
   startedAt: Date
@@ -264,6 +277,7 @@ async function executeAutonomousRun(params: {
   primaryCredId?: string
   runRoleSlug: string
   availableCredentials: SavedCredentialOption[]
+  usageTracker: UsageTracker
 }) {
   const {
     run,
@@ -276,6 +290,7 @@ async function executeAutonomousRun(params: {
     primaryCredId,
     runRoleSlug,
     availableCredentials,
+    usageTracker,
   } = params
   const runId: string = run.id
   const ownerUserId: string | undefined = run.triggeredById || undefined
@@ -397,6 +412,8 @@ async function executeAutonomousRun(params: {
       model: run.task.model || undefined,
       routing: config.routing,
       signal,
+      // Capture planner-stage Gemini tokens into the shared per-run tracker
+      onUsage: usageTracker.record,
     })
 
     scope = {
@@ -448,6 +465,7 @@ async function executeAutonomousRun(params: {
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir,
       signal,
+      usageTracker,
       initialNotes: authRedirectNote ? [authRedirectNote] : undefined,
       preparedSession: {
         session: prepared.session,
@@ -1071,6 +1089,8 @@ async function executeAutonomousRun(params: {
     })),
     model: run.task.model || undefined,
     routing: config.routing,
+    // Capture post-run summary Gemini tokens into the same run usage bucket
+    onUsage: usageTracker.record,
   }
   let overview
   try {
@@ -1081,6 +1101,9 @@ async function executeAutonomousRun(params: {
     logger.warn({ err, runId }, 'AI run overview generation failed; using fallback summary')
     overview = buildFallbackRunOverview(overviewInput)
   }
+
+  // Finalize combined planner + executor + summary token usage for DB persistence and socket emit
+  const runUsage = safeFinalizeUsage(usageTracker) ?? result.usage
 
   const reportSummary = {
     mode: 'autonomous',
@@ -1099,6 +1122,7 @@ async function executeAutonomousRun(params: {
     ...(videoUrl ? { videoUrl } : {}),
     overview,
     ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
+    ...(runUsage ? { usage: runUsage } : {}),
   }
   const createdReport = await prisma.report.upsert({
     where: { runId },
@@ -1144,6 +1168,7 @@ async function executeAutonomousRun(params: {
       passRate,
       overview,
       ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
+      ...(runUsage ? { usage: runUsage } : {}),
       report: { id: createdReport.id, summary: reportSummary },
       ...(videoUrl ? { videoUrl } : {}),
     },
@@ -1389,6 +1414,8 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   emitRunEvent(runId, 'run.started', { runId }, ownerUserId)
 
   let activeVault: SecretVault | undefined
+  // Track all Gemini tokens spent across this run (including failed runs that crash mid-flight)
+  const usageTracker = createUsageTracker()
   try {
     const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
     const regGoal = isRegistrationTaskGoal(run.task.title, run.goal || run.task.prompt)
@@ -1417,6 +1444,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       primaryCredId: !(authGoal || regGoal) ? primaryCredId : undefined,
       runRoleSlug,
       availableCredentials,
+      usageTracker,
     })
   } catch (err: any) {
     const existing = await prisma.run
@@ -1486,6 +1514,8 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       })),
     }
     const overview = buildFallbackRunOverview(overviewInput)
+    // Persist any tokens already spent before the run errored out
+    const errorUsage = safeFinalizeUsage(usageTracker)
     const reportSummary = {
       mode: 'autonomous',
       terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
@@ -1493,6 +1523,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       totalSteps: stepLogs.length,
       findingsCount: findings.length,
       overview,
+      ...(errorUsage ? { usage: errorUsage } : {}),
     }
     const report = await prisma.report.upsert({
       where: { runId },
@@ -1526,7 +1557,8 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         websiteName: run.task.website.name,
         environment: run.task.website.environment,
         overview,
-        report: { id: report.id },
+        ...(errorUsage ? { usage: errorUsage } : {}),
+        report: { id: report.id, summary: reportSummary },
       },
       ownerUserId
     )

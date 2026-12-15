@@ -21,6 +21,7 @@ import {
   RunOverviewSummary,
   type ModelRoutingConfig,
   type TestScope,
+  type TokenCallEntry,
 } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
 
@@ -62,6 +63,8 @@ export interface SummarizeRunInput {
   model?: string
   routing?: ModelRoutingConfig
   signal?: AbortSignal
+  // Optional callback to record summary-stage Gemini token usage
+  onUsage?: (entry: TokenCallEntry) => void
 }
 
 /** System prompt instructing the LLM to generate a concise, jargon-free `RunOverviewSummary`. */
@@ -651,6 +654,8 @@ export async function summarizeRun(
       routing: input.routing,
       signal: combinedSignal,
       temperature: 0.1,
+      stage: 'summary',
+      onUsage: input.onUsage,
     })
 
     const normalizeNextSteps = (raw: unknown, fb: string[]): string[] => {

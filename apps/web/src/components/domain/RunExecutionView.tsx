@@ -34,6 +34,7 @@ import { TestedList } from '@/components/domain/report/TestedList'
 import { IssueCard } from '@/components/domain/report/IssueCard'
 import { ActivityTimeline } from '@/components/domain/report/ActivityTimeline'
 import { SiteInfoPanel } from '@/components/domain/report/SiteInfoPanel'
+import { RunUsageCard } from '@/components/domain/report/RunUsageCard'
 import {
   buildReportModel,
   extractAutoStepId,
@@ -48,6 +49,7 @@ import type {
   OtpPrompt,
   OtpResponse,
   RunOverviewSummary,
+  RunUsageSummary,
   SiteInfoSummary,
 } from '@testing-agent/shared'
 import { getApiBaseUrl } from '@/lib/apiBase'
@@ -1129,6 +1131,8 @@ export function RunExecutionView({
   const isLive = run.status === 'running' || run.status === 'queued'
   const overview: RunOverviewSummary | null | undefined = run.overview
   const siteInfo: SiteInfoSummary | null = run.report?.summary?.siteInfo ?? run.siteInfo ?? null
+  // Read persisted per-run token & credit usage (null for historical runs without telemetry)
+  const runUsage: RunUsageSummary | null = run.report?.summary?.usage ?? run.usage ?? null
   const fallbackPath = run.testScope?.startPath || '/'
   const valSummary = summarizeValidationCoverage(run.stepLogs || [], fallbackPath, run.websiteName)
   const valPassed = valSummary.totalPassed
@@ -2285,6 +2289,9 @@ export function RunExecutionView({
                     </div>
                   </section>
                 )}
+
+                {/* 4. AI Token & Credit Usage */}
+                <RunUsageCard usage={runUsage} />
               </>
             )}
           </div>

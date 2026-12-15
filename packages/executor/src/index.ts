@@ -505,3 +505,4 @@ export async function launchSession(
 export * from './standardsRunner'
 export * from './autonomousRunner'
 export { observe, serializeObservation } from './autonomous/observe'
+export { createUsageTracker, type UsageTracker } from './autonomous/usageTracker'

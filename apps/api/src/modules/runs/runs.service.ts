@@ -222,6 +222,8 @@ export const runsService = {
       failedCases,
       overview,
       siteInfo: reportSummary?.siteInfo ?? null,
+      // Pass persisted token & credit usage through alongside report.summary.usage
+      usage: reportSummary?.usage ?? null,
       videoUrl: resolvedVideoUrl,
       latestFrame: isRunActive ? getLatestRunFrame(run.id) ?? null : null,
       pendingApproval: isRunActive ? getPendingApprovalPrompt(run.id) : null,

@@ -15,7 +15,13 @@
  * selects only the relevant prompt modules via `buildDecideSystemPrompt`, and validates the LLM output against
  * `AgentDecision` (using `AgentDecisionWire` for wire-level JSON Schema compatibility).
  */
-import { AgentDecision, AgentDecisionWire, type ModelRoutingConfig, type TestScope } from '@testing-agent/shared'
+import {
+  AgentDecision,
+  AgentDecisionWire,
+  type ModelRoutingConfig,
+  type TestScope,
+  type TokenCallEntry,
+} from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
 import type { AgentHint, StepSummary } from './memory'
 import { buildDecideSystemPrompt } from './prompts'
@@ -41,6 +47,8 @@ export interface DecideContext {
   model?: string
   routing?: ModelRoutingConfig
   signal?: AbortSignal
+  // Optional callback to record executor-stage Gemini token usage
+  onUsage?: (entry: TokenCallEntry) => void
 }
 
 /**
@@ -113,5 +121,7 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     routing: ctx.routing,
     signal: ctx.signal,
     temperature: 0.1,
+    stage: 'executor',
+    onUsage: ctx.onUsage,
   })
 }

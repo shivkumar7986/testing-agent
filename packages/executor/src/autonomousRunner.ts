@@ -34,6 +34,7 @@ import type {
   OtpPrompt,
   RecordedLocator,
   RecordedStep,
+  RunUsageSummary,
   SavedCredentialOption,
   SiteInfoSummary,
   TerminationReason,
@@ -86,6 +87,7 @@ import {
   mergeSiteTelemetry,
   type PageSiteSignals,
 } from './autonomous/siteInfo'
+import { createUsageTracker, type UsageTracker } from './autonomous/usageTracker'
 import {
   ACCOUNT_UNVERIFIED_RE,
   collectFeedback,
@@ -187,6 +189,8 @@ export interface AutonomousRunOptions {
   shotDir?: string
   signal?: AbortSignal
   initialNotes?: string[]
+  // Optional shared run tracker (e.g. from API queue) so planner, executor, and summary share one bucket
+  usageTracker?: UsageTracker
   preparedSession?: {
     session: LaunchedSession
     telemetry: ReturnType<typeof attachTelemetry>
@@ -204,6 +208,7 @@ export interface AutonomousRunResult {
   error?: string
   videoPath?: string
   siteInfo?: SiteInfoSummary
+  usage?: RunUsageSummary
 }
 
 /**
@@ -586,6 +591,9 @@ export async function runAutonomous(
   let llmError: string | undefined
   let videoPath: string | undefined
   let siteInfo: SiteInfoSummary | undefined
+  // Collect per-run AI token usage across every step (reuses caller tracker if provided)
+  const usageTracker = opts.usageTracker ?? createUsageTracker()
+  let usage: RunUsageSummary | undefined
   let activePage: Page = session.page
   let activeTelemetry: ReturnType<typeof attachTelemetry>
   const allTelemetries: TelemetryCollector[] = []
@@ -1087,6 +1095,8 @@ export async function runAutonomous(
           model: opts.model,
           routing: opts.config.routing,
           signal: opts.signal,
+          // Record raw Gemini tokens for this executor decision turn
+          onUsage: usageTracker.record,
         })
       } catch (err: any) {
         if (opts.signal?.aborted || err?.name === 'AbortError') {
@@ -3755,6 +3765,13 @@ export async function runAutonomous(
     } catch {
       // Never block cleanup or report persistence if Site Info extraction fails
     }
+    // Finalize run token & credit usage on both passed and failed/stopped runs without blocking cleanup
+    try {
+      const finalized = usageTracker.finalize()
+      if (finalized.totalCalls > 0) usage = finalized
+    } catch {
+      // Never block cleanup or report persistence if usage finalization fails
+    }
     const nonSaveReasons = new Set<string>([
       'auth_lost',
       'llm_failure',
@@ -3780,5 +3797,6 @@ export async function runAutonomous(
     ...(llmError ? { error: llmError } : {}),
     videoPath,
     ...(siteInfo ? { siteInfo } : {}),
+    ...(usage ? { usage } : {}),
   }
 }

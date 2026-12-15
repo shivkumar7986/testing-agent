@@ -14,7 +14,7 @@
  * Executed once during autonomous run initialization (`autonomousRunner.ts`) after observing the landing page,
  * producing the validated `TestScope` stored in `RunMemory` and emitted to the UI.
  */
-import { TestScope, type ModelRoutingConfig } from '@testing-agent/shared'
+import { TestScope, type ModelRoutingConfig, type TokenCallEntry } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
 import { inferItemKind } from './memory'
 import { SCOPE_SYSTEM_PROMPT } from './prompts'
@@ -29,6 +29,8 @@ export interface DraftScopeInput {
   model?: string
   routing?: ModelRoutingConfig
   signal?: AbortSignal
+  // Optional callback to record planner-stage Gemini token usage
+  onUsage?: (entry: TokenCallEntry) => void
 }
 
 const ADMIN_START_PATH_RE =
@@ -101,6 +103,8 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
     routing: input.routing,
     signal: input.signal,
     temperature: 0.1,
+    stage: 'planner',
+    onUsage: input.onUsage,
   })
   const fallback = sanitizeStartPath(input.startPath)
   const candidate = sanitizeStartPath(res.data.startPath)

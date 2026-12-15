@@ -23,6 +23,8 @@
 import {
   type ModelRoutingConfig,
   type ProviderKind,
+  type TokenCallEntry,
+  type TokenStage,
 } from '@testing-agent/shared'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
@@ -38,6 +40,9 @@ export interface ChatOptions {
   jsonSchema?: Record<string, unknown>
   images?: { mimeType: 'image/jpeg'; base64: string }[]
   temperature?: number
+  // Optional stage label and callback for per-run token usage tracking
+  stage?: TokenStage
+  onUsage?: (entry: TokenCallEntry) => void
 }
 
 export interface ChatResponse {
@@ -46,6 +51,7 @@ export interface ChatResponse {
   model: string
   tokensIn?: number
   tokensOut?: number
+  cachedTokens?: number
 }
 
 export interface LLMCapabilities {
@@ -66,6 +72,9 @@ export interface StructuredRequest<T> {
   model?: string
   routing?: ModelRoutingConfig
   signal?: AbortSignal
+  // Optional stage label and per-call usage callback forwarded to provider.chat
+  stage?: TokenStage
+  onUsage?: (entry: TokenCallEntry) => void
 }
 
 /**
@@ -690,10 +699,27 @@ export class GeminiProvider implements LLMProvider {
           }
 
           const data: any = await res.json()
+          // Read raw token counts from Gemini usageMetadata for both daily quota and per-run billing
           const tokensIn = Number(data?.usageMetadata?.promptTokenCount || 0)
           const tokensOut =
             Number(data?.usageMetadata?.candidatesTokenCount || 0) +
             Number(data?.usageMetadata?.thoughtsTokenCount || 0)
+          const cachedTokens = Number(data?.usageMetadata?.cachedContentTokenCount || 0)
+
+          // Forward per-call Gemini token usage to the active run tracker without ever blocking generation
+          if (data?.usageMetadata && opts.onUsage) {
+            try {
+              opts.onUsage({
+                stage: opts.stage ?? 'other',
+                model,
+                inputTokens: tokensIn,
+                outputTokens: tokensOut,
+                cachedTokens,
+              })
+            } catch {
+              // Never fail an AI call due to usage telemetry
+            }
+          }
 
           this.emitUsage({
             keyId: keyEntry.id,
@@ -727,6 +753,7 @@ export class GeminiProvider implements LLMProvider {
             model,
             tokensIn,
             tokensOut,
+            cachedTokens,
           }
         }
 
@@ -997,6 +1024,16 @@ async function runStructuredGeneration<T>(
   let lastError = 'Invalid structured response'
 
   const effectiveModel = resolveModel(req.routing, req.purpose, Boolean(req.images?.length), req.model)
+  // Default token tracking stage from structured request purpose when not set explicitly
+  const usageStage: TokenStage =
+    req.stage ??
+    (req.purpose === 'scope'
+      ? 'planner'
+      : req.purpose === 'step'
+        ? 'executor'
+        : req.purpose === 'summary'
+          ? 'summary'
+          : 'other')
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const res = await provider.chat(messages, {
@@ -1005,6 +1042,8 @@ async function runStructuredGeneration<T>(
       jsonSchema,
       images: attempt === 0 ? req.images : undefined,
       temperature: req.temperature ?? (attempt === 0 ? 0.1 : 0.2),
+      stage: usageStage,
+      onUsage: req.onUsage,
     })
     totalIn += res.tokensIn || 0
     totalOut += res.tokensOut || 0
