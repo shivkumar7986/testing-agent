@@ -1,0 +1,745 @@
+// DOM feedback collectors, HTTP-200 rejection scanners, unavailable-notice detectors, and native validity checks.
+// Edit this file when adjusting toast/alert selectors, HTTP-200 error scanning, or HTML5 constraint inspection.
+import type { Page } from 'playwright'
+import type { AgentExpect } from '@testing-agent/shared'
+import { formatSiteError } from '../authController'
+import type { Observation } from '../observe'
+import type { TelemetryRequestEntry } from '../telemetry'
+import {
+  ACCOUNT_UNVERIFIED_RE,
+  BENIGN_ALREADY_PROMPT_RE,
+  FEATURE_UNAVAILABLE_RE,
+  HTTP200_SUBMISSION_REJECTION_RE,
+  NATIVE_VALIDATION_KEYWORD_RE,
+  type NativeValidityCheck,
+  type PageFeedback,
+} from './types'
+
+// --- Formatting & Normalization ---
+
+/** Normalizes a feedback message for case-insensitive deduplication. */
+export function normFeedbackMsg(s: string): string {
+  return s.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+/** Deduplicates and formats up to `maxItems` site error strings into a concise summary (`<= 220` chars). */
+export function formatSiteErrors(errors: string[], maxItems = 2): string {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of errors) {
+    const cleaned = formatSiteError(raw)
+    if (!cleaned) continue
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(cleaned)
+    if (out.length >= maxItems) break
+  }
+  const joined = out.join('; ')
+  if (joined.length <= 220) return joined
+  return formatSiteError(out[0])
+}
+
+// --- HTTP-200 & Response Rejection Scanners ---
+
+/** Returns true if a snippet looks like an HTTP-200 rejection banner (excluding unverified-account & login prompts). */
+function isHttp200RejectionText(raw: string, maxLen = 600): boolean {
+  const txt = raw.replace(/\s+/g, ' ').trim()
+  if (txt.length < 4 || txt.length > maxLen) return false
+  if (ACCOUNT_UNVERIFIED_RE.test(txt)) return false
+  if (BENIGN_ALREADY_PROMPT_RE.test(txt)) return false
+  return HTTP200_SUBMISSION_REJECTION_RE.test(txt)
+}
+
+/** Normalizes an HTTP-200 rejection message via `formatSiteError` with a 220-char fallback. */
+function cleanHttp200RejectionMessage(raw: string): string {
+  const cleaned = formatSiteError(raw)
+  if (cleaned) return cleaned
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 220)
+}
+
+/** Scans post-action feedback, body diffs, alerts, and modals for backend rejections returned inside HTTP 200 responses. */
+export async function findHttp200SubmissionRejection(
+  page: Page,
+  pre: Observation,
+  post: Observation,
+  postFeedback: PageFeedback
+): Promise<string | null> {
+  const rawToasts = (post as Observation & { toasts?: unknown }).toasts
+  const postToasts = Array.isArray(rawToasts)
+    ? rawToasts.filter((t): t is string => typeof t === 'string')
+    : []
+  const postInlineErrors = post.elements
+    .map((e) => e.inlineError || '')
+    .filter((s) => s.trim().length > 0)
+
+  const directCandidates = [
+    ...postFeedback.errors,
+    ...post.alerts,
+    ...postToasts,
+    ...postFeedback.statuses,
+    ...postFeedback.successes,
+    ...post.telemetry.dialogMessages,
+    ...(post.visibleValidationHints ?? []),
+    ...postInlineErrors,
+  ]
+  for (const candidate of directCandidates) {
+    if (isHttp200RejectionText(candidate)) {
+      return cleanHttp200RejectionMessage(candidate)
+    }
+  }
+
+  const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
+  const postSegments = (post.bodyTextSample || '')
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+  for (const seg of postSegments) {
+    if (isHttp200RejectionText(seg, 260)) {
+      return cleanHttp200RejectionMessage(seg)
+    }
+  }
+
+  const preKnownLower = [
+    pre.bodyTextSample || '',
+    ...pre.alerts,
+    ...pre.telemetry.dialogMessages,
+    ...(pre.visibleValidationHints ?? []),
+  ]
+    .join('\n')
+    .toLowerCase()
+
+  const domScan = await page
+    .evaluate(
+      ({ reSource, reFlags, unverifiedSource, unverifiedFlags, benignSource, benignFlags }) => {
+        const rejectRe = new RegExp(reSource, reFlags)
+        const unverifiedRe = new RegExp(unverifiedSource, unverifiedFlags)
+        const benignRe = new RegExp(benignSource, benignFlags)
+
+        const isMatch = (raw: string): boolean => {
+          const txt = raw.replace(/\s+/g, ' ').trim()
+          if (txt.length < 4 || txt.length > 260) return false
+          if (unverifiedRe.test(txt)) return false
+          if (benignRe.test(txt)) return false
+          return rejectRe.test(txt)
+        }
+        const isVis = (el: Element): boolean => {
+          const s = window.getComputedStyle(el)
+          if (
+            s.display === 'none' ||
+            s.visibility === 'hidden' ||
+            parseFloat(s.opacity || '1') <= 0.05
+          ) {
+            return false
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 1 && r.height > 1
+        }
+        const cleanText = (el: Element): string => {
+          const clone = el.cloneNode(true) as HTMLElement
+          clone
+            .querySelectorAll('button, a, script, style, noscript, svg, input, textarea, select, option')
+            .forEach((n) => n.remove())
+          return (clone.textContent || '').replace(/\s+/g, ' ').trim()
+        }
+        const isRedErrorColor = (el: Element): boolean => {
+          const color = window.getComputedStyle(el).color || ''
+          const m = color.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+          if (!m) return false
+          return Number(m[1]) >= 160 && Number(m[2]) <= 95 && Number(m[3]) <= 95
+        }
+
+        const explicitSel = [
+          '[role="alert"]',
+          '[role="status"]',
+          '[data-sonner-toast]',
+          '.Toastify__toast',
+          '.swal2-html-container',
+          '.swal2-title',
+          '.swal-text',
+          '.swal-title',
+          '.ant-message-notice',
+          '.el-message__content',
+          '.jq-toast-single',
+          '.iziToast-message',
+          '.noty_text',
+          '.alert',
+          '[class*="alert"]',
+          '[class*="toast"]',
+          '[class*="error"]',
+          '[class*="danger"]',
+          '[class*="warning"]',
+          '[class*="invalid"]',
+          '[id*="error"]',
+        ].join(', ')
+
+        const explicitMatches: string[] = []
+        const modalMatches: string[] = []
+        const seenExplicit = new Set<string>()
+        const seenModal = new Set<string>()
+
+        const addIfMatches = (arr: string[], seen: Set<string>, txt: string) => {
+          if (!isMatch(txt) || seen.has(txt)) return
+          seen.add(txt)
+          arr.push(txt)
+        }
+
+        for (const el of Array.from(document.querySelectorAll(explicitSel))) {
+          if (el.closest('button, a, script, style, noscript, svg')) continue
+          if (!isVis(el)) continue
+          const txt = cleanText(el)
+          if (txt.length <= 260) {
+            addIfMatches(explicitMatches, seenExplicit, txt)
+          } else {
+            for (const child of Array.from(
+              el.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
+            )) {
+              if (child.closest('button, a') || !isVis(child)) continue
+              addIfMatches(explicitMatches, seenExplicit, cleanText(child))
+            }
+          }
+        }
+
+        const modalContainers = new Set<Element>()
+        for (const el of Array.from(
+          document.querySelectorAll(
+            'dialog[open], [role="dialog"], [aria-modal="true"], .modal.show, .modal.in, .modal[style*="block"], .swal2-popup, .swal-modal, .bootbox'
+          )
+        )) {
+          if (isVis(el)) modalContainers.add(el)
+        }
+        for (const el of Array.from(
+          document.querySelectorAll(
+            'body > *, [class*="popup"], [class*="toast"], [class*="modal"], [class*="overlay"]'
+          )
+        )) {
+          if (el.matches('header, nav, footer, [role="navigation"], [role="banner"]')) continue
+          if (!isVis(el)) continue
+          const pos = window.getComputedStyle(el).position
+          if (pos === 'fixed' || pos === 'sticky') {
+            modalContainers.add(el)
+          }
+        }
+
+        for (const container of modalContainers) {
+          const containerTxt = cleanText(container)
+          if (containerTxt.length <= 260 && isMatch(containerTxt)) {
+            const red = isRedErrorColor(container)
+            addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, containerTxt)
+          }
+          for (const child of Array.from(
+            container.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
+          )) {
+            if (child.closest('button, a') || !isVis(child)) continue
+            const childTxt = cleanText(child)
+            if (childTxt.length > 260 || !isMatch(childTxt)) continue
+            const red = isRedErrorColor(child)
+            addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, childTxt)
+          }
+          const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+          let tn: Node | null
+          while ((tn = walker.nextNode())) {
+            const parentEl = tn.parentElement
+            if (
+              !parentEl ||
+              parentEl.closest('button, a, script, style, noscript, svg, input, textarea, select, option')
+            ) {
+              continue
+            }
+            if (!isVis(parentEl)) continue
+            const txt = (tn.textContent || '').replace(/\s+/g, ' ').trim()
+            if (!isMatch(txt)) continue
+            const red = isRedErrorColor(parentEl)
+            const target = red ? explicitMatches : modalMatches
+            if (target.some((existing) => existing.length <= 160 && existing.includes(txt))) continue
+            addIfMatches(target, red ? seenExplicit : seenModal, txt)
+          }
+        }
+
+        explicitMatches.sort((a, b) => a.length - b.length)
+        modalMatches.sort((a, b) => a.length - b.length)
+        return { explicitMatches, modalMatches }
+      },
+      {
+        reSource: HTTP200_SUBMISSION_REJECTION_RE.source,
+        reFlags: HTTP200_SUBMISSION_REJECTION_RE.flags,
+        unverifiedSource: ACCOUNT_UNVERIFIED_RE.source,
+        unverifiedFlags: ACCOUNT_UNVERIFIED_RE.flags,
+        benignSource: BENIGN_ALREADY_PROMPT_RE.source,
+        benignFlags: BENIGN_ALREADY_PROMPT_RE.flags,
+      }
+    )
+    .catch(() => ({ explicitMatches: [] as string[], modalMatches: [] as string[] }))
+
+  if (domScan.explicitMatches.length > 0) {
+    return cleanHttp200RejectionMessage(domScan.explicitMatches[0])
+  }
+  const openedNewModal = post.dialogs.length > pre.dialogs.length
+  const newModalMatch = domScan.modalMatches.find(
+    (m) => openedNewModal || !preKnownLower.includes(m.toLowerCase())
+  )
+  if (newModalMatch) {
+    return cleanHttp200RejectionMessage(newModalMatch)
+  }
+
+  return null
+}
+
+/** Extracts an application-level rejection message from a 2xx telemetry response payload (`status: false` / `error`). */
+export function extractFailedReqRejection(req: TelemetryRequestEntry): string | null {
+  const rec = req as TelemetryRequestEntry & Record<string, unknown>
+  const snippets = [
+    rec.responseJson,
+    rec.responseBody,
+    rec.responseSnippet,
+    rec.responseText,
+    rec.response,
+    rec.body,
+    rec.data,
+  ]
+  for (const cand of snippets) {
+    if (!cand) continue
+    let obj: Record<string, unknown> | null = null
+    let text = ''
+    if (typeof cand === 'string') {
+      text = cand.trim()
+      if (text.startsWith('{') || text.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(text)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            obj = parsed as Record<string, unknown>
+          }
+        } catch {
+          // keep plain text snippet
+        }
+      }
+    } else if (typeof cand === 'object' && !Array.isArray(cand)) {
+      obj = cand as Record<string, unknown>
+    }
+    if (obj) {
+      const hasBoolFalse = obj.status === false || obj.success === false
+      const errVal = obj.error ?? obj.errors
+      const hasNonEmptyError =
+        (typeof errVal === 'string' && errVal.trim().length > 0) ||
+        (Array.isArray(errVal) && errVal.length > 0) ||
+        (Boolean(errVal) && typeof errVal === 'object' && Object.keys(errVal as object).length > 0)
+      if (hasBoolFalse || hasNonEmptyError) {
+        if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+        if (typeof errVal === 'string' && errVal.trim()) return errVal.trim()
+        if (Array.isArray(errVal) && typeof errVal[0] === 'string' && errVal[0].trim()) {
+          return errVal[0].trim()
+        }
+        return JSON.stringify(obj).slice(0, 180)
+      }
+    } else if (
+      text &&
+      (/(?:"status"|"success")\s*:\s*false\b/i.test(text) ||
+        /(?:"error"|"errors")\s*:\s*(?:"[^"]+"|\[[^\]]+\]|\{[^}]+\})/i.test(text))
+    ) {
+      return text.slice(0, 180)
+    }
+  }
+  return null
+}
+
+// --- Visible Feedback & Unavailable Notice Collectors ---
+
+/** Collects visible alert banners, inline form errors, and toasts from the DOM into `errors`, `successes`, and `statuses`. */
+export async function collectFeedback(page: Page): Promise<PageFeedback> {
+  return page
+    .evaluate(() => {
+      const explicitErrorSelectors = [
+        '.alert-danger',
+        '.alert-error',
+        '.invalid-feedback',
+        '.error-message',
+        '.form-error',
+        'label.error',
+        'span.error',
+        'p.error',
+        'div.error',
+        'small.text-danger',
+        'p.text-danger',
+        'span.text-danger',
+        'div.text-danger',
+        '[class*="text-red-"]',
+        '[class*="error-text"]',
+        '[id$="-error"]',
+        '.Toastify__toast--error',
+        '[data-sonner-toast][data-type="error"]',
+        '.ant-message-error',
+        '.el-message--error',
+        '.swal2-icon-error',
+      ]
+      const explicitSuccessSelectors = [
+        '.alert-success',
+        '.text-success',
+        '.Toastify__toast--success',
+        '[data-sonner-toast][data-type="success"]',
+        '.ant-message-success',
+        '.el-message--success',
+        '.swal2-icon-success',
+      ]
+      const neutralSemanticSelectors = [
+        '[role="alert"]',
+        '[role="status"]',
+        '[data-sonner-toast]',
+        '.Toastify__toast',
+        '.swal2-html-container',
+        '.swal2-title',
+        '.ant-message-notice',
+        '.el-message__content',
+        '.alert',
+        '[class*="toast"]',
+      ]
+      const semanticAlertSel =
+        '[role="alert"], [role="status"], [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .alert-danger, .alert-error, .alert-success, .alert, [class*="toast"]'
+
+      const positiveRe =
+        /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
+      const errorHintRe =
+        /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
+      const regEmailVerifyRe =
+        /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
+
+      const errors: string[] = []
+      const successes: string[] = []
+      const statuses: string[] = []
+      const seenErrors = new Set<string>()
+      const seenSuccesses = new Set<string>()
+      const seenStatuses = new Set<string>()
+      const processedNodes = new Set<Element>()
+
+      const inspectGroup = (
+        selectors: string[],
+        bucketHint: 'error' | 'success' | 'neutral'
+      ) => {
+        for (const sel of selectors) {
+          const nodes = Array.from(document.querySelectorAll(sel))
+          for (const node of nodes) {
+            if (processedNodes.has(node)) continue
+            const el = node as HTMLElement
+            if (el.closest('button, a')) continue
+            const isSemanticAlert = el.matches(semanticAlertSel)
+            if (!isSemanticAlert && el.children.length > 2) continue
+            const rect = el.getBoundingClientRect()
+            const style = window.getComputedStyle(el)
+            if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) {
+              continue
+            }
+            processedNodes.add(node)
+
+            let txt: string
+            if (isSemanticAlert) {
+              const clone = el.cloneNode(true) as HTMLElement
+              clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
+              txt = (clone.textContent || '').replace(/\s+/g, ' ').trim()
+            } else {
+              txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+            }
+            if (/^[*\s]+$/.test(txt)) continue
+            if (txt.length < 4 || txt.length > 240) continue
+
+            const cls = `${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('data-type') || ''}`
+            const swalPopup = el.closest('.swal2-popup')
+            const isSuccessStyled =
+              bucketHint === 'success' ||
+              /\b(alert-success|text-success|toast--success|message-success|message--success)\b|\bsuccess\b/i.test(
+                el.getAttribute('data-type') || ''
+              ) ||
+              el.classList.contains('alert-success') ||
+              el.classList.contains('text-success') ||
+              Boolean(swalPopup?.querySelector('.swal2-success, .swal2-icon-success'))
+            const isErrorStyled =
+              bucketHint === 'error' ||
+              /\b(alert-danger|alert-error|text-danger|invalid-feedback|error-message|form-error|toast--error|message-error|message--error)\b/i.test(
+                cls
+              ) ||
+              (el.getAttribute('data-type') || '').toLowerCase() === 'error' ||
+              el.getAttribute('aria-invalid') === 'true' ||
+              Boolean(swalPopup?.querySelector('.swal2-error, .swal2-icon-error'))
+
+            const hasPositiveText = positiveRe.test(txt)
+            const hasErrorHint = errorHintRe.test(txt)
+            const isRegEmailVerify =
+              regEmailVerifyRe.test(txt) &&
+              !isErrorStyled &&
+              !/\b(error|fail(?:ed|ure)?|invalid|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|denied|unauthorized)\b/i.test(
+                txt
+              )
+            const roleAttr = (el.getAttribute('role') || '').toLowerCase()
+
+            let target: 'error' | 'success' | 'status'
+            if (isRegEmailVerify) {
+              target = 'success'
+            } else if (isSuccessStyled && !hasErrorHint) {
+              target = 'success'
+            } else if (isErrorStyled && !(hasPositiveText && !hasErrorHint)) {
+              target = 'error'
+            } else if (hasPositiveText && !hasErrorHint) {
+              target = 'success'
+            } else if (roleAttr === 'status' && !hasErrorHint) {
+              target = 'status'
+            } else if (hasErrorHint || roleAttr === 'alert') {
+              target = 'error'
+            } else {
+              target = 'status'
+            }
+
+            if (target === 'error' && !seenErrors.has(txt) && errors.length < 12) {
+              seenErrors.add(txt)
+              errors.push(txt)
+            } else if (target === 'success' && !seenSuccesses.has(txt) && successes.length < 12) {
+              seenSuccesses.add(txt)
+              successes.push(txt)
+            } else if (target === 'status' && !seenStatuses.has(txt) && statuses.length < 12) {
+              seenStatuses.add(txt)
+              statuses.push(txt)
+            }
+          }
+        }
+      }
+
+      inspectGroup(explicitErrorSelectors, 'error')
+      inspectGroup(explicitSuccessSelectors, 'success')
+      inspectGroup(neutralSemanticSelectors, 'neutral')
+
+      return { errors, successes, statuses }
+    })
+    .catch(() => ({ errors: [], successes: [], statuses: [] }))
+}
+
+/** Detects newly appeared "coming soon" / "under maintenance" dialogs, alerts, or positioned overlays. */
+export async function findNewUnavailableNotice(
+  page: Page,
+  pre: Observation,
+  post: Observation,
+  preFeedback?: PageFeedback,
+  postFeedback?: PageFeedback
+): Promise<string | null> {
+  const normNotice = (s: string) => s.replace(/\s+/g, ' ').trim()
+  const preDialogKeys = new Set(
+    pre.dialogs.map((d) => normNotice(`${d.title} ${d.body || ''}`).toLowerCase()).filter(Boolean)
+  )
+  const preAlertKeys = new Set(
+    [
+      ...pre.alerts,
+      ...pre.telemetry.dialogMessages,
+      ...(preFeedback?.errors ?? []),
+      ...(preFeedback?.successes ?? []),
+      ...(preFeedback?.statuses ?? []),
+    ]
+      .map((a) => normNotice(a).toLowerCase())
+      .filter(Boolean)
+  )
+  const newDialogNotices = post.dialogs
+    .map((d) => {
+      const title = normNotice(d.title || '')
+      const body = normNotice(d.body || '')
+      const text =
+        body && (!title || title.toLowerCase() === 'dialog' || body.toLowerCase().includes(title.toLowerCase()))
+          ? body
+          : [title && title.toLowerCase() !== 'dialog' ? title : '', body].filter(Boolean).join(': ')
+      return {
+        key: normNotice(`${d.title} ${d.body || ''}`).toLowerCase(),
+        text: text || title,
+      }
+    })
+    .filter((d) => d.text && !preDialogKeys.has(d.key))
+    .map((d) => d.text)
+
+  const newAlertNotices = [
+    ...post.alerts,
+    ...post.telemetry.dialogMessages,
+    ...(postFeedback?.errors ?? []),
+    ...(postFeedback?.successes ?? []),
+  ]
+    .map(normNotice)
+    .filter((a) => a && !preAlertKeys.has(a.toLowerCase()))
+
+  const match = [...newDialogNotices, ...newAlertNotices].find((txt) => FEATURE_UNAVAILABLE_RE.test(txt))
+  if (match) return match.slice(0, 220)
+
+  const preKnownTexts = [
+    ...pre.dialogs.flatMap((d) => [d.title || '', d.body || '']),
+    ...pre.alerts,
+    ...pre.telemetry.dialogMessages,
+    ...(preFeedback?.errors ?? []),
+    ...(preFeedback?.successes ?? []),
+    ...(preFeedback?.statuses ?? []),
+    pre.bodyTextSample || '',
+  ]
+    .map((s) => normNotice(s).toLowerCase())
+    .filter(Boolean)
+
+  const domCandidates = await page
+    .evaluate(
+      ({ reSource, reFlags }) => {
+        const re = new RegExp(reSource, reFlags)
+        const isVis = (el: Element): boolean => {
+          if (el.getAttribute('aria-hidden') === 'true') return false
+          const s = window.getComputedStyle(el)
+          if (
+            s.display === 'none' ||
+            s.visibility === 'hidden' ||
+            parseFloat(s.opacity || '1') <= 0.05
+          ) {
+            return false
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 1 && r.height > 1
+        }
+        const cleanText = (el: Element): string => {
+          const clone = el.cloneNode(true) as HTMLElement
+          clone
+            .querySelectorAll('button, script, style, noscript, svg')
+            .forEach((n) => n.remove())
+          return (clone.textContent || '').replace(/\s+/g, ' ').trim()
+        }
+        const containerSel =
+          '[role="dialog"], [aria-modal="true"], .modal, .popup, [class*="swal"], .toast, .alert, [class*="notice" i]'
+        const targets = new Set<Element>(Array.from(document.querySelectorAll(containerSel)))
+        for (const el of Array.from(document.querySelectorAll('body *'))) {
+          if (targets.has(el)) continue
+          if (el.matches('script, style, noscript, svg, header, nav, footer')) continue
+          const pos = window.getComputedStyle(el).position
+          if (pos === 'fixed' || pos === 'absolute') {
+            targets.add(el)
+          }
+        }
+        const matches: string[] = []
+        const seen = new Set<string>()
+        for (const el of targets) {
+          if (el.closest('header, nav, footer') && !el.matches('[role="dialog"], [aria-modal="true"]')) {
+            continue
+          }
+          if (!isVis(el)) continue
+          const txt = cleanText(el)
+          if (!txt || txt.length > 400 || !re.test(txt)) continue
+          if (!seen.has(txt)) {
+            seen.add(txt)
+            matches.push(txt)
+          }
+        }
+        matches.sort((a, b) => a.length - b.length)
+        return matches
+      },
+      { reSource: FEATURE_UNAVAILABLE_RE.source, reFlags: FEATURE_UNAVAILABLE_RE.flags }
+    )
+    .catch(() => [] as string[])
+
+  const freshDomMatch = domCandidates.find((raw) => {
+    const low = normNotice(raw).toLowerCase()
+    return !preKnownTexts.some((p) => p === low || (low.length >= 8 && p.includes(low)))
+  })
+  return freshDomMatch ? freshDomMatch.slice(0, 220) : null
+}
+
+// --- Native HTML5 Form Validation ---
+
+/** Returns true when a `validation_error` expectation aligns with a detected HTML5 native constraint failure. */
+export function matchesNativeValidationExpectation(
+  expect: AgentExpect,
+  nativeValidity: NativeValidityCheck
+): boolean {
+  if (expect.kind !== 'validation_error') return false
+  const expectedText = (expect.text || '').trim()
+  if (!expectedText) return true
+  if (NATIVE_VALIDATION_KEYWORD_RE.test(expectedText)) return true
+  const expectedLower = expectedText.toLowerCase()
+  const msgLower = nativeValidity.message.toLowerCase()
+  const labelLower = nativeValidity.label.toLowerCase()
+  const valMsgLower = nativeValidity.validationMessage.toLowerCase()
+  if (msgLower && (msgLower.includes(expectedLower) || expectedLower.includes(msgLower))) {
+    return true
+  }
+  if (valMsgLower && (valMsgLower.includes(expectedLower) || expectedLower.includes(valMsgLower))) {
+    return true
+  }
+  if (
+    labelLower &&
+    (labelLower.includes(expectedLower) ||
+      (labelLower.length >= 2 && expectedLower.includes(labelLower)))
+  ) {
+    return true
+  }
+  return false
+}
+
+/** Evaluates HTML5 `form.checkValidity()` on the target form and returns the first invalid field's label and message. */
+export async function checkNativeBrowserValidation(
+  page: Page,
+  formElAgentId?: string
+): Promise<NativeValidityCheck> {
+  return page
+    .evaluate((agentId): NativeValidityCheck => {
+      const isVis = (el: Element | null): el is HTMLElement => {
+        if (!el) return false
+        const s = window.getComputedStyle(el)
+        const r = el.getBoundingClientRect()
+        return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+      }
+      let targetForm: HTMLFormElement | null = null
+      if (agentId) {
+        const btn = document.querySelector(`[data-agent-id="${CSS.escape(agentId)}"]`)
+        targetForm = btn?.closest('form') || null
+      }
+      if (!targetForm) {
+        const forms = Array.from(document.querySelectorAll('form')).filter((f) => isVis(f))
+        targetForm =
+          forms.find((f) => f.closest('[role="dialog"], .modal.show, dialog[open]')) ||
+          forms.find((f) =>
+            Array.from(f.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(
+              isVis
+            )
+          ) ||
+          null
+      }
+      if (!targetForm) {
+        return { hasForm: false, valid: true, message: '', label: '', validationMessage: '' }
+      }
+      const valid = targetForm.checkValidity()
+      if (valid) {
+        return { hasForm: true, valid: true, message: '', label: '', validationMessage: '' }
+      }
+      const invalidControls = Array.from(
+        targetForm.querySelectorAll('input, select, textarea')
+      ).filter((el) => !(el as HTMLInputElement).validity?.valid) as HTMLInputElement[]
+      const firstInvalid = invalidControls.find((el) => isVis(el)) || invalidControls[0]
+      let labelTxt =
+        firstInvalid?.getAttribute('aria-label') ||
+        firstInvalid?.getAttribute('name') ||
+        firstInvalid?.getAttribute('placeholder') ||
+        ''
+      if (!labelTxt && firstInvalid?.id) {
+        const lbl =
+          targetForm.querySelector(`label[for="${CSS.escape(firstInvalid.id)}"]`) ||
+          document.querySelector(`label[for="${CSS.escape(firstInvalid.id)}"]`)
+        labelTxt = (lbl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+      }
+      if (!labelTxt) {
+        const wrapLbl = firstInvalid?.closest('label')
+        if (wrapLbl) {
+          labelTxt = (wrapLbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+        }
+      }
+      if (!labelTxt && firstInvalid?.parentElement) {
+        const siblings = firstInvalid.parentElement.querySelectorAll('input, select, textarea')
+        if (siblings.length === 1) {
+          const sibLbl = firstInvalid.parentElement.querySelector('label')
+          if (sibLbl) {
+            labelTxt = (sibLbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+          }
+        }
+      }
+      const msg = firstInvalid?.validationMessage || ''
+      return {
+        hasForm: true,
+        valid: false,
+        label: labelTxt,
+        validationMessage: msg,
+        message: [labelTxt, msg].filter(Boolean).join(': ').slice(0, 120),
+      }
+    }, formElAgentId || '')
+    .catch(() => ({ hasForm: false, valid: true, message: '', label: '', validationMessage: '' }))
+}

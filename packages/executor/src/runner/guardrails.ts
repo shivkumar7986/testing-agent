@@ -1,0 +1,674 @@
+// Pre-decision reminders, loop/stall/challenge guards, and pre-action safety/dedup guardrails.
+// Edit this file when tuning form validation nudges, registration/preview guards, or duplicate-action locks.
+import type { Page } from 'playwright'
+import type { AgentAction, AgentDecision, AutonomousConfig, TestScope } from '@testing-agent/shared'
+import {
+  buildContainerSig,
+  inferItemKind,
+  type AgentHint,
+  type FrontierCache,
+  type RunMemory,
+} from '@testing-agent/ai'
+import {
+  isLoginPromptVisible,
+  isRegistrationPromptVisible,
+  type AuthController,
+} from '../autonomous/authController'
+import {
+  EDIT_PROFILE_BTN_RE,
+  FORWARD_SUBMIT_BTN_RE,
+  isClickableObservedElement,
+  type Observation,
+} from '../autonomous/observe'
+import {
+  hasOpenFormSubmitItem,
+  isRegFormSubmitItem,
+  isUtilityOrFooterForm,
+  makeUploadKey,
+  normalizeRoutePath,
+  normalizeSectionKey,
+} from './helpers'
+import { UPLOAD_ERR_RE, type RunnerLoopState } from './types'
+
+// --- Profile & Submission Reminder Helpers ---
+
+/** Returns true when a complete-profile run still has at least two untouched empty sections outside dialogs. */
+export function hasRemainingEmptySections(
+  obs: Observation,
+  isCompleteProfileGoal: boolean,
+  attemptedSectionTriggers: Set<string>
+): boolean {
+  if (!isCompleteProfileGoal || obs.dialogs.length > 0) return false
+  const remaining = (obs.emptySections || []).filter(
+    (g) => !attemptedSectionTriggers.has(normalizeSectionKey(g.section))
+  ).length
+  return remaining >= 2
+}
+
+/** Finds a passed non-registration `form_submit` item when no other submit or empty profile section remains open. */
+export function findPassedNonRegSubmitItem(
+  obs: Observation,
+  scope: TestScope,
+  opts: {
+    isRegistrationGoal: boolean
+    isCompleteProfileGoal: boolean
+    attemptedSectionTriggers: Set<string>
+  }
+): TestScope['items'][number] | undefined {
+  if (
+    opts.isRegistrationGoal ||
+    hasRemainingEmptySections(obs, opts.isCompleteProfileGoal, opts.attemptedSectionTriggers) ||
+    hasOpenFormSubmitItem(scope)
+  ) {
+    return undefined
+  }
+  return scope.items.find(
+    (i) =>
+      i.status === 'passed' &&
+      inferItemKind(i) === 'form_submit' &&
+      !isRegFormSubmitItem(i)
+  )
+}
+
+/** Appends a one-time reminder not to re-open/re-submit forms once final form submission has already passed. */
+export function maybePushFinalSubmitNote(
+  obs: Observation,
+  memory: RunMemory,
+  pendingNotes: string[],
+  opts: {
+    isRegistrationGoal: boolean
+    isCompleteProfileGoal: boolean
+    attemptedSectionTriggers: Set<string>
+  }
+): void {
+  const passedItem = findPassedNonRegSubmitItem(obs, memory.scope, opts)
+  if (
+    passedItem &&
+    !pendingNotes.some((n) => n.includes('Final form submission already succeeded'))
+  ) {
+    const remainingOpen = memory.scope.items.filter(
+      (i) => i.status === 'pending' || i.status === 'in_progress'
+    )
+    // Avoid contradicting a finish-rejection hint when non-submit verification items remain open
+    pendingNotes.push(
+      remainingOpen.length > 0
+        ? `Final form submission already succeeded (${passedItem.id} passed). Do NOT re-open the modal or submit any other form — complete remaining open checklist item(s) (${remainingOpen.map((i) => `${i.id} "${i.title}"`).join(', ')}) before calling finish.`
+        : `Final form submission already succeeded (${passedItem.id} passed). Do NOT re-open the modal or submit any other form — finish the run now.`
+    )
+  }
+}
+
+/** Nudges the model to run `standardChecks` when a non-utility form's submit button is visible and a validation item is open. */
+export async function maybePushValidationReminder(opts: {
+  page: Page
+  obs: Observation
+  memory: RunMemory
+  state: RunnerLoopState
+  config: AutonomousConfig
+  taskTitle?: string
+  pendingNotes: string[]
+}): Promise<void> {
+  const { page, obs, memory, state, config, taskTitle, pendingNotes } = opts
+  const hasPassedFormSubmitForReminder = memory.scope.items.some(
+    (i) => i.status === 'passed' && inferItemKind(i) === 'form_submit'
+  )
+  const skipValidationReminderAfterSubmit =
+    hasPassedFormSubmitForReminder && !hasOpenFormSubmitItem(memory.scope)
+  if (config.formValidation === 'off' || skipValidationReminderAfterSubmit) return
+
+  const goalAndTitle = `${config.goal} ${taskTitle || ''}`
+  let readyForm: Observation['forms'][number] | undefined
+  for (const f of obs.forms) {
+    if (!f.submitId) continue
+    if (await isUtilityOrFooterForm(page, obs, f, goalAndTitle)) continue
+    readyForm = f
+    break
+  }
+  if (!readyForm?.submitId) return
+
+  const formSig = buildContainerSig(obs.pathname, obs.dialogs[0]?.title, readyForm.id)
+  const openValItem = memory.getOpenValidationItem(formSig)
+  if (!openValItem) return
+
+  const formKey = `${formSig}|${readyForm.id}`
+  if (state.nudgedValidationFormKey !== formKey) {
+    state.nudgedValidationFormKey = formKey
+    const btnLabel = readyForm.nextBtn?.name ? ` "${readyForm.nextBtn.name}"` : ''
+    pendingNotes.push(
+      `VALIDATION REMINDER: Submit button ${readyForm.submitId}${btnLabel} is now visible and ${openValItem.id} ("${openValItem.title}") has not been validated yet. Run { "type": "standardChecks", "formAgentId": "${readyForm.submitId}" } BEFORE clicking Submit.`
+    )
+  }
+}
+
+// --- Loop Guards (Challenge, Post-Login Retargeting, Stall) ---
+
+/** Checks whether an interstitial or persistent anti-bot/CAPTCHA challenge blocks further autonomous progress. */
+export function checkAntiBotChallenge(
+  obs: Observation,
+  memory: RunMemory,
+  state: RunnerLoopState
+): { blocked: true; error: string } | { blocked: false } {
+  if (obs.challenge?.detected) {
+    state.consecutiveChallengeTurns++
+    const isInterstitial =
+      obs.challenge.kind === 'cloudflare' || obs.challenge.kind === 'bot_challenge'
+    const hasInteractiveMainCtrls = obs.elements.some(
+      (e) =>
+        (e.region === 'main' || e.region === 'modal') &&
+        ['textbox', 'combobox', 'checkbox', 'radio', 'button', 'submit'].includes(e.role) &&
+        e.state.enabled
+    )
+    if (isInterstitial || state.consecutiveChallengeTurns >= 2 || !hasInteractiveMainCtrls) {
+      const error = `Blocked by ${obs.challenge.kind} challenge: ${obs.challenge.detail}`
+      for (const item of memory.scope.items) {
+        if (item.status === 'pending' || item.status === 'in_progress') {
+          memory.transition(item.id, 'blocked', { reason: error, force: true })
+        }
+      }
+      return { blocked: true, error }
+    }
+  } else {
+    state.consecutiveChallengeTurns = 0
+  }
+  return { blocked: false }
+}
+
+/** Auto-passes a still-open auth checklist item once authenticated and retargets non-auth actions to an open item. */
+export function retargetPostLoginAuthItem(
+  decision: AgentDecision,
+  obs: Observation,
+  memory: RunMemory,
+  auth: AuthController
+): void {
+  const isLogoutStep = decision.actions.some((a) => {
+    if (a.type !== 'click' || !('agentId' in a) || !a.agentId) return false
+    const el = obs.elements.find((e) => e.id === a.agentId)
+    return Boolean(el && /\b(log\s*out|sign\s*out)\b/i.test(el.name || ''))
+  })
+  const hasNonAuthFormOrContentAction = decision.actions.some(
+    (a) =>
+      a.type === 'fill' ||
+      a.type === 'select' ||
+      a.type === 'check' ||
+      a.type === 'upload' ||
+      a.type === 'standardChecks' ||
+      a.type === 'click'
+  )
+  const selectedChecklistItem = decision.checklistItemId
+    ? memory.item(decision.checklistItemId)
+    : undefined
+  if (
+    (auth.isVerifiedAuthenticated || memory.hasCompletedLogin) &&
+    selectedChecklistItem &&
+    inferItemKind(selectedChecklistItem) === 'auth' &&
+    !isLoginPromptVisible(obs) &&
+    !isLogoutStep
+  ) {
+    if (
+      selectedChecklistItem.status === 'pending' ||
+      selectedChecklistItem.status === 'in_progress'
+    ) {
+      memory.transition(selectedChecklistItem.id, 'passed', {
+        reason: 'Login completed and authenticated view active',
+        force: true,
+      })
+    }
+    if (hasNonAuthFormOrContentAction) {
+      const isStdChecks = decision.actions.some((a) => a.type === 'standardChecks')
+      const openNonAuth = memory.scope.items.filter(
+        (i) =>
+          (i.status === 'pending' || i.status === 'in_progress') &&
+          inferItemKind(i) !== 'auth'
+      )
+      const replacement =
+        (isStdChecks
+          ? openNonAuth.find((i) => inferItemKind(i) === 'form_validation')
+          : undefined) ||
+        openNonAuth.find((i) => inferItemKind(i) === 'form_submit') ||
+        openNonAuth.find((i) => inferItemKind(i) === 'content') ||
+        openNonAuth[0]
+      if (replacement) {
+        decision.checklistItemId = replacement.id
+      }
+    }
+    if (selectedChecklistItem.status === 'passed' && decision.itemUpdates.length > 0) {
+      decision.itemUpdates = decision.itemUpdates.filter(
+        (u) =>
+          !(
+            u.itemId === selectedChecklistItem.id &&
+            (u.status === 'blocked' || u.status === 'failed')
+          )
+      )
+    }
+  }
+}
+
+/** Evaluates `memory.checkStall()`, marking active items failed on visible validation errors before stopping as stuck. */
+export function handleStallBreaker(opts: {
+  memory: RunMemory
+  decision: AgentDecision
+  stepId: string
+  postVisibleValidationErr?: string | null
+  pendingHints: AgentHint[]
+  pendingNotes: string[]
+}): { status: 'stuck'; siteErrNote?: string } | { status: 'force_change' | 'ok' } {
+  const { memory, decision, stepId, postVisibleValidationErr, pendingHints, pendingNotes } = opts
+  const stall = memory.checkStall()
+  if (stall === 'stuck') {
+    let siteErrNote: string | undefined
+    if (postVisibleValidationErr) {
+      siteErrNote = `Website error: "${postVisibleValidationErr}"`
+      const targetItem = decision.checklistItemId ? memory.item(decision.checklistItemId) : undefined
+      for (const item of memory.scope.items) {
+        if (
+          item.status === 'in_progress' ||
+          (targetItem && item.id === targetItem.id && item.status === 'pending')
+        ) {
+          memory.transition(item.id, 'failed', {
+            stepId,
+            reason: siteErrNote,
+            force: true,
+          })
+        }
+      }
+    }
+    return { status: 'stuck', siteErrNote }
+  }
+  if (stall === 'force_change') {
+    pendingHints.push('stuck')
+    pendingNotes.push('No state change over recent steps; switch to another checklist item or path.')
+    return { status: 'force_change' }
+  }
+  return { status: 'ok' }
+}
+
+// --- Pre-Action Batch & Element Guardrails ---
+
+/** Strips redundant email fill actions after direct duplicate-email refill, redirecting to Preview/Register if no actions remain. */
+export async function stripOrRedirectRedundantEmailRefill(opts: {
+  page: Page
+  currentObs: Observation
+  decision: AgentDecision
+  memory: RunMemory
+  state: RunnerLoopState
+  pendingNotes: string[]
+}): Promise<void> {
+  const { page, currentObs, decision, memory, state, pendingNotes } = opts
+  if (state.refilledEmailValue === null || decision.actions.length === 0) return
+
+  const refilledNorm = state.refilledEmailValue.trim().toLowerCase()
+  const redundantEmailIndices = new Set<number>()
+  for (let idx = 0; idx < decision.actions.length; idx++) {
+    const actItem = decision.actions[idx]
+    if (actItem.type !== 'fill') continue
+    const el = currentObs.elements.find((e) => e.id === actItem.agentId)
+    if (!el) continue
+    const isEmailEl =
+      el.widget === 'email' ||
+      /e-?mail|already\s*registered/i.test(`${el.name || ''} ${el.actionHint || ''} ${el.sig || ''}`) ||
+      actItem.valueRef === 'secret:reg.username'
+    if (!isEmailEl) continue
+    const domEmailVal = await page
+      .evaluate((id) => {
+        const node = document.querySelector(`[data-agent-id="${CSS.escape(id)}"]`) as HTMLInputElement | null
+        if (node && 'value' in node) return node.value
+        const emailInp = document.querySelector('input[type="email"]') as HTMLInputElement | null
+        return emailInp ? emailInp.value : ''
+      }, actItem.agentId)
+      .catch(() => '')
+    if (domEmailVal.trim().toLowerCase() === refilledNorm) {
+      redundantEmailIndices.add(idx)
+    }
+  }
+  if (redundantEmailIndices.size === 0) return
+
+  const remainingActions = decision.actions.filter((_, idx) => !redundantEmailIndices.has(idx))
+  if (remainingActions.length > 0) {
+    decision.actions = remainingActions
+    return
+  }
+
+  const regProgressBtn =
+    currentObs.elements.find(
+      (e) =>
+        isClickableObservedElement(e) &&
+        e.region !== 'header' &&
+        e.region !== 'footer' &&
+        e.state.enabled &&
+        /^(?:preview|register)$/i.test((e.name || '').trim())
+    ) ||
+    currentObs.elements.find(
+      (e) =>
+        isClickableObservedElement(e) &&
+        e.region !== 'header' &&
+        e.region !== 'footer' &&
+        e.state.enabled &&
+        /\b(preview|register)\b/i.test(e.name || '') &&
+        !/\b(already\s+have|edit|back|cancel|close)\b/i.test(e.name || '')
+    )
+  if (regProgressBtn) {
+    for (const key of Array.from(memory.triedActionKeys)) {
+      if (
+        /\bclick\b/i.test(key) &&
+        ((regProgressBtn.id && key.includes(regProgressBtn.id)) ||
+          (regProgressBtn.sig && key.includes(regProgressBtn.sig)))
+      ) {
+        memory.triedActionKeys.delete(key)
+      }
+    }
+    decision.actions = [{ type: 'click', agentId: regProgressBtn.id }]
+    state.refilledEmailValue = null
+    pendingNotes.push(
+      `Skipped redundant email re-fill ([secret] is already entered) and clicked "${regProgressBtn.name.trim()}" instead.`
+    )
+  }
+}
+
+export type PreActionGuardrailResult =
+  | { blocked: true }
+  | {
+    blocked: false
+    action: AgentAction
+    targetId: string
+    targetEl: Observation['elements'][number] | undefined
+    targetSig: string | undefined
+    actionContainerSig: string | undefined
+    isFileTriggerClick: boolean
+    currentUploadKey: string
+  }
+
+/** Runs all pre-action safety, rewrite, reload, upload-loop, navigation-loop, and already-tried guardrails. */
+export function applyPreActionGuardrails(opts: {
+  action: AgentAction
+  actionIdx: number
+  currentObs: Observation
+  currentFormContainerSig?: string
+  filledFormCount: number
+  currentBasePath: string
+  mutatedInTurn: boolean
+  cachedFrontier: ReturnType<FrontierCache['update']>
+  isRegistrationGoal: boolean
+  memory: RunMemory
+  auth: AuthController
+  state: RunnerLoopState
+  blockedReasons: string[]
+  skippedLabels: string[]
+  pendingNotes: string[]
+  barrierNote: (idx: number, why: string) => void
+}): PreActionGuardrailResult {
+  const {
+    actionIdx,
+    currentObs,
+    currentFormContainerSig,
+    filledFormCount,
+    currentBasePath,
+    mutatedInTurn,
+    cachedFrontier,
+    isRegistrationGoal,
+    memory,
+    auth,
+    state,
+    blockedReasons,
+    skippedLabels,
+    pendingNotes,
+    barrierNote,
+  } = opts
+
+  let action = opts.action
+  let targetId = 'agentId' in action && action.agentId ? action.agentId : ''
+  let targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
+  let targetSig = targetEl?.sig
+
+  // Preview-screen guard: redirect accidental "Edit Profile" click to enabled "Register"/"Submit"/"Confirm"
+  const isRegRouteForPreview = /\/(?:register|registration)(?:\/|$|\?)/i.test(
+    currentObs.pathname || ''
+  )
+  if (
+    isRegRouteForPreview &&
+    action.type === 'click' &&
+    targetEl &&
+    targetEl.region !== 'header' &&
+    targetEl.region !== 'footer' &&
+    targetEl.region !== 'sidebar' &&
+    !targetEl.rowContext &&
+    isClickableObservedElement(targetEl) &&
+    EDIT_PROFILE_BTN_RE.test((targetEl.name || '').trim())
+  ) {
+    const hasInlineOrDupErrors =
+      Boolean(auth.detectDuplicateRegistrationEmail(currentObs)) ||
+      currentObs.elements.some((e) =>
+        Boolean(e.inlineError || e.constraints?.validationMessage)
+      ) ||
+      currentObs.forms.some(
+        (f) => (f.invalidFields?.length ?? 0) > 0 || Boolean(f.passwordMismatch)
+      )
+    const isPreviewForwardCandidate = (e: Observation['elements'][number]) =>
+      e.region !== 'header' &&
+      e.region !== 'footer' &&
+      e.region !== 'sidebar' &&
+      !e.rowContext &&
+      e.state.enabled &&
+      !e.widget
+    const forwardSubmitBtn =
+      currentObs.elements.find(
+        (e) =>
+          isPreviewForwardCandidate(e) &&
+          isClickableObservedElement(e) &&
+          FORWARD_SUBMIT_BTN_RE.test((e.name || '').trim())
+      ) ||
+      currentObs.elements.find(
+        (e) =>
+          isPreviewForwardCandidate(e) &&
+          /^register$|^submit$|^confirm$/i.test((e.name || '').trim())
+      )
+    if (!hasInlineOrDupErrors && forwardSubmitBtn) {
+      const origEditLabel = (targetEl.name || 'Edit Profile').trim()
+      const targetForwardLabel = (forwardSubmitBtn.name || 'Register').trim()
+      pendingNotes.push(
+        `Redirected "${origEditLabel}" click to enabled "${targetForwardLabel}" (${forwardSubmitBtn.id}) to submit registration.`
+      )
+      action = { type: 'click', agentId: forwardSubmitBtn.id }
+      targetId = forwardSubmitBtn.id
+      targetEl = forwardSubmitBtn
+      targetSig = forwardSubmitBtn.sig
+    }
+  }
+
+  // Premature Login guard: block clicking Login/Sign In while registration has not been submitted yet
+  if (
+    isRegistrationGoal &&
+    !state.registrationSubmitted &&
+    action.type === 'click' &&
+    targetEl &&
+    (targetEl.role === 'link' ||
+      targetEl.role === 'button' ||
+      targetEl.role === 'submit' ||
+      /\bbtn\b/i.test(targetEl.actionHint || '')) &&
+    /\b(log\s*in|sign\s*in)\b/i.test((targetEl.name || '').trim()) &&
+    !/\b(already\s+have.*register|forgot)\b/i.test((targetEl.name || '').trim())
+  ) {
+    const inRegContextPre =
+      isRegistrationPromptVisible(currentObs) ||
+      /\/[^/]*(?:register|registration|sign[-_]?up|join|create[-_]?account)[^/]*(?:\/|$|\?)/i.test(
+        currentObs.pathname || ''
+      ) ||
+      currentObs.dialogs.some((d) =>
+        /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|join)\b/i.test(
+          d.title || ''
+        )
+      )
+    const hasRegFormInputsOnScreen =
+      inRegContextPre &&
+      !isLoginPromptVisible(currentObs) &&
+      currentObs.elements.some(
+        (e) =>
+          (e.region === 'main' || e.region === 'modal') &&
+          ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) &&
+          e.widget !== 'search' &&
+          !/\b(search|filter|query|find)\b/i.test(e.name || '')
+      )
+    const hasPreviewOrRegisterBtnOnScreen = currentObs.elements.some(
+      (e) =>
+        (e.region === 'main' || e.region === 'modal') &&
+        (e.role === 'button' ||
+          e.role === 'submit' ||
+          (e.role === 'link' && /\bbtn\b/i.test(e.actionHint || '')) ||
+          /\bpreview\b/i.test((e.name || '').trim())) &&
+        /\b(preview|register|complete\s+registration|create\s+account)\b/i.test(
+          (e.name || '').trim()
+        ) &&
+        !/\b(already\s+have|edit|back|cancel|close)\b/i.test(e.name || '')
+    )
+    if (hasRegFormInputsOnScreen || hasPreviewOrRegisterBtnOnScreen) {
+      blockedReasons.push(
+        `Blocked premature Login click "${targetEl.name.trim()}" before registration submission`
+      )
+      pendingNotes.push(
+        'Do NOT click Login yet — you have not clicked "Register" to submit the registration form. Click "Preview" / "Register" first.'
+      )
+      barrierNote(actionIdx, `premature Login click "${targetEl.name.trim()}" was blocked`)
+      return { blocked: true }
+    }
+  }
+
+  action = auth.rewriteFillAction(currentObs, action, targetEl)
+
+  // Mid-form reload guardrail: compare exact normalized pathname + non-dialog link identity
+  if (
+    action.type === 'click' &&
+    targetEl &&
+    targetEl.role === 'link' &&
+    !targetEl.inDialog &&
+    currentObs.forms.length > 0 &&
+    filledFormCount >= 2
+  ) {
+    const hintUrlMatch = (targetEl.actionHint || '').match(/https?:\/\/[^\s"'<>]+/i)
+    const rawLinkTarget = targetEl.hrefPath || hintUrlMatch?.[0] || ''
+    const linkNormPath = rawLinkTarget
+      ? normalizeRoutePath(rawLinkTarget, currentObs.url)
+      : ''
+    const pointsToExactCurrentRoute = Boolean(
+      linkNormPath && currentBasePath && currentBasePath !== '/' && linkNormPath === currentBasePath
+    )
+    const looksLikeSelfRegNav =
+      /regist|sign[-_]?up|join/i.test(currentBasePath) &&
+      /\b(join(?:\s+as\s+pro)?|register\s+now|sign\s*up)\b/i.test(targetEl.name)
+    if (pointsToExactCurrentRoute || looksLikeSelfRegNav) {
+      const reasonMsg = `Blocked clicking link "${targetEl.name}" because it reloads ${currentBasePath} and wipes your filled form fields. Use the form's own Preview/Submit button inside [MAIN] (and fill any missing_required / empty_fields first).`
+      blockedReasons.push(`Blocked mid-form reload link "${targetEl.name}"`)
+      pendingNotes.push(reasonMsg)
+      barrierNote(actionIdx, `reload link "${targetEl.name}" was blocked`)
+      return { blocked: true }
+    }
+  }
+
+  // Prevent infinite re-upload loops for a specific control once that control's upload is confirmed on this route
+  const isFileTriggerClick =
+    action.type === 'click' &&
+    currentObs.dialogs.length === 0 &&
+    Boolean(
+      targetEl &&
+      (targetEl.role === 'file' ||
+        targetEl.widget === 'file_trigger' ||
+        /\b(images?|icon:upload|upload\s*(?:photo|image|avatar|pic)|profile\s*(?:photo|image|pic))\b/i.test(
+          targetEl.name || ''
+        ))
+    )
+  const currentUploadKey = makeUploadKey(currentObs.pathname, targetSig, targetEl?.name)
+  if (
+    (action.type === 'upload' || isFileTriggerClick) &&
+    state.confirmedUploadKeys.has(currentUploadKey)
+  ) {
+    const hasUploadError =
+      currentObs.alerts.some((a) => UPLOAD_ERR_RE.test(a)) ||
+      currentObs.elements.some((e) => Boolean(e.inlineError && UPLOAD_ERR_RE.test(e.inlineError)))
+    if (!hasUploadError) {
+      const targetLabel = targetEl?.name?.trim() || targetId || 'upload'
+      skippedLabels.push(`${targetId || action.type} "${targetLabel}"`)
+      blockedReasons.push(`Skipped duplicate upload on "${targetLabel}" — already confirmed`)
+      pendingNotes.push(
+        `Upload on "${targetLabel}" is ALREADY confirmed on this page — do NOT re-upload the same control again. Move on to other fields or upload controls.`
+      )
+      barrierNote(actionIdx, `duplicate upload "${targetLabel}" was skipped`)
+      return { blocked: true }
+    }
+  }
+
+  if (action.type === 'click') {
+    const navPrefix = `${currentObs.pathname}|${targetSig || action.agentId}|`
+    let prevDest = ''
+    for (const [k, cnt] of state.navTransitionCounts.entries()) {
+      if (k.startsWith(navPrefix) && cnt >= 2) {
+        prevDest = k.slice(navPrefix.length)
+        break
+      }
+    }
+    if (prevDest) {
+      const btnLabel = targetEl?.name?.trim() || targetEl?.actionHint?.trim() || action.agentId
+      skippedLabels.push(`${action.agentId} "${btnLabel}"`)
+      blockedReasons.push(`Click "${btnLabel}" skipped — already navigated to ${prevDest} twice`)
+      pendingNotes.push(
+        `Skipped "${btnLabel}" — clicking it already navigated to ${prevDest} twice. Pick a DIFFERENT control on ${currentObs.pathname} (such as "Apply Now" or a specific link).`
+      )
+      barrierNote(actionIdx, `repeated navigation "${btnLabel}" was skipped`)
+      return { blocked: true }
+    }
+  }
+
+  const actionContainerSig =
+    action.type === 'standardChecks'
+      ? buildContainerSig(
+        currentObs.pathname,
+        currentObs.dialogs[0]?.title,
+        (currentObs.forms.find((f) => f.submitId === action.formAgentId) || currentObs.forms[0])?.id
+      )
+      : currentFormContainerSig
+
+  if (!mutatedInTurn && memory.alreadyTried(currentObs.structuralFp, action, targetSig, actionContainerSig)) {
+    const humanTarget =
+      targetEl?.name?.trim() ||
+      targetEl?.actionHint?.trim() ||
+      (action.type === 'navigate' ? action.path : '') ||
+      action.type
+    skippedLabels.push(`${targetId || action.type} "${humanTarget}"`)
+    blockedReasons.push(`${action.type} "${humanTarget}" skipped — already tried`)
+    if (action.type === 'standardChecks') {
+      pendingNotes.push(
+        'standardChecks already ran on this form and recorded its findings. Do NOT call standardChecks again and do NOT close/reopen the modal to retry it.'
+      )
+    } else {
+      const altIds = cachedFrontier.untriedElementIds.filter((id) => id !== targetId).slice(0, 6)
+      pendingNotes.push(
+        `Skipped duplicate ${action.type} on "${humanTarget}". Pick a DIFFERENT element${altIds.length ? ` (untried: ${altIds.join(', ')})` : ''} or move to the next checklist item.`
+      )
+    }
+    barrierNote(actionIdx, `already-tried ${action.type} on "${humanTarget}" was skipped`)
+    return { blocked: true }
+  }
+
+  if (
+    !mutatedInTurn &&
+    !memory.alreadyTried(currentObs.structuralFp, action, targetSig, actionContainerSig) &&
+    memory.getZeroChangeAttempts(currentObs.structuralFp, action, targetSig, actionContainerSig) === 1
+  ) {
+    const label =
+      targetEl?.name?.trim() ||
+      targetEl?.actionHint?.trim() ||
+      (action.type === 'navigate' ? action.path : '') ||
+      action.type
+    pendingNotes.push(
+      `Warning: repeating ${action.type} on "${label}" which produced no UI change previously — if it fails again, switch controls.`
+    )
+  }
+
+  return {
+    blocked: false,
+    action,
+    targetId,
+    targetEl,
+    targetSig,
+    actionContainerSig,
+    isFileTriggerClick,
+    currentUploadKey,
+  }
+}

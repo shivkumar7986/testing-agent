@@ -1,0 +1,586 @@
+// Stateless detectors for login, registration, OTP, change-password screens, and website auth errors.
+// Edit this file when tuning auth screen heuristics, error regexes, or site-error formatting.
+import type { Observation } from '../observe'
+
+// --- Constants ---
+
+export const DUPLICATE_EMAIL_ERROR_RE =
+  /(?:email|account).*(?:already\s*(?:registered|exists|in\s*use|taken))|already\s*(?:registered|exists|in\s*use|taken).*(?:email|account)|this\s+email\s+is\s+already\s+registered|duplicate\s+email/i
+
+export const INVALID_EMAIL_ERROR_RE =
+  /(?:email|e-?mail).*(?:invalid|not\s+valid|malformed|format)|(?:invalid|enter\s+a\s+valid)\s+e-?mail/i
+
+export const PASSWORD_POLICY_ERROR_RE =
+  /(?:password|passcode).*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:minimum|at\s+least)\s+\d+\s+char/i
+
+const VISIBLE_FIELD_VALIDATION_RE =
+  /(?:must\s+(?:have|be|contain|include)|minimum|at\s+least|is\s+required|invalid|already\s+(?:registered|exists|in\s*use|taken)|not\s+(?:be\s+)?less\s+than|too\s+short|do(?:es)?\s+not\s+match)/i
+
+export const NON_AUTH_PATH_RE =
+  /account[-_]?setting|myaccount|settings?|profile|change[-_]?password|update[-_]?password/i
+
+export const EXPLICIT_LOGIN_ROUTE_RE = /\/(log[-_]?in|sign[-_]?in|auth\/log[-_]?in)(?:\/|$|\?)/i
+
+export const EXPLICIT_REG_ROUTE_RE =
+  /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i
+
+// --- Helpers ---
+
+/** Returns true if an `ObservedElement` is a password widget or password-labeled textbox. */
+export function isPasswordInputElement(e: Observation['elements'][number]): boolean {
+  return e.widget === 'password' || (e.role === 'textbox' && /\bpassword\b/i.test(e.name || ''))
+}
+
+/** Cleans raw website error text (strips symbols/quotes, normalizes case, clamps to 160 chars). */
+export function formatSiteError(raw: string): string {
+  let cleaned = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  cleaned = cleaned
+    .replace(/^(?:[•·*▪▸►‣⁃×✕✖⚠⛔❗❌ⓘℹ]+|[-–—>!]+\s+)\s*/u, '')
+    .replace(/\s*[×✕✖]$/u, '')
+    .trim()
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)
+  ) {
+    cleaned = cleaned.slice(1, -1).trim()
+  }
+  cleaned = cleaned
+    .replace(/\s+([.!?,;:])/g, '$1')
+    .replace(/!{2,}/g, '!')
+    .replace(/\.{4,}/g, '...')
+    .trim()
+  if (!cleaned) return ''
+  if (cleaned.length >= 6 && /[A-Z]/.test(cleaned) && cleaned === cleaned.toUpperCase()) {
+    cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase()
+  } else if (
+    /^[a-z]/.test(cleaned) &&
+    !/^https?:\/\//i.test(cleaned) &&
+    !/^\S+@\S+\.\S+$/.test(cleaned)
+  ) {
+    cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+  }
+  if (cleaned.length > 160) {
+    let truncated = cleaned.slice(0, 157)
+    const lastSpace = truncated.lastIndexOf(' ')
+    if (lastSpace >= 96) {
+      truncated = truncated.slice(0, lastSpace)
+    }
+    cleaned = `${truncated.replace(/[,;:\s]+$/, '')}...`
+  }
+  return cleaned
+}
+
+/** Generates a unique disposable `@example.com` email address for fallback registration runs. */
+export function generateDummyRegEmail(): string {
+  return `qa.reg.${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}@example.com`
+}
+
+/** Infers a default saved-credential role name (`Employer`, `Admin`, or `User`) from goal, URL, and title. */
+export function inferRegistrationRoleName(goal: string, url: string, title: string): string {
+  const blob = `${goal} ${url} ${title}`
+  if (/\b(employer|recruiter)\b/i.test(blob)) return 'Employer'
+  if (/\b(admin|administrator)\b/i.test(blob)) return 'Admin'
+  return 'User'
+}
+
+// --- Error Detectors ---
+
+/** Scans an observation and optional site errors for registration email or password-policy errors. */
+export function detectRegistrationCredentialError(
+  obs: Observation,
+  siteErrors?: string[]
+): { field: 'email' | 'password'; error: string } | null {
+  const candidates: string[] = []
+  if (siteErrors?.length) {
+    candidates.push(...siteErrors)
+  }
+  for (const e of obs.elements) {
+    if (e.inlineError) candidates.push(e.inlineError)
+    if (e.constraints?.validationMessage) candidates.push(e.constraints.validationMessage)
+    if (e.role === 'alert' && e.name) candidates.push(e.name)
+  }
+  candidates.push(...obs.alerts)
+  if (obs.visibleValidationHints?.length) {
+    candidates.push(...obs.visibleValidationHints)
+  }
+  if (obs.telemetry?.dialogMessages?.length) {
+    candidates.push(...obs.telemetry.dialogMessages)
+  }
+  for (const e of obs.elements) {
+    if (e.name && (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox')) {
+      candidates.push(e.name)
+    }
+  }
+  if (obs.bodyTextSample) {
+    const segments = obs.bodyTextSample.split(/[\r\n]+|(?<=[.!?])\s+/)
+    for (const seg of segments) {
+      const trimmed = seg.trim()
+      if (!trimmed) continue
+      if (DUPLICATE_EMAIL_ERROR_RE.test(trimmed)) {
+        if (trimmed.length > 160) {
+          const subMatch = trimmed.match(
+            /[^.!?;\n]*?(?:(?:email|account)[^.!?\n]{0,40}already\s*(?:registered|exists|in\s*use|taken)|this\s+email\s+is\s+already\s+registered|duplicate\s+email)[^.!?\n]*/i
+          )
+          candidates.push(subMatch ? subMatch[0] : trimmed)
+        } else {
+          candidates.push(trimmed)
+        }
+      } else if (trimmed.length <= 160 && PASSWORD_POLICY_ERROR_RE.test(trimmed)) {
+        candidates.push(trimmed)
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate) continue
+    if (DUPLICATE_EMAIL_ERROR_RE.test(candidate) || INVALID_EMAIL_ERROR_RE.test(candidate)) {
+      const formatted = formatSiteError(candidate)
+      if (formatted) return { field: 'email', error: formatted }
+    }
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue
+    if (PASSWORD_POLICY_ERROR_RE.test(candidate)) {
+      const formatted = formatSiteError(candidate)
+      if (formatted) return { field: 'password', error: formatted }
+    }
+  }
+  return null
+}
+
+/** Extracts the most relevant visible field validation or alert error message from an observation. */
+export function extractVisibleFieldValidationError(
+  obs: Observation,
+  siteErrors?: string[]
+): string | null {
+  const directCandidates: string[] = []
+  if (siteErrors?.length) directCandidates.push(...siteErrors)
+  for (const e of obs.elements) {
+    if (e.inlineError) directCandidates.push(e.inlineError)
+    if (e.constraints?.validationMessage) directCandidates.push(e.constraints.validationMessage)
+    if (e.role === 'alert' && e.name) directCandidates.push(e.name)
+  }
+  directCandidates.push(...obs.alerts)
+  if (obs.visibleValidationHints?.length) directCandidates.push(...obs.visibleValidationHints)
+  if (obs.telemetry?.dialogMessages?.length) directCandidates.push(...obs.telemetry.dialogMessages)
+
+  for (const c of directCandidates) {
+    if (!c) continue
+    const formatted = formatSiteError(c)
+    if (formatted && VISIBLE_FIELD_VALIDATION_RE.test(formatted)) return formatted
+  }
+  for (const e of obs.elements) {
+    if (
+      e.name &&
+      (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox') &&
+      VISIBLE_FIELD_VALIDATION_RE.test(e.name)
+    ) {
+      const formatted = formatSiteError(e.name)
+      if (formatted) return formatted
+    }
+  }
+  for (const c of directCandidates) {
+    if (!c) continue
+    const formatted = formatSiteError(c)
+    if (formatted) return formatted
+  }
+  return null
+}
+
+/** Returns the formatted registration email error when `detectRegistrationCredentialError` matches `email`. */
+export function detectDuplicateRegistrationEmailError(
+  obs: Observation,
+  siteErrors?: string[]
+): string | null {
+  const detected = detectRegistrationCredentialError(obs, siteErrors)
+  return detected?.field === 'email' ? detected.error : null
+}
+
+/** Extracts a formatted auth failure message shown after a post-registration login verification attempt. */
+export function extractPostRegLoginFailureError(post: Observation, siteErrors?: string[]): string {
+  const authErrRe =
+    /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|failed|denied|unauthorized|credentials)\b/i
+  const matchedSiteErr = (siteErrors ?? []).find((e) => authErrRe.test(e)) || (siteErrors ?? [])[0]
+  const matchedInlineErr = post.elements
+    .map((e) => e.inlineError || e.constraints?.validationMessage || '')
+    .find((m) => Boolean(m && authErrRe.test(m)))
+  const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
+  const matchedHint = (post.visibleValidationHints ?? []).find((h) => authErrRe.test(h))
+  return formatSiteError(
+    (matchedSiteErr || matchedInlineErr || matchedAlert || matchedHint || '').trim()
+  )
+}
+
+/** Extracts a formatted login failure message from post-step observation, site errors, or verifier detail. */
+export function extractLoginFailureError(
+  post: Observation,
+  verifyDetail: string | undefined,
+  siteErrors?: string[]
+): string {
+  const authErrRe =
+    /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|unverified|activate|failed|denied|unauthorized|credentials)\b/i
+  const matchedSiteErr = (siteErrors ?? []).find((e) => authErrRe.test(e)) || (siteErrors ?? [])[0]
+  const matchedInlineErr = post.elements
+    .map((e) => e.inlineError || e.constraints?.validationMessage || '')
+    .find((m) => Boolean(m && authErrRe.test(m)))
+  const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
+  const matchedHint = (post.visibleValidationHints ?? []).find((h) => authErrRe.test(h))
+  const rawVerifyDetail = verifyDetail || ''
+  const unwrappedVerifyMatch = rawVerifyDetail.match(/^Website error:\s*"([^"]+)"/i)
+  const verifyCandidate = unwrappedVerifyMatch ? unwrappedVerifyMatch[1] : rawVerifyDetail
+  const matchedVerifyErr = authErrRe.test(verifyCandidate) ? verifyCandidate : ''
+  const rawFailureMsg = (
+    matchedSiteErr ||
+    matchedInlineErr ||
+    matchedAlert ||
+    matchedHint ||
+    matchedVerifyErr ||
+    ''
+  ).trim()
+  return formatSiteError(rawFailureMsg)
+}
+
+/** Extracts a formatted OTP verification error message from post-step alerts, inline errors, or site errors. */
+export function extractOtpFailureError(post: Observation, siteErrors?: string[]): string {
+  const otpErrRe = /\b(invalid|incorrect|expired|wrong|mismatch|failed)\b/i
+  const matchedOtpSiteErr = (siteErrors ?? []).find((e) => otpErrRe.test(e))
+  const matchedOtpAlert = post.alerts.find((a) => otpErrRe.test(a))
+  const matchedOtpInline = post.elements
+    .map((e) => e.inlineError || e.constraints?.validationMessage || '')
+    .find((m) => Boolean(m && otpErrRe.test(m)))
+  return formatSiteError((matchedOtpSiteErr || matchedOtpAlert || matchedOtpInline || '').trim())
+}
+
+// --- Screen & Form Detectors ---
+
+/** Returns true if a visible non-input logout/sign-out control is present on the page. */
+export function hasVisibleLogoutControl(obs: Observation): boolean {
+  return obs.elements.some(
+    (e) =>
+      e.role !== 'textbox' &&
+      e.widget !== 'search' &&
+      /\b(log\s*out|sign\s*out)\b/i.test(e.name || '')
+  )
+}
+
+/** Returns true when visible password inputs belong to a "Change/Update Password" settings form rather than login/signup. */
+export function isChangePasswordFormVisible(
+  obs: Observation,
+  scopeEls: Observation['elements'] = obs.elements
+): boolean {
+  const pwdEls = scopeEls.filter(isPasswordInputElement)
+  if (pwdEls.length === 0) return false
+  const hasOldOrCurrentPwd = pwdEls.some((e) =>
+    /\b(old|current|existing)\s*password\b/i.test(e.name || '')
+  )
+  const hasNewOrConfirmPwd = pwdEls.some((e) =>
+    /\b(new|confirm)\s*password\b/i.test(e.name || '')
+  )
+  if (hasOldOrCurrentPwd && (hasNewOrConfirmPwd || pwdEls.length >= 2)) {
+    return true
+  }
+  const hasChangePwdHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some(
+    (h) => /\b(change|update)\s+password\b/i.test(h)
+  )
+  const pathname = obs.pathname || ''
+  if (
+    hasChangePwdHeading &&
+    !EXPLICIT_LOGIN_ROUTE_RE.test(pathname) &&
+    !EXPLICIT_REG_ROUTE_RE.test(pathname)
+  ) {
+    return true
+  }
+  return false
+}
+
+/** Identifies which credential fields (`email`, `password`, or both) are currently visible on a login screen. */
+export function detectRequestedLoginFields(obs: Observation): Array<'email' | 'password'> {
+  const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
+  const scopeEls = obs.dialogs.length > 0 ? dialogEls : obs.elements
+  if (isChangePasswordFormVisible(obs, scopeEls)) {
+    return ['email', 'password']
+  }
+  const hasPasswordField = scopeEls.some(
+    (e) =>
+      e.state.enabled &&
+      isPasswordInputElement(e) &&
+      !/\b(old|current|new|confirm)\s*password\b/i.test(e.name || '')
+  )
+  const hasEmailField = scopeEls.some(
+    (e) =>
+      e.state.enabled &&
+      e.region !== 'footer' &&
+      e.widget !== 'search' &&
+      !isPasswordInputElement(e) &&
+      !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+      (e.widget === 'email' ||
+        (e.role === 'textbox' &&
+          /\b(email|e-mail|user\s*name|phone|login|account)\b/i.test(e.name || '')))
+  )
+  if (hasEmailField && !hasPasswordField) return ['email']
+  if (!hasEmailField && hasPasswordField) return ['password']
+  return ['email', 'password']
+}
+
+/** Returns true if a single-step or two-step login screen or modal is currently displayed. */
+export function isLoginPromptVisible(obs: Observation): boolean {
+  const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
+  const dialogPwdCount = dialogEls.filter(isPasswordInputElement).length
+  const scopeEls =
+    obs.dialogs.length > 0
+      ? dialogEls
+      : dialogPwdCount > 0
+        ? dialogEls
+        : obs.elements
+  const passwordCount = scopeEls.filter(isPasswordInputElement).length
+  const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
+  const pathname = obs.pathname || ''
+  if (NON_AUTH_PATH_RE.test(pathname) && !EXPLICIT_LOGIN_ROUTE_RE.test(pathname) && !hasLoginModal) {
+    return false
+  }
+  if (hasVisibleLogoutControl(obs) && !EXPLICIT_LOGIN_ROUTE_RE.test(pathname)) {
+    return false
+  }
+  if (isChangePasswordFormVisible(obs, scopeEls)) {
+    return false
+  }
+  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(pathname)
+  const hasRegHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some((h) =>
+    /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
+      h
+    )
+  )
+
+  // Two-step login: email/identifier field + Continue/Next CTA inside a login route, modal, or heading context
+  if (passwordCount === 0) {
+    if ((isRegRoute || hasRegHeading) && !hasLoginModal) return false
+    const hasLoginContext =
+      /(login|sign[-_]?in|auth)/i.test(obs.pathname || '') ||
+      hasLoginModal ||
+      obs.headings.some((h) =>
+        /^\s*(sign\s*in|log\s*in|member\s*login|account\s*login)\s*$/i.test(h)
+      ) ||
+      obs.forms.some((f) => /\b(sign\s*in|log\s*in)\b/i.test(`${f.id || ''} ${f.nextBtn?.name || ''}`)) ||
+      scopeEls.some(
+        (e) =>
+          e.region !== 'header' &&
+          e.region !== 'footer' &&
+          /\b(forgot\s+password|sign\s*in\s+with\s+google|not\s+registered|join\s+us)\b/i.test(
+            e.name || ''
+          )
+      )
+    if (!hasLoginContext) return false
+    const hasIdentifierInput = scopeEls.some(
+      (e) =>
+        e.region !== 'footer' &&
+        e.widget !== 'search' &&
+        !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+        (e.widget === 'email' ||
+          (e.role === 'textbox' &&
+            /\b(email|e-mail|user\s*name|phone|login|account)\b/i.test(e.name || '')))
+    )
+    const hasStepOneBtn = scopeEls.some(
+      (e) =>
+        e.region !== 'header' &&
+        e.region !== 'footer' &&
+        ['button', 'submit', 'link', 'div', 'span'].includes(e.role) &&
+        /^\s*(continue|next|sign\s*in|log\s*in|login)\s*$/i.test(e.name || '') &&
+        !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+    )
+    return hasIdentifierInput && hasStepOneBtn
+  }
+
+  if (passwordCount !== 1) return false
+
+  const hasLoginSubmit =
+    obs.forms.some((f) => /\b(log\s*in|sign\s*in)\b/i.test(f.nextBtn?.name || '')) ||
+    scopeEls.some(
+      (e) =>
+        (e.role === 'button' || e.role === 'submit') &&
+        /\b(log\s*in|sign\s*in)\b/i.test(e.name || '') &&
+        !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+    )
+  if (isRegRoute && !hasLoginModal) return false
+
+  const isLoginRoute = /\/(log[-_]?in|sign[-_]?in|auth(?:\/|$))/i.test(obs.pathname || '')
+
+  return obs.pageType === 'auth' || isLoginRoute || hasLoginModal || hasLoginSubmit
+}
+
+/** Returns true if a registration or sign-up form/modal is currently displayed. */
+export function isRegistrationPromptVisible(obs: Observation): boolean {
+  const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
+  const dialogHasInputs = dialogEls.some(
+    (e) => isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox'
+  )
+  const scopeEls = obs.dialogs.length > 0 && dialogHasInputs ? dialogEls : obs.elements
+
+  const hasLoginModal = obs.dialogs.some((d) => {
+    const t = d.title || ''
+    return (
+      /\b(log\s*in|sign\s*in)\b/i.test(t) &&
+      !/\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
+        t
+      )
+    )
+  })
+  if (hasLoginModal && dialogHasInputs) return false
+
+  const pathname = obs.pathname || ''
+  if (NON_AUTH_PATH_RE.test(pathname) && !EXPLICIT_REG_ROUTE_RE.test(pathname)) {
+    return false
+  }
+  if (hasVisibleLogoutControl(obs) && !EXPLICIT_REG_ROUTE_RE.test(pathname)) {
+    return false
+  }
+  if (isChangePasswordFormVisible(obs, scopeEls)) {
+    return false
+  }
+  const isPasswordResetRoute = /\/(change|reset|forgot|update)[-_]?password\b/i.test(pathname)
+  const isRegRoute =
+    /\/(register|registration|sign[-_]?up|join(?:[-_a-z0-9]*)?|create[-_]?account)(?:\/|$|\?)/i.test(
+      pathname
+    ) || /\b(register|registration|sign[-_]?up|create[-_]?account)\b/i.test(pathname)
+
+  const headingBlob = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].join(' ')
+  const hasExplicitRegHeading =
+    /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
+      headingBlob
+    )
+
+  const hasEmailOrUsernameInput = scopeEls.some(
+    (e) =>
+      e.region !== 'footer' &&
+      e.widget !== 'search' &&
+      !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+      (e.widget === 'email' ||
+        (e.role === 'textbox' &&
+          /\b(email|e-mail|user\s*name|phone|account)\b/i.test(e.name || '')))
+  )
+  const hasRegInput = scopeEls.some(
+    (e) =>
+      e.region !== 'footer' &&
+      e.widget !== 'search' &&
+      (e.widget === 'email' ||
+        isPasswordInputElement(e) ||
+        (e.role === 'textbox' && /\b(email|e-mail|name|user\s*name|phone)\b/i.test(e.name || '')))
+  )
+  if (!hasRegInput) return false
+
+  const passwordCount = scopeEls.filter(isPasswordInputElement).length
+  if (!hasEmailOrUsernameInput && passwordCount === 0) return false
+  const hasDualPasswordWithIdentifier =
+    !isPasswordResetRoute && passwordCount >= 2 && hasEmailOrUsernameInput
+
+  if (!isRegRoute && !hasExplicitRegHeading && !hasDualPasswordWithIdentifier) {
+    return false
+  }
+
+  const hasLoginBtn = scopeEls.some(
+    (e) =>
+      e.region !== 'header' &&
+      e.region !== 'footer' &&
+      (e.role === 'button' || e.role === 'submit') &&
+      /\b(log\s*in|sign\s*in)\b/i.test(e.name || '') &&
+      !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+  )
+  const hasRegOrProgressionBtn = scopeEls.some(
+    (e) =>
+      e.region !== 'header' &&
+      e.region !== 'footer' &&
+      (e.role === 'button' || e.role === 'submit') &&
+      /\b(regist\w*|sign[\s-]*up|create\s+account|join|preview|next|continue|submit)\b/i.test(
+        e.name || ''
+      ) &&
+      !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+  )
+  if (
+    passwordCount === 1 &&
+    hasLoginBtn &&
+    !hasRegOrProgressionBtn &&
+    !hasExplicitRegHeading &&
+    !isRegRoute
+  ) {
+    return false
+  }
+  return true
+}
+
+/** Detects whether a visible OTP / 2FA input or split `otp_group` widget is active (ignoring CAPTCHA/ZIP/CVV). */
+export function isOtpPromptVisible(obs: Observation): {
+  visible: boolean
+  length?: number
+  hint?: string
+} {
+  const scopeEls =
+    obs.dialogs.length > 0
+      ? obs.elements.filter((e) => e.inDialog)
+      : obs.elements.filter((e) => e.region === 'main' || e.region === 'modal')
+
+  const otpGroupEl = scopeEls.find((e) => e.widget === 'otp_group')
+  if (otpGroupEl) {
+    const lenMatch = otpGroupEl.actionHint?.match(/\botpLen=(\d+)/)
+    const parsedLen = lenMatch ? Number(lenMatch[1]) : undefined
+    const safeLen =
+      parsedLen !== undefined && parsedLen >= 4 && parsedLen <= 10 ? parsedLen : undefined
+    const hint = (obs.dialogs[0]?.title || obs.headings[0] || otpGroupEl.name || '')
+      .trim()
+      .slice(0, 160)
+    return {
+      visible: true,
+      ...(safeLen ? { length: safeLen } : {}),
+      ...(hint ? { hint } : {}),
+    }
+  }
+
+  const contextBlob = [
+    ...obs.dialogs.map((d) => d.title || ''),
+    ...obs.headings,
+    ...obs.alerts,
+    (obs.bodyTextSample || '').slice(0, 1500),
+  ].join(' ')
+  const otpRe =
+    /\b(otp|one[- ]time\s+(?:password|code|pin)|verification\s+code|verify\s+(?:your\s+)?(?:email|phone|mobile|number|account)|enter\s+(?:the\s+)?(?:\d[- ]?digit\s+)?code|resend\s+(?:otp|code))\b/i
+  const nonOtpRe =
+    /\b(captcha|security\s+code|re-?captcha|human|zip|postal|pin\s*code|cvv|cvc)\b/i
+  const explicitOtpPhraseRe = /\b(one[- ]time|otp|verification\s+code)\b/i
+  const excludedFieldRe =
+    /\b(email|password|name|phone|mobile|address|city|zip|postal|captcha|security\s+code|cvv|cvc)\b/i
+  const headingBlob = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].join(' ')
+  const contextMatchesOtp = otpRe.test(contextBlob)
+
+  for (const el of scopeEls) {
+    if (
+      el.role !== 'textbox' ||
+      el.widget === 'password' ||
+      el.widget === 'email' ||
+      el.widget === 'search'
+    ) {
+      continue
+    }
+    const elName = el.name || ''
+    if (excludedFieldRe.test(elName)) continue
+    const elMatchesOtp = otpRe.test(elName)
+    if (!elMatchesOtp && !contextMatchesOtp) continue
+
+    const blockedByNonOtp =
+      (nonOtpRe.test(elName) || nonOtpRe.test(headingBlob)) &&
+      !explicitOtpPhraseRe.test(`${elName} ${headingBlob}`)
+    if (blockedByNonOtp) continue
+
+    const maxLen = el.constraints?.maxLength
+    const safeLen =
+      typeof maxLen === 'number' && maxLen >= 4 && maxLen <= 10 ? maxLen : undefined
+    const hint = (obs.dialogs[0]?.title || obs.headings[0] || elName || '').trim().slice(0, 160)
+    return {
+      visible: true,
+      ...(safeLen ? { length: safeLen } : {}),
+      ...(hint ? { hint } : {}),
+    }
+  }
+
+  return { visible: false }
+}

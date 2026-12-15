@@ -1,0 +1,381 @@
+// Registration credential prompts, duplicate-email/password-policy recovery, and account capture.
+// Edit this file when changing registration prompts, dummy email rotation, or credential persistence.
+import crypto from 'node:crypto'
+import type { Page } from 'playwright'
+import type { AgentAction } from '@testing-agent/shared'
+import type { RunMemory } from '@testing-agent/ai'
+import type { Observation } from '../observe'
+import {
+  NON_AUTH_PATH_RE,
+  detectRegistrationCredentialError,
+  generateDummyRegEmail,
+  inferRegistrationRoleName,
+  isChangePasswordFormVisible,
+  isLoginPromptVisible,
+  isPasswordInputElement,
+} from './detectors'
+import { emitLiveFrame, hasVaultSecret, withPausedBudget } from './session'
+import {
+  isVerifiedAuthenticatedState,
+  type AuthControllerOptions,
+  type AuthControllerState,
+  type RegistrationErrorOutcome,
+} from './types'
+
+// --- Dummy Email Rotation ---
+
+/** Generates a disposable registration email that has not already been rejected in this run. */
+export function nextUniqueDummyEmail(rejectedRegEmails: Set<string>): string {
+  let candidate = generateDummyRegEmail()
+  let guard = 0
+  while (rejectedRegEmails.has(candidate.toLowerCase()) && guard < 10) {
+    candidate = generateDummyRegEmail()
+    guard++
+  }
+  return candidate
+}
+
+// --- Registration Prompt & Recovery ---
+
+/** Prompts the user for custom registration credentials (or dummy fallback) while pausing the run budget. */
+export async function promptForRegistrationCredsFlow(
+  opts: AuthControllerOptions,
+  state: AuthControllerState,
+  page: Page,
+  pendingNotes: string[],
+  customReason?: string
+): Promise<'provided' | 'dummy' | 'run_cancelled'> {
+  state.regState = 'prompting'
+  await emitLiveFrame(page, opts.onFrame)
+  const credRes = opts.hooks.onCredentialNeeded
+    ? await withPausedBudget(opts.budget, () =>
+      opts.hooks.onCredentialNeeded!({
+        requestId: crypto.randomUUID(),
+        runId: opts.runId,
+        runNumber: opts.runNumber,
+        taskTitle: opts.taskTitle,
+        websiteId: opts.websiteId || '',
+        websiteName: opts.websiteName || 'Target Website',
+        purpose: 'registration',
+        mode: 'input',
+        allowSkipToDummy: true,
+        savedCredentials: [],
+        reason:
+          customReason ||
+          'Enter email and password to register with your own account (saved after signup succeeds), or skip to use dummy details.',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        ttlMs: 60_000,
+      })
+    )
+    : { ok: false, useDummy: true }
+
+  if (await opts.hooks.shouldCancel?.()) {
+    return 'run_cancelled'
+  }
+  if (credRes?.ok) {
+    const u = (credRes.username || '').trim()
+    const p = credRes.password || state.regCapture.password || ''
+    state.regState = 'provided'
+    state.usedDummyRegistration = false
+    state.activeRegEmail = u
+    state.regCapture.email = u
+    if (p) state.regCapture.password = p
+    state.regCapture.sawRegRoute = true
+    if (u) opts.vault.set('reg.username', u)
+    if (p) opts.vault.set('reg.password', p)
+    pendingNotes.push(
+      `REGISTRATION CREDENTIALS READY (email: ${state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+    )
+    return 'provided'
+  }
+  const dummyEmail = nextUniqueDummyEmail(state.rejectedRegEmails)
+  const dummyPwd = state.regCapture.password || 'QaPass123!'
+  state.regState = 'dummy'
+  state.usedDummyRegistration = true
+  state.activeRegEmail = dummyEmail
+  state.regCapture.email = dummyEmail
+  state.regCapture.password = dummyPwd
+  state.regCapture.sawRegRoute = true
+  opts.vault.set('reg.username', dummyEmail)
+  opts.vault.set('reg.password', dummyPwd)
+  pendingNotes.push(
+    `User skipped custom registration credentials. Proceed with unique dummy email "${dummyEmail}" (or valueRef "secret:reg.username") and strong password "${dummyPwd}" (or valueRef "secret:reg.password").`
+  )
+  return 'dummy'
+}
+
+/** Handles registration password-policy or duplicate-email errors by re-prompting or rotating dummy vault values. */
+export async function handleRegistrationCredentialErrorFlow(
+  opts: AuthControllerOptions,
+  state: AuthControllerState,
+  obs: Observation,
+  siteErrors?: string[],
+  page?: Page
+): Promise<RegistrationErrorOutcome> {
+  const detected = detectRegistrationCredentialError(obs, siteErrors)
+  if (!detected) {
+    return { handled: false }
+  }
+
+  const vaultRegEmail = hasVaultSecret(opts.vault, 'reg.username')
+    ? opts.vault.resolve('{{secret:reg.username}}').trim()
+    : ''
+  const currentRegEmail = (state.regCapture.email || state.activeRegEmail || vaultRegEmail || '').trim()
+
+  if (detected.field === 'password') {
+    if (!state.usedDummyRegistration && opts.hooks.onCredentialNeeded) {
+      state.regState = 'prompting'
+      if (page) await emitLiveFrame(page, opts.onFrame)
+      const credRes = await withPausedBudget(opts.budget, () =>
+        opts.hooks.onCredentialNeeded!({
+          requestId: crypto.randomUUID(),
+          runId: opts.runId,
+          runNumber: opts.runNumber,
+          taskTitle: opts.taskTitle,
+          websiteId: opts.websiteId || '',
+          websiteName: opts.websiteName || 'Target Website',
+          purpose: 'registration',
+          mode: 'input',
+          allowSkipToDummy: true,
+          savedCredentials: [],
+          reason: `Website error: "${detected.error}". Please enter a password that meets the website requirements.`,
+          siteError: detected.error,
+          rejectedField: 'password',
+          ...(currentRegEmail ? { prefillEmail: currentRegEmail } : {}),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          ttlMs: 60_000,
+        })
+      )
+      if (await opts.hooks.shouldCancel?.()) {
+        return {
+          handled: true,
+          field: 'password',
+          error: detected.error,
+          formattedError: detected.error,
+          cancelledRun: true,
+        }
+      }
+      if (credRes?.ok && credRes.password) {
+        const u = (credRes.username || currentRegEmail || '').trim()
+        const p = credRes.password
+        state.regState = 'provided'
+        state.usedDummyRegistration = false
+        if (u) {
+          state.activeRegEmail = u
+          state.regCapture.email = u
+          opts.vault.set('reg.username', u)
+        }
+        state.regCapture.password = p
+        state.regCapture.sawRegRoute = true
+        opts.vault.set('reg.password', p)
+        return {
+          handled: true,
+          field: 'password',
+          error: detected.error,
+          formattedError: detected.error,
+          ...(u ? { newEmail: u } : {}),
+          newPassword: p,
+          note: `Registration password was updated ([secret]) to fix Website error: "${detected.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`,
+        }
+      }
+      state.usedDummyRegistration = true
+    }
+
+    const strongCandidates = ['QaTest!9xK2#mP', 'QaReg#8vL4!wZ9']
+    const currentPwd = state.regCapture.password || ''
+    const strongPwd =
+      strongCandidates.find((c) => c !== currentPwd) ||
+      `QaTest!9xK2#mP${Math.floor(10 + Math.random() * 89)}`
+    state.regState = 'dummy'
+    state.usedDummyRegistration = true
+    state.regCapture.password = strongPwd
+    state.regCapture.sawRegRoute = true
+    opts.vault.set('reg.password', strongPwd)
+    return {
+      handled: true,
+      field: 'password',
+      error: detected.error,
+      formattedError: detected.error,
+      newPassword: strongPwd,
+      note: `Registration password was updated ([secret]) to fix Website error: "${detected.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`,
+    }
+  }
+
+  const oldEmail = currentRegEmail.toLowerCase()
+  if (oldEmail) {
+    state.rejectedRegEmails.add(oldEmail)
+  }
+
+  if (!state.usedDummyRegistration && opts.hooks.onCredentialNeeded) {
+    state.regState = 'prompting'
+    if (page) await emitLiveFrame(page, opts.onFrame)
+    const credRes = await withPausedBudget(opts.budget, () =>
+      opts.hooks.onCredentialNeeded!({
+        requestId: crypto.randomUUID(),
+        runId: opts.runId,
+        runNumber: opts.runNumber,
+        taskTitle: opts.taskTitle,
+        websiteId: opts.websiteId || '',
+        websiteName: opts.websiteName || 'Target Website',
+        purpose: 'registration',
+        mode: 'input',
+        allowSkipToDummy: true,
+        savedCredentials: [],
+        reason:
+          "That email is already registered on this site. Please enter a different email address or click 'Use dummy'.",
+        siteError: detected.error,
+        rejectedField: 'email',
+        ...(currentRegEmail ? { rejectedEmail: currentRegEmail } : {}),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        ttlMs: 60_000,
+      })
+    )
+    if (await opts.hooks.shouldCancel?.()) {
+      return {
+        handled: true,
+        field: 'email',
+        error: detected.error,
+        formattedError: detected.error,
+        cancelledRun: true,
+      }
+    }
+    if (credRes?.ok && credRes.username?.trim()) {
+      const u = credRes.username.trim()
+      const p = credRes.password || state.regCapture.password || ''
+      state.regState = 'provided'
+      state.usedDummyRegistration = false
+      state.activeRegEmail = u
+      state.regCapture.email = u
+      if (p) state.regCapture.password = p
+      state.regCapture.sawRegRoute = true
+      opts.vault.set('reg.username', u)
+      if (p) opts.vault.set('reg.password', p)
+      return {
+        handled: true,
+        field: 'email',
+        error: detected.error,
+        formattedError: detected.error,
+        newEmail: u,
+        note: `Website error: "${detected.error}". Updated REGISTRATION CREDENTIALS READY (new email: ${u}). Re-fill the Email field with valueRef "secret:reg.username" and click Preview / Register.`,
+      }
+    }
+    state.usedDummyRegistration = true
+  }
+
+  const freshEmail = nextUniqueDummyEmail(state.rejectedRegEmails)
+  const pwd = state.regCapture.password || 'QaPass123!'
+  state.regState = 'dummy'
+  state.usedDummyRegistration = true
+  state.activeRegEmail = freshEmail
+  state.regCapture.email = freshEmail
+  state.regCapture.password = pwd
+  state.regCapture.sawRegRoute = true
+  opts.vault.set('reg.username', freshEmail)
+  opts.vault.set('reg.password', pwd)
+  return {
+    handled: true,
+    field: 'email',
+    error: detected.error,
+    formattedError: detected.error,
+    newEmail: freshEmail,
+    note: `Website error: "${detected.error}". Rotated registration email to fresh unique email "${freshEmail}" (also updated in "secret:reg.username"). Re-fill the Email field with "${freshEmail}" and click Preview / Register.`,
+  }
+}
+
+// --- Registration Credential Capture ---
+
+/** Captures plaintext email/username/password filled on registration screens so custom accounts can be saved on success. */
+export function captureRegistrationFillFlow(
+  opts: AuthControllerOptions,
+  state: AuthControllerState,
+  obs: Observation,
+  action: AgentAction,
+  targetEl?: Observation['elements'][number]
+): void {
+  if (
+    action.type !== 'fill' ||
+    typeof action.value !== 'string' ||
+    !action.value.trim() ||
+    isVerifiedAuthenticatedState(state) ||
+    NON_AUTH_PATH_RE.test(obs.pathname || '') ||
+    isChangePasswordFormVisible(obs) ||
+    isLoginPromptVisible(obs)
+  ) {
+    return
+  }
+  const visiblePwdInputs = obs.elements.filter(isPasswordInputElement).length
+  const isRegRouteNow = /regist|sign[-_]?up|join|create[-_]?account/i.test(obs.pathname || '')
+  const isRegDialogNow = obs.dialogs.some((d) =>
+    /regist|sign[-_]?up|join|create\s*account/i.test(d.title || '')
+  )
+  const elName = targetEl?.name || ''
+  const isConfirmPwdField = /confirm\s*password/i.test(elName)
+  if (isRegRouteNow || isRegDialogNow || visiblePwdInputs >= 2 || isConfirmPwdField) {
+    if (isRegRouteNow || isRegDialogNow) state.regCapture.sawRegRoute = true
+    if (targetEl?.widget === 'email' || /email/i.test(elName)) {
+      const freshEmail = action.value.trim()
+      state.regCapture.email = freshEmail
+      if (freshEmail.includes('@')) {
+        state.triedRegEmails.add(freshEmail.toLowerCase())
+      }
+      if (!action.valueRef && freshEmail.includes('@')) {
+        state.activeRegEmail = freshEmail
+        opts.vault.set('reg.username', freshEmail)
+      }
+    } else if (/user\s*name/i.test(elName)) {
+      state.regCapture.username = action.value.trim()
+    }
+    if (targetEl?.widget === 'password' || /password/i.test(elName)) {
+      state.regCapture.password = action.value
+      if (/confirm/i.test(elName)) {
+        state.regCapture.sawConfirmPassword = true
+      }
+    }
+  }
+}
+
+/** Emits `onRegistrationCredentialsCaptured` once a custom registration succeeds and caches credentials in `active.*`. */
+export async function maybeEmitCapturedRegistrationFlow(
+  opts: AuthControllerOptions,
+  state: AuthControllerState,
+  memory: RunMemory,
+  sourceUrl: string,
+  pageTitle: string
+): Promise<void> {
+  if (
+    isVerifiedAuthenticatedState(state) ||
+    state.regState === 'dummy' ||
+    state.usedDummyRegistration ||
+    !memory.hasSubmittedForm ||
+    state.regCapture.saved ||
+    !(state.regCapture.sawRegRoute || state.regCapture.sawConfirmPassword) ||
+    !state.regCapture.password ||
+    !(state.regCapture.email || state.regCapture.username)
+  ) {
+    return
+  }
+  if (state.regState !== 'provided') {
+    state.usedDummyRegistration = true
+    return
+  }
+  const capturedUsername = state.regCapture.email || state.regCapture.username
+  if (!state.hasRegistrationGoal && /^qa\.reg\./i.test(capturedUsername)) {
+    return
+  }
+  state.regCapture.saved = true
+  state.regState = 'completed'
+  opts.vault.set('active.username', capturedUsername)
+  opts.vault.set('active.password', state.regCapture.password)
+  state.activeLoginLabel = capturedUsername
+  const roleName = inferRegistrationRoleName(opts.goal, sourceUrl, pageTitle)
+  try {
+    await opts.hooks.onRegistrationCredentialsCaptured?.({
+      username: capturedUsername,
+      password: state.regCapture.password,
+      roleName,
+      sourceUrl,
+    })
+  } catch {
+    // Keep autonomous run resilient if credential persistence fails
+  }
+}
