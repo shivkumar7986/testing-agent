@@ -314,6 +314,232 @@ const CONTACT_NEWSLETTER_FORM_RE =
   /\b(get\s+in\s+touch|contact(?:\s+us|\s+form)?|newsletter|subscribe)\b/i
 const UPLOAD_ERR_RE =
   /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required|minimum\s+\d+\s+(?:image|photo|file)|at\s+least\s+\d+\s+(?:image|photo|file)|(?:image|photo|file)s?\s+(?:are|is)\s+required/i
+const EXPLICIT_UPLOAD_REQ_RUNNER_RE =
+  /\b(?:upload(?:ed|ing)?|attach(?:ed|ing)?)\s+(?:an?\s+|the\s+|new\s+|at\s+least\s+\d+\s+)?(?:image|photo|picture|avatar|thumbnail|cover|banner|file|pdf|resume|document)s?\b|\b(?:with|and)\s+(?:an?\s+)?uploaded\s+(?:image|photo|picture|file|pdf|resume|document)\b/i
+const NON_PASSIVE_CONTENT_ITEM_RE =
+  /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|shortcode|embed|delete(?:d|ion)?|remove(?:d|al)?|upload(?:ed|ing)?|log\s*out|sign\s*out)\b/i
+const INTERACTIVE_CONTENT_TITLE_RE =
+  /\b(sort|filter|search|paginat\w*|per[- ]?page|tabs?|accordions?|modal|dialog|edit|update)\b/i
+const POSITIVE_VERIFY_CLAIM_RE =
+  /\b(verif(?:y|ied|ying)|confirm(?:ed|ing)?|appear(?:s|ed|ing)?|visible|displayed|listed|shown|present|persisted|found)\b/i
+const NEGATIVE_VERIFY_CLAIM_RE =
+  /\b(not\s+(?:found|visible|displayed|present|appear(?:ing)?|verified)|could\s+not\s+(?:find|verify|confirm)|unable\s+to\s+(?:find|verify|confirm)|missing\s+from|did\s+not\s+appear|failed\s+to\s+(?:appear|verify)|never\s+appeared)\b/i
+const GENERIC_ENTITY_VALUES = new Set([
+  'published',
+  'unpublished',
+  'draft',
+  'active',
+  'inactive',
+  'enabled',
+  'disabled',
+  'pending',
+  'approved',
+  'rejected',
+  'archived',
+  'public',
+  'private',
+  'true',
+  'false',
+  'none',
+  'other',
+  'default',
+  'select',
+  'please select',
+  'choose',
+  'admin',
+  'user',
+  'member',
+  'test',
+  'demo',
+  'sample',
+  'example',
+  'general',
+  'all',
+])
+const TITLE_STOP_WORDS = new Set([
+  'verify',
+  'check',
+  'confirm',
+  'ensure',
+  'validate',
+  'test',
+  'page',
+  'item',
+  'that',
+  'with',
+  'from',
+  'this',
+  'newly',
+  'appears',
+  'appear',
+  'displays',
+  'displayed',
+  'visible',
+  'shown',
+])
+
+/** Returns true when a non-secret filled/selected value is distinctive enough to serve as DOM proof of a created entity. */
+function isMeaningfulCreatedValue(raw: string): boolean {
+  const val = raw.trim()
+  if (val.length < 4 || val.length > 120) return false
+  if (val === '[secret]') return false
+  if (/^\d+$/.test(val)) return false
+  return !GENERIC_ENTITY_VALUES.has(val.toLowerCase())
+}
+
+/** Collects rendered non-input text and element labels from an observation for strict DOM content verification. */
+function buildRenderedPageText(obs: Observation): string {
+  const parts: string[] = [
+    obs.title || '',
+    ...obs.headings,
+    ...obs.alerts,
+    obs.bodyTextSample || '',
+  ]
+  for (const el of obs.elements) {
+    // Skip editable inputs so unsubmitted form values never count as rendered page proof
+    if (el.role === 'textbox' || el.role === 'combobox') continue
+    if (el.name) parts.push(el.name)
+    if (el.rowContext) parts.push(el.rowContext)
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+interface PassiveContentCheckInput {
+  item: TestScope['items'][number]
+  itemIndex: number
+  scopeItems: TestScope['items']
+  obs: Observation
+  decision: AgentDecision
+  finishSummary: string
+  hasSucceededFormSubmit: boolean
+  submittedValues: string[]
+  renderedPageText: string
+  hasVisibleError: boolean
+  hasItemServerError: boolean
+  hasOwnNonMet: boolean
+}
+
+/** Checks all 4 strict guards before passively passing a read-only `content` item on `finish` via real DOM proof. */
+function hasPassiveContentEvidenceOnPage(
+  input: PassiveContentCheckInput
+): { matched: true; matchedValue: string } | { matched: false } {
+  const {
+    item,
+    itemIndex,
+    scopeItems,
+    obs,
+    decision,
+    finishSummary,
+    hasSucceededFormSubmit,
+    submittedValues,
+    renderedPageText,
+    hasVisibleError,
+    hasItemServerError,
+    hasOwnNonMet,
+  } = input
+
+  // Guard 1: ONLY read-only kind="content" items that are open, error-free, and non-interactive/non-upload
+  if (inferItemKind(item) !== 'content') return { matched: false }
+  if (item.risk !== 'safe') return { matched: false }
+  if (item.status !== 'pending' && item.status !== 'in_progress') return { matched: false }
+  if ((item.evidenceStepIds?.length ?? 0) > 0) return { matched: false }
+  if (hasVisibleError || hasItemServerError || hasOwnNonMet) return { matched: false }
+  // Do not treat an open form modal as a verified post-submit list/detail view
+  if (obs.dialogs.length > 0 && obs.forms.length > 0) return { matched: false }
+  if (
+    item.area === 'search_filter_sort' ||
+    item.area === 'pagination' ||
+    item.area === 'tabs_accordions' ||
+    item.area === 'overlays'
+  ) {
+    return { matched: false }
+  }
+  const itemBlob = `${item.title} ${item.scenarios.join(' ')}`
+  if (
+    EXPLICIT_UPLOAD_REQ_RUNNER_RE.test(itemBlob) ||
+    NON_PASSIVE_CONTENT_ITEM_RE.test(itemBlob) ||
+    INTERACTIVE_CONTENT_TITLE_RE.test(item.title)
+  ) {
+    return { matched: false }
+  }
+
+  // Guard 2: Prior form_submit succeeded, and the nearest preceding form_submit item (if any) passed
+  if (!hasSucceededFormSubmit) return { matched: false }
+  for (let idx = itemIndex - 1; idx >= 0; idx--) {
+    if (inferItemKind(scopeItems[idx]) === 'form_submit') {
+      if (scopeItems[idx].status !== 'passed') return { matched: false }
+      break
+    }
+  }
+
+  // Guard 4 (strict DOM proof): At least one submitted created entity value appears in rendered page text/labels
+  if (!renderedPageText || submittedValues.length === 0) return { matched: false }
+  const candidates = [...submittedValues].reverse().sort((a, b) => b.length - a.length)
+  const matchedValue = candidates.find((val) => {
+    const normVal = val.replace(/\s+/g, ' ').trim().toLowerCase()
+    return normVal.length >= 4 && renderedPageText.includes(normVal)
+  })
+  if (!matchedValue) return { matched: false }
+
+  // Guard 3: Model marked this item passed in itemUpdates OR explicitly claimed verification on this page
+  const markedPassedInUpdates = decision.itemUpdates.some(
+    (u) => u.itemId === item.id && u.status === 'passed'
+  )
+  if (markedPassedInUpdates) {
+    return { matched: true, matchedValue }
+  }
+
+  const claimText = `${decision.thought || ''} ${finishSummary}`.trim()
+  if (!claimText || NEGATIVE_VERIFY_CLAIM_RE.test(claimText) || !POSITIVE_VERIFY_CLAIM_RE.test(claimText)) {
+    return { matched: false }
+  }
+
+  const claimLower = claimText.toLowerCase()
+  const normMatched = matchedValue.replace(/\s+/g, ' ').trim().toLowerCase()
+  const mentionsItemOrValue =
+    decision.checklistItemId === item.id ||
+    claimLower.includes(item.id.toLowerCase()) ||
+    claimLower.includes(normMatched) ||
+    item.title
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .some((w) => w.length >= 4 && !TITLE_STOP_WORDS.has(w) && claimLower.includes(w))
+
+  if (!mentionsItemOrValue) return { matched: false }
+  return { matched: true, matchedValue }
+}
+
+/** Formats an actionable per-item reason explaining why an open checklist item blocked `finish`. */
+function describeOpenItemForFinishRejection(
+  item: TestScope['items'][number],
+  reach: {
+    allAttributedNonMet: boolean
+    stats?: { met: number; nonMet: number; lastNonMetDetail?: string; lastBlockedReason?: string }
+  }
+): string {
+  const kind = inferItemKind(item)
+  const evidenceCount = item.evidenceStepIds?.length ?? 0
+  if (reach.stats?.lastBlockedReason) {
+    return `${item.id} (${item.title}) was blocked (${reach.stats.lastBlockedReason}) — try an alternate route/control or mark it "blocked" with that reason before calling finish`
+  }
+  if (reach.allAttributedNonMet) {
+    const detail = reach.stats?.lastNonMetDetail || 'last attributed step was not met'
+    return `${item.id} (${item.title}) has no passing step yet (${detail}) — retry/verify it or mark it "failed"/"blocked" with that reason before calling finish`
+  }
+  if (kind === 'content' && evidenceCount === 0) {
+    return `${item.id} (${item.title}) has no verified evidence on the current page yet — navigate/scroll to confirm it or update its status before calling finish`
+  }
+  if (kind === 'form_submit') {
+    return `${item.id} (${item.title}) has not been submitted and verified yet — complete submission or mark it "failed"/"blocked" before calling finish`
+  }
+  if (kind === 'form_validation') {
+    return `${item.id} (${item.title}) has no completed validation check yet — run standardChecks or trigger validation feedback before calling finish`
+  }
+  if (evidenceCount === 0) {
+    return `${item.id} (${item.title}) has not been attempted yet — take a concrete action to verify it or mark it "blocked"/"skipped" with a reason before calling finish`
+  }
+  return `${item.id} (${item.title}) is still ${item.status} without a confirmed pass — verify it or update its status before calling finish`
+}
 
 /** Returns true if a detected form is an unrelated footer/contact/newsletter utility form outside the task goal. */
 async function isUtilityOrFooterForm(
@@ -466,6 +692,10 @@ export async function runAutonomous(
   const origin = new URL(opts.policy.baseUrl).origin
   const pendingCreatedRecordDrafts = new Set<string>()
   const createdRecordHints = new Set<string>()
+  const pendingSubmittedEntityValues = new Map<string, string>()
+  const submittedEntityValues = new Set<string>()
+  let lastMetFormSubmitStepId: string | undefined
+  const lastMetStepByPath = new Map<string, string>()
   let hasCreatedRecordInRun = false
   let lastDeleteTargetedCreatedRecord = false
   const actionPolicy = new ActionPolicy(
@@ -676,8 +906,6 @@ export async function runAutonomous(
       string,
       { met: number; nonMet: number; lastNonMetDetail?: string; lastBlockedReason?: string }
     >()
-    const EXPLICIT_UPLOAD_REQ_RUNNER_RE =
-      /\b(?:upload(?:ed|ing)?|attach(?:ed|ing)?)\s+(?:an?\s+|the\s+|new\s+|at\s+least\s+\d+\s+)?(?:image|photo|picture|avatar|thumbnail|cover|banner|file|pdf|resume|document)s?\b|\b(?:with|and)\s+(?:an?\s+)?uploaded\s+(?:image|photo|picture|file|pdf|resume|document)\b/i
     const INTERACTIVE_OR_FRONTEND_ITEM_RE =
       /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site))\b/i
     // Guard against false-pass checklist items when all attributed steps failed or a required upload never ran
@@ -817,8 +1045,14 @@ export async function runAutonomous(
         passedItem &&
         !pendingNotes.some((n) => n.includes('Final form submission already succeeded'))
       ) {
+        const remainingOpen = memory.scope.items.filter(
+          (i) => i.status === 'pending' || i.status === 'in_progress'
+        )
+        // Avoid contradicting a finish-rejection hint when non-submit verification items remain open
         pendingNotes.push(
-          `Final form submission already succeeded (${passedItem.id} passed). Do NOT re-open the modal or submit any other form — finish the run now.`
+          remainingOpen.length > 0
+            ? `Final form submission already succeeded (${passedItem.id} passed). Do NOT re-open the modal or submit any other form — complete remaining open checklist item(s) (${remainingOpen.map((i) => `${i.id} "${i.title}"`).join(', ')}) before calling finish.`
+            : `Final form submission already succeeded (${passedItem.id} passed). Do NOT re-open the modal or submit any other form — finish the run now.`
         )
       }
     }
@@ -1324,6 +1558,12 @@ export async function runAutonomous(
             item.area !== 'overlays' &&
             item.area !== 'forms' &&
             !INTERACTIVE_OR_FRONTEND_ITEM_RE.test(itemBlobForReach)
+          const itemIdxForReach = memory.scope.items.findIndex((it) => it.id === item.id)
+          const hasPrecedingFormSubmit =
+            itemIdxForReach > 0 &&
+            memory.scope.items
+              .slice(0, itemIdxForReach)
+              .some((it) => inferItemKind(it) === 'form_submit')
           const contentPageReached =
             isPassiveReadOnlyContent &&
             !finishVisibleErr &&
@@ -1331,6 +1571,7 @@ export async function runAutonomous(
             (hasOwnMet ||
               delayedNavLanded ||
               (evidenceIds.length === 0 &&
+                !hasPrecedingFormSubmit &&
                 memory.scope.items.some(
                   (other) =>
                     other.id !== item.id &&
@@ -1354,6 +1595,52 @@ export async function runAutonomous(
         memory.applyItemUpdates(decision.itemUpdates, updateRejections, currentFormContainerSig)
 
         const acceptedPassItemIds = new Set<string>()
+        // Reconcile open read-only `content` items when a prior form_submit succeeded and DOM proof is visible now
+        const hasSucceededFormSubmit =
+          Boolean(lastMetFormSubmitStepId) ||
+          memory.scope.items.some(
+            (it) =>
+              inferItemKind(it) === 'form_submit' &&
+              it.status === 'passed' &&
+              (it.evidenceStepIds ?? []).some((sid) => stepOutcomeById.get(sid)?.verdict === 'met')
+          )
+        if (hasSucceededFormSubmit && submittedEntityValues.size > 0) {
+          const renderedPageText = buildRenderedPageText(obs)
+          const submittedValuesList = Array.from(submittedEntityValues)
+          const passiveEvidenceStepId =
+            lastMetStepByPath.get(currentPathAtFinish) ||
+            lastMetFormSubmitStepId ||
+            stepId
+          for (let idx = 0; idx < memory.scope.items.length; idx++) {
+            const item = memory.scope.items[idx]
+            if (item.status !== 'pending' && item.status !== 'in_progress') continue
+            const reach = getItemReachState(item)
+            const passiveCheck = hasPassiveContentEvidenceOnPage({
+              item,
+              itemIndex: idx,
+              scopeItems: memory.scope.items,
+              obs,
+              decision,
+              finishSummary: finishSummaryRaw,
+              hasSucceededFormSubmit,
+              submittedValues: submittedValuesList,
+              renderedPageText,
+              hasVisibleError: Boolean(finishVisibleErr),
+              hasItemServerError: Boolean(findItemServerError(item)),
+              hasOwnNonMet: reach.allAttributedNonMet || (reach.stats?.nonMet ?? 0) > 0,
+            })
+            if (passiveCheck.matched) {
+              const matchedPreview = opts.vault.scrub(passiveCheck.matchedValue)
+              memory.transition(item.id, 'passed', {
+                stepId: passiveEvidenceStepId,
+                reason: `Verified on current page — observed "${matchedPreview}" in rendered page content`,
+                force: true,
+              })
+              acceptedPassItemIds.add(item.id)
+            }
+          }
+        }
+
         for (const u of decision.itemUpdates) {
           if (u.status !== 'passed') continue
           const item = memory.item(u.itemId)
@@ -1385,8 +1672,13 @@ export async function runAutonomous(
         )
         if (open.length && finishRejections < 2 && budget.stepsLeft() > 1) {
           finishRejections++
-          const extra = remainingRejections.length ? ` Reason: ${remainingRejections.join(' ')}` : ''
-          const msg = `finish rejected: ${open.length} item(s) unresolved (${open.map((i) => i.id).join(', ')}). Test them now, or mark each failed/blocked with a specific reason why it could not be tested.${extra}`
+          const openDetails = open.map((item) =>
+            describeOpenItemForFinishRejection(item, getItemReachState(item))
+          )
+          const extra = remainingRejections.length
+            ? ` Rejected updates: ${remainingRejections.join(' ')}`
+            : ''
+          const msg = `FINISH REJECTED (do NOT call "finish" again until resolved): ${open.length} open item(s) remain — ${openDetails.join('; ')}.${extra} Take a concrete action now instead of repeating finish.`
           pendingNotes.push(msg)
           // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
           await hooks.onChecklist?.(memory.scope)
@@ -2341,6 +2633,10 @@ export async function runAutonomous(
             if (targetEl?.inDialog || currentObs.dialogs.length > 0) {
               filledFieldInDialog = true
             }
+            const isValidationStep = Boolean(
+              selectedItem && inferItemKind(selectedItem) === 'form_validation'
+            )
+            const fieldKey = targetSig || targetId || targetEl?.name || String(actionIdx)
             if (
               action.type === 'fill' &&
               typeof action.value === 'string' &&
@@ -2351,14 +2647,41 @@ export async function runAutonomous(
               !isPasswordInputElement(targetEl)
             ) {
               const trimmedVal = action.value.trim()
+              const fieldMeta = `${targetEl.name || ''} ${targetEl.actionHint || ''}`
               if (
                 trimmedVal.length >= 3 &&
                 trimmedVal.length <= 120 &&
                 /\b(title|name|slug|heading|album|video|post|article|subject|label)\b/i.test(
-                  `${targetEl.name || ''} ${targetEl.actionHint || ''}`
+                  fieldMeta
                 )
               ) {
                 pendingCreatedRecordDrafts.add(trimmedVal)
+              }
+              // Track non-secret filled values for strict post-submit DOM proof (skip negative validation steps)
+              if (
+                !isValidationStep &&
+                !/pass|pwd|otp|code|token|secret|cvv/i.test(fieldMeta) &&
+                !opts.vault.keyFor(action.value)
+              ) {
+                const scrubbedVal = opts.vault.scrub(action.value).trim()
+                if (isMeaningfulCreatedValue(scrubbedVal)) {
+                  pendingSubmittedEntityValues.set(fieldKey, scrubbedVal)
+                }
+              }
+            } else if (
+              action.type === 'select' &&
+              !isValidationStep &&
+              !isLoginPromptVisible(currentObs) &&
+              !isSearchOrFilterControl &&
+              typeof action.option === 'string'
+            ) {
+              const scrubbedOpt = opts.vault.scrub(action.option).trim()
+              const lowerOpt = scrubbedOpt.toLowerCase()
+              const isRunSpecificOption =
+                lowerOpt.includes(runDemoHandle.toLowerCase()) ||
+                Array.from(submittedEntityValues).some((v) => v.toLowerCase() === lowerOpt)
+              if (isMeaningfulCreatedValue(scrubbedOpt) && isRunSpecificOption) {
+                pendingSubmittedEntityValues.set(fieldKey, scrubbedOpt)
               }
             }
           }
@@ -2895,12 +3218,17 @@ export async function runAutonomous(
           containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
           label: submissionCtx?.submitLabel || 'Submit',
         })
+        lastMetFormSubmitStepId = stepId
         hasCreatedRecordInRun = true
         for (const draft of pendingCreatedRecordDrafts) {
           createdRecordHints.add(draft)
         }
+        for (const val of pendingSubmittedEntityValues.values()) {
+          submittedEntityValues.add(val)
+        }
         createdRecordHints.add(runDemoHandle)
         pendingCreatedRecordDrafts.clear()
+        pendingSubmittedEntityValues.clear()
         await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
       } else if (confirmedPostRegLoginInTurn) {
         memory.recordFormSubmission({
@@ -2908,7 +3236,27 @@ export async function runAutonomous(
           containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
           label: 'Register (verified via login)',
         })
+        lastMetFormSubmitStepId = stepId
+        for (const val of pendingSubmittedEntityValues.values()) {
+          submittedEntityValues.add(val)
+        }
+        pendingSubmittedEntityValues.clear()
         await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
+      } else if (
+        !regSubmitNeedsLoginVerify &&
+        !attemptedLoginClickInTurn &&
+        activeChecklistItem &&
+        inferItemKind(activeChecklistItem) === 'form_submit' &&
+        verify.verdict === 'met' &&
+        hasVerifiedSubmitEvidence &&
+        executedActions.some((a) => a.type === 'click' || a.type === 'press')
+      ) {
+        // Record submitted entity values even when a custom-labeled submit button bypassed submissionCtx heuristics
+        lastMetFormSubmitStepId = stepId
+        for (const val of pendingSubmittedEntityValues.values()) {
+          submittedEntityValues.add(val)
+        }
+        pendingSubmittedEntityValues.clear()
       }
 
       const inRegContextPost =
@@ -3334,6 +3682,9 @@ export async function runAutonomous(
         detail: verify.detail,
         url: post.url,
       })
+      if (executedActions.length > 0 && verify.verdict === 'met') {
+        lastMetStepByPath.set(normalizeRoutePath(post.url, post.url), stepId)
+      }
       if (decision.checklistItemId) {
         const prevStats = itemStepStats.get(decision.checklistItemId) ?? { met: 0, nonMet: 0 }
         if (executedActions.length > 0 && verify.verdict === 'met') {
