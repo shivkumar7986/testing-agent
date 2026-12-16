@@ -6,6 +6,7 @@ import { configsRouter } from './modules/configs/configs.routes'
 import { tasksRouter } from './modules/tasks/tasks.routes'
 import { runsRouter } from './modules/runs/runs.routes'
 import { reportsRouter } from './modules/reports/reports.routes'
+import { issuesRouter } from './modules/issues/issues.routes'
 import { providersRouter } from './modules/providers/providers.routes'
 import { dashboardRouter } from './modules/dashboard/dashboard.routes'
 import { miscRouter } from './modules/misc/misc.routes'
@@ -19,6 +20,7 @@ apiRouter.use('/', configsRouter)
 apiRouter.use('/tasks', tasksRouter)
 apiRouter.use('/', runsRouter)
 apiRouter.use('/', reportsRouter)
+apiRouter.use('/issues', issuesRouter)
 apiRouter.use('/providers', providersRouter)
 apiRouter.use('/dashboard', dashboardRouter)
 apiRouter.use('/', miscRouter)

@@ -18,6 +18,7 @@ import {
   isLoginPromptVisible,
   isOtpPromptVisible,
   isRegistrationPromptVisible,
+  type PasswordRejectionContext,
 } from './auth/detectors'
 import {
   captureRegistrationFillFlow,
@@ -29,6 +30,7 @@ import {
 import {
   attemptAutoLoginOnce,
   ensureActiveSecretReadyForAction,
+  fitSyntheticRegPasswordToPage,
   hasVaultSecret,
   promptForLoginCredsFlow,
   promptForOtpCodeFlow,
@@ -36,6 +38,7 @@ import {
 } from './auth/session'
 import {
   createInitialAuthState,
+  isSyntheticRegistrationPassword,
   isVerifiedAuthenticatedState,
   type AuthControllerOptions,
   type AuthControllerState,
@@ -49,6 +52,7 @@ import {
 // --- Re-exports (Backwards-Compatible Surface) ---
 
 export type { AuthControllerOptions, AuthPromptHooks, AuthState } from './auth/types'
+export type { PasswordRejectionContext } from './auth/detectors'
 export {
   DUPLICATE_EMAIL_ERROR_RE,
   INVALID_EMAIL_ERROR_RE,
@@ -60,14 +64,21 @@ export {
   formatSiteError,
   generateDummyRegEmail,
   hasVisibleLogoutControl,
+  hasVisiblePasswordInput,
   inferRegistrationRoleName,
   isChangePasswordFormVisible,
   isLoginPromptVisible,
   isOtpPromptVisible,
   isPasswordInputElement,
+  isPasswordPolicyRejection,
   isRegistrationPromptVisible,
 } from './auth/detectors'
 export { attemptAutoLoginOnce } from './auth/session'
+export {
+  buildSyntheticRegistrationPassword,
+  fitSyntheticPasswordToMaxLength,
+  getEffectivePasswordMaxLength,
+} from './auth/passwordFit'
 
 // --- AuthController State Machine ---
 
@@ -119,6 +130,11 @@ export class AuthController {
   /** Returns true while verifying a newly registered account via a follow-up login check. */
   get isPostRegLoginVerify(): boolean {
     return this.state.postRegLoginVerify
+  }
+
+  /** Returns true when the active registration password is auto-generated/dummy rather than user-provided. */
+  get isSyntheticRegPassword(): boolean {
+    return !this.state.postRegLoginVerify && isSyntheticRegistrationPassword(this.state)
   }
 
   /** Copies registration credentials into `login.*` and `active.*` vault keys and enters post-reg login verification mode. */
@@ -194,9 +210,10 @@ export class AuthController {
   async promptForRegistrationCreds(
     page: Page,
     pendingNotes: string[],
-    customReason?: string
+    customReason?: string,
+    obs?: Observation
   ): Promise<'provided' | 'dummy' | 'run_cancelled'> {
-    return promptForRegistrationCredsFlow(this.opts, this.state, page, pendingNotes, customReason)
+    return promptForRegistrationCredsFlow(this.opts, this.state, page, pendingNotes, customReason, obs)
   }
 
   /** Delegates to `detectDuplicateRegistrationEmailError` to surface duplicate/invalid email errors. */
@@ -207,9 +224,10 @@ export class AuthController {
   /** Delegates to `detectRegistrationCredentialError` to classify registration email vs. password errors. */
   detectRegistrationCredentialError(
     obs: Observation,
-    siteErrors?: string[]
+    siteErrors?: string[],
+    context?: Partial<PasswordRejectionContext>
   ): { field: 'email' | 'password'; error: string } | null {
-    return detectRegistrationCredentialError(obs, siteErrors)
+    return detectRegistrationCredentialError(obs, siteErrors, context)
   }
 
   /** Delegates to `extractVisibleFieldValidationError` to extract visible validation messages. */
@@ -221,9 +239,10 @@ export class AuthController {
   async handleRegistrationCredentialError(
     obs: Observation,
     siteErrors?: string[],
-    page?: Page
+    page?: Page,
+    context?: Partial<PasswordRejectionContext>
   ): Promise<RegistrationErrorOutcome> {
-    return handleRegistrationCredentialErrorFlow(this.opts, this.state, obs, siteErrors, page)
+    return handleRegistrationCredentialErrorFlow(this.opts, this.state, obs, siteErrors, page, context)
   }
 
   /** Backward-compatible wrapper delegating duplicate email recovery to `handleRegistrationCredentialError`. */
@@ -302,12 +321,14 @@ export class AuthController {
         regVisible &&
         (!this.isVerifiedAuthenticated || EXPLICIT_REG_ROUTE_RE.test(obs.pathname || ''))
       ) {
-        const outcome = await this.promptForRegistrationCreds(page, pendingNotes)
+        const outcome = await this.promptForRegistrationCreds(page, pendingNotes, undefined, obs)
         if (outcome === 'run_cancelled') return 'cancelled'
       } else if (this.state.regState === 'provided' && regVisible) {
         pendingNotes.push(
           `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
         )
+      } else if (this.state.regState === 'dummy' && regVisible) {
+        await fitSyntheticRegPasswordToPage(this.opts, this.state, page, obs)
       }
     }
 
@@ -410,15 +431,19 @@ export class AuthController {
     page: Page,
     purpose: 'login' | 'registration',
     reason: string | undefined,
-    pendingNotes: string[]
+    pendingNotes: string[],
+    obs?: Observation
   ): Promise<{ ok: boolean; summary: string; cancelledRun?: boolean; blockedReason?: string }> {
     if (purpose === 'registration') {
       if (this.state.regState === 'unknown') {
-        const outcome = await this.promptForRegistrationCreds(page, pendingNotes, reason)
+        const outcome = await this.promptForRegistrationCreds(page, pendingNotes, reason, obs)
         if (outcome === 'run_cancelled') {
           return { ok: false, summary: 'Cancelled', cancelledRun: true }
         }
       } else {
+        if (this.state.regState === 'dummy') {
+          await fitSyntheticRegPasswordToPage(this.opts, this.state, page, obs)
+        }
         pendingNotes.push(
           this.state.regState === 'provided'
             ? `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
@@ -511,18 +536,21 @@ export class AuthController {
   async ensureActiveSecretReady(
     page: Page,
     action: AgentAction,
-    pendingNotes: string[]
+    pendingNotes: string[],
+    obs?: Observation
   ): Promise<{ ok: boolean; cancelledRun?: boolean; blockedReason?: string }> {
     return ensureActiveSecretReadyForAction(
       this.opts,
       this.state,
       {
-        promptForRegistrationCreds: (p, notes) => this.promptForRegistrationCreds(p, notes),
+        promptForRegistrationCreds: (p, notes, curObs) =>
+          this.promptForRegistrationCreds(p, notes, undefined, curObs),
         promptForLoginCreds: (p, notes, reason) => this.promptForLoginCreds(p, notes, reason),
       },
       page,
       action,
-      pendingNotes
+      pendingNotes,
+      obs
     )
   }
 

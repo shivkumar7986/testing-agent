@@ -2,6 +2,7 @@
 // Edit this file when adding overview card fields, site telemetry metrics, or top-level report summary metadata.
 import { z } from 'zod'
 import { RunUsageSummarySchema } from './credits'
+import { IssueDeltaSummarySchema } from './issues'
 
 // --- Run Overview Schemas ---
 
@@ -102,6 +103,7 @@ export const ReportSummary = z
     overview: RunOverviewSummary.optional(),
     siteInfo: SiteInfoSummary.optional(),
     usage: RunUsageSummarySchema.optional(),
+    issueDelta: IssueDeltaSummarySchema.optional(),
   })
   // Preserve extra legacy or mode-specific keys stored inside Report.summary JSON
   .passthrough()

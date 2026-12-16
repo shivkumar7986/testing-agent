@@ -1,14 +1,19 @@
 'use client'
 
+// Task detail view displaying instructions, autonomous run history, and tracked issues panel.
+// Main entry point: TaskDetailPage.
 import React, { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Loader2, Play } from 'lucide-react'
-import { apiClient } from '@/lib/apiClient'
+import type { TrackedIssueDto } from '@testing-agent/shared'
+import { apiClient, fetchIssueTaskDraft } from '@/lib/apiClient'
 import { Pagination, TableRowsSelect } from '@/components/data/Pagination'
+import { IssuesListPanel } from '@/components/domain/IssuesListPanel'
 import type { PaginationMeta } from '@/lib/pagination'
 import type { Task } from '@/mocks/data/tasks.mock'
 import type { Run } from '@/mocks/data/runs.mock'
+import { useUIStore } from '@/stores/ui.store'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 
@@ -40,12 +45,14 @@ function formatTerminationReason(reason?: string | null, status?: string): strin
 
 export default function TaskDetailPage({ params }: { params: { id: string } }) {
   const router = useRouter()
+  const openFormDrawer = useUIStore((s) => s.openFormDrawer)
   const [task, setTask] = useState<Task | null>(null)
   const [loading, setLoading] = useState(true)
   const [editingPrompt, setEditingPrompt] = useState(false)
   const [draftPrompt, setDraftPrompt] = useState('')
   const [savingPrompt, setSavingPrompt] = useState(false)
   const [running, setRunning] = useState(false)
+  const [creatingIssueId, setCreatingIssueId] = useState<string | null>(null)
   const [runsPage, setRunsPage] = useState(1)
   const [runsLimit, setRunsLimit] = useState(10)
   const [taskRuns, setTaskRuns] = useState<Run[]>([])
@@ -146,6 +153,20 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
       toast.error(err?.message || 'Failed to update task instructions')
     } finally {
       setSavingPrompt(false)
+    }
+  }
+
+  // Fetches a verification task draft for the selected issue and opens the Create Task drawer.
+  async function handleCreateTaskFromIssue(issue: TrackedIssueDto) {
+    if (creatingIssueId) return
+    setCreatingIssueId(issue.id)
+    try {
+      const draft = await fetchIssueTaskDraft(issue.id)
+      openFormDrawer('create-task', { initialDraft: draft })
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to prepare verification task draft')
+    } finally {
+      setCreatingIssueId(null)
     }
   }
 
@@ -328,6 +349,13 @@ export default function TaskDetailPage({ params }: { params: { id: string } }) {
           </div>
         )}
       </section>
+
+      <IssuesListPanel
+        taskId={task.id}
+        websiteId={task.websiteId}
+        onCreateTaskFromIssue={handleCreateTaskFromIssue}
+        creatingIssueId={creatingIssueId}
+      />
     </div>
   )
 }

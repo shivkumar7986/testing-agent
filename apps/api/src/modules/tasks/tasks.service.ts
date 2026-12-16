@@ -9,6 +9,32 @@ import { buildGeminiProviderFromRow, resolveEffectiveGeminiKeys } from '../provi
 const goalSuggestCache = new Map<string, { suggestion: string; source: 'ai' | 'fallback'; ts: number }>()
 const GOAL_SUGGEST_TTL_MS = 5 * 60_000
 
+// Verifies an optional sourceIssueId exists and belongs to the target website.
+async function resolveValidatedSourceIssueId(
+  rawSourceIssueId: unknown,
+  websiteId: string
+): Promise<string | null> {
+  if (typeof rawSourceIssueId !== 'string') return null
+  const sourceIssueId = rawSourceIssueId.trim()
+  if (!sourceIssueId) return null
+
+  const issue = await prisma.trackedIssue.findUnique({
+    where: { id: sourceIssueId },
+    select: { id: true, websiteId: true },
+  })
+  if (!issue) {
+    throw new AppError(404, 'ISSUE_NOT_FOUND', 'Source tracked issue not found')
+  }
+  if (issue.websiteId !== websiteId) {
+    throw new AppError(
+      400,
+      'ISSUE_WEBSITE_MISMATCH',
+      'Source tracked issue does not belong to the selected website'
+    )
+  }
+  return issue.id
+}
+
 export const tasksService = {
   async list(filters: {
     websiteId?: string
@@ -56,6 +82,7 @@ export const tasksService = {
 
     const items = tasks.map((t) => ({
       ...t,
+      sourceIssueId: t.sourceIssueId ?? null,
       websiteName: t.website.name,
       lastRunId: t.runs[0]?.id ?? null,
       lastRunPassRate: t.runs[0]?.report?.passRate ?? null,
@@ -73,7 +100,7 @@ export const tasksService = {
       },
     })
     if (!task) throw new AppError(404, 'NOT_FOUND', 'Task not found')
-    return { ...task, websiteName: task.website.name }
+    return { ...task, sourceIssueId: task.sourceIssueId ?? null, websiteName: task.website.name }
   },
 
   async create(input: any, actor: { sub: string; name: string; role: string }) {
@@ -85,6 +112,8 @@ export const tasksService = {
     if (config.website.status === 'archived') {
       throw new AppError(400, 'WEBSITE_ARCHIVED', 'Cannot create tasks for an archived website')
     }
+
+    const sourceIssueId = await resolveValidatedSourceIssueId(input.sourceIssueId, input.websiteId)
 
     let mappedProvider: 'ollama' | 'gemini' | undefined =
       input.providerKind || (input.engine === 'gemini' ? 'gemini' : input.engine === 'ollama' ? 'ollama' : undefined)
@@ -129,6 +158,7 @@ export const tasksService = {
         priority: mappedPriority,
         tags: input.tags ?? [],
         mode: 'autonomous',
+        sourceIssueId,
         ...(input.autonomousConfig
           ? { autonomousConfig: { ...input.autonomousConfig, goal: effectivePrompt } }
           : {}),
@@ -148,7 +178,7 @@ export const tasksService = {
       },
     })
 
-    return { ...task, websiteName: task.website.name }
+    return { ...task, sourceIssueId: task.sourceIssueId ?? null, websiteName: task.website.name }
   },
 
   async update(
@@ -181,7 +211,7 @@ export const tasksService = {
       },
     })
 
-    return { ...updated, websiteName: updated.website.name }
+    return { ...updated, sourceIssueId: updated.sourceIssueId ?? null, websiteName: updated.website.name }
   },
 
   async clone(id: string, actor: { sub: string; name: string; role: string }) {

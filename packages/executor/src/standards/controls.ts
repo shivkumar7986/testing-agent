@@ -8,6 +8,7 @@ import {
   type BaselineContext,
   type CheckboxControl,
   type FormField,
+  type ProbeIdentity,
   type RestampItem,
   type SelectControl,
 } from './types'
@@ -126,15 +127,35 @@ export async function readVisiblePageError(page: Page): Promise<string | null> {
 
 /** Re-applies `[data-std-id]` handles using fallback selectors after a framework re-render or reload. */
 export async function restampStdControls(page: Page, controls: RestampItem[]): Promise<void> {
-  await page
-    .evaluate((list) => {
-      for (const item of list) {
-        if (!item.fallbackSelector || item.fallbackSelector.includes(':has-text(')) continue
-        const node = document.querySelector(item.fallbackSelector)
-        if (node) node.setAttribute('data-std-id', item.stdId)
-      }
-    }, controls)
-    .catch(() => {})
+  const cssItems = controls.filter(
+    (item) => Boolean(item.fallbackSelector) && !item.fallbackSelector.includes(':has-text(')
+  )
+  const textItems = controls.filter(
+    (item) => Boolean(item.fallbackSelector) && item.fallbackSelector.includes(':has-text(')
+  )
+
+  if (cssItems.length > 0) {
+    await page
+      .evaluate((list) => {
+        for (const item of list) {
+          const node = document.querySelector(item.fallbackSelector)
+          if (node) node.setAttribute('data-std-id', item.stdId)
+        }
+      }, cssItems)
+      .catch(() => {})
+  }
+
+  // Re-stamp Playwright `:has-text(...)` fallback selectors (e.g., wizard Next/Continue buttons)
+  for (const item of textItems) {
+    await page
+      .locator(item.fallbackSelector)
+      .locator('visible=true')
+      .first()
+      .evaluate((el, stdId) => {
+        el.setAttribute('data-std-id', stdId)
+      }, item.stdId)
+      .catch(() => {})
+  }
 }
 
 /** Checks that the inspected form remains mounted and visible, re-stamping `[data-std-id]` handles if needed. */
@@ -190,19 +211,123 @@ export async function dismissAlertPopup(page: Page): Promise<void> {
   await page.waitForTimeout(150).catch(() => {})
 }
 
-// --- Baseline Data Population ---
+// --- Password Field Pairing ---
 
-/** Generates a realistic, constraint-compliant dummy value tailored to a `FormField`'s kind and limits. */
-export function dummyForField(f: FormField): string {
+const OLD_PASSWORD_RE = /\b(?:old|current|existing)\s+password\b/i
+
+const CONFIRM_PASSWORD_RE =
+  /\b(?:confirm(?:ation)?|re\s*enter|re\s*type|repeat|verify|again|c\s*pass(?:word)?|c\s*pwd|re\s*pass(?:word)?|pass(?:word)?\s*2|pwd\s*2)\b/i
+
+/** Normalizes camelCase, underscores, and hyphens from a field's label, placeholder, and fallback selector. */
+function fieldMetadataText(f: FormField): string {
+  const raw = `${f.labelName} ${f.placeholderText || ''} ${f.fallbackSelector}`
+  return raw.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ')
+}
+
+/** Returns true if a password field asks for the user's existing/current password (e.g. change-password forms). */
+export function isOldPasswordField(f: FormField): boolean {
+  if (f.kind !== 'password') return false
+  return OLD_PASSWORD_RE.test(fieldMetadataText(f))
+}
+
+/** Returns true if a password field is a confirmation input (Confirm / Re-enter / Retype Password). */
+export function isConfirmPasswordField(f: FormField): boolean {
+  if (f.kind !== 'password' || isOldPasswordField(f)) return false
+  return CONFIRM_PASSWORD_RE.test(fieldMetadataText(f))
+}
+
+/** Pairs a primary password input with its companion confirm-password field (or vice versa) in the same form. */
+export function findCompanionPasswordField(
+  target: FormField,
+  passwordFields: FormField[]
+): FormField | null {
+  if (target.kind !== 'password' || isOldPasswordField(target)) return null
+  const activePwdFields = passwordFields.filter((f) => f.kind === 'password' && !isOldPasswordField(f))
+  if (activePwdFields.length < 2) return null
+
+  const targetIdx = activePwdFields.findIndex((f) => f.selector === target.selector)
+  if (targetIdx === -1) return null
+
+  const others = activePwdFields.filter((f) => f.selector !== target.selector)
+  if (isConfirmPasswordField(target)) {
+    const prev = targetIdx > 0 ? activePwdFields[targetIdx - 1] : undefined
+    if (prev && !isConfirmPasswordField(prev)) return prev
+    return others.find((f) => !isConfirmPasswordField(f)) ?? null
+  }
+
+  const next = activePwdFields[targetIdx + 1]
+  if (next && isConfirmPasswordField(next)) return next
+  const explicitConfirm = others.find(isConfirmPasswordField)
+  if (explicitConfirm && activePwdFields.length === 2) return explicitConfirm
+  // Fallback for two identically labeled password inputs in a signup/reset form
+  if (activePwdFields.length === 2) return others[0]
+  return null
+}
+
+/** Returns a valid baseline password satisfying both a password field and its optional paired companion. */
+export function sharedBaselinePassword(
+  field: FormField,
+  companion: FormField | null,
+  identity: ProbeIdentity
+): string {
+  const fieldPwd = dummyForField(field, identity)
+  if (!companion) return fieldPwd
+  const companionPwd = dummyForField(companion, identity)
+  return companionPwd.length > fieldPwd.length ? companionPwd : fieldPwd
+}
+
+// --- Baseline Data Population & Probe Identity Rotation ---
+
+let probeIdentityCounter = 0
+
+const IDENTIFIER_FIELD_RE =
+  /\b(user\s*name|username|user\s*id|handle|login|account|slug|nick\s*name|nickname)\b/i
+
+/** Generates a unique synthetic email, username, and phone token so server-side drafts do not bleed across probes. */
+export function createProbeIdentity(): ProbeIdentity {
+  probeIdentityCounter += 1
+  const stamp = Date.now().toString(36).slice(-4)
+  const rand = Math.random().toString(36).slice(2, 6)
+  const token = `${stamp}${probeIdentityCounter}${rand}`
+  const phoneSuffix = String(100000 + ((Date.now() + probeIdentityCounter * 7919) % 899999)).slice(0, 6)
+  return {
+    token,
+    email: `qa.${token}@example.com`,
+    username: `qauser${token}`,
+    phone: `9876${phoneSuffix}`,
+  }
+}
+
+/** Returns true if a companion field carries an account/draft identifier (email, phone, username). */
+function isRotatableIdentifierField(f: FormField): boolean {
+  if (f.kind === 'email' || f.kind === 'phone') return true
+  if (f.kind !== 'text') return false
+  return IDENTIFIER_FIELD_RE.test(`${f.labelName} ${f.placeholderText || ''} ${f.fallbackSelector}`)
+}
+
+/** Generates a realistic, constraint-compliant dummy value tailored to a `FormField`'s kind, limits, and probe identity. */
+export function dummyForField(f: FormField, identity?: ProbeIdentity): string {
+  const id = identity ?? createProbeIdentity()
   switch (f.kind) {
-    case 'email':
-      return 'qatest991@example.com'
+    case 'email': {
+      let email = id.email
+      if (f.maxLength && email.length > f.maxLength) {
+        const domain = '@ex.co'
+        const avail = Math.max(2, f.maxLength - domain.length)
+        email = `q${id.token.slice(-Math.max(1, avail - 1))}${domain}`.slice(0, f.maxLength)
+      }
+      return email
+    }
     case 'password': {
       const base = 'QaPass@123'
       return f.minLength && f.minLength > base.length ? `${base}${'1'.repeat(f.minLength - base.length)}` : base
     }
-    case 'phone':
-      return '9876543210'
+    case 'phone': {
+      let val = id.phone
+      if (f.minLength && val.length < f.minLength) val = val.padEnd(f.minLength, '5')
+      if (f.maxLength && val.length > f.maxLength) val = val.slice(0, f.maxLength)
+      return val
+    }
     case 'date': {
       if (f.minAttr && /^\d{4}-\d{2}-\d{2}$/.test(f.minAttr)) return f.minAttr
       return '2026-06-15'
@@ -232,18 +357,39 @@ export function dummyForField(f: FormField): string {
       return base
     }
     default: {
-      let val = 'qatest_user1'
+      let val = id.username
       if (/address/i.test(f.labelName)) val = '123 Demo Test Street'
       else if (/company/i.test(f.labelName)) val = 'Demo QA Corp'
       else if (/\bname\b/i.test(f.labelName) && !/user/i.test(f.labelName)) val = 'QA Test User'
       if (f.minLength && val.length < f.minLength) val = val.padEnd(f.minLength, 'x')
-      if (f.maxLength && val.length > f.maxLength) val = val.slice(0, f.maxLength)
+      if (f.maxLength && val.length > f.maxLength) {
+        // Keep the trailing unique suffix when clamping synthetic usernames to a short maxlength
+        val =
+          val === id.username && f.maxLength >= 4
+            ? `qa${id.token.slice(-(f.maxLength - 2))}`
+            : val.slice(0, f.maxLength)
+      }
       return val
     }
   }
 }
 
-/** Populates all detected inputs, placeholder selects, and required checkboxes with valid baseline data. */
+/** Rotates companion email/username/phone fields to a fresh identity before the next probe attempt. */
+export async function rotateCompanionIdentifiers(
+  page: Page,
+  fields: FormField[],
+  excludeSelector?: string
+): Promise<ProbeIdentity> {
+  const identity = createProbeIdentity()
+  for (const f of fields) {
+    if (f.selector === excludeSelector) continue
+    if (!isRotatableIdentifierField(f)) continue
+    await safeFill(page, f.selector, dummyForField(f, identity))
+  }
+  return identity
+}
+
+/** Populates all detected inputs, placeholder selects, and required checkboxes with fresh valid baseline data. */
 export async function fillValidBaseline(
   page: Page,
   fields: FormField[],
@@ -251,16 +397,28 @@ export async function fillValidBaseline(
   checkboxes: CheckboxControl[],
   touchedSelects: Set<string>,
   touchedCheckboxes: Set<string>,
-  submitSelector: string
+  submitSelector: string,
+  identity?: ProbeIdentity
 ): Promise<BaselineContext> {
+  const probeIdentity = identity ?? createProbeIdentity()
+  const passwordFields = fields.filter((f) => f.kind === 'password')
   let filledCount = 0
   for (const f of fields) {
-    if (await safeFill(page, f.selector, dummyForField(f))) {
+    const value =
+      f.kind === 'password'
+        ? sharedBaselinePassword(f, findCompanionPasswordField(f, passwordFields), probeIdentity)
+        : dummyForField(f, probeIdentity)
+    if (await safeFill(page, f.selector, value)) {
       filledCount++
     }
   }
   if (fields.length > 0 && filledCount === 0) {
-    return { submitDisabledAtBaseline: false, baselineErrors: [], formAlive: false }
+    return {
+      submitDisabledAtBaseline: false,
+      baselineErrors: [],
+      formAlive: false,
+      identity: probeIdentity,
+    }
   }
   for (const s of selects) {
     if (s.isCurrentlyPlaceholder && s.validOptionIndex >= 0) {
@@ -279,5 +437,5 @@ export async function fillValidBaseline(
     isSubmitControlDisabled(page, submitSelector),
     readVisiblePageErrors(page),
   ])
-  return { submitDisabledAtBaseline, baselineErrors, formAlive: true }
+  return { submitDisabledAtBaseline, baselineErrors, formAlive: true, identity: probeIdentity }
 }

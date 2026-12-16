@@ -41,6 +41,7 @@ export type ActPointerPayload = {
 export interface ActOptions {
   afterMutation?: boolean
   goal?: string
+  isSyntheticRegPassword?: boolean
   onPointer?: (payload: ActPointerPayload) => void
   onFrame?: (dataUrl: string) => Promise<void> | void
 }

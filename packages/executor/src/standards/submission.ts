@@ -1,12 +1,14 @@
-// Mutation-blocking route guard, submission-blocked verification loop, and post-audit state restoration.
-// Edit this file when tuning route interception, visual/native error polling, form restoration, or overlay cleanup.
-import type { Page, Route } from 'playwright'
+// Submission-blocked verification loop, DOM/XHR verdict evaluation, wizard recovery, and post-audit restoration.
+// Edit this file when tuning visual/native error polling, wizard recovery, form restoration, or overlay cleanup.
+import type { Page } from 'playwright'
 import { EXPLICIT_MODAL_SELECTOR, FALLBACK_MODAL_SELECTOR } from '../autonomous/observe'
+import { collectFeedback } from '../autonomous/verify'
+import { normFeedbackMsg } from '../autonomous/verify/feedback'
+import { ERROR_FEEDBACK_RE } from '../autonomous/verify/types'
 import {
   dismissAlertPopup,
   ensureFormAlive,
   isSubmitControlDisabled,
-  readVisiblePageErrors,
   restampStdControls,
   safeBlur,
   safeFill,
@@ -15,24 +17,30 @@ import {
   safeSetChecked,
   visibleLocator,
 } from './controls'
+import {
+  inspectValidationResponse,
+  installMutationGuard,
+  isBlockedMutationUrl,
+  SAFETY_BLOCK_NOTE,
+  type MutationGuard,
+} from './networkGuard'
 import type {
   CheckboxControl,
   CheckSubmissionBlockedOptions,
   CheckSubmissionBlockedResult,
   FileSnapshot,
   FormField,
-  InterceptedSubmitRequest,
+  ObservedSubmitResponse,
+  ProbeNetworkState,
   RestampItem,
   SelectControl,
 } from './types'
 
-// --- Types ---
+// --- Re-Exports ---
 
-export interface MutationGuard {
-  setActive: (active: boolean) => void
-  consumeInterceptedSubmit: () => InterceptedSubmitRequest | null
-  uninstall: () => Promise<void>
-}
+export { installMutationGuard, isBlockedMutationUrl, SAFETY_BLOCK_NOTE, type MutationGuard }
+
+// --- Types & Constants ---
 
 export interface RestoreControlsOptions {
   page: Page
@@ -48,75 +56,106 @@ export interface RestoreControlsOptions {
   fileSnapshots: Map<string, FileSnapshot[]>
 }
 
+type WizardSnapshot = {
+  stepLabel: string
+  activeStepIdx: number
+  urlStepKey: string
+}
+
+type PreClickSnap = {
+  wizard: WizardSnapshot
+  scopeTexts: string[]
+}
+
 type FieldStateSnap = {
   url: string
   nativeInvalid: boolean
+  newFormNativeInvalid: boolean
   nativeMsg: string
   ariaInvalid: boolean
   fieldError: string
+  newInlineTextError: string
   targetVisualError: string
   newControlVisualError: string
   anyControlVisualError: string
   targetHadPreErr: boolean
   elStillVisible: boolean
+  wizardStepAdvanced: boolean
   validationDialogText: string
   confirmModalOpen: boolean
 }
 
-// --- Mutation Route Guard ---
+type RecoverFormViewOptions = {
+  urlNavigated: boolean
+  confirmModalOpen: boolean
+  startedInModal: boolean
+  restampList?: RestampItem[]
+}
 
-/** Installs a Playwright route guard that aborts same-origin mutating requests while negative checks are active. */
-export async function installMutationGuard(page: Page, startUrl: string): Promise<MutationGuard> {
-  let startOrigin = ''
+const EMPTY_PRE_SNAP: PreClickSnap = {
+  wizard: { stepLabel: '', activeStepIdx: -1, urlStepKey: '' },
+  scopeTexts: [],
+}
+
+const EMPTY_NET_STATE: ProbeNetworkState = {
+  blockedSubmit: null,
+  responses: [],
+  inFlightCount: 0,
+  lastResponseAt: 0,
+  sawDocumentReload: false,
+}
+
+const INLINE_VALIDATION_RE =
+  /\b(is\s+required|field\s+is\s+required|required\s+field|required|invalid|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include|match)|do\s+not\s+match|does\s+not\s+match|don'?t\s+match|mismatch|too\s+(?:short|long)|at\s+least|at\s+most|cannot\s+be\s+(?:empty|blank)|please\s+(?:enter|provide|fill|select|choose|check|fix|correct)|not\s+(?:valid|allowed)|already\s+(?:exists?|taken|registered|in\s+use)|incorrect|wrong\s+(?:password|email|credentials?)|weak\s+password)\b/i
+
+const POSITIVE_ONLY_RE =
+  /\b(success(?:fully)?|created|saved|registered|submitted|updated|completed|thank\s+you|welcome|verified|confirmed)\b/i
+
+// --- URL & Network Helpers ---
+
+/** Normalizes a URL down to its slash-cleaned pathname for route-change comparison. */
+function normalizePath(rawUrl: string): string {
   try {
-    startOrigin = new URL(startUrl).origin
+    return new URL(rawUrl).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
   } catch {
-    startOrigin = ''
+    return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
   }
+}
 
-  let guardMutations = false
-  let interceptedSubmitReq: InterceptedSubmitRequest | null = null
-
-  // Intercept live same-origin mutating requests while negative validation rules run (allow lookup/validate endpoints)
-  const routeHandler = async (route: Route) => {
-    if (!guardMutations) return route.fallback()
-    const req = route.request()
-    const method = req.method().toUpperCase()
-    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-      return route.fallback()
+/** Finds the first observed XHR/fetch response carrying a server-side validation rejection. */
+function findValidationResponse(
+  responses: ObservedSubmitResponse[],
+  acceptAuthRejection: boolean
+): { response: ObservedSubmitResponse; message: string } | null {
+  for (const res of responses) {
+    if (res.isValidationError) {
+      return {
+        response: res,
+        message: res.validationMessage || `HTTP ${res.status} validation rejection`,
+      }
     }
-    let reqUrl: URL
-    try {
-      reqUrl = new URL(req.url())
-    } catch {
-      return route.fallback()
+    if (acceptAuthRejection) {
+      const authAnalysis = inspectValidationResponse(res.status, res.bodySnippet, res.contentType, true)
+      if (authAnalysis.isValidationError) {
+        return {
+          response: res,
+          message: authAnalysis.validationMessage || `HTTP ${res.status} auth rejection`,
+        }
+      }
     }
-    if (
-      (startOrigin && reqUrl.origin !== startOrigin) ||
-      /\b(validate|check|verify|lookup|search|autocomplete)\b/i.test(reqUrl.pathname)
-    ) {
-      return route.fallback()
-    }
-    interceptedSubmitReq = { method, url: req.url().slice(0, 160) }
-    return route.abort('aborted')
   }
+  return null
+}
 
-  await page.route('**/*', routeHandler)
-
-  return {
-    setActive(active: boolean) {
-      guardMutations = active
-    },
-    consumeInterceptedSubmit() {
-      const hit = interceptedSubmitReq
-      interceptedSubmitReq = null
-      return hit
-    },
-    async uninstall() {
-      guardMutations = false
-      await page.unroute('**/*', routeHandler).catch(() => { })
-    },
-  }
+/** Finds a clean positive 2xx non-lookup XHR/fetch submission response without validation errors. */
+function findPositiveSubmitResponse(
+  responses: ObservedSubmitResponse[]
+): ObservedSubmitResponse | null {
+  return (
+    responses.find(
+      (r) => r.isPositive2xx && !r.isLookupEndpoint && r.resourceType !== 'document'
+    ) ?? null
+  )
 }
 
 // --- Dialog Counting ---
@@ -154,9 +193,626 @@ export async function hasVisibleDialog(page: Page): Promise<boolean> {
     .catch(() => false)
 }
 
+// --- Wizard & Form View Recovery ---
+
+/** Restores the original form view after a negative probe exposes a bug and advances step or URL. */
+async function recoverFormView(
+  page: Page,
+  startUrl: string,
+  targetSelector: string,
+  opts: RecoverFormViewOptions
+): Promise<{ recovered: boolean; reloaded: boolean }> {
+  const { urlNavigated, confirmModalOpen, startedInModal, restampList } = opts
+
+  const isTargetVisible = async (): Promise<boolean> => {
+    if (await visibleLocator(page, targetSelector).isVisible({ timeout: 500 }).catch(() => false)) {
+      return true
+    }
+    if (restampList?.length) {
+      await restampStdControls(page, restampList)
+      return visibleLocator(page, targetSelector).isVisible({ timeout: 500 }).catch(() => false)
+    }
+    return false
+  }
+
+  if (confirmModalOpen) {
+    await dismissAlertPopup(page)
+    if (!urlNavigated && (await isTargetVisible())) {
+      return { recovered: true, reloaded: false }
+    }
+  }
+
+  // On in-place wizard advances (main page or inside modal), prefer clicking a wizard Back/Previous button first
+  if (!urlNavigated) {
+    const backSelectors = [
+      'form button:has-text("Back"), form button:has-text("Previous"), form button:has-text("Prev"), [role="dialog"] button:has-text("Back"), [role="dialog"] button:has-text("Previous"), [role="dialog"] button:has-text("Prev")',
+      'button:has-text("Back"), button:has-text("Previous"), button:has-text("Prev"), [role="button"]:has-text("Back"), [role="button"]:has-text("Previous")',
+      'form a:has-text("Back"), form a:has-text("Previous"), main a:has-text("Back"), main a:has-text("Previous")',
+    ]
+    for (const sel of backSelectors) {
+      const backBtn = page.locator(sel).locator('visible=true').first()
+      if ((await backBtn.count().catch(() => 0)) === 0) continue
+      await backBtn.click({ timeout: 1500 }).catch(() => {})
+      await page.waitForTimeout(300).catch(() => {})
+      if (await isTargetVisible()) {
+        return { recovered: true, reloaded: false }
+      }
+      break
+    }
+    if (startedInModal) {
+      return { recovered: false, reloaded: false }
+    }
+  }
+
+  await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => {})
+  await page.waitForTimeout(300).catch(() => {})
+  if (restampList?.length) {
+    await restampStdControls(page, restampList)
+  }
+  const restored = await visibleLocator(page, targetSelector).isVisible({ timeout: 700 }).catch(() => false)
+  return { recovered: restored, reloaded: true }
+}
+
+// --- DOM Snapshot Evaluators ---
+
+/** Runs browser-side inspection before or after clicking submit to detect native/visual/inline errors and wizard steps. */
+async function evaluateFieldDomSnap(
+  page: Page,
+  mode: 'pre' | 'post',
+  targetSelector: string,
+  targetFallbackSelector: string | null,
+  preSnap: PreClickSnap
+): Promise<{ pre: PreClickSnap; post: FieldStateSnap | null } | null> {
+  return page
+    .evaluate(
+      ({ evalMode, sel, fallbackSel, explicitModalSel, preWizard, preScopeTexts, inlineErrSource, positiveSource }) => {
+        const inlineErrRe = new RegExp(inlineErrSource, 'i')
+        const positiveOnlyRe = new RegExp(positiveSource, 'i')
+
+        const isElVisible = (node: Element) => {
+          const s = window.getComputedStyle(node)
+          const r = node.getBoundingClientRect()
+          return (
+            s.display !== 'none' &&
+            s.visibility !== 'hidden' &&
+            parseFloat(s.opacity || '1') > 0.05 &&
+            r.width > 0 &&
+            r.height > 0
+          )
+        }
+
+        const isDialogVisible = (m: Element) => {
+          if (m.getAttribute('aria-hidden') === 'true') return false
+          const s = window.getComputedStyle(m)
+          const r = m.getBoundingClientRect()
+          return (
+            s.display !== 'none' &&
+            s.visibility !== 'hidden' &&
+            parseFloat(s.opacity || '1') > 0.05 &&
+            r.height > 60 &&
+            r.width > 60
+          )
+        }
+
+        let colorCtx: CanvasRenderingContext2D | null | undefined
+        const isRedErrorColor = (raw?: string | null): boolean => {
+          if (!raw) return false
+          const str = raw.trim().toLowerCase()
+          if (!str || str === 'transparent' || str === 'none') return false
+          const m = str.match(
+            /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/
+          )
+          let r = 0
+          let g = 0
+          let b = 0
+          let a = 1
+          if (m) {
+            r = Number(m[1])
+            g = Number(m[2])
+            b = Number(m[3])
+            if (m[4] !== undefined) {
+              a = m[4].endsWith('%') ? Number(m[4].slice(0, -1)) / 100 : Number(m[4])
+            }
+          } else {
+            if (colorCtx === undefined) {
+              const canvas = document.createElement('canvas')
+              canvas.width = 1
+              canvas.height = 1
+              colorCtx = canvas.getContext('2d')
+            }
+            if (!colorCtx) return false
+            colorCtx.clearRect(0, 0, 1, 1)
+            colorCtx.fillStyle = 'rgba(0, 0, 0, 0)'
+            colorCtx.fillStyle = str
+            colorCtx.fillRect(0, 0, 1, 1)
+            const px = colorCtx.getImageData(0, 0, 1, 1).data
+            r = px[0]
+            g = px[1]
+            b = px[2]
+            a = px[3] / 255
+          }
+          if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+            return false
+          }
+          return a >= 0.25 && r >= 180 && r > g + 60 && r > b + 60
+        }
+
+        const hasRedBorderOrOutline = (node: Element): string => {
+          const s = window.getComputedStyle(node)
+          const sides: Array<[string, string, string]> = [
+            [s.borderTopStyle, s.borderTopWidth, s.borderTopColor],
+            [s.borderRightStyle, s.borderRightWidth, s.borderRightColor],
+            [s.borderBottomStyle, s.borderBottomWidth, s.borderBottomColor],
+            [s.borderLeftStyle, s.borderLeftWidth, s.borderLeftColor],
+          ]
+          for (const [bStyle, bWidth, bColor] of sides) {
+            if (bStyle !== 'none' && bStyle !== 'hidden' && parseFloat(bWidth) > 0 && isRedErrorColor(bColor)) {
+              return `Red validation border (${bColor})`
+            }
+          }
+          if (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0 && isRedErrorColor(s.outlineColor)) {
+            return `Red validation outline (${s.outlineColor})`
+          }
+          if (s.boxShadow && s.boxShadow !== 'none') {
+            const shadowColors = s.boxShadow.match(/(?:rgba?|oklch|oklab|hsla?|color)\([^)]+\)/gi) || []
+            for (const col of shadowColors) {
+              if (isRedErrorColor(col)) {
+                return `Red validation highlight (${col})`
+              }
+            }
+          }
+          return ''
+        }
+
+        const hasErrorClassOrAttr = (node: Element, isWrapper: boolean): string => {
+          if (node.getAttribute('aria-invalid') === 'true') return 'aria-invalid="true"'
+          if (node.getAttribute('data-invalid') === 'true') return 'data-invalid="true"'
+          if (node.getAttribute('data-error') === 'true') return 'data-error="true"'
+          if (node.getAttribute('data-has-error') === 'true') return 'data-has-error="true"'
+          const dva = node.getAttribute('data-validation-error')
+          if (dva !== null && dva !== 'false') return 'data-validation-error'
+
+          const ngTriggered =
+            node.classList.contains('ng-touched') ||
+            node.classList.contains('ng-dirty') ||
+            Boolean(node.closest('.ng-submitted'))
+          for (const cls of Array.from(node.classList)) {
+            if (/^(?:no|non|not|ignore)[-_]/i.test(cls)) continue
+            if (cls === 'ng-invalid') {
+              if (ngTriggered) return 'Validation error class (ng-invalid)'
+              continue
+            }
+            const matched = isWrapper
+              ? /^(?:is-invalid|is-error|has-error|has-danger|mui-error|p-invalid|parsley-error|v-input--error|ant-form-item-has-error|error|invalid|error-border|err-border|red-border|border-danger|border-error)$/i.test(
+                cls
+              ) || /^(?:border|ring|outline)[-_]red(?:[-_]\d+)?$/i.test(cls)
+              : cls === 'error' ||
+              cls === 'invalid' ||
+              /^(?:is-invalid|is-error|has-error|has-danger|mui-error|p-invalid|parsley-error|v-input--error|ant-[^ ]*status-error|ant-form-item-has-error)$/i.test(
+                cls
+              ) ||
+              /(?:^|[-_])(?:input|field|form|control|select|text|textarea|validation|border|ring|outline)[-_](?:error|invalid|danger)(?:$|[-_])/i.test(
+                cls
+              ) ||
+              /(?:^|[-_])(?:error|err|red)[-_](?:border|ring|outline|field|input|control)(?:$|[-_])/i.test(
+                cls
+              ) ||
+              /^(?:border|ring|outline)[-_]red(?:[-_]\d+)?$/i.test(cls)
+            if (matched) return `Validation error class (${cls})`
+          }
+          return ''
+        }
+
+        const inspectControlVisualError = (ctrl: Element): string => {
+          const direct = hasErrorClassOrAttr(ctrl, false) || hasRedBorderOrOutline(ctrl)
+          if (direct) return direct
+          let cur: Element | null = ctrl.parentElement
+          for (let depth = 0; depth < 3 && cur; depth++, cur = cur.parentElement) {
+            if (
+              cur === document.body ||
+              cur === document.documentElement ||
+              cur.matches('form, [role="dialog"], [role="alertdialog"], .modal, .modal-content, .modal-dialog')
+            ) {
+              break
+            }
+            if (cur.querySelectorAll('input:not([type="hidden"]), select, textarea').length !== 1) {
+              break
+            }
+            const wrapErr = hasErrorClassOrAttr(cur, true) || hasRedBorderOrOutline(cur)
+            if (wrapErr) return wrapErr
+            const proxy = cur.querySelector('.select2-selection, .MuiOutlinedInput-notchedOutline')
+            if (proxy && isElVisible(proxy)) {
+              const proxyErr = hasErrorClassOrAttr(proxy, true) || hasRedBorderOrOutline(proxy)
+              if (proxyErr) return proxyErr
+            }
+          }
+          return ''
+        }
+
+        const captureWizardState = (root: Element | null): WizardSnapshot => {
+          const searchRoot = root || document
+          let stepLabel = ''
+          let activeStepIdx = -1
+
+          const activeStepNodes = Array.from(
+            searchRoot.querySelectorAll(
+              '[aria-current="step"], .step.active, .step.current, .stepper .active, .wizard-step.active, .wizard .current, .bs-stepper .step.active, .ant-steps-item-process, .MuiStepLabel-label.Mui-active'
+            )
+          ).filter(isElVisible)
+          if (activeStepNodes.length > 0) {
+            const node = activeStepNodes[0]
+            stepLabel = (node.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+            const parent = node.parentElement
+            if (parent) {
+              activeStepIdx = Array.from(parent.children).indexOf(node)
+            }
+          }
+
+          if (!stepLabel) {
+            const headingStep = Array.from(
+              searchRoot.querySelectorAll('h1, h2, h3, h4, legend, [class*="step" i]')
+            )
+              .filter(isElVisible)
+              .map((n) => (n.textContent || '').replace(/\s+/g, ' ').trim())
+              .find((t) => /\bstep\s*\d+(?:\s*(?:of|\/)\s*\d+)?\b/i.test(t) && t.length <= 80)
+            if (headingStep) stepLabel = headingStep
+          }
+
+          let urlStepKey = ''
+          try {
+            const u = new URL(window.location.href)
+            const stepParam =
+              u.searchParams.get('step') ||
+              u.searchParams.get('stage') ||
+              u.searchParams.get('wizard_step') ||
+              ''
+            const hashStep = /^#?step[-_]?(\d+)/i.exec(u.hash || '')?.[1] || ''
+            urlStepKey = stepParam || hashStep
+          } catch {
+            urlStepKey = ''
+          }
+          return { stepLabel, activeStepIdx, urlStepKey }
+        }
+
+        const collectScopeTexts = (root: Element | null): string[] => {
+          if (!root) return []
+          const texts: string[] = []
+          const seen = new Set<string>()
+          const nodes = root.querySelectorAll('span, p, small, div, li, em, strong, label')
+          for (const node of Array.from(nodes)) {
+            if (node.closest('button, a, script, style, noscript, svg, option')) continue
+            if (node.children.length > 2) continue
+            if (!isElVisible(node)) continue
+            const t = (node.textContent || '').replace(/\s+/g, ' ').trim()
+            if (t.length < 4 || t.length > 200 || /^[*\s]+$/.test(t)) continue
+            const key = t.toLowerCase()
+            if (seen.has(key)) continue
+            seen.add(key)
+            texts.push(t)
+            if (texts.length >= 120) break
+          }
+          return texts
+        }
+
+        let el = document.querySelector(sel) as
+          | HTMLInputElement
+          | HTMLSelectElement
+          | HTMLTextAreaElement
+          | null
+        if (!el && fallbackSel && !fallbackSel.includes(':has-text(')) {
+          const fb = document.querySelector(fallbackSel) as
+            | HTMLInputElement
+            | HTMLSelectElement
+            | HTMLTextAreaElement
+            | null
+          if (fb && isElVisible(fb)) {
+            const idMatch = sel.match(/^\[data-std-id="([^"]+)"\]$/)
+            if (idMatch) fb.setAttribute('data-std-id', idMatch[1])
+            el = fb
+          }
+        }
+
+        const scopeRoot =
+          el?.closest(
+            'form, [role="dialog"], [role="alertdialog"], .modal, .modal-content, .modal-dialog, [class*="modal" i], [class*="popup" i], [class*="dialog" i]'
+          ) ||
+          document.querySelector('form') ||
+          null
+        const controlSet = new Set<Element>()
+        const controlSelector =
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
+        if (scopeRoot) {
+          for (const c of Array.from(scopeRoot.querySelectorAll(controlSelector))) {
+            if (isElVisible(c)) controlSet.add(c)
+          }
+        }
+        for (const c of Array.from(document.querySelectorAll('[data-std-id]'))) {
+          if (c.matches(controlSelector) && isElVisible(c)) {
+            controlSet.add(c)
+          }
+        }
+
+        if (evalMode === 'pre') {
+          for (const old of Array.from(document.querySelectorAll('[data-std-pre-dialog]'))) {
+            old.removeAttribute('data-std-pre-dialog')
+          }
+          for (const old of Array.from(document.querySelectorAll('[data-std-pre-err]'))) {
+            old.removeAttribute('data-std-pre-err')
+          }
+          for (const old of Array.from(document.querySelectorAll('[data-std-pre-native-invalid]'))) {
+            old.removeAttribute('data-std-pre-native-invalid')
+          }
+          const preDialogSel = explicitModalSel
+            ? `[role="dialog"], [role="alertdialog"], .modal.show, .modal, .jconfirm.jconfirm-open, .swal2-container, ${explicitModalSel}`
+            : '[role="dialog"], [role="alertdialog"], .modal.show, .modal, .jconfirm.jconfirm-open, .swal2-container'
+          for (const m of Array.from(document.querySelectorAll(preDialogSel))) {
+            if (!m.matches('html, body, header, nav, footer, main') && isDialogVisible(m)) {
+              m.setAttribute('data-std-pre-dialog', '1')
+            }
+          }
+          for (const ctrl of Array.from(controlSet)) {
+            if (inspectControlVisualError(ctrl)) {
+              ctrl.setAttribute('data-std-pre-err', '1')
+            }
+            const htmlCtrl = ctrl as HTMLInputElement
+            if (htmlCtrl.validity && !htmlCtrl.validity.valid) {
+              ctrl.setAttribute('data-std-pre-native-invalid', '1')
+            }
+          }
+          return {
+            pre: {
+              wizard: captureWizardState(scopeRoot),
+              scopeTexts: collectScopeTexts(scopeRoot),
+            },
+            post: null,
+          }
+        }
+
+        const nativeInvalid = el && 'validity' in el && el.validity ? !el.validity.valid : false
+        let nativeMsg = (el && 'validationMessage' in el ? el.validationMessage : '') || ''
+        let newFormNativeInvalid = false
+        for (const ctrl of Array.from(controlSet)) {
+          const htmlCtrl = ctrl as HTMLInputElement
+          if (htmlCtrl.disabled || !htmlCtrl.validity || htmlCtrl.validity.valid) continue
+          if (!ctrl.hasAttribute('data-std-pre-native-invalid')) {
+            newFormNativeInvalid = true
+            if (!nativeMsg && htmlCtrl.validationMessage) {
+              nativeMsg = htmlCtrl.validationMessage
+            }
+            break
+          }
+        }
+
+        const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
+        const elStillVisible = Boolean(
+          el &&
+          window.getComputedStyle(el).display !== 'none' &&
+          window.getComputedStyle(el).visibility !== 'hidden' &&
+          el.getBoundingClientRect().height > 0
+        )
+
+        const preTextSet = new Set(preScopeTexts.map((t) => t.toLowerCase()))
+
+        const findFieldGroup = (node: Element): Element | null => {
+          const explicit = node.closest(
+            '.form-group, .form-field, .field, .mb-3, .mb-4, .col, td, fieldset, .ant-form-item, .MuiFormControl-root, .v-input, .input-field'
+          )
+          if (explicit && explicit.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 2) {
+            return explicit
+          }
+          let cur: Element | null = node.parentElement
+          let best: Element | null = node.parentElement
+          for (let depth = 0; depth < 3 && cur; depth++, cur = cur.parentElement) {
+            if (
+              cur === document.body ||
+              cur === document.documentElement ||
+              cur.matches('form, [role="dialog"], [role="alertdialog"], .modal, .modal-content, .modal-dialog')
+            ) {
+              break
+            }
+            if (cur.querySelectorAll('input:not([type="hidden"]), select, textarea').length !== 1) {
+              break
+            }
+            best = cur
+          }
+          return best
+        }
+
+        let fieldError = ''
+        if (el) {
+          const describedBy = el.getAttribute('aria-describedby')
+          if (describedBy) {
+            for (const id of describedBy.split(/\s+/)) {
+              const node = document.getElementById(id)
+              if (!node || !isElVisible(node)) continue
+              const t = (node.textContent || '').replace(/\s+/g, ' ').trim()
+              if (t.length < 4) continue
+              // Ignore permanent neutral helper hints unless the field is invalid or text carries error signals
+              const nodeStyle = window.getComputedStyle(node)
+              const looksLikeErr =
+                ariaInvalid ||
+                Boolean(hasErrorClassOrAttr(node, false)) ||
+                isRedErrorColor(nodeStyle.color) ||
+                inlineErrRe.test(t) ||
+                !preTextSet.has(t.toLowerCase())
+              if (looksLikeErr) {
+                fieldError = t.slice(0, 160)
+                break
+              }
+            }
+          }
+          if (!fieldError) {
+            const group = findFieldGroup(el)
+            const errSel = [
+              '.invalid-feedback',
+              '.error-message',
+              '.form-error',
+              '.field-error',
+              '.validation-error',
+              '.parsley-errors-list li',
+              '.parsley-required',
+              'label.error',
+              'span.error',
+              'p.error',
+              'div.error',
+              'small.error',
+              'em.error',
+              'small.text-danger',
+              'p.text-danger',
+              'span.text-danger',
+              'div.text-danger',
+              'label.text-danger',
+              '.MuiFormHelperText-root.Mui-error',
+              '.ant-form-item-explain-error',
+              '.v-messages__message',
+              '[class*="text-red-"]',
+              '[class*="text-rose-"]',
+              '[class*="error-msg"]',
+              '[class*="error-text"]',
+              '[id$="-error"]',
+              '[id$="_error"]',
+              '[role="alert"]',
+            ].join(', ')
+            const errNodes = group ? Array.from(group.querySelectorAll(errSel)) : []
+            for (const errNode of errNodes) {
+              if (errNode.closest('button, a') || !isElVisible(errNode)) continue
+              const t = (errNode.textContent || '').replace(/\s+/g, ' ').trim()
+              if (t.length >= 4 && !/^[*\s]+$/.test(t)) {
+                fieldError = t.slice(0, 160)
+                break
+              }
+            }
+            if (!fieldError && group) {
+              for (const node of Array.from(group.querySelectorAll('span, p, small, div, li, em'))) {
+                if (node.closest('button, a, label') || node.children.length > 2 || !isElVisible(node)) {
+                  continue
+                }
+                const t = (node.textContent || '').replace(/\s+/g, ' ').trim()
+                if (t.length < 4 || t.length > 160 || /^[*\s]+$/.test(t)) continue
+                const isRed = isRedErrorColor(window.getComputedStyle(node).color)
+                if ((isRed || !preTextSet.has(t.toLowerCase())) && inlineErrRe.test(t)) {
+                  fieldError = t.slice(0, 160)
+                  break
+                }
+              }
+            }
+          }
+        }
+
+        // Catch newly rendered plain-text inline validation errors anywhere inside the active form scope
+        let newInlineTextError = ''
+        const postScopeTexts = collectScopeTexts(scopeRoot)
+        for (const txt of postScopeTexts) {
+          if (preTextSet.has(txt.toLowerCase())) continue
+          if (positiveOnlyRe.test(txt) && !inlineErrRe.test(txt)) continue
+          if (inlineErrRe.test(txt)) {
+            newInlineTextError = txt.slice(0, 160)
+            break
+          }
+        }
+
+        const targetVisualError =
+          el && elStillVisible && el.matches(controlSelector) ? inspectControlVisualError(el) : ''
+        const targetHadPreErr = Boolean(el?.hasAttribute('data-std-pre-err'))
+
+        let newControlVisualError = ''
+        let anyControlVisualError = ''
+        for (const ctrl of Array.from(controlSet)) {
+          if ((ctrl as HTMLInputElement).disabled) continue
+          const err = inspectControlVisualError(ctrl)
+          if (!err) continue
+          if (!anyControlVisualError) anyControlVisualError = err
+          if (!ctrl.hasAttribute('data-std-pre-err') && !newControlVisualError) {
+            newControlVisualError = err
+          }
+        }
+
+        const postWizard = captureWizardState(scopeRoot)
+        const wizardStepAdvanced = Boolean(
+          (preWizard.stepLabel && postWizard.stepLabel && postWizard.stepLabel !== preWizard.stepLabel) ||
+          (preWizard.activeStepIdx >= 0 &&
+            postWizard.activeStepIdx >= 0 &&
+            postWizard.activeStepIdx !== preWizard.activeStepIdx) ||
+          (preWizard.urlStepKey && postWizard.urlStepKey && postWizard.urlStepKey !== preWizard.urlStepKey)
+        )
+
+        const visibleDialogs = Array.from(
+          document.querySelectorAll(
+            '[role="dialog"], [role="alertdialog"], .modal.show, .jconfirm.jconfirm-open, .swal2-container'
+          )
+        ).filter(isDialogVisible)
+
+        const newlyOpenedDialogs = visibleDialogs.filter(
+          (m) => !m.hasAttribute('data-std-pre-dialog') && !(el && m.contains(el))
+        )
+        const topDialogs = newlyOpenedDialogs.filter(
+          (m) => !newlyOpenedDialogs.some((other) => other !== m && other.contains(m))
+        )
+        const alertDialogs = newlyOpenedDialogs.filter((m) =>
+          m.matches('.swal2-container, .jconfirm.jconfirm-open, [role="alertdialog"]')
+        )
+
+        const errorDialogTextRe =
+          /\b(required|invalid|error|please\s+enter|please\s+fill|please\s+select|must\s+be|must\s+match|do\s+not\s+match|does\s+not\s+match|cannot\s+be\s+empty|valid\s+email|mismatch|too\s+short|field\s+is\s+required)\b/i
+        const successDialogTextRe = /\b(success|submitted|thank\s+you|confirm\s+submit|proceed\s+to\s+next)\b/i
+
+        let validationDialogText = ''
+        for (const dlg of alertDialogs) {
+          const txt = (dlg.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 180)
+          const hasErrorIconOrClass = Boolean(
+            dlg.querySelector('.swal2-icon-error, .swal2-icon-warning, .alert-danger') ||
+            dlg.matches('.jconfirm-type-red, .jconfirm-type-orange')
+          )
+          if (
+            (hasErrorIconOrClass || errorDialogTextRe.test(txt)) &&
+            !successDialogTextRe.test(txt)
+          ) {
+            validationDialogText = txt || 'Validation alert dialog displayed'
+            break
+          }
+        }
+
+        const confirmModalOpen =
+          !validationDialogText && (alertDialogs.length > 0 || topDialogs.length > 0)
+
+        return {
+          pre: { wizard: preWizard, scopeTexts: preScopeTexts },
+          post: {
+            url: window.location.href,
+            nativeInvalid,
+            newFormNativeInvalid,
+            nativeMsg,
+            ariaInvalid,
+            fieldError,
+            newInlineTextError,
+            targetVisualError,
+            newControlVisualError,
+            anyControlVisualError,
+            targetHadPreErr,
+            elStillVisible,
+            wizardStepAdvanced,
+            validationDialogText,
+            confirmModalOpen,
+          },
+        }
+      },
+      {
+        evalMode: mode,
+        sel: targetSelector,
+        fallbackSel: targetFallbackSelector,
+        explicitModalSel: EXPLICIT_MODAL_SELECTOR,
+        preWizard: preSnap.wizard,
+        preScopeTexts: preSnap.scopeTexts,
+        inlineErrSource: INLINE_VALIDATION_RE.source,
+        positiveSource: POSITIVE_ONLY_RE.source,
+      }
+    )
+    .catch(() => null)
+}
+
 // --- Submission Verification ---
 
-/** Submits (or blurs) a control under test and polls for validation feedback, intercepted live submits, or unintended navigation. */
+/** Submits (or blurs) a control under test, observes DOM & XHR/fetch responses, and classifies Pass/Fail/Skipped. */
 export async function checkSubmissionBlocked(
   page: Page,
   submitSelector: string,
@@ -165,442 +821,149 @@ export async function checkSubmissionBlocked(
   opts: CheckSubmissionBlockedOptions = {}
 ): Promise<CheckSubmissionBlockedResult> {
   const waitMs = opts.waitMs ?? 260
-  const maxPollMs = Math.max(waitMs, 700)
-  const isSubmitDisabled = await isSubmitControlDisabled(page, submitSelector)
+  const basePollMs = Math.max(waitMs, 1200)
+  const maxInFlightMs = 2600
+  const postResponseSettleMs = 650
+  const acceptAuthRejection = Boolean(opts.acceptAuthRejection)
+  const fallbackSel = opts.targetFallbackSelector || null
 
-  const runSnapEval = (mode: 'pre' | 'post'): Promise<FieldStateSnap | null> =>
-    page
-      .evaluate(
-        ({ evalMode, sel, fallbackSel, explicitModalSel }) => {
-          const isElVisible = (node: Element) => {
-            const s = window.getComputedStyle(node)
-            const r = node.getBoundingClientRect()
-            return (
-              s.display !== 'none' &&
-              s.visibility !== 'hidden' &&
-              parseFloat(s.opacity || '1') > 0.05 &&
-              r.width > 0 &&
-              r.height > 0
-            )
-          }
+  const readNetState = (): ProbeNetworkState => {
+    if (opts.readNetworkProbe) return opts.readNetworkProbe()
+    const legacyHit = opts.consumeInterceptedSubmit?.() ?? null
+    return { ...EMPTY_NET_STATE, blockedSubmit: legacyHit }
+  }
 
-          const isDialogVisible = (m: Element) => {
-            if (m.getAttribute('aria-hidden') === 'true') return false
-            const s = window.getComputedStyle(m)
-            const r = m.getBoundingClientRect()
-            return (
-              s.display !== 'none' &&
-              s.visibility !== 'hidden' &&
-              parseFloat(s.opacity || '1') > 0.05 &&
-              r.height > 60 &&
-              r.width > 60
-            )
-          }
+  const [isSubmitDisabled, preSnapWrap, preFeedback] = await Promise.all([
+    isSubmitControlDisabled(page, submitSelector),
+    evaluateFieldDomSnap(page, 'pre', targetSelector, fallbackSel, EMPTY_PRE_SNAP),
+    collectFeedback(page),
+  ])
+  const preSnap = preSnapWrap?.pre ?? EMPTY_PRE_SNAP
+  const preSuccessSet = new Set(preFeedback.successes.map(normFeedbackMsg))
+  const baselineErrSet = new Set((opts.baseline?.baselineErrors ?? []).map(normFeedbackMsg))
+  const startPathNorm = normalizePath(startUrl)
 
-          let colorCtx: CanvasRenderingContext2D | null | undefined
-          const isRedErrorColor = (raw?: string | null): boolean => {
-            if (!raw) return false
-            const str = raw.trim().toLowerCase()
-            if (!str || str === 'transparent' || str === 'none') return false
-            const m = str.match(
-              /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/
-            )
-            let r = 0
-            let g = 0
-            let b = 0
-            let a = 1
-            if (m) {
-              r = Number(m[1])
-              g = Number(m[2])
-              b = Number(m[3])
-              if (m[4] !== undefined) {
-                a = m[4].endsWith('%') ? Number(m[4].slice(0, -1)) / 100 : Number(m[4])
-              }
-            } else {
-              if (colorCtx === undefined) {
-                const canvas = document.createElement('canvas')
-                canvas.width = 1
-                canvas.height = 1
-                colorCtx = canvas.getContext('2d')
-              }
-              if (!colorCtx) return false
-              colorCtx.clearRect(0, 0, 1, 1)
-              colorCtx.fillStyle = 'rgba(0, 0, 0, 0)'
-              colorCtx.fillStyle = str
-              colorCtx.fillRect(0, 0, 1, 1)
-              const px = colorCtx.getImageData(0, 0, 1, 1).data
-              r = px[0]
-              g = px[1]
-              b = px[2]
-              a = px[3] / 255
-            }
-            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
-              return false
-            }
-            return a >= 0.25 && r >= 180 && r > g + 60 && r > b + 60
-          }
-
-          const hasRedBorderOrOutline = (node: Element): string => {
-            const s = window.getComputedStyle(node)
-            const sides: Array<[string, string, string]> = [
-              [s.borderTopStyle, s.borderTopWidth, s.borderTopColor],
-              [s.borderRightStyle, s.borderRightWidth, s.borderRightColor],
-              [s.borderBottomStyle, s.borderBottomWidth, s.borderBottomColor],
-              [s.borderLeftStyle, s.borderLeftWidth, s.borderLeftColor],
-            ]
-            for (const [bStyle, bWidth, bColor] of sides) {
-              if (bStyle !== 'none' && bStyle !== 'hidden' && parseFloat(bWidth) > 0 && isRedErrorColor(bColor)) {
-                return `Red validation border (${bColor})`
-              }
-            }
-            if (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0 && isRedErrorColor(s.outlineColor)) {
-              return `Red validation outline (${s.outlineColor})`
-            }
-            if (s.boxShadow && s.boxShadow !== 'none') {
-              const shadowColors = s.boxShadow.match(/(?:rgba?|oklch|oklab|hsla?|color)\([^)]+\)/gi) || []
-              for (const col of shadowColors) {
-                if (isRedErrorColor(col)) {
-                  return `Red validation highlight (${col})`
-                }
-              }
-            }
-            return ''
-          }
-
-          const hasErrorClassOrAttr = (node: Element, isWrapper: boolean): string => {
-            if (node.getAttribute('aria-invalid') === 'true') return 'aria-invalid="true"'
-            if (node.getAttribute('data-invalid') === 'true') return 'data-invalid="true"'
-            if (node.getAttribute('data-error') === 'true') return 'data-error="true"'
-            if (node.getAttribute('data-has-error') === 'true') return 'data-has-error="true"'
-            const dva = node.getAttribute('data-validation-error')
-            if (dva !== null && dva !== 'false') return 'data-validation-error'
-
-            const ngTriggered =
-              node.classList.contains('ng-touched') ||
-              node.classList.contains('ng-dirty') ||
-              Boolean(node.closest('.ng-submitted'))
-            for (const cls of Array.from(node.classList)) {
-              if (/^(?:no|non|not|ignore)[-_]/i.test(cls)) continue
-              if (cls === 'ng-invalid') {
-                if (ngTriggered) return 'Validation error class (ng-invalid)'
-                continue
-              }
-              const matched = isWrapper
-                ? /^(?:is-invalid|is-error|has-error|has-danger|mui-error|p-invalid|parsley-error|v-input--error|ant-form-item-has-error|error|invalid|error-border|err-border|red-border|border-danger|border-error)$/i.test(
-                  cls
-                ) || /^(?:border|ring|outline)[-_]red(?:[-_]\d+)?$/i.test(cls)
-                : cls === 'error' ||
-                cls === 'invalid' ||
-                /^(?:is-invalid|is-error|has-error|has-danger|mui-error|p-invalid|parsley-error|v-input--error|ant-[^ ]*status-error|ant-form-item-has-error)$/i.test(
-                  cls
-                ) ||
-                /(?:^|[-_])(?:input|field|form|control|select|text|textarea|validation|border|ring|outline)[-_](?:error|invalid|danger)(?:$|[-_])/i.test(
-                  cls
-                ) ||
-                /(?:^|[-_])(?:error|err|red)[-_](?:border|ring|outline|field|input|control)(?:$|[-_])/i.test(
-                  cls
-                ) ||
-                /^(?:border|ring|outline)[-_]red(?:[-_]\d+)?$/i.test(cls)
-              if (matched) return `Validation error class (${cls})`
-            }
-            return ''
-          }
-
-          const inspectControlVisualError = (ctrl: Element): string => {
-            const direct = hasErrorClassOrAttr(ctrl, false) || hasRedBorderOrOutline(ctrl)
-            if (direct) return direct
-            let cur: Element | null = ctrl.parentElement
-            for (let depth = 0; depth < 3 && cur; depth++, cur = cur.parentElement) {
-              if (
-                cur === document.body ||
-                cur === document.documentElement ||
-                cur.matches('form, [role="dialog"], [role="alertdialog"], .modal, .modal-content, .modal-dialog')
-              ) {
-                break
-              }
-              if (cur.querySelectorAll('input:not([type="hidden"]), select, textarea').length !== 1) {
-                break
-              }
-              const wrapErr = hasErrorClassOrAttr(cur, true) || hasRedBorderOrOutline(cur)
-              if (wrapErr) return wrapErr
-              const proxy = cur.querySelector('.select2-selection, .MuiOutlinedInput-notchedOutline')
-              if (proxy && isElVisible(proxy)) {
-                const proxyErr = hasErrorClassOrAttr(proxy, true) || hasRedBorderOrOutline(proxy)
-                if (proxyErr) return proxyErr
-              }
-            }
-            return ''
-          }
-
-          let el = document.querySelector(sel) as
-            | HTMLInputElement
-            | HTMLSelectElement
-            | HTMLTextAreaElement
-            | null
-          if (!el && fallbackSel && !fallbackSel.includes(':has-text(') && !fallbackSel.includes(':nth-of-type(')) {
-            const fb = document.querySelector(fallbackSel) as
-              | HTMLInputElement
-              | HTMLSelectElement
-              | HTMLTextAreaElement
-              | null
-            if (fb && isElVisible(fb)) {
-              const idMatch = sel.match(/^\[data-std-id="([^"]+)"\]$/)
-              if (idMatch) fb.setAttribute('data-std-id', idMatch[1])
-              el = fb
-            }
-          }
-
-          const scopeRoot =
-            el?.closest(
-              'form, [role="dialog"], [role="alertdialog"], .modal, .modal-content, .modal-dialog, [class*="modal" i], [class*="popup" i], [class*="dialog" i]'
-            ) || null
-          const controlSet = new Set<Element>()
-          const controlSelector =
-            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
-          if (scopeRoot) {
-            for (const c of Array.from(scopeRoot.querySelectorAll(controlSelector))) {
-              if (isElVisible(c)) controlSet.add(c)
-            }
-          }
-          for (const c of Array.from(document.querySelectorAll('[data-std-id]'))) {
-            if (c.matches(controlSelector) && isElVisible(c)) {
-              controlSet.add(c)
-            }
-          }
-
-          if (evalMode === 'pre') {
-            for (const old of Array.from(document.querySelectorAll('[data-std-pre-dialog]'))) {
-              old.removeAttribute('data-std-pre-dialog')
-            }
-            for (const old of Array.from(document.querySelectorAll('[data-std-pre-err]'))) {
-              old.removeAttribute('data-std-pre-err')
-            }
-            const preDialogSel = explicitModalSel
-              ? `[role="dialog"], [role="alertdialog"], .modal.show, .modal, .jconfirm.jconfirm-open, .swal2-container, ${explicitModalSel}`
-              : '[role="dialog"], [role="alertdialog"], .modal.show, .modal, .jconfirm.jconfirm-open, .swal2-container'
-            for (const m of Array.from(document.querySelectorAll(preDialogSel))) {
-              if (!m.matches('html, body, header, nav, footer, main') && isDialogVisible(m)) {
-                m.setAttribute('data-std-pre-dialog', '1')
-              }
-            }
-            for (const ctrl of Array.from(controlSet)) {
-              if (inspectControlVisualError(ctrl)) {
-                ctrl.setAttribute('data-std-pre-err', '1')
-              }
-            }
-            return null
-          }
-
-          const nativeInvalid = el && 'validity' in el && el.validity ? !el.validity.valid : false
-          const nativeMsg = (el && 'validationMessage' in el ? el.validationMessage : '') || ''
-          const ariaInvalid = el?.getAttribute('aria-invalid') === 'true'
-          const elStillVisible = Boolean(
-            el &&
-            window.getComputedStyle(el).display !== 'none' &&
-            window.getComputedStyle(el).visibility !== 'hidden' &&
-            el.getBoundingClientRect().height > 0
-          )
-
-          let fieldError = ''
-          if (el) {
-            const describedBy = el.getAttribute('aria-describedby')
-            if (describedBy) {
-              for (const id of describedBy.split(/\s+/)) {
-                const node = document.getElementById(id)
-                if (node) {
-                  const s = window.getComputedStyle(node)
-                  if (s.display !== 'none' && s.visibility !== 'hidden') {
-                    const t = (node.textContent || '').replace(/\s+/g, ' ').trim()
-                    if (t.length >= 4) {
-                      fieldError = t.slice(0, 160)
-                      break
-                    }
-                  }
-                }
-              }
-            }
-            if (!fieldError) {
-              const group = el.closest('.form-group, .field, .mb-3, .col, td, fieldset') || el.parentElement
-              const errNode = group?.querySelector(
-                '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, small.text-danger, p.text-danger, span.text-danger, [class*="text-red-"], [id$="-error"], [role="alert"]'
-              )
-              if (errNode && !errNode.closest('button, a')) {
-                const s = window.getComputedStyle(errNode)
-                const r = errNode.getBoundingClientRect()
-                if (s.display !== 'none' && s.visibility !== 'hidden' && r.height > 0) {
-                  const t = (errNode.textContent || '').replace(/\s+/g, ' ').trim()
-                  if (t.length >= 4 && !/^[*\s]+$/.test(t)) {
-                    fieldError = t.slice(0, 160)
-                  }
-                }
-              }
-            }
-          }
-
-          const targetVisualError =
-            el && elStillVisible && el.matches(controlSelector) ? inspectControlVisualError(el) : ''
-          const targetHadPreErr = Boolean(el?.hasAttribute('data-std-pre-err'))
-
-          let newControlVisualError = ''
-          let anyControlVisualError = ''
-          for (const ctrl of Array.from(controlSet)) {
-            if ((ctrl as HTMLInputElement).disabled) continue
-            const err = inspectControlVisualError(ctrl)
-            if (!err) continue
-            if (!anyControlVisualError) anyControlVisualError = err
-            if (!ctrl.hasAttribute('data-std-pre-err') && !newControlVisualError) {
-              newControlVisualError = err
-            }
-          }
-
-          const visibleDialogs = Array.from(
-            document.querySelectorAll(
-              '[role="dialog"], [role="alertdialog"], .modal.show, .jconfirm.jconfirm-open, .swal2-container'
-            )
-          ).filter(isDialogVisible)
-
-          const newlyOpenedDialogs = visibleDialogs.filter(
-            (m) => !m.hasAttribute('data-std-pre-dialog') && !(el && m.contains(el))
-          )
-          const topDialogs = newlyOpenedDialogs.filter(
-            (m) => !newlyOpenedDialogs.some((other) => other !== m && other.contains(m))
-          )
-          const alertDialogs = newlyOpenedDialogs.filter((m) =>
-            m.matches('.swal2-container, .jconfirm.jconfirm-open, [role="alertdialog"]')
-          )
-
-          const errorDialogTextRe =
-            /\b(required|invalid|error|please\s+enter|please\s+fill|please\s+select|must\s+be|cannot\s+be\s+empty|valid\s+email|mismatch|too\s+short|field\s+is\s+required)\b/i
-          const successDialogTextRe = /\b(success|submitted|thank\s+you|confirm\s+submit|proceed\s+to\s+next)\b/i
-
-          let validationDialogText = ''
-          for (const dlg of alertDialogs) {
-            const txt = (dlg.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 180)
-            const hasErrorIconOrClass = Boolean(
-              dlg.querySelector('.swal2-icon-error, .swal2-icon-warning, .alert-danger') ||
-              dlg.matches('.jconfirm-type-red, .jconfirm-type-orange')
-            )
-            if (
-              (hasErrorIconOrClass || errorDialogTextRe.test(txt)) &&
-              !successDialogTextRe.test(txt)
-            ) {
-              validationDialogText = txt || 'Validation alert dialog displayed'
-              break
-            }
-          }
-
-          const confirmModalOpen =
-            !validationDialogText && (alertDialogs.length > 0 || topDialogs.length > 0)
-
-          return {
-            url: window.location.href,
-            nativeInvalid,
-            nativeMsg,
-            ariaInvalid,
-            fieldError,
-            targetVisualError,
-            newControlVisualError,
-            anyControlVisualError,
-            targetHadPreErr,
-            elStillVisible,
-            validationDialogText,
-            confirmModalOpen,
-          }
-        },
-        {
-          evalMode: mode,
-          sel: targetSelector,
-          fallbackSel: opts.targetFallbackSelector || null,
-          explicitModalSel: EXPLICIT_MODAL_SELECTOR,
-        }
-      )
-      .catch(() => null)
-
-  await runSnapEval('pre')
   try {
-    opts.consumeInterceptedSubmit?.()
+    opts.resetNetworkProbe?.()
+    if (!opts.readNetworkProbe) opts.consumeInterceptedSubmit?.()
+
     if (!isSubmitDisabled) {
-      await visibleLocator(page, submitSelector).click({ timeout: 2000 }).catch(() => { })
+      await visibleLocator(page, submitSelector).click({ timeout: 2000 }).catch(() => {})
     } else {
       await safeBlur(page, targetSelector)
     }
 
-    const normalizePath = (rawUrl: string) => {
-      try {
-        return new URL(rawUrl).pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
-      } catch {
-        return rawUrl.split('?')[0].replace(/\/{2,}/g, '/')
-      }
-    }
-    const baselineErrSet = new Set(opts.baseline?.baselineErrors ?? [])
-    const startPathNorm = normalizePath(startUrl)
+    // Brief yield lets synchronous/microtask fetch() or $.ajax() handlers register as in-flight before first poll
+    await page.waitForTimeout(70).catch(() => {})
 
-    let interceptedHit: InterceptedSubmitRequest | null = null
+    let netState: ProbeNetworkState = EMPTY_NET_STATE
     let fieldState: FieldStateSnap | null = null
     let pageErrors: string[] = []
+    let pageSuccesses: string[] = []
     let submitNowDisabled = isSubmitDisabled
+    let sawReloadDuringPoll = false
     const pollStart = Date.now()
-    const pollDeadline = pollStart + maxPollMs
 
     while (true) {
-      interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
-      if (interceptedHit) break
+      netState = readNetState()
+      if (netState.blockedSubmit) break
 
-      const [fs, errs, nowDisabled] = await Promise.all([
-        runSnapEval('post'),
-        readVisiblePageErrors(page),
+      const [snapRes, feedback, nowDisabled] = await Promise.all([
+        evaluateFieldDomSnap(page, 'post', targetSelector, fallbackSel, preSnap),
+        collectFeedback(page),
         isSubmitControlDisabled(page, submitSelector),
       ])
-      fieldState = fs
-      pageErrors = errs
+      fieldState = snapRes?.post ?? null
+      pageErrors = feedback.errors
+      pageSuccesses = feedback.successes
       submitNowDisabled = nowDisabled
 
-      interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
-      if (interceptedHit) break
+      netState = readNetState()
+      if (netState.blockedSubmit) break
 
       if (!fieldState) {
-        await page.waitForLoadState('domcontentloaded', { timeout: 1200 }).catch(() => { })
-        interceptedHit = opts.consumeInterceptedSubmit?.() ?? null
-        if (interceptedHit) break
-        if (normalizePath(page.url()) !== startPathNorm) break
-      } else {
-        const hasNewPageError = pageErrors.some((e) => !baselineErrSet.has(e))
-        const newlyDisabled = Boolean(
-          opts.baseline && !opts.baseline.submitDisabledAtBaseline && submitNowDisabled
-        )
-        const visualError =
-          fieldState.targetVisualError ||
-          fieldState.newControlVisualError ||
-          (!opts.baseline ? fieldState.anyControlVisualError : '')
-        const hasImmediateVisualError =
-          Boolean(fieldState.newControlVisualError) ||
-          Boolean(fieldState.targetVisualError && !fieldState.targetHadPreErr)
-        const elapsedMs = Date.now() - pollStart
-        if (
-          normalizePath(fieldState.url) !== startPathNorm ||
-          Boolean(fieldState.validationDialogText) ||
-          fieldState.confirmModalOpen ||
-          !fieldState.elStillVisible ||
-          fieldState.nativeInvalid ||
-          fieldState.ariaInvalid ||
-          Boolean(fieldState.fieldError) ||
-          hasImmediateVisualError ||
-          (Boolean(visualError) && elapsedMs >= waitMs) ||
-          hasNewPageError ||
-          newlyDisabled
-        ) {
-          break
+        await page.waitForLoadState('domcontentloaded', { timeout: 1500 }).catch(() => {})
+        if (opts.restampList?.length) {
+          await restampStdControls(page, opts.restampList)
         }
+        sawReloadDuringPoll = true
+        netState = readNetState()
+        if (netState.blockedSubmit) break
+        if (normalizePath(page.url()) !== startPathNorm) break
+        if (Date.now() - pollStart >= maxInFlightMs) break
+        continue
       }
 
-      if (Date.now() >= pollDeadline) break
-      await page.waitForTimeout(90).catch(() => { })
+      const urlNavigated = normalizePath(fieldState.url) !== startPathNorm
+      const newPageErrors = pageErrors.filter((e) => !baselineErrSet.has(normFeedbackMsg(e)))
+      const newSuccesses = pageSuccesses.filter(
+        (s) => !preSuccessSet.has(normFeedbackMsg(s)) && !ERROR_FEEDBACK_RE.test(s)
+      )
+      const newlyDisabled = Boolean(
+        opts.baseline && !opts.baseline.submitDisabledAtBaseline && submitNowDisabled
+      )
+      const visualError =
+        fieldState.targetVisualError ||
+        fieldState.newControlVisualError ||
+        (!opts.baseline ? fieldState.anyControlVisualError : '')
+      const hasImmediateVisualError =
+        Boolean(fieldState.newControlVisualError) ||
+        Boolean(fieldState.targetVisualError && !fieldState.targetHadPreErr)
+      const hasDomValidationErr =
+        fieldState.nativeInvalid ||
+        fieldState.newFormNativeInvalid ||
+        fieldState.ariaInvalid ||
+        Boolean(fieldState.fieldError) ||
+        Boolean(fieldState.newInlineTextError) ||
+        hasImmediateVisualError ||
+        newPageErrors.length > 0 ||
+        Boolean(fieldState.validationDialogText)
+      const hasDomProgression =
+        urlNavigated ||
+        !fieldState.elStillVisible ||
+        fieldState.wizardStepAdvanced ||
+        fieldState.confirmModalOpen ||
+        newSuccesses.length > 0
+
+      const elapsedMs = Date.now() - pollStart
+      if (urlNavigated || Boolean(fieldState.validationDialogText)) break
+
+      // Wait for active XHR/fetch requests to complete before judging pre-existing or partial DOM state
+      if (netState.inFlightCount > 0 && elapsedMs < maxInFlightMs) {
+        await page.waitForTimeout(90).catch(() => {})
+        continue
+      }
+
+      if (hasDomProgression) break
+
+      const xhrErr = findValidationResponse(netState.responses, acceptAuthRejection)
+      const pos2xx = findPositiveSubmitResponse(netState.responses)
+      const waitingForPositiveUi =
+        netState.lastResponseAt > 0 &&
+        !xhrErr &&
+        Boolean(pos2xx) &&
+        Date.now() - netState.lastResponseAt < 350
+
+      if (!waitingForPositiveUi) {
+        if (hasDomValidationErr || newlyDisabled) break
+        if (Boolean(visualError) && elapsedMs >= waitMs && netState.responses.length === 0) break
+      }
+
+      if (netState.lastResponseAt > 0) {
+        if (Date.now() - netState.lastResponseAt >= postResponseSettleMs) break
+      } else if (elapsedMs >= basePollMs) {
+        break
+      }
+
+      await page.waitForTimeout(90).catch(() => {})
     }
 
-    if (interceptedHit) {
+    // 1. Hard-blocked sensitive endpoint: inconclusive/skipped, NEVER a major failure
+    if (netState.blockedSubmit) {
       return {
         ok: false,
-        reason: `Form attempted live ${interceptedHit.method} submission to ${interceptedHit.url} despite invalid/empty input (intercepted safely)`,
+        blockedBySafetyGuard: true,
+        reason: SAFETY_BLOCK_NOTE,
         pageError: null,
         advancedOrModal: false,
         reloaded: false,
@@ -608,114 +971,122 @@ export async function checkSubmissionBlocked(
     }
 
     if (!fieldState) {
-      fieldState = (await runSnapEval('post')) ?? {
+      const retrySnap = await evaluateFieldDomSnap(page, 'post', targetSelector, fallbackSel, preSnap)
+      fieldState = retrySnap?.post ?? {
         url: page.url(),
         nativeInvalid: false,
+        newFormNativeInvalid: false,
         nativeMsg: '',
         ariaInvalid: false,
         fieldError: '',
+        newInlineTextError: '',
         targetVisualError: '',
         newControlVisualError: '',
         anyControlVisualError: '',
         targetHadPreErr: false,
         elStillVisible: false,
+        wizardStepAdvanced: false,
         validationDialogText: '',
         confirmModalOpen: false,
       }
-      if (pageErrors.length === 0) {
-        pageErrors = await readVisiblePageErrors(page)
+      if (pageErrors.length === 0 && pageSuccesses.length === 0) {
+        const fb = await collectFeedback(page)
+        pageErrors = fb.errors
+        pageSuccesses = fb.successes
       }
     }
 
+    const sawDocReload = sawReloadDuringPoll || netState.sawDocumentReload
+
+    // 2. Explicit validation alert/error dialog (e.g. SweetAlert2 error popup)
     if (fieldState.validationDialogText) {
       await dismissAlertPopup(page)
       return {
         ok: true,
         reason: fieldState.validationDialogText,
         pageError: fieldState.validationDialogText,
+        reloaded: sawDocReload,
       }
     }
 
-    if (normalizePath(fieldState.url) !== startPathNorm) {
-      await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => { })
+    // 3. Genuine acceptance / progression (real validation bug)
+    const urlNavigated = normalizePath(fieldState.url) !== startPathNorm
+    if (urlNavigated || !fieldState.elStillVisible || fieldState.wizardStepAdvanced || fieldState.confirmModalOpen) {
+      const recovery = await recoverFormView(page, startUrl, targetSelector, {
+        urlNavigated,
+        confirmModalOpen: fieldState.confirmModalOpen,
+        startedInModal: Boolean(opts.startedInModal),
+        restampList: opts.restampList,
+      })
+      const reason = urlNavigated
+        ? `Form submitted and navigated to ${fieldState.url}`
+        : fieldState.wizardStepAdvanced
+          ? 'Form advanced to the next wizard step despite invalid input'
+          : 'Form advanced, closed, or opened a confirmation dialog despite invalid input'
       return {
         ok: false,
-        reason: `Form submitted and navigated to ${fieldState.url}`,
+        reason,
         pageError: pageErrors[0] || null,
         advancedOrModal: true,
-        reloaded: true,
+        reloaded: recovery.reloaded || sawDocReload,
       }
     }
 
-    if (!fieldState.elStillVisible || fieldState.confirmModalOpen) {
-      if (opts.startedInModal) {
-        await dismissAlertPopup(page)
-        return {
-          ok: false,
-          reason: 'Form advanced or opened a confirmation dialog despite invalid input',
-          pageError: pageErrors[0] || null,
-          advancedOrModal: true,
-          reloaded: false,
-        }
-      }
-      if (fieldState.confirmModalOpen) {
-        await dismissAlertPopup(page)
-      }
-      if (!fieldState.elStillVisible) {
-        const backBtn = page
-          .locator(
-            'button:has-text("Back"), button:has-text("Previous"), a:has-text("Back"), a:has-text("Previous"), [role="button"]:has-text("Back"), [role="button"]:has-text("Previous")'
-          )
-          .locator('visible=true')
-          .first()
-        if ((await backBtn.count().catch(() => 0)) > 0) {
-          await backBtn.click({ timeout: 1500 }).catch(() => { })
-          await page.waitForTimeout(250).catch(() => { })
-          const restored = await visibleLocator(page, targetSelector)
-            .isVisible({ timeout: 700 })
-            .catch(() => false)
-          if (restored) {
-            return {
-              ok: false,
-              reason: 'Form advanced or opened a confirmation dialog despite invalid input',
-              pageError: pageErrors[0] || null,
-              advancedOrModal: true,
-              reloaded: false,
-            }
-          }
-        }
-      }
-      await page.goto(startUrl, { waitUntil: 'domcontentloaded' }).catch(() => { })
-      return {
-        ok: false,
-        reason: 'Form advanced or opened a confirmation dialog despite invalid input',
-        pageError: pageErrors[0] || null,
-        advancedOrModal: true,
-        reloaded: true,
-      }
-    }
-
-    const newPageError = pageErrors.find((e) => !baselineErrSet.has(e)) || null
+    const newPageError = pageErrors.find((e) => !baselineErrSet.has(normFeedbackMsg(e))) || null
     const topPageError = newPageError || pageErrors[0] || null
+    const newSuccessMsg =
+      pageSuccesses.find((s) => !preSuccessSet.has(normFeedbackMsg(s)) && !ERROR_FEEDBACK_RE.test(s)) ||
+      null
+    const xhrValidation = findValidationResponse(netState.responses, acceptAuthRejection)
     const visualError =
       fieldState.targetVisualError ||
       fieldState.newControlVisualError ||
       (!opts.baseline ? fieldState.anyControlVisualError : '')
 
+    // 3c. Positive success toast/message with no validation error
+    if (
+      newSuccessMsg &&
+      !newPageError &&
+      !fieldState.fieldError &&
+      !fieldState.newInlineTextError &&
+      !xhrValidation
+    ) {
+      return {
+        ok: false,
+        reason: `Form accepted invalid input and showed success feedback ("${newSuccessMsg.slice(0, 120)}")`,
+        pageError: null,
+        advancedOrModal: false,
+        reloaded: sawDocReload,
+      }
+    }
+
+    // 4. Confirmed validation block (HTML5 native, DOM inline/toast/visual error, or XHR 400/422/200-error)
     if (
       fieldState.nativeInvalid ||
+      fieldState.newFormNativeInvalid ||
       fieldState.ariaInvalid ||
       fieldState.fieldError ||
+      fieldState.newInlineTextError ||
       visualError ||
       newPageError
     ) {
       const signal =
         fieldState.fieldError ||
+        fieldState.newInlineTextError ||
         newPageError ||
         visualError ||
         fieldState.nativeMsg ||
         (fieldState.ariaInvalid ? 'aria-invalid="true"' : 'Native validation blocked')
-      return { ok: true, reason: signal, pageError: topPageError }
+      return { ok: true, reason: signal, pageError: topPageError, reloaded: sawDocReload }
+    }
+
+    if (xhrValidation) {
+      return {
+        ok: true,
+        reason: `Server rejected invalid input (HTTP ${xhrValidation.response.status}: ${xhrValidation.message})`,
+        pageError: xhrValidation.message,
+        reloaded: sawDocReload,
+      }
     }
 
     const effectiveDisabled = submitNowDisabled || isSubmitDisabled
@@ -727,6 +1098,7 @@ export async function checkSubmissionBlocked(
         ok: true,
         reason: 'Submit control dynamically disabled when field became invalid/empty',
         pageError: topPageError,
+        reloaded: sawDocReload,
       }
     }
 
@@ -735,17 +1107,38 @@ export async function checkSubmissionBlocked(
         ok: true,
         reason: topPageError || 'Submit control is disabled while required fields are empty',
         pageError: topPageError,
+        reloaded: sawDocReload,
       }
     }
 
     if (!opts.baseline && !effectiveDisabled && topPageError) {
-      return { ok: true, reason: topPageError, pageError: topPageError }
+      return { ok: true, reason: topPageError, pageError: topPageError, reloaded: sawDocReload }
     }
 
+    // 5. Clean positive 2xx XHR/fetch submission with zero DOM or payload validation errors (real bug)
+    const positiveSubmit = findPositiveSubmitResponse(netState.responses)
+    if (positiveSubmit) {
+      return {
+        ok: false,
+        reason: `Form accepted invalid input (${positiveSubmit.method} ${positiveSubmit.url} returned HTTP ${positiveSubmit.status} with no validation error)`,
+        pageError: topPageError,
+        advancedOrModal: false,
+        reloaded: sawDocReload,
+      }
+    }
+
+    // 6. Form did not advance, succeed, or return a positive 2xx — mark inconclusive to avoid false major bugs
     const reason = effectiveDisabled
       ? 'Submit stayed disabled (likely due to another unmet control) and no field-level validation message appeared'
-      : 'No validation error message displayed on the website'
-    return { ok: false, reason, pageError: topPageError }
+      : 'Form did not advance or submit, and no visible validation error was detected'
+    return {
+      ok: false,
+      inconclusive: true,
+      reason,
+      pageError: topPageError,
+      advancedOrModal: false,
+      reloaded: sawDocReload,
+    }
   } finally {
     await page
       .evaluate(() => {
@@ -755,8 +1148,11 @@ export async function checkSubmissionBlocked(
         for (const node of Array.from(document.querySelectorAll('[data-std-pre-err]'))) {
           node.removeAttribute('data-std-pre-err')
         }
+        for (const node of Array.from(document.querySelectorAll('[data-std-pre-native-invalid]'))) {
+          node.removeAttribute('data-std-pre-native-invalid')
+        }
       })
-      .catch(() => { })
+      .catch(() => {})
   }
 }
 
@@ -989,10 +1385,13 @@ export async function cleanupStandardMarkers(page: Page): Promise<void> {
       if (active && typeof active.blur === 'function' && active !== document.body && active !== document.documentElement) {
         active.blur()
       }
-      for (const node of Array.from(document.querySelectorAll('[data-std-id], [data-std-pre-dialog], [data-std-pre-err]'))) {
+      for (const node of Array.from(
+        document.querySelectorAll('[data-std-id], [data-std-pre-dialog], [data-std-pre-err], [data-std-pre-native-invalid]')
+      )) {
         node.removeAttribute('data-std-id')
         node.removeAttribute('data-std-pre-dialog')
         node.removeAttribute('data-std-pre-err')
+        node.removeAttribute('data-std-pre-native-invalid')
       }
     })
     .catch(() => { })

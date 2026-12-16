@@ -1,16 +1,104 @@
 'use client'
 
+// Theme-aware run scorecard ribbon and quiet typographic cross-run issue delta summary.
+// Main entry points: Scorecard, IssueDeltaPills, getIssueDeltaSegments, hasIssueDeltaChanges.
 import React from 'react'
-import { Bug, CheckSquare, Clock, Globe } from 'lucide-react'
+import type { IssueDeltaSummary } from '@testing-agent/shared'
 import type { ReportStats } from '@/lib/reportModel'
 import { formatDuration } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
+// --- Types & Helpers ---
+
 interface ScorecardProps {
   stats: ReportStats
+  issueDelta?: IssueDeltaSummary | null
 }
 
-export function Scorecard({ stats }: ScorecardProps) {
+// Checks whether a run's issue delta contains any non-zero tracked issue activity.
+export function hasIssueDeltaChanges(issueDelta?: IssueDeltaSummary | null): boolean {
+  if (!issueDelta) return false
+  return (
+    issueDelta.newCount > 0 ||
+    issueDelta.regressedCount > 0 ||
+    issueDelta.recurringCount > 0 ||
+    issueDelta.fixedCount > 0
+  )
+}
+
+// Builds ordered quiet text segments from real non-zero IssueDeltaSummary counts.
+export function getIssueDeltaSegments(
+  issueDelta?: IssueDeltaSummary | null
+): Array<{ key: string; label: string; toneCls: string }> {
+  if (!issueDelta) return []
+
+  const segments: Array<{ key: string; label: string; toneCls: string }> = []
+  if (issueDelta.regressedCount > 0) {
+    segments.push({
+      key: 'regressed',
+      label: `${issueDelta.regressedCount} regressed`,
+      toneCls: 'text-rose-700 dark:text-rose-400 font-medium',
+    })
+  }
+  if (issueDelta.newCount > 0) {
+    segments.push({
+      key: 'new',
+      label: `${issueDelta.newCount} new`,
+      toneCls: 'text-[var(--text)] font-medium',
+    })
+  }
+  if (issueDelta.recurringCount > 0) {
+    segments.push({
+      key: 'recurring',
+      label: `${issueDelta.recurringCount} recurring`,
+      toneCls: 'text-[var(--text-muted)]',
+    })
+  }
+  if (issueDelta.fixedCount > 0) {
+    segments.push({
+      key: 'fixed',
+      label: `${issueDelta.fixedCount} fixed`,
+      toneCls: 'text-emerald-700 dark:text-emerald-400 font-medium',
+    })
+  }
+  return segments
+}
+
+// Renders middot-separated plain-text issue delta counts without filled badge pills.
+export function IssueDeltaPills({
+  issueDelta,
+  compact = false,
+  className,
+}: {
+  issueDelta?: IssueDeltaSummary | null
+  compact?: boolean
+  className?: string
+}) {
+  const segments = getIssueDeltaSegments(issueDelta)
+  if (segments.length === 0) return null
+
+  return (
+    <div
+      className={cn(
+        'flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums',
+        compact ? 'text-[11.5px]' : 'text-[12px]',
+        className
+      )}
+    >
+      {segments.map((seg, idx) => (
+        <React.Fragment key={seg.key}>
+          {idx > 0 && <span className="text-[var(--text-muted)]/60">·</span>}
+          <span className={seg.toneCls}>{seg.label}</span>
+        </React.Fragment>
+      ))}
+    </div>
+  )
+}
+
+// --- Component ---
+
+// Renders the hairline 4-column run scorecard used in print and compact summary layouts.
+export function Scorecard({ stats, issueDelta }: ScorecardProps) {
   const {
     checksPassed,
     checksTotal,
@@ -26,15 +114,21 @@ export function Scorecard({ stats }: ScorecardProps) {
   } = stats
 
   const unverified = checksBlocked + checksSkipped
-
-  const checksTone =
+  const checksDotCls =
     checksFailed > 0
-      ? 'text-rose-600 dark:text-rose-400'
+      ? 'bg-rose-600 dark:bg-rose-500'
       : checksTotal > 0 && checksPassed === checksTotal
-        ? 'text-emerald-600 dark:text-emerald-400'
+        ? 'bg-emerald-500'
         : unverified > 0
-          ? 'text-amber-600 dark:text-amber-400'
-          : 'text-[var(--text)]'
+          ? 'bg-amber-500'
+          : 'bg-[var(--text-muted)]'
+
+  const issueDotCls =
+    issuesBySeverity.critical > 0
+      ? 'bg-rose-600 dark:bg-rose-500'
+      : actionableIssueCount > 0
+        ? 'bg-amber-500'
+        : 'bg-[var(--text-muted)]'
 
   const issueBreakdown: string[] = []
   if (issuesBySeverity.critical > 0) issueBreakdown.push(`${issuesBySeverity.critical} critical`)
@@ -43,61 +137,53 @@ export function Scorecard({ stats }: ScorecardProps) {
   return (
     <section
       aria-label="Run scorecard"
-      className="grid grid-cols-2 sm:grid-cols-4 gap-3"
+      className="rounded-xl border border-[var(--border)] bg-[var(--border)] grid grid-cols-2 sm:grid-cols-4 gap-px tabular-nums overflow-hidden print-avoid-break"
     >
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-1">
-        <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
-          <span>Checks Passed</span>
-          <CheckSquare className="h-3.5 w-3.5 shrink-0" />
-        </div>
-        <div className={cn('text-[20px] font-bold tabular-nums leading-tight', checksTone)}>
-          {checksTotal > 0 ? `${checksPassed}/${checksTotal}` : '—'}
+      <div className="bg-[var(--surface)] px-4 py-3.5 space-y-1">
+        <div className="text-[11.5px] text-[var(--text-muted)]">Checks Passed</div>
+        <div className="flex items-center gap-2">
+          <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', checksDotCls)} />
+          <span className="font-mono text-[18px] font-semibold text-[var(--text)] leading-tight">
+            {checksTotal > 0 ? `${checksPassed}/${checksTotal}` : '—'}
+          </span>
         </div>
         <div className="text-[11.5px] text-[var(--text-muted)] truncate">
           {checksFailed > 0
-            ? `${checksFailed} failed${unverified > 0 ? ` · ${unverified} not tested` : ''}`
+            ? `${checksFailed} failed${unverified > 0 ? ` · ${unverified} blocked` : ''}`
             : unverified > 0
-              ? `${unverified} could not be tested`
+              ? `${unverified} blocked`
               : checksTotal > 0
                 ? 'All planned checks finished'
                 : 'No checklist attached'}
         </div>
       </div>
 
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-1">
-        <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
-          <span>Issues Found</span>
-          <Bug className="h-3.5 w-3.5 shrink-0" />
-        </div>
-        <div
-          className={cn(
-            'text-[20px] font-bold tabular-nums leading-tight',
-            issuesBySeverity.critical > 0
-              ? 'text-rose-600 dark:text-rose-400'
-              : actionableIssueCount > 0
-                ? 'text-amber-600 dark:text-amber-400'
-                : 'text-emerald-600 dark:text-emerald-400'
-          )}
-        >
-          {actionableIssueCount}
+      <div className="bg-[var(--surface)] px-4 py-3.5 space-y-1">
+        <div className="text-[11.5px] text-[var(--text-muted)]">Issues Found</div>
+        <div className="flex items-center gap-2">
+          <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', issueDotCls)} />
+          <span
+            className={cn(
+              'font-mono text-[18px] font-semibold leading-tight',
+              actionableIssueCount === 0 ? 'text-[var(--text-muted)]' : 'text-[var(--text)]'
+            )}
+          >
+            {actionableIssueCount}
+          </span>
         </div>
         <div className="text-[11.5px] text-[var(--text-muted)] truncate">
-          {issueBreakdown.length > 0
-            ? issueBreakdown.join(' · ')
-            : 'No critical or major issues'}
+          {issueBreakdown.length > 0 ? issueBreakdown.join(' · ') : 'No critical or major issues'}
         </div>
+        <IssueDeltaPills issueDelta={issueDelta} compact className="pt-0.5" />
       </div>
 
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-1">
-        <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
-          <span>Pages Visited</span>
-          <Globe className="h-3.5 w-3.5 shrink-0" />
-        </div>
-        <div className="text-[20px] font-bold tabular-nums text-[var(--text)] leading-tight">
+      <div className="bg-[var(--surface)] px-4 py-3.5 space-y-1">
+        <div className="text-[11.5px] text-[var(--text-muted)]">Pages Visited</div>
+        <div className="font-mono text-[18px] font-semibold text-[var(--text)] leading-tight">
           {pagesVisitedCount}
         </div>
         <div
-          className="text-[11.5px] text-[var(--text-muted)] truncate mono-data"
+          className="font-mono text-[11.5px] text-[var(--text-muted)] truncate"
           title={pagesVisited.join(', ')}
         >
           {pagesVisited.slice(0, 2).join(', ')}
@@ -105,16 +191,13 @@ export function Scorecard({ stats }: ScorecardProps) {
         </div>
       </div>
 
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-1">
-        <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
-          <span>Duration</span>
-          <Clock className="h-3.5 w-3.5 shrink-0" />
-        </div>
-        <div className="text-[20px] font-bold tabular-nums text-[var(--text)] leading-tight">
+      <div className="bg-[var(--surface)] px-4 py-3.5 space-y-1">
+        <div className="text-[11.5px] text-[var(--text-muted)]">Duration</div>
+        <div className="font-mono text-[18px] font-semibold text-[var(--text)] leading-tight">
           {formatDuration(durationMs)}
         </div>
         <div className="text-[11.5px] text-[var(--text-muted)] truncate">
-          {executedStepsCount} {executedStepsCount === 1 ? 'action taken' : 'actions taken'}
+          {executedStepsCount} {executedStepsCount === 1 ? 'step executed' : 'steps executed'}
         </div>
       </div>
     </section>

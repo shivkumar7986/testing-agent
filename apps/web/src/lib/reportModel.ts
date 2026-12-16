@@ -1,7 +1,13 @@
-import type { RunOverviewSummary } from '@testing-agent/shared'
-import type { Run, StepLog } from '@/mocks/data/runs.mock'
+import type {
+  FindingLifecycleTag,
+  IssueDeltaSummary,
+  RunOverviewSummary,
+} from '@testing-agent/shared'
+import type { FindingTrackedIssueMeta, Run, StepLog } from '@/mocks/data/runs.mock'
 import { isValidationCheckLog, summarizeValidationCoverage } from '@/components/domain/ValidationCoverageCard'
 import { getApiBaseUrl } from '@/lib/apiBase'
+
+export type { FindingTrackedIssueMeta }
 
 export type ReportVerdict =
   | 'passed'
@@ -20,6 +26,9 @@ export type FindingLike = {
   title: string
   detail: string
   evidence?: string | null
+  trackedIssueId?: string | null
+  lifecycleTag?: FindingLifecycleTag | null
+  trackedIssue?: FindingTrackedIssueMeta | null
 }
 
 export interface HumanizedStep {
@@ -40,6 +49,7 @@ export interface HumanizedStep {
     expectText?: string | null
     resultDetail: string
     errorMessage?: string
+    verdict?: string
     preUrl?: string
     postUrl?: string
     blockedReasons: string[]
@@ -86,6 +96,9 @@ export interface IssueView {
   screenshotUrl: string | null
   jumpLogId?: string
   occurrenceCount: number
+  trackedIssueId?: string | null
+  lifecycleTag?: FindingLifecycleTag | null
+  trackedIssue?: FindingTrackedIssueMeta | null
   technical: {
     rawTitle: string
     rawDetail: string
@@ -137,6 +150,7 @@ export interface ReportModel {
   notTested: NotTestedItemView[]
   nextSteps: string[]
   timeline: HumanizedStep[]
+  issueDelta?: IssueDeltaSummary
 }
 
 const SENSITIVE_LABEL_RE = /pass|pwd|otp|code|token|secret|cvv|card/i
@@ -180,6 +194,48 @@ function stepNumberFromId(stepId?: string | null): number | null {
   if (!stepId) return null
   const m = stepId.match(/step_0*(\d+)/i)
   return m ? Number(m[1]) : null
+}
+
+// Cleans URL-encoded quote noise (e.g. "/%22imagess%22" -> "/imagess") for readable display text.
+function sanitizeDisplayPath(rawPath: string): string {
+  return rawPath
+    .replace(/%22|%27/gi, '')
+    .replace(/%20/gi, ' ')
+    .replace(/\/{2,}/g, '/')
+    .trim()
+}
+
+// Extracts a concise human action label when raw Playwright timeout/locator dumps leak into step titles.
+function sanitizePlaywrightActionNoise(text: string): string {
+  const withoutCallLog = text
+    .replace(/\bCall log:[\s\S]*$/i, '')
+    .replace(/={3,}\s*logs\s*={3,}[\s\S]*$/i, '')
+    .trim()
+
+  const actionCheckTimeout = withoutCallLog.match(
+    /^Action\s+check\s+failed:\s*(?:locator|page)\.([a-zA-Z]+)\s*:\s*Timeout\b/i
+  )
+  if (actionCheckTimeout) {
+    const verb = actionCheckTimeout[1].toLowerCase()
+    return `Timed out waiting to ${verb} target element`
+  }
+
+  const directLocatorTimeout = withoutCallLog.match(
+    /^(?:locator|page)\.([a-zA-Z]+)\s*:\s*Timeout\b/i
+  )
+  if (directLocatorTimeout) {
+    const verb = directLocatorTimeout[1].toLowerCase()
+    return `Timed out waiting to ${verb} target element`
+  }
+
+  // Strip trailing Playwright stack/timeout clauses while keeping any readable leading action phrase
+  const stripped = withoutCallLog
+    .replace(/^(?:Action\s+check\s+failed:\s*)/i, '')
+    .replace(/\s*[:—-]\s*(?:locator|page)\.[a-zA-Z]+:[\s\S]*$/i, '')
+    .replace(/\s*Timeout\s+\d+ms\s+exceeded[\s\S]*$/i, ' (timed out)')
+    .trim()
+
+  return stripped || 'Browser action failed'
 }
 
 function cleanStepTitle(raw?: string): string {
@@ -264,8 +320,8 @@ function humanizeSingleAction(rawAction: string): { summary: string; nonSensitiv
       .trim()
     const nonSensitiveValue =
       rawVal &&
-      !isSensitiveLabel(label) &&
-      !SENSITIVE_VALUE_PLACEHOLDER_RE.test(rawVal)
+        !isSensitiveLabel(label) &&
+        !SENSITIVE_VALUE_PLACEHOLDER_RE.test(rawVal)
         ? rawVal
         : undefined
     return {
@@ -320,10 +376,10 @@ function humanizeSingleAction(rawAction: string): { summary: string; nonSensitiv
   if (openMatch) {
     const target = openMatch[1].trim()
     if (/^upload dialog via/i.test(action)) {
-      return { summary: `Opened upload dialog via ${target}` }
+      return { summary: `Opened upload dialog via ${sanitizeDisplayPath(target)}` }
     }
-    const path = extractPathname(target, target)
-    return { summary: `Opened the ${path} page` }
+    const path = sanitizeDisplayPath(extractPathname(target, target))
+    return { summary: `Opened the ${path || '/'} page` }
   }
 
   const backMatch = action.match(/^(?:Navigated back to|goBack)\s*(.*)$/i)
@@ -385,7 +441,10 @@ function humanizeSingleAction(rawAction: string): { summary: string; nonSensitiv
     return { summary: `Scanned additional ${listMatch[1]} controls on the page` }
   }
 
-  return { summary: redactSensitiveText(action) }
+  const cleanedFallback = sanitizeDisplayPath(
+    sanitizePlaywrightActionNoise(redactSensitiveText(action))
+  )
+  return { summary: truncateWords(cleanedFallback, 120) }
 }
 
 /**
@@ -409,14 +468,14 @@ export function humanizeStep(
 
   const internal = Boolean(
     req.internal === true ||
-      (typeof log.status === 'string' &&
-        log.status === 'skipped' &&
-        rawActions.length === 0 &&
-        !isValidationCheckLog(log)) ||
-      (/\b(internal|self-correction|re-evaluating|finish review|completed test checklist)\b/i.test(
-        rawActionTitle
-      ) &&
-        rawActions.length === 0)
+    (typeof log.status === 'string' &&
+      log.status === 'skipped' &&
+      rawActions.length === 0 &&
+      !isValidationCheckLog(log)) ||
+    (/\b(internal|self-correction|re-evaluating|finish review|completed test checklist)\b/i.test(
+      rawActionTitle
+    ) &&
+      rawActions.length === 0)
   )
 
   const redactedActions = rawActions.map((a) => redactSensitiveText(a))
@@ -446,17 +505,16 @@ export function humanizeStep(
     }
   }
 
-  let summary = parts.join(' and ') || redactSensitiveText(rawActionTitle)
+  let summary = parts.join(' and ') || sanitizeDisplayPath(sanitizePlaywrightActionNoise(redactSensitiveText(rawActionTitle)))
   if (internal) {
     summary = rawActionTitle
-      ? `Self-correction: ${redactSensitiveText(rawActionTitle)}`
+      ? `Self-correction: ${truncateWords(sanitizeDisplayPath(sanitizePlaywrightActionNoise(redactSensitiveText(rawActionTitle))), 110)}`
       : 'Adjusted test plan before next action'
   }
 
-  const pagePath = extractPathname(
-    req.postUrl || req.preUrl,
-    opts?.fallbackPath || '/'
-  )
+  const pagePath = sanitizeDisplayPath(
+    extractPathname(req.postUrl || req.preUrl, opts?.fallbackPath || '/')
+  ) || '/'
 
   const rawDetail =
     resp.detail ||
@@ -466,6 +524,11 @@ export function humanizeStep(
       : '') ||
     (resp as any).verifiedSummary ||
     (log.status === 'failed' ? 'Expected outcome was not confirmed.' : 'Step completed.')
+
+  const verdictText =
+    typeof resp.verdict === 'string' && resp.verdict.trim()
+      ? redactSensitiveText(resp.verdict.trim())
+      : undefined
 
   return {
     logId: log.id,
@@ -488,6 +551,7 @@ export function humanizeStep(
         'Page updated'
       ),
       errorMessage: log.errorMessage ? redactSensitiveText(log.errorMessage) : undefined,
+      verdict: verdictText,
       preUrl: req.preUrl,
       postUrl: req.postUrl,
       blockedReasons: Array.isArray(req.blockedReasons)
@@ -522,6 +586,46 @@ function normalizeFindingGroupKey(title: string, pagePath: string): string {
   return `${normTitle}::${pagePath}`
 }
 
+// Lifecycle priority when multiple findings collapse into one grouped issue card
+const LIFECYCLE_RANK: Record<FindingLifecycleTag, number> = {
+  regressed: 0,
+  new: 1,
+  recurring: 2,
+}
+
+// Extracts cross-run tracking metadata from a finding without inventing values when absent.
+function extractFindingTrackingMeta(finding: FindingLike): {
+  trackedIssueId: string | null
+  lifecycleTag: FindingLifecycleTag | null
+  trackedIssue: FindingTrackedIssueMeta | null
+} {
+  const trackedIssue = finding.trackedIssue ?? null
+  const trackedIssueId = finding.trackedIssueId ?? trackedIssue?.id ?? null
+  const lifecycleTag = finding.lifecycleTag ?? null
+  return { trackedIssueId, lifecycleTag, trackedIssue }
+}
+
+// Preserves the highest-signal tracked issue metadata when duplicate findings are grouped.
+function mergeGroupedFindingTracking(base: FindingLike, incoming: FindingLike): FindingLike {
+  const nextTrackedIssueId = base.trackedIssueId ?? incoming.trackedIssueId ?? null
+  const nextTrackedIssue = base.trackedIssue ?? incoming.trackedIssue ?? null
+
+  let nextLifecycleTag = base.lifecycleTag ?? incoming.lifecycleTag ?? null
+  if (base.lifecycleTag && incoming.lifecycleTag) {
+    nextLifecycleTag =
+      LIFECYCLE_RANK[incoming.lifecycleTag] < LIFECYCLE_RANK[base.lifecycleTag]
+        ? incoming.lifecycleTag
+        : base.lifecycleTag
+  }
+
+  return {
+    ...base,
+    trackedIssueId: nextTrackedIssueId,
+    lifecycleTag: nextLifecycleTag,
+    trackedIssue: nextTrackedIssue,
+  }
+}
+
 function formatFindingToIssue(
   f: FindingLike,
   code: string,
@@ -540,6 +644,7 @@ function formatFindingToIssue(
         ? 'Initial load'
         : f.stepId || 'During run'
   const screenshotUrl = resolveStepScreenshotUrl(matchedLog ?? null)
+  const trackingMeta = extractFindingTrackingMeta(f)
 
   const cleanTitleRaw = redactSensitiveText(f.title)
   const cleanDetailRaw = redactSensitiveText(f.detail)
@@ -560,6 +665,7 @@ function formatFindingToIssue(
       screenshotUrl,
       jumpLogId: matchedLog?.id,
       occurrenceCount,
+      ...trackingMeta,
       technical: {
         rawTitle: cleanTitleRaw,
         rawDetail: cleanDetailRaw,
@@ -585,6 +691,7 @@ function formatFindingToIssue(
       screenshotUrl,
       jumpLogId: matchedLog?.id,
       occurrenceCount,
+      ...trackingMeta,
       technical: {
         rawTitle: cleanTitleRaw,
         rawDetail: cleanDetailRaw,
@@ -618,6 +725,7 @@ function formatFindingToIssue(
       screenshotUrl,
       jumpLogId: matchedLog?.id,
       occurrenceCount,
+      ...trackingMeta,
       technical: {
         rawTitle: cleanTitleRaw,
         rawDetail: cleanDetailRaw,
@@ -641,6 +749,7 @@ function formatFindingToIssue(
     screenshotUrl,
     jumpLogId: matchedLog?.id,
     occurrenceCount,
+    ...trackingMeta,
     technical: {
       rawTitle: cleanTitleRaw,
       rawDetail: cleanDetailRaw,
@@ -682,6 +791,7 @@ export function buildReportModel(params: {
   for (const log of stepLogs) {
     const aid = extractAutoStepId(log)
     if (aid) stepByAutoId.set(aid, log)
+    if (log.stepId && !stepByAutoId.has(log.stepId)) stepByAutoId.set(log.stepId, log)
     if (!isValidationCheckLog(log)) {
       primaryLogs.push(log)
     }
@@ -721,6 +831,7 @@ export function buildReportModel(params: {
       const existing = grouped.get(gKey)
       if (existing) {
         existing.count += 1
+        existing.first = mergeGroupedFindingTracking(existing.first, f)
       } else {
         grouped.set(gKey, { first: f, count: 1, pagePath: pPath })
       }
@@ -792,11 +903,11 @@ export function buildReportModel(params: {
 
     const status = (
       item.status === 'passed' ||
-      item.status === 'failed' ||
-      item.status === 'blocked' ||
-      item.status === 'skipped' ||
-      item.status === 'pending' ||
-      item.status === 'in_progress'
+        item.status === 'failed' ||
+        item.status === 'blocked' ||
+        item.status === 'skipped' ||
+        item.status === 'pending' ||
+        item.status === 'in_progress'
         ? item.status
         : 'pending'
     ) as TestedItemView['status']
@@ -998,7 +1109,7 @@ export function buildReportModel(params: {
     verdict === 'passed_with_issues' && overview?.verdict === 'passed'
       ? defaultHeadlineMap.passed_with_issues
       : overview?.headline &&
-          !(verdict === 'partial' && /^goal not completed/i.test(overview.headline))
+        !(verdict === 'partial' && /^goal not completed/i.test(overview.headline))
         ? redactSensitiveText(overview.headline)
         : defaultHeadlineMap[verdict]
 
@@ -1055,6 +1166,7 @@ export function buildReportModel(params: {
 
   const executedStepsCount = timeline.filter((s) => !s.internal).length
   const internalStepsCount = timeline.filter((s) => s.internal).length
+  const issueDelta = run.issueDelta ?? run.report?.summary?.issueDelta ?? undefined
 
   return {
     verdict,
@@ -1084,5 +1196,6 @@ export function buildReportModel(params: {
     notTested,
     nextSteps: derivedNextSteps.slice(0, 4),
     timeline,
+    ...(issueDelta ? { issueDelta } : {}),
   }
 }

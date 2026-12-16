@@ -82,7 +82,7 @@ export async function runFormStandardChecks(
     ]
 
     const results: StandardCheckResult[] = []
-    const runnerDeadline = Date.now() + 30_000
+    const runnerDeadline = Date.now() + 45_000
     const baselineDialogCount = await countBaselineDialogs(page, inModal)
     const startUrl = page.url()
     const guard = await installMutationGuard(page, startUrl)
@@ -99,6 +99,9 @@ export async function runFormStandardChecks(
       const res = await checkSubmissionBlocked(page, submitSelector, targetSel, startUrl, {
         startedInModal: inModal,
         baselineDialogCount,
+        restampList,
+        resetNetworkProbe: guard.resetProbe,
+        readNetworkProbe: guard.readProbeState,
         consumeInterceptedSubmit: guard.consumeInterceptedSubmit,
         targetFallbackSelector: restampMatch?.fallbackSelector,
         ...checkOpts,
@@ -190,7 +193,7 @@ export async function runFormStandardChecks(
       emit,
     }
 
-    // 2. Run 10 deterministic validation rules (bounded by 30s deadline)
+    // 2. Run 10 deterministic validation rules (bounded by 45s deadline; selective safety guard & passive XHR observer active)
     mutationGuard.setActive(true)
 
     stdChecks: {
@@ -201,10 +204,6 @@ export async function runFormStandardChecks(
       if (!(await runFormatValidationRule(ruleCtx))) break stdChecks
       if (!(await runNumberDateRangeRule(ruleCtx))) break stdChecks
       if (!(await runWhitespaceRule(ruleCtx))) break stdChecks
-
-      // Disable mutation blocking before file-type checks and live wrong-credentials login check
-      mutationGuard.setActive(false)
-
       if (!(await runFileTypeRule(ruleCtx))) break stdChecks
       if (!(await runSemanticAccessibilityRule(ruleCtx))) break stdChecks
       if (!(await runWrongCredentialsRule(ruleCtx))) break stdChecks

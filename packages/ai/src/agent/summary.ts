@@ -3,6 +3,7 @@
 
 import {
   RunOverviewSummary,
+  normalizeIssueText,
   type ModelRoutingConfig,
   type TestScope,
   type TokenCallEntry,
@@ -35,6 +36,13 @@ export interface SummarizeRunFindingInput {
   detail: string
 }
 
+/** Deterministic check reporting whether a verification task's linked source issue reproduced. */
+export interface TargetIssueCheck {
+  title: string
+  detail: string
+  reproduced: boolean
+}
+
 /** Complete post-run telemetry payload required to synthesize a `RunOverviewSummary`. */
 export interface SummarizeRunInput {
   goal: string
@@ -46,6 +54,7 @@ export interface SummarizeRunInput {
   scope?: TestScope | null
   steps: SummarizeRunStepInput[]
   findings: SummarizeRunFindingInput[]
+  targetIssueCheck?: TargetIssueCheck
   model?: string
   routing?: ModelRoutingConfig
   signal?: AbortSignal
@@ -74,13 +83,18 @@ Return ONE JSON object matching the RunOverviewSummary schema:
   "generatedBy": "ai"
 }
 
+Source of Truth (highest priority):
+- Deterministic <findings> ALWAYS override optimistic checklist item notes or intermediate step thoughts.
+- NEVER claim in "headline", "plainSummary", or "achieved" that an issue "is fixed", "is resolved", or "no longer occurs" if a matching finding exists in <findings> OR if <target_issue_check reproduced="true">.
+- When <target_issue_check reproduced="true">: explicitly state in "headline" and "plainSummary" that the previously reported issue still reproduced during this run, set "goalAchieved" to false (and "verdict" to "failed" unless cancelled/error), populate "issue" using the reproduced finding, and omit any contradictory "issue no longer occurs" or "issue is fixed" claim from "achieved".
+
 Rules:
 1. Use simple, everyday English. NEVER mention internal IDs like e12, chk-2, DOM fingerprints, Zod, or Playwright internals.
-2. Base verdict and goalAchieved STRICTLY on the Test Checks (<checklist>) and executed step outcomes — NEVER flip a run where all Test Checks passed to failed because of passive/audit Bugs-tab findings or init console errors.
+2. Unless <target_issue_check reproduced="true">, base verdict and goalAchieved STRICTLY on the Test Checks (<checklist>) and executed step outcomes — NEVER flip a run where all Test Checks passed to failed because of unrelated passive/audit Bugs-tab findings or init console errors.
 3. If the run PASSED (goalAchieved=true): omit "issue" (leave undefined), write a concise positive headline and plainSummary focused purely on the user's goal and the actions that succeeded, list 2-4 concrete things verified in "achieved", and keep "nextStep" / "nextSteps" focused on the task outcome (or reviewing any critical/major bugs logged).
-4. If the run FAILED / BLOCKED / PARTIAL / ERROR (goalAchieved=false): ALWAYS include "issue" with clear "why", "where", and "how" grounded strictly in the actual failed/blocked checklist item(s) and their failing step error(s). Do NOT blame unrelated init console errors or passive Bugs-tab findings unless that error directly caused the failing step. Still include any steps that succeeded in "achieved".
+4. If the run FAILED / BLOCKED / PARTIAL / ERROR (goalAchieved=false): ALWAYS include "issue" with clear "why", "where", and "how" grounded strictly in the reproduced target issue (when <target_issue_check reproduced="true">) or the actual failed/blocked checklist item(s) and their failing step error(s). Do NOT blame unrelated init console errors or passive Bugs-tab findings unless that error directly caused the failing step or reproduced the target issue. Still include any legitimate non-contradictory steps that succeeded in "achieved".
 5. Distinguish clearly between a real website bug (e.g. broken button, 500 error on submit, missing validation, login failure) vs an unverified check (missing credentials, OTP verification, CAPTCHA, budget reached). Always describe blocked, skipped, or pending checks explicitly as "could not be tested" + the reason — NEVER frame them as product failures.
-6. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending.`
+6. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending, or if <target_issue_check reproduced="true">.`
 
 // --- Helpers ---
 
@@ -211,6 +225,248 @@ export function dedupeActionableFindings(
   })
 }
 
+// --- Target-Issue Reproduction Guardrails ---
+
+const MENTIONS_STILL_REPRODUCED_RE =
+  /\b(?:still\s+(?:reproduc\w*|occurs?|present|exists?|happens?|persists?|broken|failing|open)|reproduc(?:ed|es|ing)\b|remains?\s+(?:open|unresolved|unfixed|present)|not\s+(?:yet\s+)?(?:fixed|resolved))\b/i
+
+const NEGATED_REPRODUCTION_RE =
+  /\b(?:did\s+not|does\s+not|didn't|doesn't|not|never)\s+reproduc\w*\b/i
+
+// Returns true when summary text explicitly states that the target issue still reproduced.
+function mentionsStillReproduced(text: string): boolean {
+  if (!text) return false
+  if (NEGATED_REPRODUCTION_RE.test(text)) return false
+  return MENTIONS_STILL_REPRODUCED_RE.test(text)
+}
+
+// Detects summary text or checklist bullets that falsely claim a reproduced target issue is fixed.
+function claimsIssueFixed(text: string): boolean {
+  if (!text) return false
+  // Strip conditional phrasing like "check whether ... was fixed" before checking for false claims
+  const normalized = text.replace(
+    /\b(?:check|verify|test|confirm)(?:ed|ing)?\s+(?:whether|if)\b[^.!?;,]*/gi,
+    ''
+  )
+
+  if (/\bno\s+longer\s+(?:occurs?|reproduc\w*|present|appears?|exists?|happens?|persists?)\b/i.test(normalized)) {
+    return true
+  }
+  if (NEGATED_REPRODUCTION_RE.test(normalized)) return true
+  if (/\bfix\s+(?:is|was|has\s+been)\s+(?:verified|confirmed)\b/i.test(normalized)) return true
+  if (/\b(?:verified|confirmed)\s+(?:as\s+)?(?:fixed|resolved)\b/i.test(normalized)) return true
+  if (/\b(?:successfully\s+)?(?:verified|confirmed)\s+(?:that\s+)?(?:the\s+)?fix\b/i.test(normalized)) {
+    return true
+  }
+
+  const negatedFix = /\b(?:not|never|still\s+not)\s+(?:yet\s+)?(?:fixed|resolved|remediated)\b/i.test(normalized)
+  if (!negatedFix) {
+    if (/\b(?:is|was|has\s+been)\s+(?:now\s+)?(?:fixed|resolved|remediated)\b/i.test(normalized)) {
+      return true
+    }
+    if (/\b(?:issue|bug|problem|defect)\s+(?:fixed|resolved|remediated)\b/i.test(normalized)) {
+      return true
+    }
+  }
+
+  if (
+    !mentionsStillReproduced(normalized) &&
+    /\b(?:successfully\s+)?(?:verified|confirmed)\s+(?:the\s+)?(?:previously\s+)?reported\s+(?:issue|bug)\b/i.test(
+      normalized
+    )
+  ) {
+    return true
+  }
+
+  return false
+}
+
+// Finds the actionable finding matching a reproduced target issue so it stays highlighted in prompts and fallbacks.
+function findReproducedTargetFinding(
+  findings: SummarizeRunFindingInput[],
+  targetIssueCheck?: TargetIssueCheck
+): SummarizeRunFindingInput | undefined {
+  if (!targetIssueCheck?.reproduced) return undefined
+  const actionable = dedupeActionableFindings(findings)
+  if (actionable.length === 0) return undefined
+
+  const normTargetTitle = normalizeIssueText(targetIssueCheck.title)
+  if (normTargetTitle) {
+    const byTitle = actionable.find((f) => normalizeIssueText(f.title) === normTargetTitle)
+    if (byTitle) return byTitle
+  }
+
+  const normTargetDetail = normalizeIssueText(targetIssueCheck.detail).slice(0, 120)
+  if (normTargetDetail) {
+    const byDetail = actionable.find((f) => normalizeIssueText(f.detail).includes(normTargetDetail))
+    if (byDetail) return byDetail
+  }
+
+  return actionable[0]
+}
+
+// Formats non-info deduplicated findings for the LLM prompt, placing any reproduced target finding first.
+function formatFindingsForPrompt(
+  findings: SummarizeRunFindingInput[],
+  targetIssueCheck?: TargetIssueCheck
+): string[] {
+  const actionable = dedupeActionableFindings(findings)
+  if (actionable.length === 0) return []
+
+  const matched = findReproducedTargetFinding(actionable, targetIssueCheck)
+  const ordered = matched
+    ? [matched, ...actionable.filter((f) => f !== matched)]
+    : actionable
+
+  return ordered.slice(0, 20).map((f) => {
+    const stepTag = f.stepId ? ` step=${f.stepId}` : ''
+    const detail = cleanText(f.detail, 180)
+    return `- [${f.severity}/${f.category}${stepTag}] ${cleanText(f.title, 120)}${detail ? `: ${detail}` : ''}`
+  })
+}
+
+// Renders the deterministic target-issue reproduction check block for the LLM user message.
+function formatTargetIssueCheckForPrompt(targetIssueCheck?: TargetIssueCheck): string {
+  if (!targetIssueCheck) return ''
+
+  const title = cleanText(targetIssueCheck.title, 140)
+  const detail = cleanText(targetIssueCheck.detail, 220)
+  const detailLine = detail ? `Previous detail: ${detail}\n` : ''
+
+  if (targetIssueCheck.reproduced) {
+    return `<target_issue_check reproduced="true">\nPreviously reported target issue: ${title}\n${detailLine}Deterministic result: STILL REPRODUCED in this run's <findings>. This overrides any optimistic checklist note. Set goalAchieved=false, state explicitly in headline and plainSummary that this issue still reproduced, populate "issue", and omit any claim that it is fixed or no longer occurs from "achieved".\n</target_issue_check>`
+  }
+
+  return `<target_issue_check reproduced="false">\nPreviously reported target issue: ${title}\n${detailLine}Deterministic result: No matching finding was emitted in this run. Only state the issue is verified fixed if the verification checks actually passed (not blocked, skipped, or failed).\n</target_issue_check>`
+}
+
+// Builds a deterministic fallback overview when a verification task reproduced its linked source issue.
+function buildReproducedTargetFallback(
+  input: SummarizeRunInput,
+  targetIssueCheck: TargetIssueCheck,
+  verdict: RunOverviewSummary['verdict'],
+  rawAchieved: string[]
+): RunOverviewSummary {
+  const matchedFinding = findReproducedTargetFinding(input.findings, targetIssueCheck)
+  const matchedStepId = matchedFinding?.stepId
+  const matchedStepIdx = matchedStepId
+    ? input.steps.findIndex((s) => s.stepId === matchedStepId)
+    : -1
+  const matchedStep = matchedStepIdx >= 0 ? input.steps[matchedStepIdx] : undefined
+  const lastStep = input.steps[input.steps.length - 1]
+  const whereUrl = matchedStep?.postUrl || matchedStep?.preUrl || lastStep?.postUrl || input.startUrl
+
+  const targetTitle = cleanText(targetIssueCheck.title, 95)
+  const targetDetail = cleanText(matchedFinding?.detail || targetIssueCheck.detail, 220)
+  const achieved = rawAchieved.filter((bullet) => !claimsIssueFixed(bullet))
+
+  const where = cleanText(
+    `"${cleanText(targetIssueCheck.title, 80)}"${whereUrl ? ` on ${shortPath(whereUrl)}` : ''}`,
+    220
+  )
+  const why = cleanText(
+    targetDetail || `The previously reported issue "${targetTitle}" still reproduced during this run.`,
+    300
+  )
+
+  const endIdx = matchedStepIdx >= 0 ? matchedStepIdx + 1 : input.steps.length
+  const recentSteps = input.steps
+    .slice(0, endIdx)
+    .filter((s) => s.actions?.length || s.blockedReasons?.length || s.checkPerformed || s.detail)
+    .slice(-3)
+    .map((s) =>
+      cleanText(s.actions?.[0] || s.blockedReasons?.[0] || s.checkPerformed || s.detail, 90)
+    )
+    .filter(Boolean)
+
+  const how = recentSteps.length
+    ? cleanText(
+        `The test performed: ${recentSteps.join(' -> ')}. During this flow, the previously reported issue still reproduced: ${why}`,
+        380
+      )
+    : cleanText(`During verification, the previously reported issue still reproduced: ${why}`, 380)
+
+  const headline = cleanText(
+    `Issue still reproduced — "${targetTitle}" occurred again.`,
+    160
+  )
+  const plainSummary = cleanText(
+    `The previously reported issue "${cleanText(targetIssueCheck.title, 115)}" still reproduced during this verification run.${
+      targetDetail ? ` ${targetDetail}` : ''
+    } Review the Issues tab for the reproduced finding.`,
+    480
+  )
+  const nextStep = cleanText(
+    `Inspect "${cleanText(targetIssueCheck.title, 80)}" in the Issues tab, fix the root cause, and re-run verification.`,
+    230
+  )
+
+  return {
+    verdict: verdict === 'passed' ? 'failed' : verdict,
+    goalAchieved: false,
+    headline,
+    plainSummary,
+    achieved,
+    issue: { why, where, how },
+    nextStep,
+    nextSteps: [
+      cleanText(`Review the reproduced "${cleanText(targetIssueCheck.title, 80)}" finding in the Issues tab.`, 190),
+      'Fix the underlying defect and re-run this verification task to confirm it no longer occurs.',
+    ],
+    generatedBy: 'fallback',
+  }
+}
+
+// Enforces deterministic consistency on an AI summary whenever the linked source issue still reproduced.
+function enforceTargetIssueReproducedGuard(
+  overview: RunOverviewSummary,
+  targetIssueCheck: TargetIssueCheck | undefined,
+  fallback: RunOverviewSummary
+): RunOverviewSummary {
+  if (!targetIssueCheck?.reproduced) return overview
+
+  const filteredAchieved = (overview.achieved ?? []).filter((bullet) => !claimsIssueFixed(bullet))
+
+  const rawHeadline = overview.headline || ''
+  const headline =
+    !rawHeadline || claimsIssueFixed(rawHeadline) || !mentionsStillReproduced(rawHeadline)
+      ? fallback.headline
+      : rawHeadline
+
+  const rawSummary = overview.plainSummary || ''
+  let plainSummary = rawSummary
+  if (!rawSummary || claimsIssueFixed(rawSummary)) {
+    plainSummary = fallback.plainSummary
+  } else if (!mentionsStillReproduced(rawSummary)) {
+    const prefix = `The previously reported issue "${cleanText(targetIssueCheck.title, 110)}" still reproduced during this run.`
+    plainSummary = cleanText(`${prefix} ${rawSummary}`, 480)
+  }
+
+  const rawNextStep = overview.nextStep || ''
+  const nextStep =
+    !rawNextStep ||
+    claimsIssueFixed(rawNextStep) ||
+    /\ball\s+(?:test\s+)?checks?\s+passed\b/i.test(rawNextStep)
+      ? fallback.nextStep
+      : rawNextStep
+
+  const filteredNextSteps = (overview.nextSteps ?? []).filter(
+    (step) => !claimsIssueFixed(step) && !/\ball\s+(?:test\s+)?checks?\s+passed\b/i.test(step)
+  )
+
+  return {
+    ...overview,
+    verdict: overview.verdict === 'passed' ? fallback.verdict : overview.verdict,
+    goalAchieved: false,
+    headline,
+    plainSummary,
+    achieved: filteredAchieved,
+    issue: overview.issue || fallback.issue,
+    nextStep,
+    nextSteps: filteredNextSteps.length > 0 ? filteredNextSteps.slice(0, 4) : fallback.nextSteps,
+  }
+}
+
 // --- Deterministic Fallback ---
 
 /** Deterministically builds a `RunOverviewSummary` from checklist statuses, step trace, and findings (`generatedBy: 'fallback'`). */
@@ -223,6 +479,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
 
   const isCancelled = input.finalStatus === 'cancelled' || input.terminationReason === 'cancelled'
   const isError = input.finalStatus === 'error' || input.terminationReason === 'fatal_error'
+  const targetIssueReproduced = Boolean(input.targetIssueCheck?.reproduced)
   const allChecksPassed =
     items.length > 0
       ? failedItems.length === 0 &&
@@ -230,7 +487,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       skippedItems.length === 0 &&
       passedItems.length > 0
       : input.finalStatus === 'passed'
-  const isPassed = !isCancelled && !isError && allChecksPassed
+  const isPassed = !isCancelled && !isError && !targetIssueReproduced && allChecksPassed
 
   const verdict: RunOverviewSummary['verdict'] = isPassed
     ? 'passed'
@@ -238,7 +495,7 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       ? 'cancelled'
       : isError
         ? 'error'
-        : failedItems.length > 0
+        : targetIssueReproduced || failedItems.length > 0
           ? 'failed'
           : passedItems.length > 0 && (blockedItems.length > 0 || skippedItems.length > 0)
             ? 'partial'
@@ -256,6 +513,10 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
       const text = st.actions?.length ? st.actions.join(', ') : st.detail || st.checkPerformed
       if (text) achieved.push(cleanText(text, 160))
     }
+  }
+
+  if (targetIssueReproduced && input.targetIssueCheck) {
+    return buildReproducedTargetFallback(input, input.targetIssueCheck, verdict, achieved)
   }
 
   if (isPassed) {
@@ -495,9 +756,11 @@ export async function summarizeRun(
     ).length
     const isCancelled = input.finalStatus === 'cancelled' || input.terminationReason === 'cancelled'
     const isError = input.finalStatus === 'error' || input.terminationReason === 'fatal_error'
+    const targetIssueReproduced = Boolean(input.targetIssueCheck?.reproduced)
     const passedRun =
       !isCancelled &&
       !isError &&
+      !targetIssueReproduced &&
       (scopeItems.length > 0
         ? failedCount === 0 &&
         blockedCount === 0 &&
@@ -530,28 +793,28 @@ export async function summarizeRun(
             .map((s, idx) => formatStepLine(s, input.steps.length - 18 + idx + 1)),
         ]
 
-    // Only pass direct step-related findings on failed/blocked runs (never on passed runs, and never passive init/a11y noise)
-    const relevantFailureFindings = passedRun
-      ? []
-      : dedupeActionableFindings(input.findings)
-        .filter(
-          (f) =>
-            f.stepId !== 'init' &&
-            f.category !== 'ui_accessibility' &&
-            f.category !== 'console_network'
-        )
-        .slice(0, 5)
-        .map((f) => `- [${f.severity}/${f.category}] ${f.title}: ${cleanText(f.detail, 140)}`)
+    // Always expose non-info findings so the summary never contradicts detected bugs
+    const findingLines = formatFindingsForPrompt(input.findings, input.targetIssueCheck)
+    const targetIssueBlock = formatTargetIssueCheckForPrompt(input.targetIssueCheck)
 
     const lockedDirective = passedRun
-      ? `<locked_outcome verdict="passed" goalAchieved="true">All ${passedCount || input.steps.length} planned Test Checks passed. Write a positive headline, plainSummary, and achieved list about what succeeded for the goal. Omit "issue" completely and do NOT mention passive console or audit bugs.</locked_outcome>`
-      : `<locked_outcome verdict="${fallback.verdict}" goalAchieved="false">Base "issue" strictly on the failed/blocked checklist item(s) and failing step error(s) below. Do NOT blame unrelated page-load console errors or passive audit bugs.</locked_outcome>`
+      ? `<locked_outcome verdict="passed" goalAchieved="true">All ${passedCount || input.steps.length} planned Test Checks passed. Write a positive headline, plainSummary, and achieved list about what succeeded for the goal. Omit "issue" completely and do NOT mention unrelated passive console or audit bugs, unless a finding in <findings> contradicts claiming a specific issue is fixed.</locked_outcome>`
+      : targetIssueReproduced
+        ? `<locked_outcome verdict="${fallback.verdict}" goalAchieved="false">The previously reported target issue STILL REPRODUCED in this run's deterministic <findings>, overriding any optimistic checklist item note. Explicitly state in "headline" and "plainSummary" that the issue still reproduced, populate "issue" from the reproduced finding, and omit any claim that the issue is fixed or no longer occurs from "achieved".</locked_outcome>`
+        : `<locked_outcome verdict="${fallback.verdict}" goalAchieved="false">Base "issue" strictly on the failed/blocked checklist item(s) and failing step error(s) below. Do NOT blame unrelated page-load console errors or passive audit bugs.</locked_outcome>`
+
+    const effectiveRunStatus = passedRun
+      ? 'passed'
+      : targetIssueReproduced && !isCancelled && !isError
+        ? 'failed'
+        : input.finalStatus
 
     const userContent = [
       `<goal>${input.goal}</goal>`,
       input.websiteName ? `<website>${input.websiteName}</website>` : '',
-      `<run_outcome status="${passedRun ? 'passed' : input.finalStatus}" terminationReason="${input.terminationReason || ''}" />`,
+      `<run_outcome status="${effectiveRunStatus}" terminationReason="${input.terminationReason || ''}" />`,
       lockedDirective,
+      targetIssueBlock,
       formatReadableErrorText(input.terminationDetail)
         ? `<termination_detail>${formatReadableErrorText(input.terminationDetail)}</termination_detail>`
         : '',
@@ -560,9 +823,7 @@ export async function summarizeRun(
         ? `<failed_or_blocked_checks>\n${problemCheckLines.join('\n')}\n</failed_or_blocked_checks>`
         : '',
       stepLines.length ? `<steps>\n${stepLines.join('\n')}\n</steps>` : '',
-      relevantFailureFindings.length
-        ? `<step_findings>\n${relevantFailureFindings.join('\n')}\n</step_findings>`
-        : '',
+      findingLines.length ? `<findings>\n${findingLines.join('\n')}\n</findings>` : '',
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -623,7 +884,7 @@ export async function summarizeRun(
       }
     }
 
-    return {
+    const failedOverview: RunOverviewSummary = {
       ...res.data,
       verdict: res.data.verdict === 'passed' ? fallback.verdict : res.data.verdict,
       achieved: res.data.achieved ?? [],
@@ -632,6 +893,8 @@ export async function summarizeRun(
       nextSteps: normalizeNextSteps(res.data.nextSteps, fallback.nextSteps),
       generatedBy: 'ai',
     }
+
+    return enforceTargetIssueReproducedGuard(failedOverview, input.targetIssueCheck, fallback)
   } catch {
     return fallback
   }

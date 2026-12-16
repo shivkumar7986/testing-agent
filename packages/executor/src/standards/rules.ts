@@ -1,18 +1,129 @@
 // The 10 deterministic form validation and accessibility check rules (`STD-EMPTY` through `STD-WRONG-CREDS`).
 // Edit this file when adjusting individual rule assertions, test payloads, or emitted check summaries.
+import type { Page } from 'playwright'
 import {
+  createProbeIdentity,
   dummyForField,
   ensureFormAlive,
   fillValidBaseline,
+  findCompanionPasswordField,
+  isConfirmPasswordField,
+  isOldPasswordField,
   readVisiblePageErrors,
+  rotateCompanionIdentifiers,
   safeBlur,
   safeFill,
   safeInputValue,
   safeSelectIndex,
   safeSetChecked,
+  sharedBaselinePassword,
   visibleLocator,
 } from './controls'
-import { BLUR_TIMEOUT_MS, type StandardRuleContext } from './types'
+import { SAFETY_BLOCK_NOTE } from './networkGuard'
+import {
+  BLUR_TIMEOUT_MS,
+  type BaselineContext,
+  type CheckSubmissionBlockedResult,
+  type FormField,
+  type ProbeIdentity,
+  type RestampItem,
+  type StandardCheckResult,
+  type StandardRuleContext,
+} from './types'
+
+// --- Probe Verdict & Recovery Helpers ---
+
+interface ProbeTally {
+  passedCount: number
+  failures: string[]
+  safetyBlocked: string[]
+  inconclusive: string[]
+}
+
+/** Creates an empty per-rule tally separating confirmed passes, real failures, safety blocks, and inconclusives. */
+function createProbeTally(): ProbeTally {
+  return { passedCount: 0, failures: [], safetyBlocked: [], inconclusive: [] }
+}
+
+/** Records a `checkBlocked` verdict without ever turning safety-blocked or inconclusive probes into failures. */
+function recordProbeOutcome(
+  tally: ProbeTally,
+  res: CheckSubmissionBlockedResult,
+  probeLabel: string,
+  failureMessage: string,
+  countFailure = true
+): void {
+  if (res.ok) {
+    tally.passedCount++
+    return
+  }
+  if (res.blockedBySafetyGuard) {
+    tally.safetyBlocked.push(probeLabel)
+    return
+  }
+  if (res.inconclusive) {
+    tally.inconclusive.push(probeLabel)
+    return
+  }
+  if (countFailure) {
+    tally.failures.push(failureMessage)
+  } else {
+    tally.passedCount++
+  }
+}
+
+/** Maps a rule's `ProbeTally` to its final emitted status, summary, and optional error text. */
+function finalizeRuleVerdict(
+  tally: ProbeTally,
+  passedSummary: string,
+  failurePrefix?: string
+): Pick<StandardCheckResult, 'status' | 'verifiedSummary' | 'error'> {
+  if (tally.failures.length > 0) {
+    const joined = tally.failures.slice(0, 4).join('; ')
+    return {
+      status: 'failed',
+      error: failurePrefix ? `${failurePrefix}${joined}` : joined,
+    }
+  }
+  if (tally.passedCount === 0 && tally.safetyBlocked.length > 0) {
+    return {
+      status: 'skipped',
+      verifiedSummary: SAFETY_BLOCK_NOTE,
+    }
+  }
+  if (tally.passedCount === 0 && tally.inconclusive.length > 0) {
+    return {
+      status: 'skipped',
+      verifiedSummary: 'Inconclusive — form did not advance, and no visible validation error was detected',
+    }
+  }
+  if (tally.safetyBlocked.length > 0) {
+    return {
+      status: 'passed',
+      verifiedSummary: `${passedSummary} (skipped ${tally.safetyBlocked.slice(0, 3).join(', ')}: ${SAFETY_BLOCK_NOTE})`,
+    }
+  }
+  return {
+    status: 'passed',
+    verifiedSummary: passedSummary,
+  }
+}
+
+/** Repopulates valid companion fields with a fresh probe identity after recovering from a form advance. */
+async function refillAfterAdvance(
+  ctx: StandardRuleContext
+): Promise<{ baseline: BaselineContext; identity: ProbeIdentity }> {
+  const baseline = await fillValidBaseline(
+    ctx.page,
+    ctx.fields,
+    ctx.selects,
+    ctx.checkboxes,
+    ctx.touchedSelects,
+    ctx.touchedCheckboxes,
+    ctx.submitSelector
+  )
+  return { baseline, identity: baseline.identity ?? createProbeIdentity() }
+}
 
 // --- Rule 1: Empty & Per-Field Required Validation ---
 
@@ -57,8 +168,8 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
   })
 
   const testedNames: string[] = []
-  const failedEmpty: string[] = []
-  if (!emptyAll.ok) failedEmpty.push(`All empty (${emptyAll.reason})`)
+  const tally = createProbeTally()
+  recordProbeOutcome(tally, emptyAll, 'All empty', `All empty (${emptyAll.reason})`)
 
   const perFieldTargets = (
     requiredInputs.length > 0
@@ -70,7 +181,7 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
     .slice(0, 4)
   const testableCheckboxes = checkboxes.filter((c) => c.required).slice(0, 3)
 
-  const baseline =
+  let baseline =
     perFieldTargets.length > 0 || testableSelects.length > 0 || testableCheckboxes.length > 0
       ? await fillValidBaseline(
         page,
@@ -83,24 +194,36 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
       )
       : undefined
   if (baseline && !baseline.formAlive) {
+    const verdict =
+      tally.failures.length > 0
+        ? finalizeRuleVerdict(tally, '', 'Required validation failed on: ')
+        : {
+          status: 'skipped' as const,
+          verifiedSummary: emptyAll.blockedBySafetyGuard
+            ? SAFETY_BLOCK_NOTE
+            : 'Inconclusive — skipped because baseline form fields could not be populated',
+        }
     await emit({
       ruleId: 'STD-EMPTY',
       ruleName: 'Empty / Required field validation',
       category: 'Empty Fields',
-      status: emptyAll.ok ? 'skipped' : 'failed',
       ms: Date.now() - t0,
       inputName: 'All Required Fields',
       testedFields: fields.map((f) => f.labelName),
-      verifiedSummary: emptyAll.ok
-        ? 'Inconclusive — skipped because baseline form fields could not be populated'
-        : undefined,
-      error: emptyAll.ok ? undefined : `Required validation failed on: ${failedEmpty.slice(0, 4).join('; ')}`,
+      ...verdict,
     })
     return false
   }
 
+  let identity = baseline?.identity ?? createProbeIdentity()
+  let needRotate = false
+
   for (const rf of perFieldTargets) {
     if (Date.now() >= runnerDeadline) break
+    if (needRotate) {
+      identity = await rotateCompanionIdentifiers(page, fields, rf.selector)
+    }
+    needRotate = true
     if (!(await safeFill(page, rf.selector, ''))) {
       if (!(await ensureFormAlive(page, fields, restampList))) {
         formGone = true
@@ -114,21 +237,28 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
       baseline,
       waitMs: 220,
     })
-    if (!res.ok) failedEmpty.push(`${rf.labelName} (${res.reason})`)
+    recordProbeOutcome(tally, res, rf.labelName, `${rf.labelName} (${res.reason})`)
     if (res.advancedOrModal) {
-      const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-      if (!b.formAlive) {
+      const refilled = await refillAfterAdvance(ctx)
+      baseline = refilled.baseline
+      identity = refilled.identity
+      needRotate = false
+      if (!baseline.formAlive) {
         formGone = true
         break
       }
     } else {
-      await safeFill(page, rf.selector, dummyForField(rf))
+      await safeFill(page, rf.selector, dummyForField(rf, identity))
     }
   }
 
   if (!formGone) {
     for (const sel of testableSelects) {
       if (Date.now() >= runnerDeadline) break
+      if (needRotate) {
+        identity = await rotateCompanionIdentifiers(page, fields)
+      }
+      needRotate = true
       testedNames.push(sel.labelName)
       await safeSelectIndex(page, sel.selector, sel.placeholderIndex)
       await safeBlur(page, sel.selector)
@@ -136,10 +266,13 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
         baseline,
         waitMs: 220,
       })
-      if (!res.ok) failedEmpty.push(`${sel.labelName} unselected (${res.reason})`)
+      recordProbeOutcome(tally, res, sel.labelName, `${sel.labelName} unselected (${res.reason})`)
       if (res.advancedOrModal) {
-        const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        if (!b.formAlive) {
+        const refilled = await refillAfterAdvance(ctx)
+        baseline = refilled.baseline
+        identity = refilled.identity
+        needRotate = false
+        if (!baseline.formAlive) {
           formGone = true
           break
         }
@@ -152,6 +285,10 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
   if (!formGone) {
     for (const cb of testableCheckboxes) {
       if (Date.now() >= runnerDeadline) break
+      if (needRotate) {
+        identity = await rotateCompanionIdentifiers(page, fields)
+      }
+      needRotate = true
       testedNames.push(cb.labelName)
       await safeSetChecked(page, cb.selector, false)
       await safeBlur(page, cb.selector)
@@ -159,10 +296,13 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
         baseline,
         waitMs: 220,
       })
-      if (!res.ok) failedEmpty.push(`${cb.labelName} unchecked (${res.reason})`)
+      recordProbeOutcome(tally, res, cb.labelName, `${cb.labelName} unchecked (${res.reason})`)
       if (res.advancedOrModal) {
-        const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        if (!b.formAlive) {
+        const refilled = await refillAfterAdvance(ctx)
+        baseline = refilled.baseline
+        identity = refilled.identity
+        needRotate = false
+        if (!baseline.formAlive) {
           formGone = true
           break
         }
@@ -172,19 +312,19 @@ export async function runEmptyRequiredRule(ctx: StandardRuleContext): Promise<bo
     }
   }
 
-  const ok = failedEmpty.length === 0
+  const verdict = finalizeRuleVerdict(
+    tally,
+    `Verified required/empty validation across ${testedNames.length || fields.length} control(s)`,
+    'Required validation failed on: '
+  )
   await emit({
     ruleId: 'STD-EMPTY',
     ruleName: 'Empty / Required field validation',
     category: 'Empty Fields',
-    status: ok ? 'passed' : 'failed',
     ms: Date.now() - t0,
     inputName: testedNames.join(', ') || 'All Required Fields',
     testedFields: testedNames.length ? testedNames : fields.map((f) => f.labelName),
-    verifiedSummary: ok
-      ? `Verified required/empty validation across ${testedNames.length || fields.length} control(s)`
-      : undefined,
-    error: ok ? undefined : `Required validation failed on: ${failedEmpty.slice(0, 4).join('; ')}`,
+    ...verdict,
   })
   return !formGone
 }
@@ -254,10 +394,11 @@ export async function runCasePolicyRule(ctx: StandardRuleContext): Promise<boole
 
   const t0 = Date.now()
   const testedNames: string[] = []
-  const caseFailures: string[] = []
+  const tally = createProbeTally()
   let touchedCount = 0
+  let textCaseChecked = 0
   let formGone = false
-  const baseline = await fillValidBaseline(
+  let baseline = await fillValidBaseline(
     page,
     fields,
     selects,
@@ -279,6 +420,7 @@ export async function runCasePolicyRule(ctx: StandardRuleContext): Promise<boole
     })
     return false
   }
+  let identity = baseline.identity ?? createProbeIdentity()
 
   if (passwordFields.length >= 2) {
     const p0Ok = await safeFill(page, passwordFields[0].selector, 'QaPass@123')
@@ -297,12 +439,17 @@ export async function runCasePolicyRule(ctx: StandardRuleContext): Promise<boole
         waitMs: 240,
       })
       testedNames.push(passwordFields[0].labelName, passwordFields[1].labelName)
-      if (!mismatchRes.ok) {
-        caseFailures.push(`Case mismatch allowed between ${passwordFields[0].labelName} & ${passwordFields[1].labelName}`)
-      }
+      recordProbeOutcome(
+        tally,
+        mismatchRes,
+        `${passwordFields[0].labelName} & ${passwordFields[1].labelName}`,
+        `Case mismatch allowed between ${passwordFields[0].labelName} & ${passwordFields[1].labelName}`
+      )
       if (mismatchRes.advancedOrModal) {
-        const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        if (!b.formAlive) formGone = true
+        const refilled = await refillAfterAdvance(ctx)
+        baseline = refilled.baseline
+        identity = refilled.identity
+        if (!baseline.formAlive) formGone = true
       } else {
         await safeFill(page, passwordFields[1].selector, 'QaPass@123')
       }
@@ -316,7 +463,7 @@ export async function runCasePolicyRule(ctx: StandardRuleContext): Promise<boole
       const lowerOk = await safeFill(
         page,
         tf.selector,
-        tf.kind === 'email' ? 'qatest@example.com' : 'qatestuser'
+        tf.kind === 'email' ? identity.email.toLowerCase() : identity.username.toLowerCase()
       )
       if (!lowerOk) {
         if (!(await ensureFormAlive(page, fields, restampList))) {
@@ -331,7 +478,7 @@ export async function runCasePolicyRule(ctx: StandardRuleContext): Promise<boole
       const upperOk = await safeFill(
         page,
         tf.selector,
-        tf.kind === 'email' ? 'QATEST@EXAMPLE.COM' : 'QATESTUSER'
+        tf.kind === 'email' ? identity.email.toUpperCase() : identity.username.toUpperCase()
       )
       if (!upperOk) {
         if (!(await ensureFormAlive(page, fields, restampList))) {
@@ -341,8 +488,9 @@ export async function runCasePolicyRule(ctx: StandardRuleContext): Promise<boole
         continue
       }
       touchedCount++
+      textCaseChecked++
       await safeBlur(page, tf.selector)
-      await safeFill(page, tf.selector, dummyForField(tf))
+      await safeFill(page, tf.selector, dummyForField(tf, identity))
     }
   }
 
@@ -350,22 +498,68 @@ export async function runCasePolicyRule(ctx: StandardRuleContext): Promise<boole
     return false
   }
 
-  const ok = caseFailures.length === 0
+  if (textCaseChecked > 0 && tally.safetyBlocked.length === 0 && tally.inconclusive.length === 0) {
+    tally.passedCount++
+  }
+
+  const verdict = finalizeRuleVerdict(
+    tally,
+    `Tested lowercase/uppercase handling across ${testedNames.length} field(s)`
+  )
   await emit({
     ruleId: 'STD-CASE-POLICY',
     ruleName: 'Lowercase & uppercase input validation',
     category: 'Case Validation',
-    status: ok ? 'passed' : 'failed',
     ms: Date.now() - t0,
     inputName: testedNames.join(', ') || 'Text & Password Fields',
     testedFields: testedNames,
-    verifiedSummary: ok ? `Tested lowercase/uppercase handling across ${testedNames.length} field(s)` : undefined,
-    error: ok ? undefined : caseFailures.join('; '),
+    ...verdict,
   })
   return !formGone
 }
 
 // --- Rule 4: Min & Max Length Validation ---
+
+/** Fills a password length probe and mirrors it to its paired confirm/primary password field if present. */
+async function fillPasswordProbeWithSync(
+  page: Page,
+  field: FormField,
+  companion: FormField | null,
+  probeValue: string,
+  fields: FormField[],
+  restampList: RestampItem[]
+): Promise<{ ok: boolean; formGone: boolean; syncedCompanion: boolean }> {
+  if (!(await safeFill(page, field.selector, probeValue))) {
+    const alive = await ensureFormAlive(page, fields, restampList)
+    return { ok: false, formGone: !alive, syncedCompanion: false }
+  }
+  if (!companion) {
+    return { ok: true, formGone: false, syncedCompanion: false }
+  }
+  // Keep paired Password and Confirm Password identical so submit tests length rather than mismatch
+  let synced = await safeFill(page, companion.selector, probeValue)
+  if (!synced) {
+    if (!(await ensureFormAlive(page, fields, restampList))) {
+      return { ok: false, formGone: true, syncedCompanion: false }
+    }
+    synced = await safeFill(page, companion.selector, probeValue)
+  }
+  return { ok: true, formGone: false, syncedCompanion: synced }
+}
+
+/** Restores a probed password field and its paired companion back to the same valid baseline password. */
+async function restorePasswordPair(
+  page: Page,
+  field: FormField,
+  companion: FormField | null,
+  identity: ProbeIdentity
+): Promise<void> {
+  const baselinePwd = sharedBaselinePassword(field, companion, identity)
+  await safeFill(page, field.selector, baselinePwd)
+  if (companion) {
+    await safeFill(page, companion.selector, baselinePwd)
+  }
+}
 
 /** Verifies minimum length enforcement on passwords/phones/constrained fields and maximum length limits. */
 export async function runMinMaxLengthRule(ctx: StandardRuleContext): Promise<boolean> {
@@ -392,9 +586,9 @@ export async function runMinMaxLengthRule(ctx: StandardRuleContext): Promise<boo
 
   const t0 = Date.now()
   const testedNames: string[] = []
-  const lenFailures: string[] = []
+  const tally = createProbeTally()
   let formGone = false
-  const baseline = await fillValidBaseline(
+  let baseline = await fillValidBaseline(
     page,
     fields,
     selects,
@@ -417,37 +611,59 @@ export async function runMinMaxLengthRule(ctx: StandardRuleContext): Promise<boo
     return false
   }
 
-  for (const pf of passwordFields) {
+  let identity = baseline.identity ?? createProbeIdentity()
+  let needRotate = false
+
+  // Probe primary password fields first so paired confirm fields sync cleanly without redundant double-testing
+  const probedPasswordSelectors = new Set<string>()
+  const orderedPasswordFields = [
+    ...passwordFields.filter((pf) => !isConfirmPasswordField(pf)),
+    ...passwordFields.filter((pf) => isConfirmPasswordField(pf)),
+  ]
+
+  for (const pf of orderedPasswordFields) {
     if (Date.now() >= runnerDeadline) break
-    if (
-      /\b(?:old|current|existing)[\s_-]*password\b/i.test(
-        `${pf.labelName} ${pf.placeholderText || ''} ${pf.fallbackSelector}`
-      )
-    ) {
+    if (isOldPasswordField(pf) || probedPasswordSelectors.has(pf.selector)) {
       continue
     }
-    if (!(await safeFill(page, pf.selector, 'a'))) {
-      if (!(await ensureFormAlive(page, fields, restampList))) {
+    if (needRotate) {
+      identity = await rotateCompanionIdentifiers(page, fields, pf.selector)
+    }
+    needRotate = true
+    const companion = findCompanionPasswordField(pf, passwordFields)
+    const fillRes = await fillPasswordProbeWithSync(page, pf, companion, 'a', fields, restampList)
+    if (!fillRes.ok) {
+      if (fillRes.formGone) {
         formGone = true
         break
       }
       continue
     }
+    probedPasswordSelectors.add(pf.selector)
+    if (companion && fillRes.syncedCompanion) {
+      probedPasswordSelectors.add(companion.selector)
+    }
     testedNames.push(pf.minLength ? `${pf.labelName} (min ${pf.minLength})` : pf.labelName)
     await safeBlur(page, pf.selector)
+    if (companion && fillRes.syncedCompanion) {
+      await safeBlur(page, companion.selector)
+    }
     const res = await checkBlocked(pf.selector, startUrl, {
       baseline,
       waitMs: 240,
     })
-    if (!res.ok) lenFailures.push(`${pf.labelName} accepted 1-char password`)
+    recordProbeOutcome(tally, res, pf.labelName, `${pf.labelName} accepted 1-char password`)
     if (res.advancedOrModal) {
-      const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-      if (!b.formAlive) {
+      const refilled = await refillAfterAdvance(ctx)
+      baseline = refilled.baseline
+      identity = refilled.identity
+      needRotate = false
+      if (!baseline.formAlive) {
         formGone = true
         break
       }
     } else {
-      await safeFill(page, pf.selector, dummyForField(pf))
+      await restorePasswordPair(page, pf, companion, identity)
     }
   }
 
@@ -457,6 +673,10 @@ export async function runMinMaxLengthRule(ctx: StandardRuleContext): Promise<boo
       .slice(0, 4)
     for (const mf of minLenOthers) {
       if (Date.now() >= runnerDeadline) break
+      if (needRotate) {
+        identity = await rotateCompanionIdentifiers(page, fields, mf.selector)
+      }
+      needRotate = true
       if (!(await safeFill(page, mf.selector, mf.kind === 'phone' ? '12' : 'a'))) {
         if (!(await ensureFormAlive(page, fields, restampList))) {
           formGone = true
@@ -471,69 +691,124 @@ export async function runMinMaxLengthRule(ctx: StandardRuleContext): Promise<boo
         baseline,
         waitMs: 200,
       })
-      if ((mf.minLength || mf.required) && !res.ok) {
-        lenFailures.push(`${mf.labelName} accepted too-short input`)
-      }
+      recordProbeOutcome(
+        tally,
+        res,
+        mf.labelName,
+        `${mf.labelName} accepted too-short input`,
+        Boolean(mf.minLength || mf.required)
+      )
       if (res.advancedOrModal) {
-        const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        if (!b.formAlive) {
+        const refilled = await refillAfterAdvance(ctx)
+        baseline = refilled.baseline
+        identity = refilled.identity
+        needRotate = false
+        if (!baseline.formAlive) {
           formGone = true
           break
         }
       } else {
-        await safeFill(page, mf.selector, dummyForField(mf))
+        await safeFill(page, mf.selector, dummyForField(mf, identity))
       }
     }
   }
 
   if (!formGone) {
-    const maxTargets = fields.filter((f) => f.kind !== 'date' && (f.kind !== 'number' || f.maxLength)).slice(0, 8)
+    const rawMaxTargets = fields
+      .filter((f) => f.kind !== 'date' && (f.kind !== 'number' || f.maxLength))
+      .slice(0, 8)
+    const maxTargets = [
+      ...rawMaxTargets.filter((f) => !(f.kind === 'password' && isConfirmPasswordField(f))),
+      ...rawMaxTargets.filter((f) => f.kind === 'password' && isConfirmPasswordField(f)),
+    ]
+    const syncedMaxPasswordLimits = new Map<string, number>()
+
     for (const xf of maxTargets) {
       if (Date.now() >= runnerDeadline) break
       const maxLim = xf.maxLength || 255
-      if (!(await safeFill(page, xf.selector, 'a'.repeat(maxLim + 20)))) {
+      const isPasswordField = xf.kind === 'password'
+      if (isPasswordField && syncedMaxPasswordLimits.get(xf.selector) === maxLim) {
+        continue
+      }
+      const companion = isPasswordField ? findCompanionPasswordField(xf, passwordFields) : null
+      const probeVal = 'a'.repeat(maxLim + 20)
+      let syncedCompanion = false
+
+      if (isPasswordField) {
+        const fillRes = await fillPasswordProbeWithSync(page, xf, companion, probeVal, fields, restampList)
+        if (!fillRes.ok) {
+          if (fillRes.formGone) {
+            formGone = true
+            break
+          }
+          continue
+        }
+        syncedCompanion = fillRes.syncedCompanion
+        if (companion && syncedCompanion) {
+          syncedMaxPasswordLimits.set(companion.selector, maxLim)
+        }
+      } else if (!(await safeFill(page, xf.selector, probeVal))) {
         if (!(await ensureFormAlive(page, fields, restampList))) {
           formGone = true
           break
         }
         continue
       }
+
       if (!testedNames.some((n) => n.startsWith(xf.labelName))) {
         testedNames.push(xf.maxLength ? `${xf.labelName} (max ${maxLim})` : xf.labelName)
       }
       const actualVal = await safeInputValue(page, xf.selector)
       if (actualVal.length > maxLim && xf.maxLength) {
+        if (needRotate) {
+          identity = await rotateCompanionIdentifiers(page, fields, xf.selector)
+        }
+        needRotate = true
         await safeBlur(page, xf.selector)
+        if (companion && syncedCompanion) {
+          await safeBlur(page, companion.selector)
+        }
         const res = await checkBlocked(xf.selector, startUrl, {
           baseline,
           waitMs: 200,
         })
-        if (!res.ok) lenFailures.push(`${xf.labelName} exceeded maxlength=${maxLim}`)
+        recordProbeOutcome(tally, res, xf.labelName, `${xf.labelName} exceeded maxlength=${maxLim}`)
         if (res.advancedOrModal) {
-          const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-          if (!b.formAlive) {
+          const refilled = await refillAfterAdvance(ctx)
+          baseline = refilled.baseline
+          identity = refilled.identity
+          needRotate = false
+          if (!baseline.formAlive) {
             formGone = true
             break
           }
           continue
         }
+      } else if (xf.maxLength && actualVal.length <= maxLim) {
+        tally.passedCount++
       }
-      await safeFill(page, xf.selector, dummyForField(xf))
+
+      if (isPasswordField) {
+        await restorePasswordPair(page, xf, companion, identity)
+      } else {
+        await safeFill(page, xf.selector, dummyForField(xf, identity))
+      }
     }
   }
 
-  if (testedNames.length > 0 || lenFailures.length > 0) {
-    const ok = lenFailures.length === 0
+  if (testedNames.length > 0 || tally.failures.length > 0) {
+    const verdict = finalizeRuleVerdict(
+      tally,
+      `Verified min/max length boundaries across ${testedNames.length} field(s)`
+    )
     await emit({
       ruleId: 'STD-MIN-MAX',
       ruleName: 'Min & max length validation',
       category: 'Min & Max Length',
-      status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
       inputName: testedNames.join(', '),
       testedFields: testedNames,
-      verifiedSummary: ok ? `Verified min/max length boundaries across ${testedNames.length} field(s)` : undefined,
-      error: ok ? undefined : lenFailures.slice(0, 4).join('; '),
+      ...verdict,
     })
   }
   return !formGone
@@ -568,9 +843,9 @@ export async function runFormatValidationRule(ctx: StandardRuleContext): Promise
 
   const t0 = Date.now()
   const testedNames: string[] = []
-  const fmtFailures: string[] = []
+  const tally = createProbeTally()
   let formGone = false
-  const baseline = await fillValidBaseline(
+  let baseline = await fillValidBaseline(
     page,
     fields,
     selects,
@@ -593,12 +868,19 @@ export async function runFormatValidationRule(ctx: StandardRuleContext): Promise
     return false
   }
 
+  let identity = baseline.identity ?? createProbeIdentity()
+  let needRotate = false
+
   for (const ef of emailFields) {
     if (Date.now() >= runnerDeadline) break
     const emailFieldMeta = `${ef.labelName} ${ef.placeholderText || ''}`
     if (ef.inputType !== 'email' && /\b(user\s*name|username)\b/i.test(emailFieldMeta)) {
       continue
     }
+    if (needRotate) {
+      identity = await rotateCompanionIdentifiers(page, fields, ef.selector)
+    }
+    needRotate = true
     if (!(await safeFill(page, ef.selector, 'invalid-email'))) {
       if (!(await ensureFormAlive(page, fields, restampList))) {
         formGone = true
@@ -612,15 +894,18 @@ export async function runFormatValidationRule(ctx: StandardRuleContext): Promise
       baseline,
       waitMs: 240,
     })
-    if (!res.ok) fmtFailures.push(`${ef.labelName} accepted invalid email ("invalid-email")`)
+    recordProbeOutcome(tally, res, ef.labelName, `${ef.labelName} accepted invalid email ("invalid-email")`)
     if (res.advancedOrModal) {
-      const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-      if (!b.formAlive) {
+      const refilled = await refillAfterAdvance(ctx)
+      baseline = refilled.baseline
+      identity = refilled.identity
+      needRotate = false
+      if (!baseline.formAlive) {
         formGone = true
         break
       }
     } else {
-      await safeFill(page, ef.selector, dummyForField(ef))
+      await safeFill(page, ef.selector, dummyForField(ef, identity))
     }
   }
 
@@ -637,28 +922,47 @@ export async function runFormatValidationRule(ctx: StandardRuleContext): Promise
       testedNames.push(ph.labelName)
       const actual = await safeInputValue(page, ph.selector)
       if (actual === 'abcd-invalid') {
+        if (needRotate) {
+          identity = await rotateCompanionIdentifiers(page, fields, ph.selector)
+        }
+        needRotate = true
         await safeBlur(page, ph.selector)
         const res = await checkBlocked(ph.selector, startUrl, {
           baseline,
           waitMs: 220,
         })
-        if (!res.ok && ph.required) fmtFailures.push(`${ph.labelName} accepted non-numeric letters`)
+        recordProbeOutcome(
+          tally,
+          res,
+          ph.labelName,
+          `${ph.labelName} accepted non-numeric letters`,
+          ph.required
+        )
         if (res.advancedOrModal) {
-          const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-          if (!b.formAlive) {
+          const refilled = await refillAfterAdvance(ctx)
+          baseline = refilled.baseline
+          identity = refilled.identity
+          needRotate = false
+          if (!baseline.formAlive) {
             formGone = true
             break
           }
           continue
         }
+      } else {
+        tally.passedCount++
       }
-      await safeFill(page, ph.selector, dummyForField(ph))
+      await safeFill(page, ph.selector, dummyForField(ph, identity))
     }
   }
 
   if (!formGone) {
     for (const uf of urlFields) {
       if (Date.now() >= runnerDeadline) break
+      if (needRotate) {
+        identity = await rotateCompanionIdentifiers(page, fields, uf.selector)
+      }
+      needRotate = true
       if (!(await safeFill(page, uf.selector, 'not-a-valid-url'))) {
         if (!(await ensureFormAlive(page, fields, restampList))) {
           formGone = true
@@ -672,31 +976,41 @@ export async function runFormatValidationRule(ctx: StandardRuleContext): Promise
         baseline,
         waitMs: 220,
       })
-      if (!res.ok && uf.required) fmtFailures.push(`${uf.labelName} accepted invalid URL ("not-a-valid-url")`)
+      recordProbeOutcome(
+        tally,
+        res,
+        uf.labelName,
+        `${uf.labelName} accepted invalid URL ("not-a-valid-url")`,
+        uf.required
+      )
       if (res.advancedOrModal) {
-        const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-        if (!b.formAlive) {
+        const refilled = await refillAfterAdvance(ctx)
+        baseline = refilled.baseline
+        identity = refilled.identity
+        needRotate = false
+        if (!baseline.formAlive) {
           formGone = true
           break
         }
       } else {
-        await safeFill(page, uf.selector, dummyForField(uf))
+        await safeFill(page, uf.selector, dummyForField(uf, identity))
       }
     }
   }
 
-  if (testedNames.length > 0 || fmtFailures.length > 0) {
-    const ok = fmtFailures.length === 0
+  if (testedNames.length > 0 || tally.failures.length > 0) {
+    const verdict = finalizeRuleVerdict(
+      tally,
+      `Verified format validation across ${testedNames.join(', ')}`
+    )
     await emit({
       ruleId: 'STD-EMAIL',
       ruleName: 'Email, contact & URL format validation',
       category: 'Format Validation',
-      status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
       inputName: testedNames.join(', '),
       testedFields: testedNames,
-      verifiedSummary: ok ? `Verified format validation across ${testedNames.join(', ')}` : undefined,
-      error: ok ? undefined : fmtFailures.join('; '),
+      ...verdict,
     })
   }
   return !formGone
@@ -730,9 +1044,9 @@ export async function runNumberDateRangeRule(ctx: StandardRuleContext): Promise<
 
   const t0 = Date.now()
   const testedNames: string[] = []
-  const rangeFailures: string[] = []
+  const tally = createProbeTally()
   let formGone = false
-  const baseline = await fillValidBaseline(
+  let baseline = await fillValidBaseline(
     page,
     fields,
     selects,
@@ -755,6 +1069,9 @@ export async function runNumberDateRangeRule(ctx: StandardRuleContext): Promise<
     return false
   }
 
+  let identity = baseline.identity ?? createProbeIdentity()
+  let needRotate = false
+
   for (const nf of numberFields.slice(0, 4)) {
     if (Date.now() >= runnerDeadline || formGone) break
     const minNum = nf.minAttr !== null && !Number.isNaN(Number(nf.minAttr)) ? Number(nf.minAttr) : null
@@ -775,16 +1092,37 @@ export async function runNumberDateRangeRule(ctx: StandardRuleContext): Promise<
       testedNames.push(nf.labelName)
       const actual = await safeInputValue(page, nf.selector)
       if (actual === badVal) {
+        if (needRotate) {
+          identity = await rotateCompanionIdentifiers(page, fields, nf.selector)
+        }
+        needRotate = true
         await safeBlur(page, nf.selector)
         const res = await checkBlocked(nf.selector, startUrl, {
           baseline,
           waitMs: 200,
         })
-        if (!res.ok && (nf.required || minNum !== null)) {
-          rangeFailures.push(`${nf.labelName} accepted out-of-range value "${badVal}"`)
+        recordProbeOutcome(
+          tally,
+          res,
+          nf.labelName,
+          `${nf.labelName} accepted out-of-range value "${badVal}"`,
+          nf.required || minNum !== null
+        )
+        if (res.advancedOrModal) {
+          const refilled = await refillAfterAdvance(ctx)
+          baseline = refilled.baseline
+          identity = refilled.identity
+          needRotate = false
+          if (!baseline.formAlive) {
+            formGone = true
+            break
+          }
+          continue
         }
+      } else {
+        tally.passedCount++
       }
-      await safeFill(page, nf.selector, dummyForField(nf))
+      await safeFill(page, nf.selector, dummyForField(nf, identity))
     }
 
     if (maxNum !== null && !formGone) {
@@ -799,14 +1137,31 @@ export async function runNumberDateRangeRule(ctx: StandardRuleContext): Promise<
       if (!testedNames.includes(nf.labelName)) testedNames.push(nf.labelName)
       const actual = await safeInputValue(page, nf.selector)
       if (actual === overVal) {
+        if (needRotate) {
+          identity = await rotateCompanionIdentifiers(page, fields, nf.selector)
+        }
+        needRotate = true
         await safeBlur(page, nf.selector)
         const res = await checkBlocked(nf.selector, startUrl, {
           baseline,
           waitMs: 200,
         })
-        if (!res.ok) rangeFailures.push(`${nf.labelName} exceeded max=${maxNum}`)
+        recordProbeOutcome(tally, res, nf.labelName, `${nf.labelName} exceeded max=${maxNum}`)
+        if (res.advancedOrModal) {
+          const refilled = await refillAfterAdvance(ctx)
+          baseline = refilled.baseline
+          identity = refilled.identity
+          needRotate = false
+          if (!baseline.formAlive) {
+            formGone = true
+            break
+          }
+          continue
+        }
+      } else {
+        tally.passedCount++
       }
-      await safeFill(page, nf.selector, dummyForField(nf))
+      await safeFill(page, nf.selector, dummyForField(nf, identity))
     }
   }
 
@@ -814,6 +1169,10 @@ export async function runNumberDateRangeRule(ctx: StandardRuleContext): Promise<
     for (const df of dateFields.slice(0, 3)) {
       if (Date.now() >= runnerDeadline) break
       if (df.minAttr || df.maxAttr) {
+        if (needRotate) {
+          identity = await rotateCompanionIdentifiers(page, fields, df.selector)
+        }
+        needRotate = true
         const badDate = df.minAttr ? '1900-01-01' : '2099-12-31'
         if (!(await safeFill(page, df.selector, badDate))) {
           if (!(await ensureFormAlive(page, fields, restampList))) {
@@ -828,24 +1187,36 @@ export async function runNumberDateRangeRule(ctx: StandardRuleContext): Promise<
           baseline,
           waitMs: 200,
         })
-        if (!res.ok) rangeFailures.push(`${df.labelName} accepted out-of-bounds date "${badDate}"`)
-        await safeFill(page, df.selector, dummyForField(df))
+        recordProbeOutcome(tally, res, df.labelName, `${df.labelName} accepted out-of-bounds date "${badDate}"`)
+        if (res.advancedOrModal) {
+          const refilled = await refillAfterAdvance(ctx)
+          baseline = refilled.baseline
+          identity = refilled.identity
+          needRotate = false
+          if (!baseline.formAlive) {
+            formGone = true
+            break
+          }
+        } else {
+          await safeFill(page, df.selector, dummyForField(df, identity))
+        }
       }
     }
   }
 
   if (testedNames.length > 0) {
-    const ok = rangeFailures.length === 0
+    const verdict = finalizeRuleVerdict(
+      tally,
+      `Verified numeric/date range checks on ${testedNames.join(', ')}`
+    )
     await emit({
       ruleId: 'STD-NUMBER-DATE',
       ruleName: 'Number & date boundary validation',
       category: 'Range Validation',
-      status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
       inputName: testedNames.join(', '),
       testedFields: testedNames,
-      verifiedSummary: ok ? `Verified numeric/date range checks on ${testedNames.join(', ')}` : undefined,
-      error: ok ? undefined : rangeFailures.slice(0, 4).join('; '),
+      ...verdict,
     })
   }
   return !formGone
@@ -882,9 +1253,9 @@ export async function runWhitespaceRule(ctx: StandardRuleContext): Promise<boole
     requiredInputs.length > 0 ? textOrEmailFields.filter((f) => f.required) : textOrEmailFields
   ).slice(0, 6)
   const testedNames: string[] = []
-  const spaceFailures: string[] = []
+  const tally = createProbeTally()
   let formGone = false
-  const baseline = await fillValidBaseline(
+  let baseline = await fillValidBaseline(
     page,
     fields,
     selects,
@@ -907,8 +1278,15 @@ export async function runWhitespaceRule(ctx: StandardRuleContext): Promise<boole
     return false
   }
 
+  let identity = baseline.identity ?? createProbeIdentity()
+  let needRotate = false
+
   for (const sf of spaceTargets) {
     if (Date.now() >= runnerDeadline) break
+    if (needRotate) {
+      identity = await rotateCompanionIdentifiers(page, fields, sf.selector)
+    }
+    needRotate = true
     if (!(await safeFill(page, sf.selector, '   '))) {
       if (!(await ensureFormAlive(page, fields, restampList))) {
         formGone = true
@@ -922,30 +1300,34 @@ export async function runWhitespaceRule(ctx: StandardRuleContext): Promise<boole
       baseline,
       waitMs: 200,
     })
-    if (!res.ok) spaceFailures.push(`${sf.labelName} accepted spaces-only`)
+    recordProbeOutcome(tally, res, sf.labelName, `${sf.labelName} accepted spaces-only`)
     if (res.advancedOrModal) {
-      const b = await fillValidBaseline(page, fields, selects, checkboxes, touchedSelects, touchedCheckboxes, submitSelector)
-      if (!b.formAlive) {
+      const refilled = await refillAfterAdvance(ctx)
+      baseline = refilled.baseline
+      identity = refilled.identity
+      needRotate = false
+      if (!baseline.formAlive) {
         formGone = true
         break
       }
     } else {
-      await safeFill(page, sf.selector, dummyForField(sf))
+      await safeFill(page, sf.selector, dummyForField(sf, identity))
     }
   }
 
-  if (testedNames.length > 0 || spaceFailures.length > 0) {
-    const ok = spaceFailures.length === 0
+  if (testedNames.length > 0 || tally.failures.length > 0) {
+    const verdict = finalizeRuleVerdict(
+      tally,
+      `Verified whitespace-only rejection on ${testedNames.length} field(s)`
+    )
     await emit({
       ruleId: 'STD-SPACES',
       ruleName: 'Whitespace-only input rejected',
       category: 'Whitespace',
-      status: ok ? 'passed' : 'failed',
       ms: Date.now() - t0,
       inputName: testedNames.join(', '),
       testedFields: testedNames,
-      verifiedSummary: ok ? `Verified whitespace-only rejection on ${testedNames.length} field(s)` : undefined,
-      error: ok ? undefined : spaceFailures.slice(0, 4).join('; '),
+      ...verdict,
     })
   }
   return !formGone
@@ -1111,21 +1493,31 @@ export async function runWrongCredentialsRule(ctx: StandardRuleContext): Promise
   }
 
   const t0 = Date.now()
-  await safeFill(page, textOrEmail.selector, 'wrong.user@example.com')
+  const wrongId = createProbeIdentity()
+  const wrongLoginValue =
+    textOrEmail.kind === 'email' ? `wrong.${wrongId.token}@example.com` : `wrong_${wrongId.token}`
+  await safeFill(page, textOrEmail.selector, wrongLoginValue)
   await safeFill(page, passwordFields[0].selector, 'WrongPass@999')
   const res = await checkBlocked(passwordFields[0].selector, startUrl, {
     waitMs: 1000,
+    acceptAuthRejection: true,
   })
+  const tally = createProbeTally()
+  recordProbeOutcome(
+    tally,
+    res,
+    `${textOrEmail.labelName}, ${passwordFields[0].labelName}`,
+    res.reason
+  )
+  const verdict = finalizeRuleVerdict(tally, `Verified invalid credentials blocked (${res.reason})`)
   await emit({
     ruleId: 'STD-WRONG-CREDS',
     ruleName: 'Invalid credentials rejected',
     category: 'Auth Validation',
-    status: res.ok ? 'passed' : 'failed',
     ms: Date.now() - t0,
     inputName: `${textOrEmail.labelName}, ${passwordFields[0].labelName}`,
     testedFields: [textOrEmail.labelName, passwordFields[0].labelName],
-    verifiedSummary: res.ok ? `Verified invalid credentials blocked (${res.reason})` : undefined,
-    error: res.ok ? undefined : res.reason,
+    ...verdict,
   })
   return true
 }

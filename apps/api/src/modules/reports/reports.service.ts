@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { prisma } from '@testing-agent/db'
 import { AppError } from '../../utils/errors'
+import { FINDING_TRACKED_ISSUE_SELECT } from '../issues/issues.service'
 
 export const reportsService = {
   async list() {
@@ -26,7 +27,12 @@ export const reportsService = {
           include: {
             task: { include: { website: true } },
             stepLogs: { orderBy: { startedAt: 'asc' } },
-            findings: { orderBy: { createdAt: 'asc' } },
+            findings: {
+              orderBy: { createdAt: 'asc' },
+              include: {
+                trackedIssue: { select: FINDING_TRACKED_ISSUE_SELECT },
+              },
+            },
           },
         },
       },

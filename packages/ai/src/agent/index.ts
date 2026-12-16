@@ -22,4 +22,10 @@ export {
 } from './cache'
 export { draftTestScope, type DraftScopeInput } from './scope'
 export { decideStep, type DecideContext } from './decide'
-export { summarizeRun, buildFallbackRunOverview, SUMMARY_SYSTEM_PROMPT, type SummarizeRunInput } from './summary'
+export {
+  summarizeRun,
+  buildFallbackRunOverview,
+  SUMMARY_SYSTEM_PROMPT,
+  type SummarizeRunInput,
+  type TargetIssueCheck,
+} from './summary'

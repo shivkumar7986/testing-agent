@@ -17,6 +17,7 @@ import {
 import { emitRunEvent, getLatestRunFrame } from '../../realtime/eventBridge'
 import { AppError } from '../../utils/errors'
 import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
+import { FINDING_TRACKED_ISSUE_SELECT } from '../issues/issues.service'
 
 function findRecordedVideoUrl(runId: string): string | null {
   try {
@@ -136,7 +137,12 @@ export const runsService = {
         triggeredBy: { select: { name: true } },
         report: true,
         caseResults: true,
-        findings: { orderBy: { createdAt: 'asc' } },
+        findings: {
+          orderBy: { createdAt: 'asc' },
+          include: {
+            trackedIssue: { select: FINDING_TRACKED_ISSUE_SELECT },
+          },
+        },
         stepLogs: {
           orderBy: { startedAt: 'asc' },
           include: { notes: { orderBy: { createdAt: 'asc' } } },
@@ -224,6 +230,7 @@ export const runsService = {
       siteInfo: reportSummary?.siteInfo ?? null,
       // Pass persisted token & credit usage through alongside report.summary.usage
       usage: reportSummary?.usage ?? null,
+      issueDelta: reportSummary?.issueDelta ?? null,
       videoUrl: resolvedVideoUrl,
       latestFrame: isRunActive ? getLatestRunFrame(run.id) ?? null : null,
       pendingApproval: isRunActive ? getPendingApprovalPrompt(run.id) : null,

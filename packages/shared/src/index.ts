@@ -69,6 +69,7 @@ export const CreateTaskSchema = z
     priority: z.enum(['high', 'medium', 'low', 'P0', 'P1', 'P2', 'P3']).optional().default('medium'),
     tags: z.array(z.string()).optional().default([]),
     autonomousConfig: AutonomousConfig.partial().optional(),
+    sourceIssueId: z.string().uuid().optional().nullable(),
   })
   .superRefine((data, ctx) => {
     // Require at least 5 trimmed chars from whichever goal field the caller supplied
@@ -144,3 +145,4 @@ export function secretKey(roleName: string): string {
 export * from './agent'
 export * from './overview'
 export * from './credits'
+export * from './issues'

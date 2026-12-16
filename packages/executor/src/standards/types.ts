@@ -106,6 +106,14 @@ export interface BaselineContext {
   submitDisabledAtBaseline: boolean
   baselineErrors: string[]
   formAlive: boolean
+  identity?: ProbeIdentity
+}
+
+export interface ProbeIdentity {
+  token: string
+  email: string
+  username: string
+  phone: string
 }
 
 export interface RestampItem {
@@ -118,14 +126,40 @@ export interface InterceptedSubmitRequest {
   url: string
 }
 
+export interface ObservedSubmitResponse {
+  method: string
+  url: string
+  status: number
+  resourceType: string
+  contentType: string
+  bodySnippet: string
+  isValidationError: boolean
+  validationMessage: string | null
+  isPositive2xx: boolean
+  isLookupEndpoint: boolean
+  receivedAt: number
+}
+
+export interface ProbeNetworkState {
+  blockedSubmit: InterceptedSubmitRequest | null
+  responses: ObservedSubmitResponse[]
+  inFlightCount: number
+  lastResponseAt: number
+  sawDocumentReload: boolean
+}
+
 export interface CheckSubmissionBlockedOptions {
   allowAlreadyDisabledSubmit?: boolean
+  acceptAuthRejection?: boolean
   baseline?: BaselineContext
   waitMs?: number
   startedInModal?: boolean
   baselineDialogCount?: number
   targetFallbackSelector?: string
+  restampList?: RestampItem[]
   consumeInterceptedSubmit?: () => InterceptedSubmitRequest | null
+  resetNetworkProbe?: () => void
+  readNetworkProbe?: () => ProbeNetworkState
 }
 
 export interface CheckSubmissionBlockedResult {
@@ -134,6 +168,8 @@ export interface CheckSubmissionBlockedResult {
   pageError: string | null
   advancedOrModal?: boolean
   reloaded?: boolean
+  blockedBySafetyGuard?: boolean
+  inconclusive?: boolean
 }
 
 export interface FileSnapshot {

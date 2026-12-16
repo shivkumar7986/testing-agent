@@ -1,9 +1,12 @@
 'use client'
 
-import React, { useState, useEffect, useRef } from 'react'
+// Slide-over drawer for creating and editing autonomous testing tasks, including drafts linked from tracked issues.
+// Main entry point: CreateTaskDrawer (supports controlled props or global useUIStore drawer state).
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { X, Sparkles, Lock, Video, Check, RotateCw } from 'lucide-react'
-import { apiClient } from "@/lib/apiClient"
+import { X, Sparkles, Lock, Video, Check, RotateCw, Link2 } from 'lucide-react'
+import type { TaskDraftFromIssue } from '@testing-agent/shared'
+import { apiClient } from '@/lib/apiClient'
 import type { Website } from '@/mocks/data/websites.mock'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
@@ -11,31 +14,57 @@ import { useUIStore } from '@/stores/ui.store'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 
+// --- Types & Constants ---
+
+type TaskPriority = 'high' | 'medium' | 'low'
+
 interface CreateTaskDrawerProps {
   open?: boolean
   onClose?: () => void
   onSuccess?: () => void
+  initialDraft?: TaskDraftFromIssue | null
 }
 
+const PRIORITY_OPTIONS: ReadonlyArray<{ value: TaskPriority; label: string }> = [
+  { value: 'high', label: 'High' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'low', label: 'Low' },
+]
+
+// --- Helpers ---
+
+// Normalizes legacy P0-P3 and modern high/medium/low priority values for the drawer control.
+function normalizeTaskPriority(raw?: string | null): TaskPriority {
+  const normalized = (raw || '').trim().toLowerCase()
+  if (normalized === 'high' || normalized === 'p0') return 'high'
+  if (normalized === 'low' || normalized === 'p3') return 'low'
+  return 'medium'
+}
+
+// --- Component ---
+
+// Renders the task create/edit slide-over drawer with optional pre-fill from a tracked issue draft.
 export function CreateTaskDrawer({
   open: propOpen,
   onClose: propOnClose,
   onSuccess: propOnSuccess,
+  initialDraft: propInitialDraft,
 }: CreateTaskDrawerProps) {
   const router = useRouter()
   const { formDrawer, formDrawerData, closeFormDrawer } = useUIStore()
   const isOpen = propOpen !== undefined ? propOpen : formDrawer === 'create-task'
-  const handleClose = propOnClose || closeFormDrawer
+  const rawClose = propOnClose || closeFormDrawer
 
   const [websites, setWebsites] = useState<Website[]>([])
   const [selectedWebsiteId, setSelectedWebsiteId] = useState('')
   const [title, setTitle] = useState('')
   const [instruction, setInstruction] = useState('')
-  const [priority, setPriority] = useState<'P0' | 'P1' | 'P2' | 'P3'>('P1')
+  const [priority, setPriority] = useState<TaskPriority>('medium')
   const [role, setRole] = useState('Admin')
   const [startPath, setStartPath] = useState('')
   const [recordVideo, setRecordVideo] = useState(false)
   const [formValidation, setFormValidation] = useState<'auto' | 'always' | 'off'>('auto')
+  const [sourceIssueId, setSourceIssueId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [isGoalFocused, setIsGoalFocused] = useState(false)
   const [goalSuggestion, setGoalSuggestion] = useState<string | null>(null)
@@ -50,18 +79,33 @@ export function CreateTaskDrawer({
   isGoalFocusedRef.current = isGoalFocused
 
   const editingTask = formDrawerData?.task as any | undefined
-  const isWebsiteLocked = Boolean(formDrawerData?.websiteId || editingTask)
+  const activeDraft: TaskDraftFromIssue | null =
+    propInitialDraft !== undefined
+      ? propInitialDraft
+      : ((formDrawerData?.initialDraft as TaskDraftFromIssue | null | undefined) ?? null)
+  // Lock website selection when tied to an existing website context, edited task, or issue draft
+  const isWebsiteLocked = Boolean(
+    formDrawerData?.websiteId || editingTask || activeDraft?.websiteId
+  )
+
+  const handleClose = useCallback(() => {
+    setSourceIssueId(null)
+    rawClose()
+  }, [rawClose])
 
   useEffect(() => {
     function loadSites() {
       apiClient.getWebsites().then((sites) => {
         const activeSites = sites.filter((s) => s.status !== 'archived')
         setWebsites(activeSites)
-        if (editingTask?.websiteId) {
-          setSelectedWebsiteId(editingTask.websiteId)
-        } else if (formDrawerData?.websiteId) {
-          setSelectedWebsiteId(formDrawerData.websiteId)
-        } else if (activeSites.length > 0 && (!selectedWebsiteId || !activeSites.some(s => s.id === selectedWebsiteId))) {
+        const preferredWebsiteId =
+          editingTask?.websiteId || activeDraft?.websiteId || formDrawerData?.websiteId
+        if (preferredWebsiteId) {
+          setSelectedWebsiteId(preferredWebsiteId)
+        } else if (
+          activeSites.length > 0 &&
+          (!selectedWebsiteId || !activeSites.some((s) => s.id === selectedWebsiteId))
+        ) {
           setSelectedWebsiteId(activeSites[0].id)
         }
       })
@@ -71,21 +115,37 @@ export function CreateTaskDrawer({
       if (editingTask) {
         setTitle(editingTask.title || '')
         setInstruction(editingTask.prompt || editingTask.instruction || '')
-        setPriority(editingTask.priority || 'P1')
+        setPriority(normalizeTaskPriority(editingTask.priority))
         setRole(editingTask.roleName || editingTask.role || 'Admin')
         setStartPath(editingTask.autonomousConfig?.startPath || '')
         setRecordVideo(editingTask.autonomousConfig?.recordVideo === true)
         const fv = editingTask.autonomousConfig?.formValidation
         setFormValidation(fv === 'always' || fv === 'off' ? fv : 'auto')
+        setSourceIssueId(null)
+        setKeptGoalValue(null)
         if (editingTask.websiteId) setSelectedWebsiteId(editingTask.websiteId)
+      } else if (activeDraft) {
+        setTitle(activeDraft.title || '')
+        setInstruction(activeDraft.prompt || '')
+        setPriority(normalizeTaskPriority(activeDraft.priority))
+        setRole('Admin')
+        setStartPath(activeDraft.startPath || '')
+        setRecordVideo(false)
+        setFormValidation('auto')
+        setSourceIssueId(activeDraft.sourceIssueId || null)
+        // Treat pre-filled issue prompt as already accepted so focusing does not auto-overwrite it
+        setKeptGoalValue(activeDraft.prompt?.trim() || null)
+        if (activeDraft.websiteId) setSelectedWebsiteId(activeDraft.websiteId)
       } else {
         setTitle('')
         setInstruction('')
-        setPriority('P1')
+        setPriority('medium')
         setRole('Admin')
         setStartPath('')
         setRecordVideo(false)
         setFormValidation('auto')
+        setSourceIssueId(null)
+        setKeptGoalValue(null)
         if (formDrawerData?.websiteId) {
           setSelectedWebsiteId(formDrawerData.websiteId)
         }
@@ -98,13 +158,13 @@ export function CreateTaskDrawer({
       setSuggestTick(0)
       lastHandledTickRef.current = 0
       setIsSuggestionDismissed(false)
-      setKeptGoalValue(null)
 
       window.addEventListener('testing_agent_websites_changed', loadSites)
       return () => {
         window.removeEventListener('testing_agent_websites_changed', loadSites)
       }
     } else {
+      setSourceIssueId(null)
       setIsGoalFocused(false)
       isGoalFocusedRef.current = false
       setGoalSuggestion(null)
@@ -114,7 +174,7 @@ export function CreateTaskDrawer({
       setIsSuggestionDismissed(false)
       setKeptGoalValue(null)
     }
-  }, [isOpen, formDrawerData])
+  }, [isOpen, formDrawerData, propInitialDraft])
 
   useEffect(() => {
     setSuggestLoading(false)
@@ -286,10 +346,20 @@ export function CreateTaskDrawer({
         roleName: role,
         autonomousConfig,
         status: 'draft',
+        ...(sourceIssueId ? { sourceIssueId } : {}),
       })
       toast.success('Task created successfully')
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('testing_agent_tasks_changed'))
+        if (sourceIssueId) {
+          window.dispatchEvent(
+            new CustomEvent('testing_agent_issues_changed', { detail: { issueId: sourceIssueId } })
+          )
+        }
+      }
+      const onSuccessCb = propOnSuccess || formDrawerData?.onSuccess
       handleClose()
-      if (propOnSuccess) propOnSuccess()
+      if (onSuccessCb) onSuccessCb()
       router.push(`/tasks/${created.id}`)
     } catch (err: any) {
       toast.error(err?.message || 'Failed to save task')
@@ -336,6 +406,13 @@ export function CreateTaskDrawer({
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {sourceIssueId && !editingTask && (
+              <div className="flex items-center gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[12px] text-sky-800 dark:text-sky-200">
+                <Link2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                <span>Linked to tracked issue — re-running will verify fix.</span>
+              </div>
+            )}
 
             {/* Website */}
             <div className="space-y-1.5 pt-1">
@@ -395,6 +472,37 @@ export function CreateTaskDrawer({
                 onCheckedChange={setRecordVideo}
                 aria-label="Record Video"
               />
+            </div>
+
+            {/* Priority */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5">
+              <label className="text-[13px] font-medium text-[var(--text)]">Priority</label>
+              <div
+                role="radiogroup"
+                aria-label="Task Priority"
+                className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--surface-elevated)] p-0.5"
+              >
+                {PRIORITY_OPTIONS.map((opt) => {
+                  const active = priority === opt.value
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setPriority(opt.value)}
+                      className={cn(
+                        'px-2.5 py-1 text-[12px] font-medium rounded transition-colors cursor-pointer',
+                        active
+                          ? 'bg-[var(--primary)] text-[var(--primary-text)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
 
             {/* Form Validation Mode */}

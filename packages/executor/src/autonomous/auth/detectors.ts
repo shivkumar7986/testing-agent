@@ -11,7 +11,24 @@ export const INVALID_EMAIL_ERROR_RE =
   /(?:email|e-?mail).*(?:invalid|not\s+valid|malformed|format)|(?:invalid|enter\s+a\s+valid)\s+e-?mail/i
 
 export const PASSWORD_POLICY_ERROR_RE =
-  /(?:password|passcode).*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:minimum|at\s+least)\s+\d+\s+char/i
+  /(?:password|passcode|pwd).*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:minimum(?:\s+of)?|at\s+least)\s+\d+\s+char/i
+
+const EXPLICIT_PASSWORD_TERM_RE = /\b(?:passwords?|passcodes?|pwd)\b/i
+
+const EXPLICIT_PASSWORD_POLICY_RE =
+  /\b(?:passwords?|passcodes?|pwd)\b.*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:weak|too\s+short|invalid)\s+(?:passwords?|passcodes?|pwd)\b/i
+
+const GENERIC_MIN_LENGTH_ERROR_RE = /(?:minimum(?:\s+of)?|at\s+least)\s+\d+\s+char/i
+
+const NON_PASSWORD_FIELD_RE =
+  /\b(?:description|about\s+me|bio|summary|comments?|messages?|address(?:es)?|titles?|user\s*name|username|names?|phone|mobile|pin(?:\s*code)?|zip(?:\s*code)?|company|experience|resume|files?)\b/i
+
+export interface PasswordRejectionContext {
+  hasVisiblePasswordInput: boolean
+  interactedWithPasswordField?: boolean
+  /** True when the candidate string came from a non-password control's inline/native validation error. */
+  fromNonPasswordElement?: boolean
+}
 
 const VISIBLE_FIELD_VALIDATION_RE =
   /(?:must\s+(?:have|be|contain|include)|minimum|at\s+least|is\s+required|invalid|already\s+(?:registered|exists|in\s*use|taken)|not\s+(?:be\s+)?less\s+than|too\s+short|do(?:es)?\s+not\s+match)/i
@@ -29,6 +46,48 @@ export const EXPLICIT_REG_ROUTE_RE =
 /** Returns true if an `ObservedElement` is a password widget or password-labeled textbox. */
 export function isPasswordInputElement(e: Observation['elements'][number]): boolean {
   return e.widget === 'password' || (e.role === 'textbox' && /\bpassword\b/i.test(e.name || ''))
+}
+
+/** Returns true when at least one visible, enabled password input is present in the observation. */
+export function hasVisiblePasswordInput(obs: Observation): boolean {
+  return obs.elements.some((e) => e.state?.enabled !== false && isPasswordInputElement(e))
+}
+
+/** Returns true only when `message` represents a password-policy rejection in an active password context. */
+export function isPasswordPolicyRejection(
+  message: string,
+  context: PasswordRejectionContext
+): boolean {
+  const text = String(message || '').trim()
+  if (!text) return false
+
+  // Never classify as password rejection without a visible password input or password interaction
+  const hasVisiblePassword = Boolean(context.hasVisiblePasswordInput)
+  const interactedWithPassword = Boolean(context.interactedWithPasswordField)
+  if (!hasVisiblePassword && !interactedWithPassword) {
+    return false
+  }
+
+  const mentionsPassword = EXPLICIT_PASSWORD_TERM_RE.test(text)
+
+  // Reject errors naming non-password fields (or bound to a non-password input) unless password is also named
+  if (!mentionsPassword && (context.fromNonPasswordElement || NON_PASSWORD_FIELD_RE.test(text))) {
+    return false
+  }
+
+  if (
+    mentionsPassword &&
+    (EXPLICIT_PASSWORD_POLICY_RE.test(text) || GENERIC_MIN_LENGTH_ERROR_RE.test(text))
+  ) {
+    return true
+  }
+
+  // Generic length errors ("at least N characters") require an active visible password input on screen
+  if (GENERIC_MIN_LENGTH_ERROR_RE.test(text)) {
+    return hasVisiblePassword
+  }
+
+  return false
 }
 
 /** Cleans raw website error text (strips symbols/quotes, normalizes case, clamps to 160 chars). */
@@ -88,32 +147,48 @@ export function inferRegistrationRoleName(goal: string, url: string, title: stri
 
 // --- Error Detectors ---
 
-/** Scans an observation and optional site errors for registration email or password-policy errors. */
-export function detectRegistrationCredentialError(
+interface CredentialErrorCandidate {
+  text: string
+  fromNonPasswordElement: boolean
+}
+
+/** Collects site, inline, alert, hint, dialog, and body-text candidates for registration error matching. */
+function collectRegistrationErrorCandidates(
   obs: Observation,
-  siteErrors?: string[]
-): { field: 'email' | 'password'; error: string } | null {
-  const candidates: string[] = []
-  if (siteErrors?.length) {
-    candidates.push(...siteErrors)
-  }
-  for (const e of obs.elements) {
-    if (e.inlineError) candidates.push(e.inlineError)
-    if (e.constraints?.validationMessage) candidates.push(e.constraints.validationMessage)
-    if (e.role === 'alert' && e.name) candidates.push(e.name)
-  }
-  candidates.push(...obs.alerts)
-  if (obs.visibleValidationHints?.length) {
-    candidates.push(...obs.visibleValidationHints)
-  }
-  if (obs.telemetry?.dialogMessages?.length) {
-    candidates.push(...obs.telemetry.dialogMessages)
-  }
-  for (const e of obs.elements) {
-    if (e.name && (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox')) {
-      candidates.push(e.name)
+  siteErrors: string[] | undefined,
+  pwdContext: PasswordRejectionContext
+): CredentialErrorCandidate[] {
+  const candidates: CredentialErrorCandidate[] = []
+  const pushPageLevel = (items?: string[]) => {
+    if (!items?.length) return
+    for (const text of items) {
+      if (text) candidates.push({ text, fromNonPasswordElement: false })
     }
   }
+
+  pushPageLevel(siteErrors)
+  for (const e of obs.elements) {
+    const nonPwdControl = !isPasswordInputElement(e)
+    if (e.inlineError) {
+      candidates.push({ text: e.inlineError, fromNonPasswordElement: nonPwdControl })
+    }
+    if (e.constraints?.validationMessage) {
+      candidates.push({ text: e.constraints.validationMessage, fromNonPasswordElement: nonPwdControl })
+    }
+    if (e.role === 'alert' && e.name) {
+      candidates.push({ text: e.name, fromNonPasswordElement: false })
+    }
+  }
+  pushPageLevel(obs.alerts)
+  pushPageLevel(obs.visibleValidationHints)
+  pushPageLevel(obs.telemetry?.dialogMessages)
+
+  for (const e of obs.elements) {
+    if (e.name && (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox')) {
+      candidates.push({ text: e.name, fromNonPasswordElement: !isPasswordInputElement(e) })
+    }
+  }
+
   if (obs.bodyTextSample) {
     const segments = obs.bodyTextSample.split(/[\r\n]+|(?<=[.!?])\s+/)
     for (const seg of segments) {
@@ -124,27 +199,45 @@ export function detectRegistrationCredentialError(
           const subMatch = trimmed.match(
             /[^.!?;\n]*?(?:(?:email|account)[^.!?\n]{0,40}already\s*(?:registered|exists|in\s*use|taken)|this\s+email\s+is\s+already\s+registered|duplicate\s+email)[^.!?\n]*/i
           )
-          candidates.push(subMatch ? subMatch[0] : trimmed)
+          candidates.push({ text: subMatch ? subMatch[0] : trimmed, fromNonPasswordElement: false })
         } else {
-          candidates.push(trimmed)
+          candidates.push({ text: trimmed, fromNonPasswordElement: false })
         }
-      } else if (trimmed.length <= 160 && PASSWORD_POLICY_ERROR_RE.test(trimmed)) {
-        candidates.push(trimmed)
+      } else if (trimmed.length <= 160 && isPasswordPolicyRejection(trimmed, pwdContext)) {
+        candidates.push({ text: trimmed, fromNonPasswordElement: false })
       }
     }
   }
 
+  return candidates
+}
+
+/** Scans an observation and optional site errors for registration email or password-policy errors. */
+export function detectRegistrationCredentialError(
+  obs: Observation,
+  siteErrors?: string[],
+  context?: Partial<PasswordRejectionContext>
+): { field: 'email' | 'password'; error: string } | null {
+  const pwdContext: PasswordRejectionContext = {
+    hasVisiblePasswordInput: context?.hasVisiblePasswordInput ?? hasVisiblePasswordInput(obs),
+    interactedWithPasswordField: Boolean(context?.interactedWithPasswordField),
+  }
+  const candidates = collectRegistrationErrorCandidates(obs, siteErrors, pwdContext)
+
   for (const candidate of candidates) {
-    if (!candidate) continue
-    if (DUPLICATE_EMAIL_ERROR_RE.test(candidate) || INVALID_EMAIL_ERROR_RE.test(candidate)) {
-      const formatted = formatSiteError(candidate)
+    if (DUPLICATE_EMAIL_ERROR_RE.test(candidate.text) || INVALID_EMAIL_ERROR_RE.test(candidate.text)) {
+      const formatted = formatSiteError(candidate.text)
       if (formatted) return { field: 'email', error: formatted }
     }
   }
   for (const candidate of candidates) {
-    if (!candidate) continue
-    if (PASSWORD_POLICY_ERROR_RE.test(candidate)) {
-      const formatted = formatSiteError(candidate)
+    if (
+      isPasswordPolicyRejection(candidate.text, {
+        ...pwdContext,
+        fromNonPasswordElement: candidate.fromNonPasswordElement,
+      })
+    ) {
+      const formatted = formatSiteError(candidate.text)
       if (formatted) return { field: 'password', error: formatted }
     }
   }

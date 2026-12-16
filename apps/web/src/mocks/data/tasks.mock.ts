@@ -16,6 +16,7 @@ export interface Task {
   priority?: 'P0' | 'P1' | 'P2' | 'P3' | 'high' | 'medium' | 'low'
   tags?: string[]
   autonomousConfig?: Record<string, any> | null
+  sourceIssueId?: string | null
   status: 'draft' | 'running' | 'completed' | 'failed' | 'archived'
   lastRunId?: string
   lastRunPassRate?: number

@@ -9,6 +9,12 @@ import {
   type ObservedElement,
 } from '../observe'
 import {
+  MIN_SYNTHETIC_PASSWORD_LEN,
+  fitSyntheticPasswordToMaxLength,
+  resolveEffectivePasswordMaxLength,
+  syncPairedPasswordInputsOnPage,
+} from '../auth/passwordFit'
+import {
   emitPointerFeedback,
   hasVisibleLoader,
   waitForActionSettled,
@@ -666,6 +672,25 @@ export async function executeFillAction({
   actOpts,
 }: FillActionParams): Promise<ActResult> {
   let rawVal = action.valueRef ? vault.resolve(`{{${action.valueRef}}}`) : (action.value ?? '')
+  // Final safety net: fit synthetic reg.password to paired password maxLength right before DOM fill
+  if (
+    action.valueRef &&
+    /^secret:reg\.password$/i.test(action.valueRef) &&
+    actOpts?.isSyntheticRegPassword
+  ) {
+    const effectiveMaxLen = await resolveEffectivePasswordMaxLength(obs, page)
+    if (
+      effectiveMaxLen !== null &&
+      effectiveMaxLen >= MIN_SYNTHETIC_PASSWORD_LEN &&
+      rawVal.length > effectiveMaxLen
+    ) {
+      const previousVal = rawVal
+      const fitted = fitSyntheticPasswordToMaxLength(rawVal, effectiveMaxLen)
+      vault.set('reg.password', fitted)
+      rawVal = fitted
+      await syncPairedPasswordInputsOnPage(page, previousVal, fitted)
+    }
+  }
   const inputMeta = await loc
     .evaluate((el) => ({
       readOnly: Boolean((el as HTMLInputElement).readOnly),

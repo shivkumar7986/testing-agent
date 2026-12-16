@@ -13,8 +13,15 @@ import {
   isChangePasswordFormVisible,
   isLoginPromptVisible,
   isPasswordInputElement,
+  type PasswordRejectionContext,
 } from './detectors'
 import { emitLiveFrame, hasVaultSecret, withPausedBudget } from './session'
+import {
+  DEFAULT_DUMMY_REG_PASSWORD,
+  buildSyntheticRegistrationPassword,
+  fitSyntheticPasswordToMaxLength,
+  resolveEffectivePasswordMaxLength,
+} from './passwordFit'
 import {
   isVerifiedAuthenticatedState,
   type AuthControllerOptions,
@@ -43,7 +50,8 @@ export async function promptForRegistrationCredsFlow(
   state: AuthControllerState,
   page: Page,
   pendingNotes: string[],
-  customReason?: string
+  customReason?: string,
+  obs?: Observation
 ): Promise<'provided' | 'dummy' | 'run_cancelled'> {
   state.regState = 'prompting'
   await emitLiveFrame(page, opts.onFrame)
@@ -77,6 +85,10 @@ export async function promptForRegistrationCredsFlow(
     const p = credRes.password || state.regCapture.password || ''
     state.regState = 'provided'
     state.usedDummyRegistration = false
+    if (credRes.password) {
+      state.isSyntheticRegPassword = false
+      state.staleRegPasswordToSync = ''
+    }
     state.activeRegEmail = u
     state.regCapture.email = u
     if (p) state.regCapture.password = p
@@ -89,9 +101,15 @@ export async function promptForRegistrationCredsFlow(
     return 'provided'
   }
   const dummyEmail = nextUniqueDummyEmail(state.rejectedRegEmails)
-  const dummyPwd = state.regCapture.password || 'QaPass123!'
+  const effectiveMaxLen = await resolveEffectivePasswordMaxLength(obs, page)
+  const dummyPwd = fitSyntheticPasswordToMaxLength(
+    state.regCapture.password || DEFAULT_DUMMY_REG_PASSWORD,
+    effectiveMaxLen
+  )
   state.regState = 'dummy'
   state.usedDummyRegistration = true
+  state.isSyntheticRegPassword = true
+  state.staleRegPasswordToSync = ''
   state.activeRegEmail = dummyEmail
   state.regCapture.email = dummyEmail
   state.regCapture.password = dummyPwd
@@ -110,9 +128,10 @@ export async function handleRegistrationCredentialErrorFlow(
   state: AuthControllerState,
   obs: Observation,
   siteErrors?: string[],
-  page?: Page
+  page?: Page,
+  context?: Partial<PasswordRejectionContext>
 ): Promise<RegistrationErrorOutcome> {
-  const detected = detectRegistrationCredentialError(obs, siteErrors)
+  const detected = detectRegistrationCredentialError(obs, siteErrors, context)
   if (!detected) {
     return { handled: false }
   }
@@ -160,6 +179,8 @@ export async function handleRegistrationCredentialErrorFlow(
         const p = credRes.password
         state.regState = 'provided'
         state.usedDummyRegistration = false
+        state.isSyntheticRegPassword = false
+        state.staleRegPasswordToSync = ''
         if (u) {
           state.activeRegEmail = u
           state.regCapture.email = u
@@ -181,13 +202,17 @@ export async function handleRegistrationCredentialErrorFlow(
       state.usedDummyRegistration = true
     }
 
-    const strongCandidates = ['QaTest!9xK2#mP', 'QaReg#8vL4!wZ9']
-    const currentPwd = state.regCapture.password || ''
-    const strongPwd =
-      strongCandidates.find((c) => c !== currentPwd) ||
-      `QaTest!9xK2#mP${Math.floor(10 + Math.random() * 89)}`
+    const effectiveMaxLen = await resolveEffectivePasswordMaxLength(obs, page)
+    const vaultRegPwd = hasVaultSecret(opts.vault, 'reg.password')
+      ? opts.vault.resolve('{{secret:reg.password}}')
+      : ''
+    const currentPwd = vaultRegPwd || state.regCapture.password || ''
+    // Fit rotated synthetic password to the tightest visible password input maxLength so paired fields match
+    const strongPwd = buildSyntheticRegistrationPassword(effectiveMaxLen, currentPwd)
     state.regState = 'dummy'
     state.usedDummyRegistration = true
+    state.isSyntheticRegPassword = true
+    state.staleRegPasswordToSync = ''
     state.regCapture.password = strongPwd
     state.regCapture.sawRegRoute = true
     opts.vault.set('reg.password', strongPwd)
@@ -244,6 +269,10 @@ export async function handleRegistrationCredentialErrorFlow(
       const p = credRes.password || state.regCapture.password || ''
       state.regState = 'provided'
       state.usedDummyRegistration = false
+      if (credRes.password) {
+        state.isSyntheticRegPassword = false
+        state.staleRegPasswordToSync = ''
+      }
       state.activeRegEmail = u
       state.regCapture.email = u
       if (p) state.regCapture.password = p
@@ -263,9 +292,18 @@ export async function handleRegistrationCredentialErrorFlow(
   }
 
   const freshEmail = nextUniqueDummyEmail(state.rejectedRegEmails)
-  const pwd = state.regCapture.password || 'QaPass123!'
+  const effectiveMaxLen = await resolveEffectivePasswordMaxLength(obs, page)
+  const vaultRegPwd = hasVaultSecret(opts.vault, 'reg.password')
+    ? opts.vault.resolve('{{secret:reg.password}}')
+    : ''
+  const pwd = fitSyntheticPasswordToMaxLength(
+    vaultRegPwd || state.regCapture.password || DEFAULT_DUMMY_REG_PASSWORD,
+    effectiveMaxLen
+  )
   state.regState = 'dummy'
   state.usedDummyRegistration = true
+  state.isSyntheticRegPassword = true
+  state.staleRegPasswordToSync = ''
   state.activeRegEmail = freshEmail
   state.regCapture.email = freshEmail
   state.regCapture.password = pwd

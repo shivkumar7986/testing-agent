@@ -88,6 +88,8 @@ export interface AuthControllerState {
   lastOtpFailureReason: string
   loggedOutInRun: boolean
   usedDummyRegistration: boolean
+  isSyntheticRegPassword: boolean
+  staleRegPasswordToSync: string
   lastObsIsRegistration: boolean
   lastObsIsLogin: boolean
   postRegLoginVerify: boolean
@@ -131,6 +133,8 @@ export function createInitialAuthState(goal: string): AuthControllerState {
     lastOtpFailureReason: '',
     loggedOutInRun: false,
     usedDummyRegistration: false,
+    isSyntheticRegPassword: false,
+    staleRegPasswordToSync: '',
     lastObsIsRegistration: false,
     lastObsIsLogin: false,
     postRegLoginVerify: false,
@@ -156,4 +160,14 @@ export function isVerifiedAuthenticatedState(
   state: Pick<AuthControllerState, 'loginState' | 'loggedOutInRun' | 'usedDummyRegistration'>
 ): boolean {
   return state.loginState === 'verified' && !state.loggedOutInRun && !state.usedDummyRegistration
+}
+
+/** Returns true when the active registration password is auto-generated/dummy rather than user-provided. */
+export function isSyntheticRegistrationPassword(
+  state: Pick<AuthControllerState, 'regState' | 'usedDummyRegistration' | 'isSyntheticRegPassword'>
+): boolean {
+  if (state.regState === 'provided' && !state.usedDummyRegistration && !state.isSyntheticRegPassword) {
+    return false
+  }
+  return state.usedDummyRegistration || state.regState === 'dummy' || state.isSyntheticRegPassword
 }

@@ -1,15 +1,23 @@
 'use client'
 
+// Report detail page fetching a completed run and wiring re-run and issue-to-task creation.
+// Main entry point: ReportDetailPage.
 import React, { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { apiClient } from '@/lib/apiClient'
+import { apiClient, fetchIssueTaskDraft } from '@/lib/apiClient'
+import type { IssueView } from '@/lib/reportModel'
 import type { Run } from '@/mocks/data/runs.mock'
 import { RunExecutionView } from '@/components/domain/RunExecutionView'
+import { useUIStore } from '@/stores/ui.store'
 import { toast } from 'sonner'
 
+// --- Page Component ---
+
+// Renders the report view for a run with re-run and Create Task from Issue support.
 export default function ReportDetailPage({ params }: { params: { id: string } }) {
   const router = useRouter()
+  const openFormDrawer = useUIStore((s) => s.openFormDrawer)
   const [run, setRun] = useState<Run | null>(null)
   const [loading, setLoading] = useState(true)
 
@@ -40,6 +48,13 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
     }
   }
 
+  // Fetches the verification draft for a tracked issue and opens the pre-filled task drawer.
+  async function handleCreateTaskFromIssue(issue: IssueView) {
+    if (!issue.trackedIssueId) return
+    const draft = await fetchIssueTaskDraft(issue.trackedIssueId)
+    openFormDrawer('create-task', { initialDraft: draft })
+  }
+
   if (loading) {
     return (
       <div className="space-y-4 animate-pulse">
@@ -61,5 +76,12 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
     )
   }
 
-  return <RunExecutionView variant="report" run={run} onRerun={handleRerun} />
+  return (
+    <RunExecutionView
+      variant="report"
+      run={run}
+      onRerun={handleRerun}
+      onCreateTaskFromIssue={handleCreateTaskFromIssue}
+    />
+  )
 }

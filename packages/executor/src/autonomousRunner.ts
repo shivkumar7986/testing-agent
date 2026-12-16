@@ -778,7 +778,8 @@ export async function runAutonomous(
             activePage,
             action.purpose,
             action.reason,
-            pendingNotes
+            pendingNotes,
+            currentObs
           )
           if (toolRes.cancelledRun) {
             reason = 'cancelled'
@@ -842,7 +843,12 @@ export async function runAutonomous(
           currentUploadKey,
         } = guardRes
 
-        const secretCheck = await auth.ensureActiveSecretReady(activePage, action, pendingNotes)
+        const secretCheck = await auth.ensureActiveSecretReady(
+          activePage,
+          action,
+          pendingNotes,
+          currentObs
+        )
         if (secretCheck.cancelledRun) {
           reason = 'cancelled'
           turn.batchTruncated = true
@@ -911,7 +917,8 @@ export async function runAutonomous(
                 activePage,
                 'registration',
                 `Registration credentials needed to fill ${action.valueRef}`,
-                pendingNotes
+                pendingNotes,
+                currentObs
               )
               if (toolRes.cancelledRun) {
                 reason = 'cancelled'
@@ -970,7 +977,12 @@ export async function runAutonomous(
                     checklistItemId: decision.checklistItemId,
                   })
               : undefined,
-            { afterMutation: turn.mutatedInTurn, onPointer: hooks.onPointer, onFrame: opts.onFrame }
+            {
+              afterMutation: turn.mutatedInTurn,
+              isSyntheticRegPassword: auth.isSyntheticRegPassword,
+              onPointer: hooks.onPointer,
+              onFrame: opts.onFrame,
+            }
           )
         } finally {
           if (approvedDestructiveForAction) {

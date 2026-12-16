@@ -11,12 +11,25 @@ import {
   detectDuplicateRegistrationEmailError,
   detectRequestedLoginFields,
   formatSiteError,
+  isChangePasswordFormVisible,
   isLoginPromptVisible,
   isOtpPromptVisible,
   isPasswordInputElement,
   isRegistrationPromptVisible,
 } from './detectors'
-import type { AuthControllerOptions, AuthControllerState } from './types'
+import {
+  MIN_SYNTHETIC_PASSWORD_LEN,
+  buildSyntheticRegistrationPassword,
+  fitSyntheticPasswordToMaxLength,
+  getEffectivePasswordMaxLength,
+  resolveEffectivePasswordMaxLength,
+  syncPairedPasswordInputsOnPage,
+} from './passwordFit'
+import {
+  isSyntheticRegistrationPassword,
+  type AuthControllerOptions,
+  type AuthControllerState,
+} from './types'
 
 // --- Runtime Helpers ---
 
@@ -260,6 +273,67 @@ export async function promptForOtpCodeFlow(
 
 // --- Fill Rewriting & Vault Guard ---
 
+// Clamps/regenerates the active synthetic reg.password in vault when obs has a tighter password maxLength.
+function fitSyntheticRegPasswordToObs(
+  opts: AuthControllerOptions,
+  state: AuthControllerState,
+  obs: Observation
+): void {
+  if (state.postRegLoginVerify || !isSyntheticRegistrationPassword(state)) return
+  if (!isRegistrationPromptVisible(obs) && isLoginPromptVisible(obs)) return
+
+  const effectiveMaxLen = getEffectivePasswordMaxLength(obs)
+  if (effectiveMaxLen === null || effectiveMaxLen < MIN_SYNTHETIC_PASSWORD_LEN) return
+
+  const currentPwd = hasVaultSecret(opts.vault, 'reg.password')
+    ? opts.vault.resolve('{{secret:reg.password}}')
+    : state.regCapture.password || ''
+  if (!currentPwd || currentPwd.length <= effectiveMaxLen) return
+
+  const fitted = fitSyntheticPasswordToMaxLength(currentPwd, effectiveMaxLen)
+  if (fitted === currentPwd) return
+
+  // Record the previous value so the async pre-fill check can sync any already-filled paired password box
+  if (!state.staleRegPasswordToSync) state.staleRegPasswordToSync = currentPwd
+  opts.vault.set('reg.password', fitted)
+  state.regCapture.password = fitted
+  state.isSyntheticRegPassword = true
+}
+
+/** Fits the active synthetic `reg.password` to visible password input `maxLength` in `obs`/DOM and syncs paired inputs. */
+export async function fitSyntheticRegPasswordToPage(
+  opts: AuthControllerOptions,
+  state: AuthControllerState,
+  page: Page,
+  obs?: Observation
+): Promise<void> {
+  if (state.postRegLoginVerify || !isSyntheticRegistrationPassword(state)) return
+  if (obs && !isRegistrationPromptVisible(obs) && isLoginPromptVisible(obs)) return
+
+  const effectiveMaxLen = await resolveEffectivePasswordMaxLength(obs, page)
+  const currentPwd = hasVaultSecret(opts.vault, 'reg.password')
+    ? opts.vault.resolve('{{secret:reg.password}}')
+    : state.regCapture.password || ''
+  if (!currentPwd) return
+
+  const fitted = fitSyntheticPasswordToMaxLength(currentPwd, effectiveMaxLen)
+  if (fitted !== currentPwd) {
+    const previousPwd = state.staleRegPasswordToSync || currentPwd
+    opts.vault.set('reg.password', fitted)
+    state.regCapture.password = fitted
+    state.isSyntheticRegPassword = true
+    state.staleRegPasswordToSync = ''
+    await syncPairedPasswordInputsOnPage(page, previousPwd, fitted)
+    return
+  }
+
+  if (state.staleRegPasswordToSync) {
+    const previousPwd = state.staleRegPasswordToSync
+    state.staleRegPasswordToSync = ''
+    await syncPairedPasswordInputsOnPage(page, previousPwd, currentPwd)
+  }
+}
+
 /** Rewrites `fill` actions on login, registration, and OTP fields to bind securely to vault `valueRef` secrets. */
 export function rewriteAuthFillAction(
   opts: AuthControllerOptions,
@@ -293,11 +367,17 @@ export function rewriteAuthFillAction(
       if (suffix === 'username' && state.activeRegEmail) {
         state.triedRegEmails.add(state.activeRegEmail.trim().toLowerCase())
       }
+      if (suffix === 'password') {
+        fitSyntheticRegPasswordToObs(opts, state, obs)
+      }
       return {
         type: 'fill',
         agentId: nextAction.agentId,
         valueRef: `secret:reg.${suffix}`,
       }
+    }
+    if (/^secret:reg\.password$/i.test(nextAction.valueRef)) {
+      fitSyntheticRegPasswordToObs(opts, state, obs)
     }
     if (regVisible && /^secret:reg\.username$/i.test(nextAction.valueRef) && state.activeRegEmail) {
       state.triedRegEmails.add(state.activeRegEmail.trim().toLowerCase())
@@ -368,17 +448,24 @@ export function rewriteAuthFillAction(
       }
     }
 
+    const isPairedRegPasswordStep =
+      !loginVisible &&
+      !state.postRegLoginVerify &&
+      !isChangePasswordFormVisible(obs) &&
+      obs.elements.filter((e) => e.state?.enabled !== false && isPasswordInputElement(e)).length >= 2
+
     if (
-      regVisible &&
+      (regVisible || (isPairedRegPasswordStep && state.regState === 'dummy')) &&
       (state.regState === 'provided' ||
         state.regState === 'dummy' ||
         (state.regState === 'unknown' && Boolean(opts.hooks.onCredentialNeeded)))
     ) {
       const fieldName = targetEl.name || ''
       if (isPasswordInputElement(targetEl)) {
+        fitSyntheticRegPasswordToObs(opts, state, obs)
         return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:reg.password' }
       }
-      if (targetEl.widget === 'email' || /\b(e-?mail)\b/i.test(fieldName)) {
+      if (regVisible && (targetEl.widget === 'email' || /\b(e-?mail)\b/i.test(fieldName))) {
         const candidateEmail = nextAction.value.trim()
         const currentRegNorm = (state.activeRegEmail || state.regCapture.email || '')
           .trim()
@@ -408,6 +495,31 @@ export function rewriteAuthFillAction(
       }
     }
 
+    // Headless fallback: when an unprompted literal registration password exceeds paired maxLength, seed a fitted synthetic secret
+    if (
+      (regVisible || isPairedRegPasswordStep) &&
+      !state.postRegLoginVerify &&
+      state.regState === 'unknown' &&
+      !opts.hooks.onCredentialNeeded &&
+      isPasswordInputElement(targetEl)
+    ) {
+      const effectiveMaxLen = getEffectivePasswordMaxLength(obs)
+      if (
+        effectiveMaxLen !== null &&
+        effectiveMaxLen >= MIN_SYNTHETIC_PASSWORD_LEN &&
+        nextAction.value.length > effectiveMaxLen
+      ) {
+        const fittedPwd = buildSyntheticRegistrationPassword(effectiveMaxLen)
+        state.regState = 'dummy'
+        state.usedDummyRegistration = true
+        state.isSyntheticRegPassword = true
+        state.regCapture.password = fittedPwd
+        state.regCapture.sawRegRoute = true
+        opts.vault.set('reg.password', fittedPwd)
+        return { type: 'fill', agentId: nextAction.agentId, valueRef: 'secret:reg.password' }
+      }
+    }
+
     if (state.otpState === 'ready' && isOtpPromptVisible(obs).visible) {
       const isOtpTarget =
         targetEl.widget === 'otp_group' ||
@@ -431,7 +543,8 @@ export async function ensureActiveSecretReadyForAction(
   callbacks: {
     promptForRegistrationCreds: (
       page: Page,
-      pendingNotes: string[]
+      pendingNotes: string[],
+      obs?: Observation
     ) => Promise<'provided' | 'dummy' | 'run_cancelled'>
     promptForLoginCreds: (
       page: Page,
@@ -441,7 +554,8 @@ export async function ensureActiveSecretReadyForAction(
   },
   page: Page,
   action: AgentAction,
-  pendingNotes: string[]
+  pendingNotes: string[],
+  obs?: Observation
 ): Promise<{ ok: boolean; cancelledRun?: boolean; blockedReason?: string }> {
   if (action.type !== 'fill' || typeof action.valueRef !== 'string') {
     return { ok: true }
@@ -450,13 +564,21 @@ export async function ensureActiveSecretReadyForAction(
   const regSecretMatch = action.valueRef.match(/^secret:(reg\.(?:username|password))$/i)
   if (regSecretMatch) {
     const regKey = regSecretMatch[1].toLowerCase()
-    if (hasVaultSecret(opts.vault, regKey)) return { ok: true }
+    if (hasVaultSecret(opts.vault, regKey)) {
+      if (regKey === 'reg.password') {
+        await fitSyntheticRegPasswordToPage(opts, state, page, obs)
+      }
+      return { ok: true }
+    }
     if (state.regState === 'unknown' && opts.hooks.onCredentialNeeded) {
-      const outcome = await callbacks.promptForRegistrationCreds(page, pendingNotes)
+      const outcome = await callbacks.promptForRegistrationCreds(page, pendingNotes, obs)
       if (outcome === 'run_cancelled') {
         return { ok: false, cancelledRun: true }
       }
-      if (outcome === 'provided' && hasVaultSecret(opts.vault, regKey)) {
+      if ((outcome === 'provided' || outcome === 'dummy') && hasVaultSecret(opts.vault, regKey)) {
+        if (regKey === 'reg.password') {
+          await fitSyntheticRegPasswordToPage(opts, state, page, obs)
+        }
         return { ok: true }
       }
       return {
@@ -492,7 +614,7 @@ export async function ensureActiveSecretReadyForAction(
 
   if (state.lastObsIsRegistration) {
     if (state.regState === 'unknown' && opts.hooks.onCredentialNeeded) {
-      const outcome = await callbacks.promptForRegistrationCreds(page, pendingNotes)
+      const outcome = await callbacks.promptForRegistrationCreds(page, pendingNotes, obs)
       if (outcome === 'run_cancelled') {
         return { ok: false, cancelledRun: true }
       }

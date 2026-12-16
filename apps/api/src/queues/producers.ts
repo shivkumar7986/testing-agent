@@ -8,6 +8,7 @@ import {
   summarizeRun,
   buildFallbackRunOverview,
   type LLMProvider,
+  type TargetIssueCheck,
 } from '@testing-agent/ai'
 import {
   runAutonomous,
@@ -21,10 +22,14 @@ import {
 } from '@testing-agent/executor'
 import {
   AutonomousConfig,
+  computeIssueFingerprint,
+  normalizeIssuePath,
+  normalizeIssueText,
   secretKey,
   type ApprovalPrompt,
   type CredentialPrompt,
   type CredentialResponse,
+  type IssueDeltaSummary,
   type OtpPrompt,
   type OtpResponse,
   type RunUsageSummary,
@@ -36,6 +41,8 @@ import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
 import { emitRunEvent, registerRunOwner } from '../realtime/eventBridge'
 import { buildGeminiProviderFromRow, resolveEffectiveGeminiKeys } from '../modules/providers/geminiConfig'
+import { reconcileRunIssues } from '../modules/issues/issueTracker.service'
+import { FINDING_TRACKED_ISSUE_SELECT } from '../modules/issues/issues.service'
 
 function buildStdCheckResponseSummary(
   stdRes: Record<string, any>,
@@ -263,6 +270,168 @@ function safeFinalizeUsage(tracker: UsageTracker): RunUsageSummary | undefined {
     return summary.totalCalls > 0 ? summary : undefined
   } catch {
     return undefined
+  }
+}
+
+// Reconciles tracked issues after run completion without ever failing the completed run.
+async function safeReconcileRunIssues<T>(
+  runId: string,
+  fallbackFindings: T[]
+): Promise<{ issueDelta: IssueDeltaSummary | null; findings: T[] }> {
+  try {
+    const issueDelta = await reconcileRunIssues(runId)
+    const enrichedFindings = await prisma.runFinding.findMany({
+      where: { runId },
+      orderBy: { createdAt: 'asc' },
+      include: { trackedIssue: { select: FINDING_TRACKED_ISSUE_SELECT } },
+    })
+    return { issueDelta, findings: enrichedFindings as unknown as T[] }
+  } catch (err) {
+    logger.warn({ err, runId }, 'Post-run issue reconciliation failed')
+    return { issueDelta: null, findings: fallbackFindings }
+  }
+}
+
+// --- Target-Issue Verification Helpers ---
+
+// Maps autonomous step IDs and stepLog UUIDs to the page URL recorded on that step.
+function buildStepUrlLookup(
+  stepLogs: Array<{ stepId: string; requestSummary: unknown }>
+): Map<string, string> {
+  const stepUrlByStepId = new Map<string, string>()
+
+  for (const step of stepLogs) {
+    const req =
+      step.requestSummary && typeof step.requestSummary === 'object'
+        ? (step.requestSummary as Record<string, unknown>)
+        : null
+    if (!req) continue
+
+    const stepUrl =
+      typeof req.postUrl === 'string' && req.postUrl.trim()
+        ? req.postUrl.trim()
+        : typeof req.preUrl === 'string' && req.preUrl.trim()
+          ? req.preUrl.trim()
+          : ''
+    if (!stepUrl) continue
+
+    const autoStepId = typeof req.autonomousStepId === 'string' ? req.autonomousStepId.trim() : ''
+    if (autoStepId) stepUrlByStepId.set(autoStepId, stepUrl)
+    stepUrlByStepId.set(step.stepId, stepUrl)
+  }
+
+  return stepUrlByStepId
+}
+
+// Reads an optional page URL from serialized finding evidence JSON for path matching.
+function extractFindingEvidenceUrl(rawEvidence?: string | null): string | undefined {
+  if (!rawEvidence) return undefined
+  try {
+    const parsed = JSON.parse(rawEvidence)
+    if (!parsed || typeof parsed !== 'object') return undefined
+    if (typeof parsed.pageUrl === 'string' && parsed.pageUrl.trim()) return parsed.pageUrl.trim()
+    if (typeof parsed.url === 'string' && parsed.url.trim()) return parsed.url.trim()
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+// Maps persisted RunFinding rows to non-info summary items so the overview sees every detected bug.
+function mapFindingsForSummary(
+  findings: Array<{
+    stepId?: string | null
+    category: string
+    severity: string
+    title: string
+    detail: string
+  }>
+) {
+  return findings
+    .filter((finding) => (finding.severity || '').trim().toLowerCase() !== 'info')
+    .map((finding) => ({
+      stepId: finding.stepId,
+      category: finding.category,
+      severity: finding.severity,
+      title: finding.title,
+      detail: finding.detail,
+    }))
+}
+
+// Deterministically checks whether a verification task's linked TrackedIssue reproduced in this run.
+async function resolveTargetIssueCheck(params: {
+  sourceIssueId?: string | null
+  findings: Array<{
+    stepId?: string | null
+    category: string
+    severity: string
+    title: string
+    detail: string
+    evidence?: string | null
+  }>
+  stepLogs: Array<{ stepId: string; requestSummary: unknown }>
+  fallbackPath: string
+}): Promise<TargetIssueCheck | undefined> {
+  const sourceIssueId = params.sourceIssueId?.trim()
+  if (!sourceIssueId) return undefined
+
+  let sourceIssue: {
+    title: string
+    detail: string
+    category: string
+    severity: string
+    normalizedPath: string
+    fingerprint: string
+  } | null = null
+
+  try {
+    sourceIssue = await prisma.trackedIssue.findUnique({
+      where: { id: sourceIssueId },
+      select: {
+        title: true,
+        detail: true,
+        category: true,
+        severity: true,
+        normalizedPath: true,
+        fingerprint: true,
+      },
+    })
+  } catch (err) {
+    logger.warn({ err, sourceIssueId }, 'Failed to load linked source issue for summary check')
+    return undefined
+  }
+  if (!sourceIssue) return undefined
+
+  const { title: sourceTitle, detail: sourceDetail, fingerprint: sourceFingerprint } = sourceIssue
+  const stepUrlByStepId = buildStepUrlLookup(params.stepLogs)
+  const normalizedSourceTitle = normalizeIssueText(sourceTitle)
+
+  const reproduced = params.findings.some((finding) => {
+    if ((finding.severity || '').trim().toLowerCase() === 'info') return false
+
+    const stepKey = (finding.stepId || '').trim()
+    const rawPath =
+      (stepKey ? stepUrlByStepId.get(stepKey) : undefined) ||
+      extractFindingEvidenceUrl(finding.evidence) ||
+      params.fallbackPath
+    const normalizedPath = normalizeIssuePath(rawPath)
+
+    const fingerprint = computeIssueFingerprint({
+      category: finding.category,
+      normalizedPath,
+      title: finding.title,
+      detail: finding.detail,
+    })
+    if (fingerprint === sourceFingerprint) return true
+
+    // Fallback to normalized title match when path or detail wording shifts slightly on re-run
+    return Boolean(normalizedSourceTitle) && normalizeIssueText(finding.title) === normalizedSourceTitle
+  })
+
+  return {
+    title: sourceTitle,
+    detail: sourceDetail,
+    reproduced,
   }
 }
 
@@ -1058,6 +1227,12 @@ async function executeAutonomousRun(params: {
     Boolean(step.requestSummary && (step.requestSummary as any).autonomousStepId)
   )
   const overviewStepLogs = autonomousStepLogs.length > 0 ? autonomousStepLogs : stepLogs
+  const targetIssueCheck = await resolveTargetIssueCheck({
+    sourceIssueId: run.task.sourceIssueId,
+    findings,
+    stepLogs,
+    fallbackPath: startPath || startUrl || '/',
+  })
 
   const overviewInput = {
     goal: config.goal,
@@ -1080,13 +1255,8 @@ async function executeAutonomousRun(params: {
       postUrl: step.requestSummary?.postUrl,
       errorMessage: step.errorMessage,
     })),
-    findings: findings.map((finding: any) => ({
-      stepId: finding.stepId,
-      category: finding.category,
-      severity: finding.severity,
-      title: finding.title,
-      detail: finding.detail,
-    })),
+    findings: mapFindingsForSummary(findings),
+    ...(targetIssueCheck ? { targetIssueCheck } : {}),
     model: run.task.model || undefined,
     routing: config.routing,
     // Capture post-run summary Gemini tokens into the same run usage bucket
@@ -1157,11 +1327,18 @@ async function executeAutonomousRun(params: {
     data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
   })
 
+  const { issueDelta, findings: reconciledFindings } = await safeReconcileRunIssues(
+    runId,
+    finishedRun.findings
+  )
+  const finalReportSummary = issueDelta ? { ...reportSummary, issueDelta } : reportSummary
+
   emitRunEvent(
     runId,
     'run.finished',
     {
       ...finishedRun,
+      findings: reconciledFindings,
       taskTitle: run.task.title,
       websiteName: run.task.website.name,
       environment: run.task.website.environment,
@@ -1169,7 +1346,8 @@ async function executeAutonomousRun(params: {
       overview,
       ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
       ...(runUsage ? { usage: runUsage } : {}),
-      report: { id: createdReport.id, summary: reportSummary },
+      ...(issueDelta ? { issueDelta } : {}),
+      report: { id: createdReport.id, summary: finalReportSummary },
       ...(videoUrl ? { videoUrl } : {}),
     },
     ownerUserId
@@ -1485,6 +1663,12 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       Boolean(step.requestSummary && (step.requestSummary as any).autonomousStepId)
     )
     const errOverviewSteps = autonomousErrStepLogs.length > 0 ? autonomousErrStepLogs : stepLogs
+    const errTargetIssueCheck = await resolveTargetIssueCheck({
+      sourceIssueId: run.task.sourceIssueId,
+      findings,
+      stepLogs,
+      fallbackPath: (run.testScope as any)?.startPath || '/',
+    })
     const overviewInput = {
       goal: run.goal || run.task.prompt || run.task.title,
       websiteName: run.task.website.name,
@@ -1506,12 +1690,8 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         postUrl: step.requestSummary?.postUrl,
         errorMessage: step.errorMessage,
       })),
-      findings: findings.map((finding: any) => ({
-        category: finding.category,
-        severity: finding.severity,
-        title: finding.title,
-        detail: finding.detail,
-      })),
+      findings: mapFindingsForSummary(findings),
+      ...(errTargetIssueCheck ? { targetIssueCheck: errTargetIssueCheck } : {}),
     }
     const overview = buildFallbackRunOverview(overviewInput)
     // Persist any tokens already spent before the run errored out
@@ -1548,17 +1728,24 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       },
     })
     await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
+    const { issueDelta, findings: reconciledFindings } = await safeReconcileRunIssues(
+      runId,
+      erroredRun.findings
+    )
+    const finalReportSummary = issueDelta ? { ...reportSummary, issueDelta } : reportSummary
     emitRunEvent(
       runId,
       'run.finished',
       {
         ...erroredRun,
+        findings: reconciledFindings,
         taskTitle: run.task.title,
         websiteName: run.task.website.name,
         environment: run.task.website.environment,
         overview,
         ...(errorUsage ? { usage: errorUsage } : {}),
-        report: { id: report.id, summary: reportSummary },
+        ...(issueDelta ? { issueDelta } : {}),
+        report: { id: report.id, summary: finalReportSummary },
       },
       ownerUserId
     )

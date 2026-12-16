@@ -653,6 +653,15 @@ export function handlePostUploadState(opts: {
   return false
 }
 
+/** Returns true when `action` targets a password field in `obs` or `post` (or uses `secret:reg.password`). */
+function isPasswordAction(obs: Observation, post: Observation, action: AgentAction): boolean {
+  if (action.type === 'fill' && action.valueRef === 'secret:reg.password') return true
+  if (!('agentId' in action) || !action.agentId) return false
+  const el = obs.elements.find((e) => e.id === action.agentId)
+  const postEl = post.elements.find((e) => e.id === action.agentId || (el?.sig && e.sig === el.sig))
+  return Boolean((el && isPasswordInputElement(el)) || (postEl && isPasswordInputElement(postEl)))
+}
+
 /** Triggers post-registration login verification when registration submission leaves no clear confirmation banner. */
 export function evaluateRegSubmitNeedsLoginVerify(opts: {
   obs: Observation
@@ -666,7 +675,12 @@ export function evaluateRegSubmitNeedsLoginVerify(opts: {
   pendingNotes: string[]
 }): boolean {
   const { obs, post, postFeedback, verify, filledFormCount, auth, state, turn, pendingNotes } = opts
-  const postCredErrCheck = auth.detectRegistrationCredentialError(post, postFeedback.errors)
+  const interactedWithPasswordInTurn =
+    turn.executedActions.some((a) => isPasswordAction(obs, post, a)) ||
+    Boolean(turn.lastFailedAction && isPasswordAction(obs, post, turn.lastFailedAction))
+  const postCredErrCheck = auth.detectRegistrationCredentialError(post, postFeedback.errors, {
+    interactedWithPasswordField: interactedWithPasswordInTurn,
+  })
   const hasInlineRegValidationErr =
     post.elements.some((e) => Boolean(e.inlineError || e.constraints?.validationMessage)) ||
     postFeedback.errors.length > 0 ||
@@ -766,12 +780,6 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
     isRegistrationPromptVisible(post) ||
     /regist|sign[-_]?up|join|create[-_]?account/i.test(post.pathname || '') ||
     post.dialogs.some((d) => /regist|sign[-_]?up|join|create\s*account/i.test(d.title || ''))
-  const hadCredBeforeStep = inRegContextPost
-    ? auth.detectRegistrationCredentialError(obs, turn.turnPreFeedback?.errors)
-    : null
-  const postCredError = inRegContextPost
-    ? auth.detectRegistrationCredentialError(post, postFeedback.errors)
-    : null
   const filledEmailInTurn = turn.executedActions.some((a) => {
     if (a.type !== 'fill') return false
     if (a.valueRef === 'secret:reg.username') return true
@@ -784,13 +792,21 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
       /e-?mail|already\s*registered|duplicate/i.test(blob)
     )
   })
-  const filledPasswordInTurn = turn.executedActions.some((a) => {
-    if (a.type !== 'fill') return false
-    if (a.valueRef === 'secret:reg.password') return true
-    const el = obs.elements.find((e) => e.id === a.agentId)
-    const postEl = post.elements.find((e) => e.id === a.agentId || (el?.sig && e.sig === el.sig))
-    return Boolean((el && isPasswordInputElement(el)) || (postEl && isPasswordInputElement(postEl)))
-  })
+  const filledPasswordInTurn = turn.executedActions.some(
+    (a) => a.type === 'fill' && isPasswordAction(obs, post, a)
+  )
+  const interactedWithPasswordInTurn =
+    filledPasswordInTurn ||
+    turn.executedActions.some((a) => isPasswordAction(obs, post, a)) ||
+    Boolean(turn.lastFailedAction && isPasswordAction(obs, post, turn.lastFailedAction))
+  const hadCredBeforeStep = inRegContextPost
+    ? auth.detectRegistrationCredentialError(obs, turn.turnPreFeedback?.errors)
+    : null
+  const postCredError = inRegContextPost
+    ? auth.detectRegistrationCredentialError(post, postFeedback.errors, {
+        interactedWithPasswordField: interactedWithPasswordInTurn,
+      })
+    : null
   if (
     state.awaitingDuplicateEmailRefill &&
     filledEmailInTurn &&
@@ -847,7 +863,8 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
         const credRes = await auth.handleRegistrationCredentialError(
           post,
           postFeedback.errors,
-          page
+          page,
+          { interactedWithPasswordField: interactedWithPasswordInTurn }
         )
         if (credRes.cancelledRun) {
           return {
