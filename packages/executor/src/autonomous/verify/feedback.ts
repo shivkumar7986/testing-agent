@@ -8,11 +8,14 @@ import type { TelemetryRequestEntry } from '../telemetry'
 import {
   ACCOUNT_UNVERIFIED_RE,
   BENIGN_ALREADY_PROMPT_RE,
+  ERROR_FEEDBACK_RE,
   FEATURE_UNAVAILABLE_RE,
   HTTP200_SUBMISSION_REJECTION_RE,
   NATIVE_VALIDATION_KEYWORD_RE,
+  POSITIVE_FEEDBACK_RE,
   type NativeValidityCheck,
   type PageFeedback,
+  type VerifyContext,
 } from './types'
 
 // --- Formatting & Normalization ---
@@ -757,4 +760,323 @@ export async function checkNativeBrowserValidation(
       }
     }, formElAgentId || '')
     .catch(() => ({ hasForm: false, valid: true, message: '', label: '', validationMessage: '' }))
+}
+
+// --- Post-Submit Native Validation Reset Guard ---
+
+const VALUE_MISSING_MSG_RE =
+  /\b(?:fill\s+(?:out|in)\s+this\s+field|required|please\s+select\s+an?\s+(?:item|option)|please\s+check\s+this\s+box|select\s+a\s+file|cannot\s+be\s+(?:empty|blank)|must\s+not\s+be\s+empty)\b/i
+
+const ANALYTICS_BEACON_RE =
+  /\b(?:google-analytics|googletagmanager|analytics\.google|doubleclick|facebook\.com\/tr|segment\.io|segment\.com|mixpanel|amplitude|hotjar|clarity\.ms|sentry\.io|datadoghq|posthog|plausible\.io|intercom\.io)\b/i
+
+const POST_SUBMIT_MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH'])
+
+/** Inputs for checking whether a post-submit native validity failure is actually a form-reset artifact. */
+export interface PostSubmitNativeGuardInput {
+  nativeValidity: NativeValidityCheck
+  pre: Observation
+  post: Observation
+  ctx?: VerifyContext
+  postFeedback?: PageFeedback
+  newSuccesses?: string[]
+  hasDangerOrError: boolean
+}
+
+/** Result of evaluating whether post-submit native browser validation should be suppressed. */
+export interface PostSubmitNativeGuardResult {
+  suppress: boolean
+  reason?: 'success_feedback' | 'mutating_2xx' | 'form_reset'
+  successText?: string
+  mutatingReq?: { method: string; status: number }
+}
+
+/** Normalizes a form field label or attribute name for cross-source matching. */
+function normFieldLabel(raw: string): string {
+  return raw
+    .replace(/\*/g, ' ')
+    .replace(/\((?:required|optional)\)/gi, ' ')
+    .replace(/[_-]+/g, ' ')
+    .replace(/[^a-z0-9\s]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+/** Returns true when two field labels refer to the same input via exact or whole-word match. */
+function fieldLabelsMatch(a: string, b: string): boolean {
+  const na = normFieldLabel(a)
+  const nb = normFieldLabel(b)
+  if (!na || !nb) return false
+  if (na === nb) return true
+  const [shorter, longer] = na.length <= nb.length ? [na, nb] : [nb, na]
+  if (shorter.length < 3) return false
+  return ` ${longer} `.includes(` ${shorter} `)
+}
+
+/** Returns true for interactive form inputs whose values can be filled and reset on submit. */
+function isSubmittableFormField(e: Observation['elements'][number]): boolean {
+  if (e.widget === 'search' || e.region === 'header' || e.region === 'footer') return false
+  return (
+    ['textbox', 'combobox', 'spinbutton'].includes(e.role) ||
+    e.widget === 'email' ||
+    e.widget === 'password'
+  )
+}
+
+/** Returns true for text-like form inputs that clear to `""` on a standard form reset. */
+function isTextLikeFormField(e: Observation['elements'][number]): boolean {
+  if (e.widget === 'search' || e.region === 'header' || e.region === 'footer') return false
+  return (
+    e.role === 'textbox' ||
+    e.role === 'spinbutton' ||
+    e.widget === 'email' ||
+    e.widget === 'password'
+  )
+}
+
+/** Extracts labels explicitly filled with non-empty values vs intentionally cleared in this step. */
+function parseStepFieldActions(actionSummaries: string[] | undefined): {
+  filledLabels: string[]
+  clearedLabels: string[]
+} {
+  const filledLabels: string[] = []
+  const clearedLabels: string[] = []
+  const removeMatching = (list: string[], label: string) => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (fieldLabelsMatch(list[i], label)) list.splice(i, 1)
+    }
+  }
+  const markFilled = (label: string) => {
+    removeMatching(clearedLabels, label)
+    filledLabels.push(label)
+  }
+  const markCleared = (label: string) => {
+    removeMatching(filledLabels, label)
+    clearedLabels.push(label)
+  }
+
+  for (const summary of actionSummaries ?? []) {
+    const clearDirect = summary.match(/\b(?:Cleared|Emptied)\s+"([^"]+)"/i)
+    if (clearDirect) {
+      markCleared(clearDirect[1])
+      continue
+    }
+    const clearInto = summary.match(/\b(?:Filled|Typed|Entered|Set)\s+""\s+(?:in|into)\s+"([^"]+)"/i)
+    if (clearInto) {
+      markCleared(clearInto[1])
+      continue
+    }
+    const clearWith = summary.match(
+      /\b(?:Filled|Typed|Entered|Set)\s+"([^"]+)"\s+(?:(?:with|to|:|=)\s*""|\(""\))(?:\s|$)/i
+    )
+    if (clearWith) {
+      markCleared(clearWith[1])
+      continue
+    }
+    const fillInto = summary.match(
+      /\b(?:Filled|Typed|Entered)\s+(?:"([^"]+)"|\[secret\])\s+(?:in|into)\s+"([^"]+)"/i
+    )
+    if (fillInto) {
+      if (fillInto[1] !== undefined && fillInto[1].trim().length === 0) {
+        markCleared(fillInto[2])
+      } else {
+        markFilled(fillInto[2])
+      }
+      continue
+    }
+    const fillWith = summary.match(
+      /\bFilled\s+"([^"]+)"(?:\s+(?:with|to|:|=)\s*(?:"([^"]*)"|\[secret\]))?/i
+    )
+    if (fillWith) {
+      if (fillWith[2] !== undefined && fillWith[2].trim().length === 0) {
+        markCleared(fillWith[1])
+      } else {
+        markFilled(fillWith[1])
+      }
+      continue
+    }
+    const selectIn = summary.match(/\bSelected\s+"([^"]+)"\s+(?:in|from|on)\s+"([^"]+)"/i)
+    if (selectIn && selectIn[1].trim().length > 0) {
+      markFilled(selectIn[2])
+    }
+  }
+  return { filledLabels, clearedLabels }
+}
+
+/** Returns the first non-empty `success`-tone feedback captured during the current step. */
+export function findCapturedSuccessFeedback(ctx?: VerifyContext): string | null {
+  const match = (ctx?.capturedFeedback ?? []).find(
+    (ev) => ev.tone === 'success' && ev.text.trim().length > 0
+  )
+  return match ? match.text.replace(/\s+/g, ' ').trim() : null
+}
+
+/** Collects newly captured or newly visible post-action `success`-tone feedback strings. */
+export function collectNewSuccessFeedback(
+  pre: Observation,
+  ctx?: VerifyContext,
+  postFeedback?: PageFeedback
+): string[] {
+  const preAlertSuccesses = pre.alerts.filter(
+    (a) => POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)
+  )
+  const preSuccessSet = new Set(
+    (ctx?.preFeedback?.successes ?? preAlertSuccesses).map(normFeedbackMsg)
+  )
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (raw: string) => {
+    const clean = raw.replace(/\s+/g, ' ').trim()
+    const norm = normFeedbackMsg(clean)
+    if (!norm || seen.has(norm)) return
+    seen.add(norm)
+    out.push(clean)
+  }
+
+  for (const ev of ctx?.capturedFeedback ?? []) {
+    if (ev.tone === 'success') pushUnique(ev.text)
+  }
+  const resolvedPost = postFeedback ?? ctx?.postFeedback
+  for (const s of resolvedPost?.successes ?? []) {
+    const norm = normFeedbackMsg(s)
+    if (norm && !preSuccessSet.has(norm)) pushUnique(s)
+  }
+  return out
+}
+
+/** Returns `2xx` `POST`/`PUT`/`PATCH` requests from the step window (excluding cross-origin analytics beacons). */
+export function findConfirmed2xxMutatingReqs(
+  ctx?: VerifyContext
+): NonNullable<VerifyContext['windowRequests']> {
+  return (ctx?.windowRequests ?? []).filter(
+    (r) =>
+      POST_SUBMIT_MUTATING_METHODS.has(r.method.toUpperCase()) &&
+      r.status !== null &&
+      r.status >= 200 &&
+      r.status < 300 &&
+      (r.sameOrigin || !ANALYTICS_BEACON_RE.test(r.url))
+  )
+}
+
+/** Returns true when a post-submit element's native constraint message is just an empty-field reset artifact. */
+export function isResetEmptyFieldConstraint(
+  el: Observation['elements'][number],
+  pre: Observation,
+  ctx?: VerifyContext,
+  hasConfirmedSubmitSignal = false
+): boolean {
+  const valMsg = (el.constraints?.validationMessage || '').trim()
+  if (!valMsg || !VALUE_MISSING_MSG_RE.test(valMsg)) return false
+  if ((el.state.value || '').trim().length > 0) return false
+  if (hasConfirmedSubmitSignal) return true
+
+  const elName = (el.name || '').trim()
+  if (!elName) return false
+  const { filledLabels, clearedLabels } = parseStepFieldActions(ctx?.actionSummaries)
+  if (clearedLabels.some((c) => fieldLabelsMatch(c, elName))) return false
+  if (filledLabels.some((lbl) => fieldLabelsMatch(lbl, elName))) return true
+  return pre.elements.some(
+    (preEl) =>
+      isSubmittableFormField(preEl) &&
+      fieldLabelsMatch(preEl.name || '', elName) &&
+      Boolean((preEl.state.value || '').trim())
+  )
+}
+
+/** Returns true when `nativeValidity` failed only on empty required fields cleared from a filled state after submit. */
+export function isNativeValidationDueToFormReset(
+  nativeValidity: NativeValidityCheck,
+  pre: Observation,
+  post: Observation,
+  ctx?: VerifyContext
+): boolean {
+  if (!nativeValidity.hasForm || nativeValidity.valid) return false
+  const valMsg = (nativeValidity.validationMessage || nativeValidity.message || '').trim()
+  if (!valMsg || !VALUE_MISSING_MSG_RE.test(valMsg)) return false
+
+  // A still-filled field with a native constraint error (e.g., invalid email) is a genuine block, not a reset.
+  const hasNonEmptyInvalidField = post.elements.some(
+    (e) =>
+      Boolean((e.state.value || '').trim()) &&
+      Boolean(e.constraints?.validationMessage?.trim())
+  )
+  if (hasNonEmptyInvalidField) return false
+
+  const { filledLabels, clearedLabels } = parseStepFieldActions(ctx?.actionSummaries)
+  const wasIntentionallyCleared = (name: string) =>
+    clearedLabels.some((c) => fieldLabelsMatch(c, name))
+
+  const preFilledFields = pre.elements.filter(
+    (e) =>
+      isSubmittableFormField(e) &&
+      Boolean((e.state.value || '').trim()) &&
+      !wasIntentionallyCleared(e.name || '')
+  )
+
+  const targetLabel = nativeValidity.label.trim()
+  if (targetLabel) {
+    if (wasIntentionallyCleared(targetLabel)) return false
+    const targetNowNonEmpty = post.elements.some(
+      (e) =>
+        isSubmittableFormField(e) &&
+        fieldLabelsMatch(e.name || '', targetLabel) &&
+        Boolean((e.state.value || '').trim())
+    )
+    if (targetNowNonEmpty) return false
+
+    const filledInStep = filledLabels.some((lbl) => fieldLabelsMatch(lbl, targetLabel))
+    const filledInPre = preFilledFields.some((e) => fieldLabelsMatch(e.name || '', targetLabel))
+    if (filledInStep || filledInPre) return true
+  }
+
+  // Fallback when DOM `name` attribute differs from visible label: check whether all filled text inputs cleared.
+  const preFilledTextLabels = preFilledFields
+    .filter(isTextLikeFormField)
+    .map((e) => e.name || '')
+    .filter(Boolean)
+  const trackedLabels = [...filledLabels, ...preFilledTextLabels]
+  if (trackedLabels.length === 0) return false
+
+  const matchedPostTextFields = post.elements.filter(
+    (e) =>
+      isTextLikeFormField(e) &&
+      trackedLabels.some((lbl) => fieldLabelsMatch(lbl, e.name || ''))
+  )
+  if (matchedPostTextFields.length === 0) return false
+  return matchedPostTextFields.every((e) => !(e.state.value || '').trim())
+}
+
+/** Suppresses false post-submit native validation blocks caused by an app resetting its form after a clean submit. */
+export function evaluatePostSubmitNativeValidityGuard(
+  input: PostSubmitNativeGuardInput
+): PostSubmitNativeGuardResult {
+  const { nativeValidity, pre, post, ctx, postFeedback, newSuccesses, hasDangerOrError } = input
+  if (!ctx?.isSubmission || hasDangerOrError) return { suppress: false }
+
+  const capturedSuccess = findCapturedSuccessFeedback(ctx)
+  const resolvedNewSuccess =
+    capturedSuccess ||
+    newSuccesses?.[0] ||
+    collectNewSuccessFeedback(pre, ctx, postFeedback)[0] ||
+    null
+  if (resolvedNewSuccess) {
+    return { suppress: true, reason: 'success_feedback', successText: resolvedNewSuccess }
+  }
+
+  const confirmedReq = findConfirmed2xxMutatingReqs(ctx)[0]
+  if (confirmedReq && confirmedReq.status !== null) {
+    return {
+      suppress: true,
+      reason: 'mutating_2xx',
+      mutatingReq: { method: confirmedReq.method.toUpperCase(), status: confirmedReq.status },
+    }
+  }
+
+  if (isNativeValidationDueToFormReset(nativeValidity, pre, post, ctx)) {
+    const existingSuccess = (postFeedback ?? ctx.postFeedback)?.successes?.[0]
+    return { suppress: true, reason: 'form_reset', successText: existingSuccess }
+  }
+
+  return { suppress: false }
 }

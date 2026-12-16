@@ -5,11 +5,13 @@ import type { AgentExpect } from '@testing-agent/shared'
 import type { Observation } from '../observe'
 import {
   checkNativeBrowserValidation,
+  evaluatePostSubmitNativeValidityGuard,
+  findCapturedSuccessFeedback,
   formatSiteErrors,
   matchesNativeValidationExpectation,
   normFeedbackMsg,
 } from './feedback'
-import type { NativeValidityCheck, VerifyContext } from './types'
+import type { NativeValidityCheck, PageFeedback, VerifyContext } from './types'
 
 // --- Types ---
 
@@ -25,6 +27,8 @@ export interface ExpectationEvalInput {
   formattedNewError: string
   sameOriginFailedReqs: Observation['telemetry']['failedRequests']
   isAuthViewPre: boolean
+  postFeedback?: PageFeedback
+  newSuccesses?: string[]
 }
 
 /** Result of evaluating an `AgentExpect` rule along with cached validity and progression signals. */
@@ -115,6 +119,8 @@ export async function evaluateExpectation(
     formattedNewError,
     sameOriginFailedReqs,
     isAuthViewPre,
+    postFeedback,
+    newSuccesses,
   } = input
 
   let met = false
@@ -448,6 +454,24 @@ export async function evaluateExpectation(
           }
         }
       }
+      // After a submit click, explicit success-tone feedback satisfies a guessed confirmation phrase
+      if (
+        !met &&
+        ctx?.isSubmission &&
+        !hasDangerFeedback &&
+        newErrors.length === 0 &&
+        sameOriginFailedReqs.length === 0
+      ) {
+        const errorExpectRe =
+          /\b(error|fail(?:ed|ure)?|invalid|required|denied|unable|cannot|can'?t|not\s+(?:found|valid|allowed|available|updated|saved|created|added|deleted|removed|published|submitted|completed|confirmed)|forbidden|unauthorized|expired)\b/i
+        if (!errorExpectRe.test(needle)) {
+          const capturedSuccess = findCapturedSuccessFeedback(ctx) || newSuccesses?.[0] || null
+          if (capturedSuccess) {
+            met = true
+            detail = `Confirmed via success feedback: "${capturedSuccess.replace(/\s+/g, ' ').trim()}"`
+          }
+        }
+      }
       break
     }
     case 'text_disappears': {
@@ -589,19 +613,29 @@ export async function evaluateExpectation(
         detail = `Validation feedback shown (danger): "${dangerCaptured.text}"`
       } else {
         nativeValidityCache = await checkNativeBrowserValidation(page, ctx?.submitFormAgentId)
+        const nativeGuard = evaluatePostSubmitNativeValidityGuard({
+          nativeValidity: nativeValidityCache,
+          pre,
+          post,
+          ctx,
+          postFeedback,
+          newSuccesses,
+          hasDangerOrError:
+            hasDangerFeedback || newErrors.length > 0 || sameOriginFailedReqs.length > 0,
+        })
+        const effectiveNativeInvalid =
+          nativeValidityCache.hasForm && !nativeValidityCache.valid && !nativeGuard.suppress
         if (
-          nativeValidityCache.hasForm &&
-          !nativeValidityCache.valid &&
+          effectiveNativeInvalid &&
           matchesNativeValidationExpectation(expect, nativeValidityCache)
         ) {
           met = true
           detail = `Native browser validation triggered${nativeValidityCache.message ? ` (${nativeValidityCache.message})` : ''}`
         } else {
           met = false
-          detail =
-            nativeValidityCache.hasForm && !nativeValidityCache.valid
-              ? `Blocked by native browser validation${nativeValidityCache.message ? ` (${nativeValidityCache.message})` : ''}`
-              : 'No validation error shown'
+          detail = effectiveNativeInvalid
+            ? `Blocked by native browser validation${nativeValidityCache.message ? ` (${nativeValidityCache.message})` : ''}`
+            : 'No validation error shown'
         }
       }
       break

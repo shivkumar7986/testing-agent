@@ -12,10 +12,13 @@ import { evaluateExpectation } from './verify/expectations'
 import {
   checkNativeBrowserValidation,
   collectFeedback,
+  evaluatePostSubmitNativeValidityGuard,
   extractFailedReqRejection,
+  findConfirmed2xxMutatingReqs,
   findHttp200SubmissionRejection,
   findNewUnavailableNotice,
   formatSiteErrors,
+  isResetEmptyFieldConstraint,
   matchesNativeValidationExpectation,
   normFeedbackMsg,
 } from './verify/feedback'
@@ -362,6 +365,8 @@ export async function verifyExpectation(
     formattedNewError,
     sameOriginFailedReqs,
     isAuthViewPre,
+    postFeedback,
+    newSuccesses,
   })
   let { met, detail } = evalResult
   const { nativeValidityCache, openedConfirmOverlayOnRowsChange, routeChangedCleanly } = evalResult
@@ -382,6 +387,8 @@ export async function verifyExpectation(
     const sameOriginMutatingSuccess = sameOriginMutatingReqs.filter(
       (r) => r.status !== null && r.status >= 200 && r.status < 400
     )
+    const confirmed2xxMutatingReqs = findConfirmed2xxMutatingReqs(ctx)
+    const hasNewSuccessFeedback = capturedSuccesses.length > 0 || newSuccesses.length > 0
     const failedSubmissionReqs = ctx.windowRequests
       ? windowReqs
         .filter(
@@ -604,6 +611,8 @@ export async function verifyExpectation(
         }
       } else if (
         sameOriginMutatingSuccess.length > 0 ||
+        (expect.kind !== 'validation_error' &&
+          (confirmed2xxMutatingReqs.length > 0 || hasNewSuccessFeedback)) ||
         routeChangedCleanly ||
         modalClosedWithPositive ||
         (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
@@ -648,10 +657,19 @@ export async function verifyExpectation(
               .map(normFeedbackMsg)
               .filter(Boolean)
           )
+          const hasConfirmedSubmitSignal =
+            hasNewSuccessFeedback ||
+            sameOriginMutatingSuccess.length > 0 ||
+            confirmed2xxMutatingReqs.length > 0
           const postValidationCandidates = [
             ...post.alerts,
             ...post.elements.map((e) => e.inlineError || ''),
-            ...post.elements.map((e) => e.constraints?.validationMessage || ''),
+            // Ignore empty required-field constraint messages caused by post-submit form resets
+            ...post.elements.map((e) =>
+              isResetEmptyFieldConstraint(e, pre, ctx, hasConfirmedSubmitSignal)
+                ? ''
+                : e.constraints?.validationMessage || ''
+            ),
             ...(post.visibleValidationHints ?? []),
             ...post.telemetry.dialogMessages,
             ...postFeedback.errors,
@@ -664,8 +682,12 @@ export async function verifyExpectation(
             if (/\b(?:without\s+error|no\s+errors?)\b/i.test(msg)) return false
             return submitValidationRe.test(msg)
           })
+          const confirmedReqsForRejection =
+            sameOriginMutatingSuccess.length > 0
+              ? sameOriginMutatingSuccess
+              : confirmed2xxMutatingReqs
           const reqRejection =
-            sameOriginMutatingSuccess.map(extractFailedReqRejection).find(Boolean) || null
+            confirmedReqsForRejection.map(extractFailedReqRejection).find(Boolean) || null
           const rawRejectionText = newValidationErr || reqRejection
           if (rawRejectionText) {
             const newErrorText =
@@ -685,18 +707,38 @@ export async function verifyExpectation(
         submissionVerdictOverride = 'met'
         submissionVerified = true
         const evParts: string[] = []
-        if (sameOriginMutatingSuccess.length > 0) {
-          const req = sameOriginMutatingSuccess[0]
-          evParts.push(`${req.method} HTTP ${req.status}`)
+        const confirmedReq = sameOriginMutatingSuccess[0] ?? confirmed2xxMutatingReqs[0]
+        if (confirmedReq) {
+          evParts.push(`${confirmedReq.method} HTTP ${confirmedReq.status}`)
         }
         if (routeChangedCleanly) evParts.push(`navigated to ${post.pathname}`)
-        if (modalClosedWithPositive) evParts.push(`modal closed: "${newSuccesses[0]}"`)
+        if (modalClosedWithPositive) {
+          evParts.push(`modal closed: "${newSuccesses[0]}"`)
+        } else if (capturedSuccesses[0] || newSuccesses[0]) {
+          const successMsg = (capturedSuccesses[0] || newSuccesses[0])
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 180)
+          evParts.push(`success: "${successMsg}"`)
+        }
         detail = `Submitted "${label}" (${evParts.join('; ')})`
       } else if (sameOriginMutatingReqs.length === 0) {
         const nativeValidity =
           nativeValidityCache ?? (await checkNativeBrowserValidation(page, ctx.submitFormAgentId))
+        const nativeGuard = evaluatePostSubmitNativeValidityGuard({
+          nativeValidity,
+          pre,
+          post,
+          ctx,
+          postFeedback,
+          newSuccesses,
+          hasDangerOrError:
+            Boolean(blockingDangerFeedback) ||
+            newErrors.length > 0 ||
+            failedSubmissionReqs.length > 0,
+        })
 
-        if (nativeValidity.hasForm && !nativeValidity.valid) {
+        if (nativeValidity.hasForm && !nativeValidity.valid && !nativeGuard.suppress) {
           if (matchesNativeValidationExpectation(expect, nativeValidity)) {
             met = true
             submissionVerdictOverride = 'met'
@@ -722,9 +764,29 @@ export async function verifyExpectation(
               findings
             )
           }
-          met = false
-          submissionVerdictOverride = 'unclear'
-          detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`
+          if (nativeGuard.suppress) {
+            if (expect.kind === 'validation_error') {
+              met = false
+              submissionVerdictOverride = 'not_met'
+              detail = 'No validation error shown'
+            } else if (postSuccesses.length > 0 || evalResult.met) {
+              met = true
+              submissionVerdictOverride = 'met'
+              submissionVerified = true
+              const resetMsg = postSuccesses[0]
+                ? `form reset; success: "${postSuccesses[0].replace(/\s+/g, ' ').trim().slice(0, 180)}"`
+                : 'form reset after submit'
+              detail = `Submitted "${label}" (${resetMsg})`
+            } else {
+              met = false
+              submissionVerdictOverride = 'unclear'
+              detail = `Clicked "${label}" — form reset after submit, but no confirmed submission response or success banner (${diffSummary})`
+            }
+          } else {
+            met = false
+            submissionVerdictOverride = 'unclear'
+            detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`
+          }
         }
       } else {
         met = false

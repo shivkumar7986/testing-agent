@@ -281,15 +281,6 @@ export default function ReportsPage() {
               <tbody className="divide-y divide-[var(--border)]">
                 {runs.map((run, idx) => {
                   const r = run as any
-                  const total =
-                    typeof r.totalCases === 'number' && r.totalCases > 0
-                      ? r.totalCases
-                      : run.stepLogs?.length || 0
-                  const passed =
-                    typeof r.passedCases === 'number' && r.totalCases > 0
-                      ? r.passedCases
-                      : (run.stepLogs || []).filter((s) => s.status === 'passed').length
-                  const countText = total > 0 ? ` (${passed}/${total})` : ''
                   const dateString = formatReportDate(run.startedAt || r.createdAt)
                   const href =
                     run.status === 'running' || run.status === 'queued'
@@ -323,12 +314,12 @@ export default function ReportsPage() {
                       <td className="py-3.5 px-4">
                         {run.status === 'passed' && (
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Passed{countText}
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Passed
                           </span>
                         )}
-                        {(run.status === 'failed' || run.status === 'error') && (
+                        {(run.status === 'failed' || run.status === 'error' || run.status === 'cancelled') && (
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
-                            <span className="h-1.5 w-1.5 rounded-full bg-rose-500 shrink-0" /> Failed{countText}
+                            <span className="h-1.5 w-1.5 rounded-full bg-rose-500 shrink-0" /> Failed
                           </span>
                         )}
                         {(run.status === 'running' || run.status === 'queued') && (
