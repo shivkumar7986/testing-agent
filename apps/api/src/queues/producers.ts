@@ -1119,6 +1119,16 @@ async function executeAutonomousRun(params: {
         const cleanActions = ev.actionSummaries.map((s) => vault.scrub(s))
         const cleanBlockedReasons = ev.blockedReasons.map((s) => vault.scrub(s))
         const cleanVerifyDetail = vault.scrub(ev.verify.detail)
+        const cleanCapturedFeedback =
+          ev.capturedFeedback && ev.capturedFeedback.length > 0
+            ? ev.capturedFeedback
+                .slice(0, 4)
+                .map(
+                  (fb) =>
+                    `[${fb.tone}/${fb.kind}${fb.persisted ? '' : '/transient'}] "${vault.scrub(fb.text)}"`
+                )
+                .join('; ')
+            : undefined
         const cleanPreUrl = vault.scrub(ev.preUrl)
         const cleanPostUrl = vault.scrub(ev.postUrl)
         let cleanExpect = ev.decision.expect
@@ -1158,6 +1168,7 @@ async function executeAutonomousRun(params: {
               verdict: ev.verify.verdict,
               detail: cleanVerifyDetail,
               ...(ev.screenshotPath ? { screenshot: ev.screenshotPath } : {}),
+              ...(cleanCapturedFeedback ? { capturedFeedback: cleanCapturedFeedback } : {}),
             } as any,
             errorCategory: status === 'failed' ? 'assertion_failed' : undefined,
             errorMessage: status === 'failed' ? cleanVerifyDetail.slice(0, 140) : undefined,

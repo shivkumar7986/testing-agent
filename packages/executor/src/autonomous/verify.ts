@@ -5,6 +5,7 @@ import type { Page } from 'playwright'
 import type { AgentExpect, Finding } from '@testing-agent/shared'
 import { formatSiteError } from './authController'
 import { runDetectors } from './detectors'
+import { isTransientProgressText, type CapturedFeedbackEvent } from './feedbackCollector'
 import type { Observation } from './observe'
 import { normalizeOrigin } from './telemetry'
 import { evaluateExpectation } from './verify/expectations'
@@ -76,6 +77,109 @@ function buildSemanticDiff(pre: Observation, post: Observation): string {
   if (parts.length === 0 && post.fingerprint !== pre.fingerprint) parts.push('DOM state updated')
   if (parts.length === 0) parts.push('no visible UI change')
   return parts.join('; ')
+}
+
+/** Returns the first newly captured danger-toned feedback event, ignoring vanished async-progress flashes. */
+function findNewDangerFeedback(ctx?: VerifyContext): CapturedFeedbackEvent | undefined {
+  // Defense-in-depth: never reject a step on transient loading/checking flashes that vanished before settle
+  const events = (ctx?.capturedFeedback ?? []).filter(
+    (ev) => ev.persisted || !isTransientProgressText(ev.text)
+  )
+  return (
+    events.find(
+      (ev) =>
+        ev.tone === 'danger' &&
+        (ev.kind === 'floating' || ev.kind === 'alert' || ev.kind === 'dialog')
+    ) || events.find((ev) => ev.tone === 'danger' && ev.kind === 'banner')
+  )
+}
+
+/** Returns true only when the submitted control and pre-action page are both a registration/sign-up form. */
+function isRegistrationSignupSubmit(pre: Observation, submitLabel: string): boolean {
+  const cleanLabel = submitLabel.trim()
+  if (!cleanLabel) return false
+  if (/\b(already\s+have|log\s*in|sign\s*in|edit|back|cancel|close)\b/i.test(cleanLabel)) {
+    return false
+  }
+  const isRegSubmitBtn =
+    /\b(register|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|complete\s+registration)\b/i.test(
+      cleanLabel
+    )
+  if (!isRegSubmitBtn) return false
+
+  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(pre.pathname || '')
+  const hasRegDialog = pre.dialogs.some(
+    (d) =>
+      /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account)\b/i.test(d.title || '') &&
+      !/\b(log\s*in|sign\s*in)\b/i.test(d.title || '')
+  )
+  const hasRegHeading = pre.headings.some(
+    (h) =>
+      /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account)\b/i.test(h) &&
+      !/\b(log\s*in|sign\s*in)\b/i.test(h)
+  )
+  const hasFormInputs =
+    pre.forms.length > 0 ||
+    pre.elements.some((e) => e.widget === 'email' || e.widget === 'password')
+  return (isRegRoute || hasRegDialog || hasRegHeading) && (hasFormInputs || isRegRoute)
+}
+
+/** Finds a newly surfaced account-verification/activation notice after a registration submission. */
+async function findNewAccountUnverifiedNotice(
+  page: Page,
+  pre: Observation,
+  post: Observation,
+  postFeedback: PageFeedback,
+  newErrors: string[],
+  capturedFeedback: CapturedFeedbackEvent[]
+): Promise<string | null> {
+  const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
+  const candidates = [
+    ...newErrors,
+    ...capturedFeedback.map((ev) => ev.text),
+    ...postFeedback.statuses,
+    ...postFeedback.successes,
+    ...post.alerts,
+    ...post.telemetry.dialogMessages,
+    ...(post.visibleValidationHints ?? []),
+  ]
+  const directMatch = candidates.find(
+    (c) => ACCOUNT_UNVERIFIED_RE.test(c) && !preBodyLower.includes(c.trim().toLowerCase())
+  )
+  if (directMatch) return directMatch
+
+  const postSegments = (post.bodyTextSample || '')
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+  const sampleMatch = postSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
+  if (sampleMatch) return sampleMatch
+
+  const liveBody = await page
+    .evaluate(() => (document.body?.innerText || '').slice(0, 4000))
+    .catch(() => '')
+  const liveSegments = liveBody
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+  return liveSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s)) ?? null
+}
+
+/** Builds a failing `VerifyOutcome` when a mutating/submit action triggers danger-toned UI feedback. */
+function buildDangerFeedbackOutcome(
+  dangerEvent: CapturedFeedbackEvent,
+  diffSummary: string,
+  findings: Finding[],
+  hasNewPositiveFeedback: boolean
+): VerifyOutcome {
+  return {
+    verdict: 'not_met',
+    detail: `Website feedback (danger): "${dangerEvent.text}"`,
+    diffSummary,
+    findings,
+    submissionVerified: false,
+    hasNewPositiveFeedback,
+  }
 }
 
 /** Builds a failing `VerifyOutcome` and attaches a major functional finding for feature-unavailable notices. */
@@ -209,6 +313,12 @@ export async function verifyExpectation(
   const newErrors = postErrors.filter((e) => !preErrorSet.has(normFeedbackMsg(e)))
   const formattedNewError = newErrors.length > 0 ? formatSiteErrors(newErrors) : ''
 
+  const capturedFeedback = ctx?.capturedFeedback ?? []
+  const dangerFeedback = findNewDangerFeedback(ctx)
+  const capturedSuccesses = capturedFeedback
+    .filter((ev) => ev.tone === 'success')
+    .map((ev) => ev.text)
+
   const preAlertSuccesses = pre.alerts.filter(
     (a) => POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)
   )
@@ -220,7 +330,7 @@ export async function verifyExpectation(
   )
   const postSuccesses: string[] = []
   const seenPostSuccNorm = new Set<string>()
-  for (const s of [...postFeedback.successes, ...postDialogSuccesses]) {
+  for (const s of [...postFeedback.successes, ...postDialogSuccesses, ...capturedSuccesses]) {
     const n = normFeedbackMsg(s)
     if (!n || seenPostSuccNorm.has(n)) continue
     seenPostSuccNorm.add(n)
@@ -290,64 +400,40 @@ export async function verifyExpectation(
     const modalClosed = post.dialogs.length < pre.dialogs.length
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
-    const hasLoginDialogPre = pre.dialogs.some(
-      (d) =>
-        /\b(log\s*in|sign\s*in|login|auth)\b/i.test(d.title || '') &&
-        !/\b(regist\w*|sign[\s-]*up|create\s+account)\b/i.test(d.title || '')
+    const isRegSignupSubmit = isRegistrationSignupSubmit(pre, label)
+    // Only exempt ACCOUNT_UNVERIFIED_RE danger feedback when this step itself is a registration/signup submit
+    const isExemptRegUnverifiedDanger = Boolean(
+      dangerFeedback &&
+        isRegSignupSubmit &&
+        ACCOUNT_UNVERIFIED_RE.test(dangerFeedback.text)
     )
-    const isLoginFormPre =
-      Boolean(ctx.isPostRegLoginVerify) ||
-      hasLoginDialogPre ||
-      isAuthViewPre ||
-      /\b(log\s*in|sign\s*in)\b/i.test(label)
+    const blockingDangerFeedback = isExemptRegUnverifiedDanger ? undefined : dangerFeedback
+    const hasNonUnverifiedNewError = newErrors.some((err) => !ACCOUNT_UNVERIFIED_RE.test(err))
 
-    // In post-reg login verification, an "account not verified yet" message confirms the account was created
-    if (ctx.isPostRegLoginVerify || (ctx.isRegistrationGoal && isLoginFormPre)) {
-      const has5xxServerError =
-        failedSubmissionReqs.some((r) => r.status >= 500) ||
-        sameOriginFailedReqs.some((r) => r.status >= 500)
-      if (!has5xxServerError) {
-        const unverifiedCandidates = [
-          ...newErrors,
-          ...postErrors,
-          ...postFeedback.statuses,
-          ...postFeedback.successes,
-          ...post.alerts,
-          ...post.telemetry.dialogMessages,
-          ...(post.visibleValidationHints ?? []),
-          ...postInlineErrors,
-        ]
-        let rawUnverifiedMatch = unverifiedCandidates.find((c) => ACCOUNT_UNVERIFIED_RE.test(c))
-        if (!rawUnverifiedMatch) {
-          const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
-          const postSegments = (post.bodyTextSample || '')
-            .split(/[\r\n]+|(?<=[.!?])\s+/)
-            .map((s) => s.trim())
-            .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
-          rawUnverifiedMatch = postSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
-        }
-        if (!rawUnverifiedMatch) {
-          const liveBody = await page
-            .evaluate(() => (document.body?.innerText || '').slice(0, 4000))
-            .catch(() => '')
-          const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
-          const liveSegments = liveBody
-            .split(/[\r\n]+|(?<=[.!?])\s+/)
-            .map((s) => s.trim())
-            .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
-          rawUnverifiedMatch = liveSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
-        }
-        if (rawUnverifiedMatch) {
-          const formattedError = formatSiteError(rawUnverifiedMatch)
-          if (formattedError) {
-            return {
-              verdict: 'met',
-              detail: `Account creation confirmed via login check — Website error: "${formattedError}"`,
-              diffSummary,
-              findings,
-              submissionVerified: true,
-              hasNewPositiveFeedback: true,
-            }
+    if (
+      isRegSignupSubmit &&
+      !blockingDangerFeedback &&
+      failedSubmissionReqs.length === 0 &&
+      !hasNonUnverifiedNewError
+    ) {
+      const rawUnverifiedMatch = await findNewAccountUnverifiedNotice(
+        page,
+        pre,
+        post,
+        postFeedback,
+        newErrors,
+        capturedFeedback
+      )
+      if (rawUnverifiedMatch) {
+        const formattedNotice = formatSiteError(rawUnverifiedMatch)
+        if (formattedNotice) {
+          return {
+            verdict: 'met',
+            detail: `Registration submitted — account verification required: "${formattedNotice}"`,
+            diffSummary,
+            findings,
+            submissionVerified: true,
+            hasNewPositiveFeedback: true,
           }
         }
       }
@@ -407,6 +493,20 @@ export async function verifyExpectation(
         fingerprint: makeFindingFp('stuck-loader', post.pathname, label),
         evidence: {},
       })
+    } else if (
+      blockingDangerFeedback &&
+      expect.kind !== 'validation_error' &&
+      failedSubmissionReqs.length === 0 &&
+      (newErrors.length === 0 ||
+        (ACCOUNT_UNVERIFIED_RE.test(blockingDangerFeedback.text) && !hasNonUnverifiedNewError))
+    ) {
+      // Block optimistic POST 200 / dialog_closes / route-change passes whenever danger feedback appeared
+      return buildDangerFeedbackOutcome(
+        blockingDangerFeedback,
+        diffSummary,
+        findings,
+        newSuccesses.length > 0
+      )
     } else if (failedSubmissionReqs.length > 0 || newErrors.length > 0) {
       const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
       const serverFailedReq =
@@ -457,13 +557,31 @@ export async function verifyExpectation(
         submissionVerified: true,
         hasNewPositiveFeedback: true,
       }
+    } else if (dangerFeedback && expect.kind === 'validation_error') {
+      const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+      const serverFailedReq =
+        failedSubmissionReqs.find((r) => r.status === 0 || r.status >= 500) ||
+        sameOriginFailedReqs.find((r) => r.status === 0 || r.status >= 500)
+      if (!serverFailedReq && !serverErrRe.test(dangerFeedback.text)) {
+        met = true
+        submissionVerdictOverride = 'met'
+        detail = `Validation feedback shown (danger): "${dangerFeedback.text}"`
+      } else {
+        return buildDangerFeedbackOutcome(
+          dangerFeedback,
+          diffSummary,
+          findings,
+          newSuccesses.length > 0
+        )
+      }
     } else {
       // Catch HTTP-200 backend rejections (e.g., duplicate email / bad captcha) before accepting a 2xx submit
       const http200Rejection = await findHttp200SubmissionRejection(
         page,
         pre,
         post,
-        postFeedback
+        postFeedback,
+        { allowAccountUnverified: isRegSignupSubmit }
       )
       if (http200Rejection) {
         const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
@@ -617,6 +735,31 @@ export async function verifyExpectation(
   }
 
   // --- Post-Verification Guards & Verdict ---
+
+  // Block optimistic non-submission passes (POST 200, url_changes, dialog_closes, state_toggles) on danger feedback
+  if (!ctx?.isSubmission && dangerFeedback && expect.kind !== 'validation_error') {
+    const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+    const hasMutatingReq = (ctx?.windowRequests ?? []).some(
+      (r) => r.sameOrigin && mutatingMethods.has(r.method.toUpperCase())
+    )
+    const triggeredInteractiveAction = Boolean(
+      ctx?.actionSummaries?.some((s) =>
+        /\b(?:Clicked|Pressed\s+"Enter"|Submitted|Uploaded|Selected|Checked|Unchecked)\b/i.test(s)
+      )
+    )
+    if (
+      hasMutatingReq ||
+      (triggeredInteractiveAction && !routeChangedCleanly) ||
+      (expect.kind === 'url_changes' && !routeChangedCleanly)
+    ) {
+      return buildDangerFeedbackOutcome(
+        dangerFeedback,
+        diffSummary,
+        findings,
+        newSuccesses.length > 0
+      )
+    }
+  }
 
   // Guard against false passes on state_toggles when the backend returned a 5xx or server-error banner
   let forcedServerError = false

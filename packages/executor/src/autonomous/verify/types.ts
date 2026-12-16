@@ -1,6 +1,7 @@
 // Shared types, interfaces, and regex constants for post-step expectation verification.
 // Edit this file when updating VerifyContext/VerifyOutcome shapes or feedback classification patterns.
 import type { Finding } from '@testing-agent/shared'
+import type { CapturedFeedbackEvent } from '../feedbackCollector'
 import type { TelemetryRequestEntry } from '../telemetry'
 
 // --- Types ---
@@ -36,6 +37,7 @@ export interface VerifyContext {
   windowRequests?: TelemetryRequestEntry[]
   preFeedback?: PageFeedback
   postFeedback?: PageFeedback
+  capturedFeedback?: CapturedFeedbackEvent[]
   submitFormAgentId?: string
   executedActionsCount?: number
   actionSummaries?: string[]

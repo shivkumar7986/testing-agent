@@ -34,7 +34,7 @@ function FixedIssueRow({ item }: { item: FixedIssueSnapshot }) {
         </div>
       </div>
 
-      <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
+      <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-700 dark:text-emerald-400 print:text-emerald-700 shrink-0">
         <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />
         Fixed
       </span>
@@ -53,7 +53,7 @@ export function FixedIssuesCard({ issueDelta }: FixedIssuesCardProps) {
   return (
     <section
       aria-label="Resolved in this run"
-      className="rounded-xl border border-[var(--border)] border-l-[3px] border-l-emerald-500 bg-[var(--surface)] overflow-hidden print-avoid-break"
+      className="rounded-xl border border-[var(--border)] border-l-[3px] border-l-emerald-500 bg-[var(--surface)] overflow-hidden print-avoid-break print:break-inside-avoid"
     >
       <div className="px-5 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">

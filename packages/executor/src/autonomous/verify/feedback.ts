@@ -42,11 +42,15 @@ export function formatSiteErrors(errors: string[], maxItems = 2): string {
 
 // --- HTTP-200 & Response Rejection Scanners ---
 
-/** Returns true if a snippet looks like an HTTP-200 rejection banner (excluding unverified-account & login prompts). */
-function isHttp200RejectionText(raw: string, maxLen = 600): boolean {
+/** Returns true if a snippet looks like an HTTP-200 rejection banner (only exempting unverified notices on registration). */
+function isHttp200RejectionText(
+  raw: string,
+  maxLen = 600,
+  allowAccountUnverified = false
+): boolean {
   const txt = raw.replace(/\s+/g, ' ').trim()
   if (txt.length < 4 || txt.length > maxLen) return false
-  if (ACCOUNT_UNVERIFIED_RE.test(txt)) return false
+  if (allowAccountUnverified && ACCOUNT_UNVERIFIED_RE.test(txt)) return false
   if (BENIGN_ALREADY_PROMPT_RE.test(txt)) return false
   return HTTP200_SUBMISSION_REJECTION_RE.test(txt)
 }
@@ -63,8 +67,10 @@ export async function findHttp200SubmissionRejection(
   page: Page,
   pre: Observation,
   post: Observation,
-  postFeedback: PageFeedback
+  postFeedback: PageFeedback,
+  opts?: { allowAccountUnverified?: boolean }
 ): Promise<string | null> {
+  const allowAccountUnverified = Boolean(opts?.allowAccountUnverified)
   const rawToasts = (post as Observation & { toasts?: unknown }).toasts
   const postToasts = Array.isArray(rawToasts)
     ? rawToasts.filter((t): t is string => typeof t === 'string')
@@ -84,7 +90,7 @@ export async function findHttp200SubmissionRejection(
     ...postInlineErrors,
   ]
   for (const candidate of directCandidates) {
-    if (isHttp200RejectionText(candidate)) {
+    if (isHttp200RejectionText(candidate, 600, allowAccountUnverified)) {
       return cleanHttp200RejectionMessage(candidate)
     }
   }
@@ -95,7 +101,7 @@ export async function findHttp200SubmissionRejection(
     .map((s) => s.trim())
     .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
   for (const seg of postSegments) {
-    if (isHttp200RejectionText(seg, 260)) {
+    if (isHttp200RejectionText(seg, 260, allowAccountUnverified)) {
       return cleanHttp200RejectionMessage(seg)
     }
   }
@@ -111,7 +117,15 @@ export async function findHttp200SubmissionRejection(
 
   const domScan = await page
     .evaluate(
-      ({ reSource, reFlags, unverifiedSource, unverifiedFlags, benignSource, benignFlags }) => {
+      ({
+        reSource,
+        reFlags,
+        unverifiedSource,
+        unverifiedFlags,
+        benignSource,
+        benignFlags,
+        exemptUnverified,
+      }) => {
         const rejectRe = new RegExp(reSource, reFlags)
         const unverifiedRe = new RegExp(unverifiedSource, unverifiedFlags)
         const benignRe = new RegExp(benignSource, benignFlags)
@@ -119,7 +133,7 @@ export async function findHttp200SubmissionRejection(
         const isMatch = (raw: string): boolean => {
           const txt = raw.replace(/\s+/g, ' ').trim()
           if (txt.length < 4 || txt.length > 260) return false
-          if (unverifiedRe.test(txt)) return false
+          if (exemptUnverified && unverifiedRe.test(txt)) return false
           if (benignRe.test(txt)) return false
           return rejectRe.test(txt)
         }
@@ -267,6 +281,7 @@ export async function findHttp200SubmissionRejection(
         unverifiedFlags: ACCOUNT_UNVERIFIED_RE.flags,
         benignSource: BENIGN_ALREADY_PROMPT_RE.source,
         benignFlags: BENIGN_ALREADY_PROMPT_RE.flags,
+        exemptUnverified: allowAccountUnverified,
       }
     )
     .catch(() => ({ explicitMatches: [] as string[], modalMatches: [] as string[] }))

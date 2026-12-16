@@ -48,6 +48,56 @@ function isPasswordOrOtpEl(e: Observation['elements'][number]): boolean {
   )
 }
 
+/** Counts non-overlapping case-insensitive occurrences of normalized `needle` in `haystack`. */
+function countOccurrences(haystack: string, needle: string): number {
+  const normNeedle = needle.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!normNeedle) return 0
+  const normHaystack = haystack.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!normHaystack) return 0
+  let count = 0
+  let idx = 0
+  while (true) {
+    const found = normHaystack.indexOf(normNeedle, idx)
+    if (found === -1) break
+    count++
+    idx = found + normNeedle.length
+  }
+  return count
+}
+
+/** Builds a consistent rendered-text corpus from an `Observation` for apples-to-apples occurrence diffs. */
+function buildVisibleTextCorpus(obs: Observation, extraTexts: string[] = []): string {
+  const body = (obs.bodyTextSample || '').trim()
+  const supplemental = [obs.title, ...obs.telemetry.dialogMessages, ...extraTexts]
+  if (body) {
+    return [body, ...supplemental].filter(Boolean).join(' ')
+  }
+  return [
+    ...obs.headings,
+    ...obs.alerts,
+    ...obs.elements.map((e) => e.name),
+    ...obs.tables.flatMap((t) => t.sampleRows.flat()),
+    ...supplemental,
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+/** Builds a normalized corpus of current form control values from an `Observation`. */
+function buildFieldValueText(obs: Observation): string {
+  return obs.elements
+    .map((e) => e.state.value || '')
+    .filter(Boolean)
+    .join(' ')
+}
+
+/** Returns true when `obs` looks like an HTTP/application error page based on title or leading headings. */
+function looksLikeErrorPage(obs: Observation): boolean {
+  return /\b(404|403|500|502|503|not\s+found|server\s+error|something\s+went\s+wrong|access\s+denied)\b/i.test(
+    `${obs.title} ${obs.headings.slice(0, 2).join(' ')}`
+  )
+}
+
 // --- Expectation Evaluation ---
 
 /** Evaluates `expect.kind` against `pre`/`post` observations and applies non-submission retry and in-place fallbacks. */
@@ -71,6 +121,9 @@ export async function evaluateExpectation(
   let detail = ''
   let nativeValidityCache: NativeValidityCheck | undefined
   let openedConfirmOverlayOnRowsChange = false
+  const hasDangerFeedback = Boolean(
+    (ctx?.capturedFeedback ?? []).some((ev) => ev.tone === 'danger')
+  )
 
   const newlyRevealedPasswordOrOtp =
     !pre.elements.some(isPasswordOrOtpEl) && post.elements.some(isPasswordOrOtpEl)
@@ -109,6 +162,7 @@ export async function evaluateExpectation(
         if (
           post.url === pre.url &&
           newErrors.length === 0 &&
+          !hasDangerFeedback &&
           !ctx?.stillLoading &&
           clickedWizardProgression &&
           (openedNewOverlay || post.structuralFp !== pre.structuralFp || revealedFinalSubmitBtn)
@@ -233,15 +287,21 @@ export async function evaluateExpectation(
       detail = met ? 'Overlay closed' : 'Overlay remained open'
       break
     case 'text_appears': {
-      const needle = (expect.text || '').toLowerCase()
+      const needle = (expect.text || '').trim().toLowerCase()
       if (newlyRevealedPasswordOrOtp && newErrors.length === 0 && clickedTwoStepProgression) {
         met = true
         detail = 'Password/OTP step appeared'
         break
       }
-      const bodyText = await page
+      if (!needle) {
+        met = post.fingerprint !== pre.fingerprint
+        detail = met ? 'Visible text "update" confirmed' : 'Expected "" not visible'
+        break
+      }
+
+      const liveSnap = await page
         .evaluate(() => {
-          const body = (document.body?.innerText || '').slice(0, 6000)
+          const bodyOnly = (document.body?.innerText || '').slice(0, 24000)
           const fieldVals = Array.from(document.querySelectorAll('input, textarea, select'))
             .map((el) => {
               const tag = el.tagName.toLowerCase()
@@ -255,76 +315,76 @@ export async function evaluateExpectation(
               return inp.value || ''
             })
             .filter(Boolean)
-          return `${body} ${fieldVals.join(' ')}`
+            .join(' ')
+          return { bodyOnly, fieldVals }
         })
-        .catch(() => '')
-      const haystack = [
-        post.title,
-        ...post.headings,
-        ...post.alerts,
-        ...post.elements.map((e) => e.name),
-        ...post.elements.map((e) => e.state.value || ''),
-        ...post.tables.flatMap((t) => t.sampleRows.flat()),
-        bodyText,
-      ]
-        .join(' ')
-        .toLowerCase()
+        .catch(() => ({ bodyOnly: '', fieldVals: '' }))
 
-      const preHaystack = [
-        pre.title,
-        ...pre.headings,
-        ...pre.alerts,
-        ...pre.elements.map((e) => e.name),
-        pre.bodyTextSample || '',
-      ]
-        .join(' ')
-        .toLowerCase()
+      // Include transient (already-dismissed) captured feedback so auto-dismissing success toasts still match
+      const postBodyNormLower = (post.bodyTextSample || '').replace(/\s+/g, ' ').trim().toLowerCase()
+      const extraPostFeedbackTexts = (ctx?.capturedFeedback ?? [])
+        .filter((ev) => !ev.persisted || !postBodyNormLower.includes(ev.text.toLowerCase()))
+        .map((ev) => ev.text)
 
-      const rawAlreadyInPre = Boolean(needle && preHaystack.includes(needle))
+      const preVisibleCorpus = buildVisibleTextCorpus(pre)
+      const postVisibleCorpus = buildVisibleTextCorpus(post, extraPostFeedbackTexts)
+      const preVisibleCount = countOccurrences(preVisibleCorpus, needle)
+      const postVisibleCount = countOccurrences(postVisibleCorpus, needle)
+      const liveBodyCount = countOccurrences(liveSnap.bodyOnly, needle)
+      const effectivePostVisibleCount = Math.max(postVisibleCount, liveBodyCount)
+
+      const preFieldCorpus = buildFieldValueText(pre)
+      const preFieldCount = countOccurrences(preFieldCorpus, needle)
+      const postFieldCount = Math.max(
+        countOccurrences(buildFieldValueText(post), needle),
+        countOccurrences(liveSnap.fieldVals, needle)
+      )
+
       const preHasForgotPwdOnly =
-        needle.trim() === 'password' &&
+        needle === 'password' &&
         !pre.elements.some((e) => e.widget === 'password') &&
         pre.elements.some((e) => /\bforgot\s+password\b/i.test(e.name || ''))
       const postHasPwdInput = post.elements.some((e) => e.widget === 'password')
-      const foundNow =
-        (needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint) ||
-        (preHasForgotPwdOnly && postHasPwdInput)
-      const alreadyInPre = rawAlreadyInPre && !(preHasForgotPwdOnly && postHasPwdInput)
+      const revealedPwdAfterForgotLink = preHasForgotPwdOnly && postHasPwdInput
 
-      // Guard against false passes when the expected text was already on the page before the action
-      if (foundNow && alreadyInPre) {
-        const preFieldKeys = pre.formState.map((s) => s.split(':')[0]).join(',')
-        const postFieldKeys = post.formState.map((s) => s.split(':')[0]).join(',')
-        const preElKeys = new Set(pre.elements.map((e) => `${e.region}|${e.role}|${e.name}`))
-        const revealedNewControls = post.elements.some(
-          (e) =>
-            (e.region === 'main' || e.region === 'modal' || e.region === 'popup') &&
-            !preElKeys.has(`${e.region}|${e.role}|${e.name}`)
-        )
-        const progressed =
-          post.pathname !== pre.pathname ||
-          post.wizardStep !== pre.wizardStep ||
-          preFieldKeys !== postFieldKeys ||
-          pre.headings.join('|') !== post.headings.join('|') ||
-          post.dialogs.length !== pre.dialogs.length ||
-          revealedNewControls ||
-          newlyRevealedPasswordOrOtp
-        const newErr = formattedNewError || newErrors[0] || null
+      const urlChangedToNewView =
+        (post.pathname !== pre.pathname || post.url !== pre.url) && !looksLikeErrorPage(post)
+      const newErr = formattedNewError || newErrors[0] || null
 
-        if (progressed && !newErr) {
-          met = true
-          detail = `Progressed and confirmed "${expect.text}"`
-        } else {
+      // Strict before/after diff: reject text that was already present with no new occurrence or route change
+      if (preVisibleCount > 0 && !revealedPwdAfterForgotLink) {
+        if (effectivePostVisibleCount <= preVisibleCount && !urlChangedToNewView) {
           met = false
           detail = newErr
             ? `Website error: "${newErr}"`
-            : `Text "${expect.text}" was already on page and step did not advance`
+            : `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${preVisibleCount} -> ${effectivePostVisibleCount})`
+        } else if (effectivePostVisibleCount > 0 && !newErr) {
+          met = true
+          detail = urlChangedToNewView
+            ? `Navigated to ${post.pathname} and confirmed "${expect.text}"`
+            : `New occurrence of "${expect.text}" confirmed (${preVisibleCount} -> ${effectivePostVisibleCount})`
+        } else {
+          met = false
+          detail = newErr ? `Website error: "${newErr}"` : `Expected "${expect.text}" not visible`
+        }
+      } else if (effectivePostVisibleCount > 0 || revealedPwdAfterForgotLink) {
+        met = true
+        detail = `Visible text "${expect.text}" confirmed`
+      } else if (postFieldCount > 0) {
+        if (preFieldCount > 0 && postFieldCount <= preFieldCount && !urlChangedToNewView) {
+          met = false
+          detail = newErr
+            ? `Website error: "${newErr}"`
+            : `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${preFieldCount} -> ${postFieldCount})`
+        } else {
+          met = true
+          detail = `Visible text "${expect.text}" confirmed`
         }
       } else {
-        met = foundNow
-        detail = met ? `Visible text "${expect.text || 'update'}" confirmed` : `Expected "${expect.text}" not visible`
+        met = false
+        detail = `Expected "${expect.text}" not visible`
       }
-      if (!met && needle.trim().length > 0) {
+      if (!met && needle.trim().length > 0 && !detail.includes('already on page')) {
         const preAlertSet = new Set(pre.alerts.map(normFeedbackMsg))
         const newAlerts = post.alerts.filter((a) => {
           const norm = normFeedbackMsg(a)
@@ -517,10 +577,16 @@ export async function evaluateExpectation(
         detail = met ? `UI state updated (${diffSummary})` : 'UI state did not change'
       }
       break
-    case 'validation_error':
+    case 'validation_error': {
+      const dangerCaptured = (ctx?.capturedFeedback ?? []).find((ev) => ev.tone === 'danger')
+      const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+      const hasServerFailure = sameOriginFailedReqs.some((r) => r.status === 0 || r.status >= 500)
       if (newErrors.length > 0) {
         met = true
         detail = `Validation feedback shown: "${formattedNewError || formatSiteErrors(newErrors)}"`
+      } else if (dangerCaptured && !hasServerFailure && !serverErrRe.test(dangerCaptured.text)) {
+        met = true
+        detail = `Validation feedback shown (danger): "${dangerCaptured.text}"`
       } else {
         nativeValidityCache = await checkNativeBrowserValidation(page, ctx?.submitFormAgentId)
         if (
@@ -539,6 +605,7 @@ export async function evaluateExpectation(
         }
       }
       break
+    }
     case 'no_change':
       met = post.pathname === pre.pathname
       detail = met ? 'Page stayed on expected route' : `Unexpected redirect to ${post.pathname}`
@@ -556,26 +623,16 @@ export async function evaluateExpectation(
       met = true
       detail = `Navigated to ${livePath}`
     } else if (expect.kind === 'text_appears' && expect.text && !detail.includes('already on page')) {
-      const needle = expect.text.toLowerCase()
-      const preTextHaystack = [
-        pre.title,
-        ...pre.headings,
-        ...pre.alerts,
-        ...pre.elements.map((e) => e.name),
-        pre.bodyTextSample || '',
-      ]
-        .join(' ')
-        .toLowerCase()
+      const needle = expect.text.trim().toLowerCase()
+      const preVisibleCount = countOccurrences(buildVisibleTextCorpus(pre), needle)
       const preHasForgotPwdOnly =
-        needle.trim() === 'password' &&
+        needle === 'password' &&
         !pre.elements.some((e) => e.widget === 'password') &&
         pre.elements.some((e) => /\bforgot\s+password\b/i.test(e.name || ''))
       const postHasPwdInput = post.elements.some((e) => e.widget === 'password')
-      const wasAlreadyInPre =
-        Boolean(needle && preTextHaystack.includes(needle)) && !(preHasForgotPwdOnly && postHasPwdInput)
-      const bodyText = await page
+      const liveSnap = await page
         .evaluate(() => {
-          const body = document.body?.innerText || ''
+          const bodyOnly = document.body?.innerText || ''
           const fieldVals = Array.from(document.querySelectorAll('input, textarea, select'))
             .map((el) => {
               const tag = el.tagName.toLowerCase()
@@ -589,18 +646,27 @@ export async function evaluateExpectation(
               return inp.value || ''
             })
             .filter(Boolean)
-          return `${body} ${fieldVals.join(' ')}`.toLowerCase()
+            .join(' ')
+          return { bodyOnly, fieldVals }
         })
-        .catch(() => '')
-      const postObsVals = post.elements.map((e) => (e.state.value || '').toLowerCase()).join(' ')
-      if (bodyText.includes(needle) || postObsVals.includes(needle) || (preHasForgotPwdOnly && postHasPwdInput)) {
-        const sameRoute = post.pathname === pre.pathname
-        const noNewDialog = post.dialogs.length === pre.dialogs.length
-        const noNewHeading = pre.headings.join('|') === post.headings.join('|')
-        const noProgression = post.fingerprint === pre.fingerprint || wasAlreadyInPre
-        if (sameRoute && noNewDialog && noNewHeading && noProgression) {
+        .catch(() => ({ bodyOnly: '', fieldVals: '' }))
+      const liveBodyCount = countOccurrences(liveSnap.bodyOnly, needle)
+      const preFieldCount = countOccurrences(buildFieldValueText(pre), needle)
+      const liveFieldCount = Math.max(
+        countOccurrences(buildFieldValueText(post), needle),
+        countOccurrences(liveSnap.fieldVals, needle)
+      )
+      if (liveBodyCount > 0 || liveFieldCount > 0 || (preHasForgotPwdOnly && postHasPwdInput)) {
+        const sameRoute = livePath === pre.pathname && post.pathname === pre.pathname
+        const unchangedVisible =
+          preVisibleCount > 0 && liveBodyCount <= preVisibleCount && sameRoute
+        const unchangedField =
+          liveBodyCount === 0 && preFieldCount > 0 && liveFieldCount <= preFieldCount && sameRoute
+        if (!(preHasForgotPwdOnly && postHasPwdInput) && (unchangedVisible || unchangedField)) {
           met = false
-          detail = `Text "${expect.text}" was already on page and step did not advance`
+          const prevC = unchangedVisible ? preVisibleCount : preFieldCount
+          const nextC = unchangedVisible ? liveBodyCount : liveFieldCount
+          detail = `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${prevC} -> ${nextC})`
         } else {
           met = true
           detail = `Visible text "${expect.text}" confirmed after render`
@@ -625,6 +691,7 @@ export async function evaluateExpectation(
       !hasPasswordAfterClose &&
       pageChromeChanged &&
       newErrors.length === 0 &&
+      !hasDangerFeedback &&
       sameOriginFailedReqs.length === 0
     ) {
       met = true
@@ -638,6 +705,7 @@ export async function evaluateExpectation(
     !ctx?.isSubmission &&
     (expect.kind === 'url_changes' || expect.kind === 'dialog_opens') &&
     newErrors.length === 0 &&
+    !hasDangerFeedback &&
     sameOriginFailedReqs.length === 0 &&
     post.telemetry.consoleErrors.length === 0
   ) {

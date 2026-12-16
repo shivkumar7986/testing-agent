@@ -27,7 +27,7 @@ import {
   summarizeValidationCoverage,
 } from '@/components/domain/ValidationCoverageCard'
 import { MinorSuggestionsCard } from '@/components/domain/MinorSuggestionsCard'
-import { VerdictBanner, type KeyCapturePreview } from '@/components/domain/report/VerdictBanner'
+import { VerdictBanner } from '@/components/domain/report/VerdictBanner'
 import {
   Scorecard,
   IssueDeltaPills,
@@ -1276,23 +1276,6 @@ export function RunExecutionView({
     return captures
   }, [reportModel.timeline, run.stepLogs, fallbackPath])
 
-  // Prefer the latest failed/blocked capture for the Verdict card preview, falling back to latest capture
-  const keyCapture = useMemo<KeyCapturePreview | null>(() => {
-    if (allCaptures.length === 0) return null
-    let pickedIdx = allCaptures.length - 1
-    for (let i = allCaptures.length - 1; i >= 0; i -= 1) {
-      if (allCaptures[i].status === 'failed' || allCaptures[i].status === 'blocked') {
-        pickedIdx = i
-        break
-      }
-    }
-    return {
-      capture: allCaptures[pickedIdx],
-      captureIndex: pickedIdx,
-      totalCaptures: allCaptures.length,
-    }
-  }, [allCaptures])
-
   const openScreenshotByLogId = useCallback(
     (logId?: string | null, fallbackUrl?: string | null) => {
       if (allCaptures.length === 0) return
@@ -2344,7 +2327,7 @@ export function RunExecutionView({
               </section>
             ) : (
               <>
-                {/* 1. Executive Verdict Card + Conditional Key Capture Strip */}
+                {/* 1. Executive Verdict Card */}
                 <VerdictBanner
                   verdict={reportModel.verdict}
                   label={reportModel.verdictLabel}
@@ -2352,8 +2335,6 @@ export function RunExecutionView({
                   summary={reportModel.verdictSummary}
                   websiteName={run.websiteName}
                   nextStep={overviewNextStep}
-                  keyCapture={keyCapture}
-                  onOpenKeyCapture={(idx) => setLightboxIndex(idx)}
                 />
 
                 {/* 2. Unified 2-Column Run Highlights Grid */}

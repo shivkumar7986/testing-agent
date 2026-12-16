@@ -1,6 +1,7 @@
 // Shared types, interfaces, and modal selector constants for DOM observation.
 // Edit this file when adding fields to Observation, ObservedElement, or modal detection selectors.
 import type { EmptySectionGap } from '@testing-agent/shared'
+import type { CapturedFeedbackEvent } from '../feedbackCollector'
 import type { TelemetrySnapshot } from '../telemetry'
 
 export type { EmptySectionGap }
@@ -165,6 +166,7 @@ export interface Observation {
   dialogs: Array<{ title: string; body?: string; closeId?: string; confirmId?: string; confirmLabel?: string }>
   hasFloatingPopup: boolean
   alerts: string[]
+  capturedFeedback?: CapturedFeedbackEvent[]
   forms: ObservedFormSummary[]
   emptySections?: EmptySectionGap[]
   layoutIssues?: LayoutIssue[]

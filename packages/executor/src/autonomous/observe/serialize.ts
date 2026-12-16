@@ -158,6 +158,14 @@ export function serializeObservation(
         .join(', ')
       : 'none'
     }${obs.hasFloatingPopup ? ' · OPEN_POPUP=yes' : ''} · ALERTS: ${obs.alerts.map(esc).join(' | ') || 'none'}`,
+    ...(obs.capturedFeedback?.length
+      ? [
+          `CAPTURED_UI_FEEDBACK: ${obs.capturedFeedback
+            .slice(0, 4)
+            .map((ev) => `[${ev.tone}] "${esc(ev.text)}"`)
+            .join(' | ')}`,
+        ]
+      : []),
   ]
 
   if (obs.crossOriginFrames.length) {

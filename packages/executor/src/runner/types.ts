@@ -1,5 +1,6 @@
 // Public autonomous runner types/hooks, internal loop state shapes, and shared pattern constants.
 // Edit this file when changing runner options/result shapes, internal tracking state, or shared regex guards.
+import type { Page } from 'playwright'
 import type {
   AgentAction,
   AgentDecision,
@@ -21,6 +22,10 @@ import type { LLMProvider } from '@testing-agent/ai'
 import type { launchSession, Policy, RunOptions, SecretVault } from '../index'
 import type { StandardCheckResult } from '../standardsRunner'
 import type { BudgetSnapshot } from '../autonomous/budget'
+import type {
+  CapturedFeedbackEvent,
+  FeedbackPreSnapshot,
+} from '../autonomous/feedbackCollector'
 import type { Observation } from '../autonomous/observe'
 import type { attachTelemetry } from '../autonomous/telemetry'
 import type { UsageTracker } from '../autonomous/usageTracker'
@@ -42,6 +47,7 @@ export interface AutonomousStepEvent {
   durationMs: number
   internal?: boolean
   executedActionsCount?: number
+  capturedFeedback?: CapturedFeedbackEvent[]
 }
 
 /** Real-time thought and planned-action preview emitted to `hooks.onThought` prior to executing actions. */
@@ -253,6 +259,8 @@ export interface RunnerLoopState {
   refilledEmailValue: string | null
   registrationSubmitted: boolean
   postRegLoginCheckTriggered: boolean
+  pendingPrimaryWorkflowAfterAuth: boolean
+  authPrereqFinishRejections: number
 }
 
 /** Per-turn mutable accumulator reset at the start of each planned action batch. */
@@ -285,6 +293,8 @@ export interface TurnActionState {
   requestedPromptResult: { summary: string; ok: boolean } | null
   turnPreFeedback?: PageFeedback
   submissionPreFeedback?: PageFeedback
+  feedbackPreSnapshot?: FeedbackPreSnapshot
+  feedbackCollectorPage?: Page
   lastActionStartedAt: number
   lastActionEndedAt: number
   submissionActionStartedAt: number
@@ -427,6 +437,8 @@ export function createRunnerLoopState(): RunnerLoopState {
     refilledEmailValue: null,
     registrationSubmitted: false,
     postRegLoginCheckTriggered: false,
+    pendingPrimaryWorkflowAfterAuth: false,
+    authPrereqFinishRejections: 0,
   }
 }
 
@@ -461,6 +473,8 @@ export function createTurnActionState(): TurnActionState {
     requestedPromptResult: null,
     turnPreFeedback: undefined,
     submissionPreFeedback: undefined,
+    feedbackPreSnapshot: undefined,
+    feedbackCollectorPage: undefined,
     lastActionStartedAt: 0,
     lastActionEndedAt: 0,
     submissionActionStartedAt: 0,

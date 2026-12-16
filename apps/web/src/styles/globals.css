@@ -256,31 +256,61 @@ table thead th {
 
 @media print {
   @page {
+    size: A4 portrait;
     margin: 14mm 12mm;
   }
 
+  /* Force crisp light-paper ink and borders when exporting PDF from Dark Mode or tinted themes */
   :root,
+  :root[data-theme],
+  :root.dark,
+  :root.dark[data-theme],
   .dark {
+    color-scheme: light !important;
     --bg: #ffffff !important;
     --surface: #ffffff !important;
-    --surface-elevated: #f4f6fa !important;
-    --border: #d5dfee !important;
-    --text: #091e42 !important;
-    --text-muted: #42526e !important;
-    --primary: #0052cc !important;
+    --surface-elevated: #f8fafc !important;
+    --border: #e2e8f0 !important;
+    --border-hover: #cbd5e1 !important;
+    --text: #0f172a !important;
+    --text-muted: #475569 !important;
+    --table-header-bg: #f8fafc !important;
+    --table-footer-bg: #f8fafc !important;
+    --hover-row: transparent !important;
+    --hover-subtle: #f1f5f9 !important;
+    --track-bg: #e2e8f0 !important;
+    --primary: #0f172a !important;
+    --primary-hover: #1e293b !important;
+    --primary-tint: #f1f5f9 !important;
+    --primary-text: #ffffff !important;
+    --success: #047857 !important;
+    --success-tint: #ecfdf5 !important;
+    --danger: #be123c !important;
+    --danger-tint: #fff1f2 !important;
+    --warning: #b45309 !important;
+    --warning-tint: #fffbeb !important;
+    --info: #0369a1 !important;
+    --info-tint: #f0f9ff !important;
+  }
+
+  html,
+  body {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   html,
   body,
   .app-shell-root,
   .app-shell-outer,
-  .app-shell-main {
+  .app-shell-main,
+  .app-shell-main > div {
     height: auto !important;
     max-height: none !important;
     overflow: visible !important;
     position: static !important;
     background: #ffffff !important;
-    color: #091e42 !important;
+    color: #0f172a !important;
     filter: none !important;
     padding: 0 !important;
     margin: 0 !important;

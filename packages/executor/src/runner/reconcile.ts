@@ -12,6 +12,12 @@ import {
   type Observation,
 } from '../autonomous/observe'
 import { ACCOUNT_UNVERIFIED_RE } from '../autonomous/verify'
+import {
+  AUTH_PREREQUISITE_ITEM_NOTE,
+  AUTH_PREREQUISITE_PENDING_NOTE,
+  hasNonAuthPrimaryGoal,
+  isPureAuthOrRegChecklistItem,
+} from './authPrerequisiteGuard'
 import { buildRenderedPageText, normalizeRoutePath, normalizeSectionKey } from './helpers'
 import {
   EXPLICIT_UPLOAD_REQ_RUNNER_RE,
@@ -456,6 +462,57 @@ export function reconcileFinishRequest(opts: {
     return { rejected: true }
   }
 
+  const alreadyAppliedVisible =
+    !state.attemptedSubmitClick &&
+    !memory.hasSubmittedForm &&
+    (obs.elements.some((e) => /^(already\s+applied|applied)$/i.test((e.name || '').trim())) ||
+      obs.alerts.some((a) => /\balready\s+applied\b/i.test(a)))
+
+  // Block premature finish right after an auth/registration prerequisite before the primary target workflow runs
+  const openNonAuthTargetItems = memory.scope.items.filter(
+    (i) =>
+      (i.status === 'pending' || i.status === 'in_progress') &&
+      hasNonAuthPrimaryGoal(goal, i) &&
+      !isPureAuthOrRegChecklistItem(i)
+  )
+  const attemptsToPassPendingNonAuth = decision.itemUpdates.some((u) => {
+    if (u.status !== 'passed') return false
+    const target = memory.item(u.itemId)
+    return Boolean(
+      target && hasNonAuthPrimaryGoal(goal, target) && !isPureAuthOrRegChecklistItem(target)
+    )
+  })
+  const hasUnaddressedMutatingNonAuth =
+    !alreadyAppliedVisible &&
+    openNonAuthTargetItems.some((i) => {
+      const kind = inferItemKind(i)
+      if (kind !== 'form_submit' && kind !== 'destructive' && kind !== 'form_validation') {
+        return false
+      }
+      const update = decision.itemUpdates.find((u) => u.itemId === i.id)
+      return !update || update.status === 'passed'
+    })
+  if (
+    state.pendingPrimaryWorkflowAfterAuth &&
+    budget.stepsLeft() > 0 &&
+    state.authPrereqFinishRejections < 2 &&
+    (attemptsToPassPendingNonAuth || hasUnaddressedMutatingNonAuth)
+  ) {
+    state.authPrereqFinishRejections++
+    for (const item of openNonAuthTargetItems) {
+      if (item.status === 'in_progress' || attemptsToPassPendingNonAuth) {
+        memory.transition(item.id, 'in_progress', {
+          reason: AUTH_PREREQUISITE_ITEM_NOTE,
+          force: true,
+        })
+      }
+    }
+    if (!pendingNotes.includes(AUTH_PREREQUISITE_PENDING_NOTE)) {
+      pendingNotes.push(AUTH_PREREQUISITE_PENDING_NOTE)
+    }
+    return { rejected: true }
+  }
+
   const openSubmitItem = memory.scope.items.find(
     (i) =>
       (i.status === 'pending' || i.status === 'in_progress') &&
@@ -508,17 +565,23 @@ export function reconcileFinishRequest(opts: {
     }
   }
 
-  const alreadyAppliedVisible =
-    !state.attemptedSubmitClick &&
-    !memory.hasSubmittedForm &&
-    (obs.elements.some((e) => /^(already\s+applied|applied)$/i.test((e.name || '').trim())) ||
-      obs.alerts.some((a) => /\balready\s+applied\b/i.test(a)))
-
   const finishVisibleErr = auth.extractVisibleFieldValidationError(obs)
   const currentPathAtFinish = normalizeRoutePath(obs.url, obs.url)
 
+  const eligibleItemUpdates = state.pendingPrimaryWorkflowAfterAuth
+    ? decision.itemUpdates.filter((u) => {
+        if (u.status !== 'passed') return true
+        const target = memory.item(u.itemId)
+        if (!target) return true
+        return !(
+          inferItemKind(target) === 'form_submit' &&
+          hasNonAuthPrimaryGoal(goal, target) &&
+          !isPureAuthOrRegChecklistItem(target)
+        )
+      })
+    : decision.itemUpdates
   const updateRejections: string[] = []
-  memory.applyItemUpdates(decision.itemUpdates, updateRejections, currentFormContainerSig)
+  memory.applyItemUpdates(eligibleItemUpdates, updateRejections, currentFormContainerSig)
 
   const acceptedPassItemIds = new Set<string>()
   // Reconcile open read-only `content` items when a prior form_submit succeeded and DOM proof is visible now
@@ -574,6 +637,14 @@ export function reconcileFinishRequest(opts: {
     const reach = getItemReachState(item, obs, currentPathAtFinish, finishVisibleErr, memory, state)
     if (reach.allAttributedNonMet) continue
     if (alreadyAppliedVisible && reach.isMutatingSubmission) continue
+    if (
+      state.pendingPrimaryWorkflowAfterAuth &&
+      reach.isMutatingSubmission &&
+      hasNonAuthPrimaryGoal(goal, item) &&
+      !isPureAuthOrRegChecklistItem(item)
+    ) {
+      continue
+    }
     if (findItemServerError(item, obs, finishVisibleErr, state)) continue
     const allowDelayedPass =
       reach.delayedNavLanded &&
@@ -647,12 +718,17 @@ export function reconcileFinishRequest(opts: {
     const currentIdx = memory.scope.items.findIndex((item) => item.id === i.id)
     const evidenceIds = i.evidenceStepIds ?? []
     const reach = getItemReachState(i, obs, currentPathAtFinish, finishVisibleErr, memory, state)
+    const awaitingPostAuthTargetSubmit =
+      state.pendingPrimaryWorkflowAfterAuth &&
+      isMutatingSubmission &&
+      hasNonAuthPrimaryGoal(goal, i) &&
+      !isPureAuthOrRegChecklistItem(i)
 
     if (evidenceIds.length === 0) {
       const earlierFailed = memory.scope.items.find(
         (item, idx) => idx < currentIdx && serverErrorByItemId.has(item.id)
       )
-      if (!finishVisibleErr && isMutatingSubmission && !earlierFailed) {
+      if (!awaitingPostAuthTargetSubmit && !finishVisibleErr && isMutatingSubmission && !earlierFailed) {
         const priorSubmitEntry = Array.from(state.stepOutcomeById.entries()).find(
           ([, o]) => o.verdict === 'met' && /^Submitted\b|^Form submitted\b/i.test(o.detail)
         )
@@ -725,6 +801,7 @@ export function reconcileFinishRequest(opts: {
     }
 
     if (
+      !awaitingPostAuthTargetSubmit &&
       !reach.allAttributedNonMet &&
       (reach.latestStepPassed ||
         reach.contentPageReached ||
@@ -770,11 +847,12 @@ export function reconcileFinishRequest(opts: {
 export function reconcilePostRegLoginConfirmation(opts: {
   verifyDetail: string
   stepId: string
+  goal?: string
   memory: RunMemory
   auth: AuthController
   pendingNotes: string[]
 }): void {
-  const { verifyDetail, stepId, memory, auth, pendingNotes } = opts
+  const { verifyDetail, stepId, goal, memory, auth, pendingNotes } = opts
   const unverifiedMatch = verifyDetail.match(
     /^Account creation confirmed via login check — Website error:\s*"([^"]+)"/i
   )
@@ -788,7 +866,8 @@ export function reconcilePostRegLoginConfirmation(opts: {
   const openRegItems = memory.scope.items.filter(
     (i) =>
       (i.status === 'pending' || i.status === 'in_progress') &&
-      (inferItemKind(i) === 'form_submit' || inferItemKind(i) === 'auth')
+      (inferItemKind(i) === 'form_submit' || inferItemKind(i) === 'auth') &&
+      (!goal || !hasNonAuthPrimaryGoal(goal, i) || isPureAuthOrRegChecklistItem(i))
   )
   const primaryRegItem =
     openRegItems.find((i) =>

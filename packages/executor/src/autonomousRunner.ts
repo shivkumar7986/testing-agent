@@ -39,6 +39,12 @@ import {
 import { Budget } from './autonomous/budget'
 import { runDetectors } from './autonomous/detectors'
 import {
+  collectFeedbackEvents,
+  formatCapturedFeedbackSummary,
+  startFeedbackCollector,
+  type CapturedFeedbackEvent,
+} from './autonomous/feedbackCollector'
+import {
   captureMaskedVisionJpeg,
   isClickableObservedElement,
   observe,
@@ -83,6 +89,11 @@ import {
   unlockCredentialRetryKeys,
 } from './runner/helpers'
 import {
+  applyAuthPrerequisitePostRecord,
+  planAuthPrerequisiteGuard,
+  syncPendingPrimaryWorkflowAfterAuth,
+} from './runner/authPrerequisiteGuard'
+import {
   applyPreActionGuardrails,
   checkAntiBotChallenge,
   handleStallBreaker,
@@ -120,6 +131,7 @@ export type {
   AutonomousThoughtEvent,
   LaunchedSession,
 } from './runner/types'
+export { hasNonAuthPrimaryGoal, isAuthPrerequisiteSubmitStep } from './runner/authPrerequisiteGuard'
 
 // --- Main Flow ---
 
@@ -537,7 +549,7 @@ export async function runAutonomous(
       const isRegFlow = /regist|sign[-_]?up|join|create[-_]?account/i.test(
         `${opts.config.goal} ${obs.url} ${obs.pathname}`
       )
-      const demoHandleNote = `Unique demo identity for this run: handle "${state.runDemoHandle}", email "${state.runDemoEmail}". Use "${state.runDemoHandle}" for Username / Profile URL fields, and use "${state.runDemoEmail}" for Email fields on public/non-auth forms (Job Application, Contact, Inquiry) — NEVER hardcode john.doe@example.com or test@example.com. (For Login / Sign Up registration forms with vault credentials, continue using secret:reg.username / secret:login.username.)`
+      const demoHandleNote = `Unique demo identity for this run: handle "${state.runDemoHandle}", email "${state.runDemoEmail}". Use "${state.runDemoHandle}" for Username / Profile URL fields, and use "${state.runDemoEmail}" for Email fields on public/non-auth forms (Job Application, Contact, Inquiry) — NEVER hardcode john.doe@example.com or test@example.com. Also include "${state.runDemoHandle}" as a short unique alphanumeric token inside newly created user-generated content (comments, posts, notes, reviews, records) and assert on "${state.runDemoHandle}" during verification so stale data from prior runs can never false-pass. (For Login / Sign Up registration forms with vault credentials, continue using secret:reg.username / secret:login.username.)`
       if (
         state.postRegLoginCheckTriggered &&
         auth.isPostRegLoginVerify &&
@@ -959,6 +971,15 @@ export async function runAutonomous(
           if (!turn.turnPreFeedback) turn.turnPreFeedback = preActionFeedback
         }
         const actionStartedAt = Date.now()
+        if (action.type !== 'standardChecks') {
+          const feedbackPreSnap = await startFeedbackCollector(activePage, {
+            reset: !turn.feedbackPreSnapshot,
+          })
+          if (!turn.feedbackPreSnapshot) {
+            turn.feedbackPreSnapshot = feedbackPreSnap
+            turn.feedbackCollectorPage = activePage
+          }
+        }
         if (approvedDestructiveForAction) {
           activeTelemetry.setApprovedDestructiveWindow(true)
         }
@@ -1064,6 +1085,31 @@ export async function runAutonomous(
         expandRegion: state.expandRegionForNextObs,
       })
       const postFeedback = await collectFeedback(activePage)
+      const rawCapturedFeedback: CapturedFeedbackEvent[] = turn.feedbackPreSnapshot
+        ? await collectFeedbackEvents(activePage, turn.feedbackPreSnapshot, obs.alerts)
+        : []
+      if (
+        turn.feedbackCollectorPage &&
+        turn.feedbackCollectorPage !== activePage &&
+        !turn.feedbackCollectorPage.isClosed()
+      ) {
+        // Disconnect observer on the prior tab when an action opened or switched to a new page
+        await collectFeedbackEvents(
+          turn.feedbackCollectorPage,
+          turn.feedbackPreSnapshot,
+          obs.alerts
+        ).catch(() => [])
+      }
+      const capturedFeedback: CapturedFeedbackEvent[] = rawCapturedFeedback.map((ev) => ({
+        ...ev,
+        text: opts.vault.scrub(ev.text),
+      }))
+      if (capturedFeedback.length > 0) {
+        post.capturedFeedback = capturedFeedback
+        pendingNotes.push(
+          `Captured UI feedback: ${formatCapturedFeedbackSummary(capturedFeedback)}`
+        )
+      }
       state.expandRegionForNextObs = undefined
       if (post.dialogs.length < obs.dialogs.length && state.activeEmptySectionKey) {
         state.attemptedSectionTriggers.add(state.activeEmptySectionKey)
@@ -1133,6 +1179,7 @@ export async function runAutonomous(
         windowRequests,
         preFeedback: turn.submissionPreFeedback || turn.turnPreFeedback,
         postFeedback,
+        capturedFeedback,
         submitFormAgentId: turn.submissionAgentId,
         executedActionsCount: turn.executedActions.length,
         actionSummaries: turn.actionSummaries,
@@ -1155,6 +1202,16 @@ export async function runAutonomous(
         stepId,
         verifyCtx
       )
+
+      if (
+        verify.verdict === 'not_met' &&
+        effectiveExpect.kind !== 'validation_error' &&
+        /Blocked by native browser validation/i.test(verify.detail)
+      ) {
+        pendingNotes.push(
+          `Form submission failed (${opts.vault.scrub(verify.detail)}). STAY on the current form, inspect and re-fill ALL required or cleared fields to satisfy the validation rule, and click Submit again — do NOT navigate away or mark the checklist item blocked without retrying cleanly in place.`
+        )
+      }
 
       const unlockPublicEmailRetryAfterRecord = handleDuplicatePublicEmailRetry({
         isRegFlow,
@@ -1252,6 +1309,21 @@ export async function runAutonomous(
               post.pathname !== obs.pathname ||
               (post.dialogs.length < obs.dialogs.length && verify.hasNewPositiveFeedback)
           )
+      const authPrereqPlan = planAuthPrerequisiteGuard({
+        goal: opts.config.goal,
+        obs,
+        post,
+        executedActions: turn.executedActions,
+        actionSummaries: turn.actionSummaries,
+        actedInsideDialog: turn.actedInsideDialog,
+        submitLabel: turn.submissionCtx?.submitLabel,
+        decision,
+        verify,
+        regSubmitNeedsLoginVerify,
+        isAuthenticated: auth.isVerifiedAuthenticated,
+        memory,
+      })
+
       if (
         !regSubmitNeedsLoginVerify &&
         !turn.attemptedLoginClickInTurn &&
@@ -1262,36 +1334,64 @@ export async function runAutonomous(
         verify.verdict === 'met' &&
         hasVerifiedSubmitEvidence
       ) {
-        memory.recordFormSubmission({
-          stepId,
-          containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
-          label: turn.submissionCtx?.submitLabel || 'Submit',
-        })
-        state.lastMetFormSubmitStepId = stepId
-        state.hasCreatedRecordInRun = true
-        for (const draft of state.pendingCreatedRecordDrafts) {
-          state.createdRecordHints.add(draft)
+        if (authPrereqPlan.skipPrimarySubmissionLedger) {
+          // Capture custom registration credentials without crediting the pending non-auth target form
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: turn.submissionCtx?.submitLabel || 'Register',
+          })
+          try {
+            await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
+          } finally {
+            memory.submissionLedger.pop()
+          }
+        } else {
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: turn.submissionCtx?.submitLabel || 'Submit',
+          })
+          state.lastMetFormSubmitStepId = stepId
+          state.hasCreatedRecordInRun = true
+          for (const draft of state.pendingCreatedRecordDrafts) {
+            state.createdRecordHints.add(draft)
+          }
+          for (const val of state.pendingSubmittedEntityValues.values()) {
+            state.submittedEntityValues.add(val)
+          }
+          state.createdRecordHints.add(state.runDemoHandle)
+          state.pendingCreatedRecordDrafts.clear()
+          state.pendingSubmittedEntityValues.clear()
+          await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
         }
-        for (const val of state.pendingSubmittedEntityValues.values()) {
-          state.submittedEntityValues.add(val)
-        }
-        state.createdRecordHints.add(state.runDemoHandle)
-        state.pendingCreatedRecordDrafts.clear()
-        state.pendingSubmittedEntityValues.clear()
-        await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
       } else if (confirmedPostRegLoginInTurn) {
-        memory.recordFormSubmission({
-          stepId,
-          containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
-          label: 'Register (verified via login)',
-        })
-        state.lastMetFormSubmitStepId = stepId
-        for (const val of state.pendingSubmittedEntityValues.values()) {
-          state.submittedEntityValues.add(val)
+        if (authPrereqPlan.skipPrimarySubmissionLedger) {
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: 'Register (verified via login)',
+          })
+          try {
+            await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
+          } finally {
+            memory.submissionLedger.pop()
+          }
+        } else {
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: 'Register (verified via login)',
+          })
+          state.lastMetFormSubmitStepId = stepId
+          for (const val of state.pendingSubmittedEntityValues.values()) {
+            state.submittedEntityValues.add(val)
+          }
+          state.pendingSubmittedEntityValues.clear()
+          await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
         }
-        state.pendingSubmittedEntityValues.clear()
-        await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
       } else if (
+        !authPrereqPlan.skipPrimarySubmissionLedger &&
         !regSubmitNeedsLoginVerify &&
         !turn.attemptedLoginClickInTurn &&
         activeChecklistItem &&
@@ -1437,7 +1537,11 @@ export async function runAutonomous(
         obs.pageType === 'form_progressive' ||
         /regist|sign[-_]?up|onboard|wizard/i.test(`${opts.config.goal} ${obs.pathname}`)
 
-      const loggedDecision: AgentDecision = { ...decision, expect: effectiveExpect }
+      const loggedDecision: AgentDecision = {
+        ...decision,
+        expect: effectiveExpect,
+        itemUpdates: authPrereqPlan.filteredItemUpdates,
+      }
 
       state.stepOutcomeById.set(stepId, {
         verdict: verify.verdict,
@@ -1559,10 +1663,29 @@ export async function runAutonomous(
         }
       }
 
+      applyAuthPrerequisitePostRecord({
+        plan: authPrereqPlan,
+        decision,
+        stepId,
+        goal: opts.config.goal,
+        memory,
+        state,
+        pendingNotes,
+      })
+      syncPendingPrimaryWorkflowAfterAuth({
+        planActive: authPrereqPlan.active,
+        obs,
+        executedActions: turn.executedActions,
+        goal: opts.config.goal,
+        memory,
+        state,
+      })
+
       if (confirmedPostRegLoginInTurn) {
         reconcilePostRegLoginConfirmation({
           verifyDetail: verify.detail,
           stepId,
+          goal: opts.config.goal,
           memory,
           auth,
           pendingNotes,
@@ -1582,6 +1705,7 @@ export async function runAutonomous(
         durationMs: Date.now() - stepStart,
         internal: turn.executedActions.length === 0,
         executedActionsCount: turn.executedActions.length,
+        ...(capturedFeedback.length > 0 ? { capturedFeedback } : {}),
       })
       await hooks.onChecklist?.(memory.scope)
       await hooks.onBudget?.(budget.snapshot())
@@ -1608,6 +1732,7 @@ export async function runAutonomous(
         memory.scope.items.every((i) => i.status !== 'pending' && i.status !== 'in_progress')
       if (
         allItemsTerminal &&
+        !authPrereqPlan.overrideGoalComplete &&
         !auth.isPostRegLoginVerify &&
         !regSubmitNeedsLoginVerify &&
         !hasRemainingEmptyProfileSections

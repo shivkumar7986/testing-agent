@@ -1,20 +1,13 @@
 'use client'
 
-// Executive verdict card with semantic left accent, optional next step, print action, and key capture strip.
+// Executive verdict card with semantic left accent, optional next step, and print action.
 // Main entry point: VerdictBanner.
 import React from 'react'
 import { Printer } from 'lucide-react'
 import type { ReportVerdict } from '@/lib/reportModel'
-import type { ScreenshotCapture } from '@/components/domain/report/ScreenshotLightbox'
 import { cn } from '@/lib/utils'
 
 // --- Types & Constants ---
-
-export interface KeyCapturePreview {
-  capture: ScreenshotCapture
-  captureIndex: number
-  totalCaptures: number
-}
 
 interface VerdictBannerProps {
   verdict: ReportVerdict
@@ -23,8 +16,6 @@ interface VerdictBannerProps {
   summary: string
   websiteName?: string
   nextStep?: string | null
-  keyCapture?: KeyCapturePreview | null
-  onOpenKeyCapture?: (index: number) => void
   showPrintButton?: boolean
 }
 
@@ -71,7 +62,7 @@ const VERDICT_ACCENTS: Record<
 
 // --- Component ---
 
-// Renders the top-of-summary executive verdict card with optional next step and key screenshot preview.
+// Renders the top-of-summary executive verdict card with optional next step and print action.
 export function VerdictBanner({
   verdict,
   label,
@@ -79,8 +70,6 @@ export function VerdictBanner({
   summary,
   websiteName,
   nextStep,
-  keyCapture,
-  onOpenKeyCapture,
   showPrintButton = true,
 }: VerdictBannerProps) {
   const accent = VERDICT_ACCENTS[verdict] || VERDICT_ACCENTS.partial
@@ -136,41 +125,6 @@ export function VerdictBanner({
           </p>
         )}
       </div>
-
-      {keyCapture && (
-        <div className="border-t border-[var(--border)] bg-[var(--surface-elevated)]/45 px-5 py-3 flex flex-wrap items-center justify-between gap-3 no-print">
-          <button
-            type="button"
-            onClick={() => onOpenKeyCapture?.(keyCapture.captureIndex)}
-            className="flex items-center gap-3 min-w-0 flex-1 text-left group cursor-pointer"
-          >
-            <div className="h-10 w-16 rounded border border-[var(--border)] bg-[var(--surface)] overflow-hidden shrink-0">
-              <img
-                src={keyCapture.capture.screenshotUrl}
-                alt={`Preview of ${keyCapture.capture.title}`}
-                className="h-full w-full object-cover object-top group-hover:scale-[1.03] transition-transform"
-              />
-            </div>
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-[12.5px] font-medium text-[var(--text)] truncate">
-                {keyCapture.capture.title}
-              </p>
-              <p className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)] truncate">
-                Capture {keyCapture.captureIndex + 1} of {keyCapture.totalCaptures} ·{' '}
-                {keyCapture.capture.stepRef} · {keyCapture.capture.pagePath}
-              </p>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenKeyCapture?.(keyCapture.captureIndex)}
-            className="text-[12.5px] font-medium text-[var(--text)] hover:text-[var(--primary)] transition-colors shrink-0 cursor-pointer"
-          >
-            View screenshot →
-          </button>
-        </div>
-      )}
     </section>
   )
 }

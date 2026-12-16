@@ -110,7 +110,7 @@ export function ScreenshotLightbox({
       aria-modal="true"
       aria-label={current.title}
       onClick={onClose}
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/65 backdrop-blur-[2px] p-4 sm:p-6 no-print"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-[var(--overlay-bg)] backdrop-blur-[2px] p-4 sm:p-6 no-print print:hidden"
     >
       <div
         onClick={(event) => event.stopPropagation()}

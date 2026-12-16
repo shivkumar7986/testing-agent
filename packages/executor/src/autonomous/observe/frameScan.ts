@@ -3310,6 +3310,110 @@ export async function observeFrameElements(
             overlapCtrls.push({ el, r, label: lbl })
           }
         }
+        const TEXT_ENTRY_TYPES = new Set([
+          '',
+          'text',
+          'password',
+          'email',
+          'search',
+          'tel',
+          'url',
+          'number',
+          'date',
+        ])
+        const ADORNMENT_LABEL_RE =
+          /\b(show|hide|toggle|reveal|view|mask|unmask|visibility|eye|password|clear|reset|erase|search|find|calendar|date\s*picker|time\s*picker|clock|copy|paste|increment|decrement|step\s*(?:up|down))\b/i
+
+        const isTextEntryInput = (el: Element): boolean => {
+          if (el.tagName !== 'INPUT') return false
+          const t = (el.getAttribute('type') || 'text').trim().toLowerCase()
+          return TEXT_ENTRY_TYPES.has(t)
+        }
+
+        const isCompactToggleBtn = (el: Element): boolean => {
+          if (el.tagName === 'BUTTON') return true
+          if (el.tagName === 'INPUT') {
+            return (el.getAttribute('type') || '').trim().toLowerCase() === 'button'
+          }
+          return (el.getAttribute('role') || '').trim().toLowerCase() === 'button'
+        }
+
+        const sharesTightInputWrapper = (inpEl: Element, btnEl: Element, inpRect: DOMRect): boolean => {
+          let cur: Element | null = inpEl.parentElement
+          for (let depth = 0; depth < 3 && cur && cur !== overlapRoot && cur !== document.body; depth++) {
+            if (cur.contains(btnEl)) {
+              const st = window.getComputedStyle(cur)
+              const cls = typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''
+              const isWrapper =
+                st.position === 'relative' ||
+                st.display === 'flex' ||
+                st.display === 'inline-flex' ||
+                /\binput[-_]?(?:group|wrap|wrapper|box|field|container)\b/i.test(cls)
+              const wr = cur.getBoundingClientRect()
+              if (isWrapper && wr.height <= inpRect.height + 24 && wr.width <= inpRect.width + 64) {
+                return true
+              }
+              break
+            }
+            cur = cur.parentElement
+          }
+          return false
+        }
+
+        // Skip intentional inset input adornment buttons (e.g. "Show password") while preserving real control overlaps
+        const isInsetInputAdornmentPair = (
+          first: { el: Element; r: DOMRect; label: string },
+          second: { el: Element; r: DOMRect; label: string }
+        ): boolean => {
+          let inputItem: { el: Element; r: DOMRect; label: string } | null = null
+          let btnItem: { el: Element; r: DOMRect; label: string } | null = null
+          if (isTextEntryInput(first.el) && isCompactToggleBtn(second.el)) {
+            inputItem = first
+            btnItem = second
+          } else if (isTextEntryInput(second.el) && isCompactToggleBtn(first.el)) {
+            inputItem = second
+            btnItem = first
+          }
+          if (!inputItem || !btnItem) return false
+
+          const ir = inputItem.r
+          const br = btnItem.r
+          if (br.width > 56 || br.width > ir.width || br.height > ir.height + 10) return false
+
+          const verticallyAligned = br.top >= ir.top - 6 && br.bottom <= ir.bottom + 6
+          if (!verticallyAligned) return false
+
+          const flushLeftEdge =
+            br.left >= ir.left - 8 && br.left <= ir.left + 32 && br.right <= ir.right + 8
+          const flushRightEdge =
+            br.right <= ir.right + 8 && br.right >= ir.right - 32 && br.left >= ir.left - 8
+          const tightSharedWrapper =
+            sharesTightInputWrapper(inputItem.el, btnItem.el, ir) &&
+            br.left >= ir.left - 12 &&
+            br.right <= ir.right + 12
+          if (!flushLeftEdge && !flushRightEdge && !tightSharedWrapper) return false
+
+          const inpType = (inputItem.el.getAttribute('type') || 'text').trim().toLowerCase()
+          if (inpType === 'password' || inpType === 'search') return true
+
+          const btnVisibleText = norm(btnItem.el.textContent || '')
+          const btnAccessibleName = norm(
+            [
+              btnItem.el.getAttribute('aria-label') || '',
+              btnItem.el.getAttribute('title') || '',
+              (btnItem.el as HTMLInputElement).value || '',
+              btnVisibleText,
+            ].join(' ')
+          )
+          const hasIconChild = Boolean(
+            btnItem.el.querySelector('svg, i, img, [class*="icon" i], [class*="fa-" i], [class*="bi-" i]')
+          )
+          const isIconOrShortAdornment =
+            (btnVisibleText.length === 0 && (hasIconChild || btnAccessibleName.length === 0)) ||
+            (btnVisibleText.length <= 3 && !/[a-z0-9]{2,}/i.test(btnVisibleText))
+          return isIconOrShortAdornment || ADORNMENT_LABEL_RE.test(btnAccessibleName)
+        }
+
         let overlapCount = 0
         for (let i = 0; i < overlapCtrls.length && overlapCount < 3 && layoutIssues.length < 8; i++) {
           for (let j = i + 1; j < overlapCtrls.length && overlapCount < 3 && layoutIssues.length < 8; j++) {
@@ -3318,6 +3422,7 @@ export async function observeFrameElements(
             if (A.el.contains(B.el) || B.el.contains(A.el)) continue
             const lblA = A.el.closest('label')
             if (lblA && lblA === B.el.closest('label')) continue
+            if (isInsetInputAdornmentPair(A, B)) continue
             const overlapX = Math.min(A.r.right, B.r.right) - Math.max(A.r.left, B.r.left)
             const overlapY = Math.min(A.r.bottom, B.r.bottom) - Math.max(A.r.top, B.r.top)
             if (overlapX > 12 && overlapY > 12) {
