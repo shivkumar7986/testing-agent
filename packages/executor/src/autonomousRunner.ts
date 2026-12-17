@@ -104,6 +104,9 @@ import {
   stripOrRedirectRedundantEmailRefill,
 } from './runner/guardrails'
 import {
+  canTriggerZeroStepScrollFallback,
+  findOpenContentOrLayoutItem,
+  hasPageBlockingOutageOrChallenge,
   hasServerErrorFailedItem,
   reconcileFinishRequest,
   reconcileHonestItemStatuses,
@@ -132,6 +135,88 @@ export type {
   LaunchedSession,
 } from './runner/types'
 export { hasNonAuthPrimaryGoal, isAuthPrerequisiteSubmitStep } from './runner/authPrerequisiteGuard'
+
+// --- Runner Scroll & Error Helpers ---
+
+/** Records or clears main-document HTTP 5xx outage state from drained page telemetry. */
+function syncDocumentServerError(
+  obs: Observation,
+  prevPath: string | undefined,
+  state: ReturnType<typeof createRunnerLoopState>
+): void {
+  const docErr = obs.telemetry.failedRequests.find(
+    (r) => r.resourceType === 'document' && r.sameOrigin !== false && r.status >= 500
+  )
+  const currentPath = normalizeRoutePath(obs.url, obs.url)
+  if (docErr) {
+    state.documentServerError = {
+      method: docErr.method,
+      url: docErr.url,
+      path: currentPath,
+      status: docErr.status,
+    }
+    return
+  }
+  if (prevPath !== undefined && currentPath !== prevPath) {
+    state.documentServerError = undefined
+  }
+}
+
+/** Executes one bounded `scroll` down inspection step into `turn` when 0 steps ran on a healthy page. */
+async function performScrollFallbackIntoTurn(opts: {
+  page: Page
+  telemetry: TelemetryCollector
+  obs: Observation
+  baseUrl: string
+  vault: SecretVault
+  memory: RunMemory
+  state: ReturnType<typeof createRunnerLoopState>
+  turn: ReturnType<typeof createTurnActionState>
+  pendingNotes: string[]
+  onPointer?: AutonomousHooks['onPointer']
+  onFrame?: RunOptions['onFrame']
+}): Promise<AgentDecision | null> {
+  const { page, telemetry, obs, baseUrl, vault, memory, state, turn, pendingNotes, onPointer, onFrame } = opts
+  const targetItem = findOpenContentOrLayoutItem(memory.scope)
+  if (!targetItem) return null
+
+  state.autoScrollFallbackUsed = true
+  const scrollAction: AgentAction = { type: 'scroll', direction: 'down' }
+  if (!turn.preActionDrained) {
+    telemetry.drain()
+    turn.preActionDrained = true
+  }
+  if (!turn.feedbackPreSnapshot) {
+    turn.feedbackPreSnapshot = await startFeedbackCollector(page, { reset: true })
+    turn.feedbackCollectorPage = page
+  }
+
+  const startedAt = Date.now()
+  const res = await act(page, scrollAction, obs, baseUrl, vault, undefined, {
+    onPointer,
+    onFrame,
+  })
+  const endedAt = Date.now()
+  if (res.error || res.stale) return null
+
+  turn.executedActions.push(scrollAction)
+  turn.stepCaptures.push({ action: scrollAction, url: obs.url })
+  turn.actionSummaries.push(res.summary)
+  turn.lastActionStartedAt = startedAt
+  turn.lastActionEndedAt = endedAt
+  turn.lastActionSettled = Boolean(res.alreadySettled)
+  pendingNotes.push(
+    'Executed bounded scroll down inspection and captured below-the-fold DOM/screenshot. Review the updated observation, mark verified read-only content/layout items "passed", test any remaining interactive controls (search/filter/navigation/forms), and then call "finish".'
+  )
+  return {
+    thought: 'Scroll down to inspect below-the-fold content and capture screenshot.',
+    checklistItemId: targetItem.id,
+    actions: [scrollAction],
+    expect: { kind: 'state_toggles' },
+    itemUpdates: [],
+    reportedIssues: [],
+  }
+}
 
 // --- Main Flow ---
 
@@ -396,6 +481,7 @@ export async function runAutonomous(
       })
     }
 
+    syncDocumentServerError(obs, undefined, state)
     recordBrokenImages(obs)
     await recordSiteSignals(activePage)
 
@@ -583,6 +669,7 @@ export async function runAutonomous(
           msLeft: budget.msLeft(),
           hints: pendingHints,
           notes: stepNotes,
+          disallowFinish: state.disallowFinishNextTurn,
           screenshotBase64,
           model: opts.model,
           routing: opts.config.routing,
@@ -608,6 +695,7 @@ export async function runAutonomous(
         continue
       }
       llmFailures = 0
+      state.disallowFinishNextTurn = false
       pendingHints = []
       pendingNotes = []
 
@@ -617,11 +705,13 @@ export async function runAutonomous(
       budget.addStep()
       stepIndex++
 
-      const decision: AgentDecision = {
+      let decision: AgentDecision = {
         ...llmRes.data,
         itemUpdates: llmRes.data.itemUpdates ?? [],
         reportedIssues: llmRes.data.reportedIssues ?? [],
       }
+      const turn = createTurnActionState()
+      let skipActionBatch = false
 
       retargetPostLoginAuthItem(decision, obs, memory, auth)
 
@@ -644,6 +734,7 @@ export async function runAutonomous(
           decision,
           obs,
           stepId,
+          recordedStepsCount: recordedSteps.length,
           currentFormContainerSig,
           lockedClickIds,
           isRegistrationGoal,
@@ -657,13 +748,39 @@ export async function runAutonomous(
           pendingNotes,
         })
         if (finishReconcile.rejected) {
-          // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
-          await hooks.onChecklist?.(memory.scope)
-          await hooks.onBudget?.(budget.snapshot())
-          stepIndex--
-          continue
-        }
-        const { hasSiteServerError, hadForceBlockedItems } = finishReconcile
+          if (finishReconcile.triggerScrollFallback) {
+            const fallbackDecision = await performScrollFallbackIntoTurn({
+              page: activePage,
+              telemetry: activeTelemetry,
+              obs,
+              baseUrl: opts.policy.baseUrl,
+              vault: opts.vault,
+              memory,
+              state,
+              turn,
+              pendingNotes,
+              onPointer: hooks.onPointer,
+              onFrame: opts.onFrame,
+            })
+            if (fallbackDecision) {
+              decision = fallbackDecision
+              skipActionBatch = true
+            } else {
+              await hooks.onChecklist?.(memory.scope)
+              await hooks.onBudget?.(budget.snapshot())
+              stepIndex--
+              continue
+            }
+          } else {
+            state.disallowFinishNextTurn = Boolean(finishReconcile.disallowFinishNextTurn)
+            // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
+            await hooks.onChecklist?.(memory.scope)
+            await hooks.onBudget?.(budget.snapshot())
+            stepIndex--
+            continue
+          }
+        } else {
+          const { hasSiteServerError, hadForceBlockedItems } = finishReconcile
 
         emitStepThought()
         const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
@@ -730,12 +847,13 @@ export async function runAutonomous(
         })
         await hooks.onChecklist?.(memory.scope)
         await hooks.onBudget?.(budget.snapshot())
-        reason = hasSiteServerError
-          ? 'blocked_by_site_error'
-          : hadForceBlockedItems
-            ? 'finished_with_open_items'
-            : 'goal_complete'
-        break
+          reason = hasSiteServerError
+            ? 'blocked_by_site_error'
+            : hadForceBlockedItems
+              ? 'finished_with_open_items'
+              : 'goal_complete'
+          break
+        }
       }
 
       const selectedItem = memory.item(decision.checklistItemId)
@@ -750,20 +868,21 @@ export async function runAutonomous(
         )
       }
 
-      const turn = createTurnActionState()
       const currentObs = obs
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath =
         currentObs.pathname.split('?')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
 
-      await stripOrRedirectRedundantEmailRefill({
-        page: activePage,
-        currentObs,
-        decision,
-        memory,
-        state,
-        pendingNotes,
-      })
+      if (!skipActionBatch) {
+        await stripOrRedirectRedundantEmailRefill({
+          page: activePage,
+          currentObs,
+          decision,
+          memory,
+          state,
+          pendingNotes,
+        })
+      }
 
       const barrierNote = (idx: number, why: string) => {
         if (idx < decision.actions.length - 1) {
@@ -781,7 +900,8 @@ export async function runAutonomous(
       // 3d. Execute planned action batch (guardrails, policy/approval gates, secrets, act())
       emitStepThought()
 
-      for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
+      if (!skipActionBatch) {
+        for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
         let action: AgentAction = decision.actions[actionIdx]
         if (action.type === 'request_credentials') {
           if (action.purpose === 'registration') {
@@ -1076,6 +1196,31 @@ export async function runAutonomous(
           pendingNotes,
         })
         if (shouldPauseBatch) break
+        }
+      }
+
+      // Belt-and-suspenders: if a post-rejection retry still yielded 0 executed actions on a healthy page, run one bounded scroll
+      if (
+        turn.executedActions.length === 0 &&
+        state.finishRejections >= 1 &&
+        canTriggerZeroStepScrollFallback(currentObs, memory, state, recordedSteps.length)
+      ) {
+        const fallbackDecision = await performScrollFallbackIntoTurn({
+          page: activePage,
+          telemetry: activeTelemetry,
+          obs: currentObs,
+          baseUrl: opts.policy.baseUrl,
+          vault: opts.vault,
+          memory,
+          state,
+          turn,
+          pendingNotes,
+          onPointer: hooks.onPointer,
+          onFrame: opts.onFrame,
+        })
+        if (fallbackDecision) {
+          decision = fallbackDecision
+        }
       }
 
       if (turn.executedActions.length === 0 && turn.skippedLabels.length > 0) {
@@ -1088,6 +1233,7 @@ export async function runAutonomous(
         skipSettle: turn.lastActionSettled,
         expandRegion: state.expandRegionForNextObs,
       })
+      syncDocumentServerError(post, normalizeRoutePath(obs.url, obs.url), state)
       const postFeedback = await collectFeedback(activePage)
       const rawCapturedFeedback: CapturedFeedbackEvent[] = turn.feedbackPreSnapshot
         ? await collectFeedbackEvents(activePage, turn.feedbackPreSnapshot, obs.alerts)
@@ -1518,7 +1664,8 @@ export async function runAutonomous(
           verify.verdict !== 'met' ||
           stepHasFinding ||
           hasErrorMutatingReq ||
-          isMainEvent
+          isMainEvent ||
+          turn.executedActions.some((a) => a.type === 'scroll')
 
       let screenshotPath: string | undefined = undefined
       if (shouldCaptureStepScreenshot) {
@@ -1607,6 +1754,10 @@ export async function runAutonomous(
               (turn.attemptedOtpSubmitInTurn && !isOtpPromptVisible(post).visible)
           ),
           internal: turn.executedActions.length === 0,
+          pageHealthy:
+            !post.mainContent?.isEmpty &&
+            !postVisibleValidationErr &&
+            !hasPageBlockingOutageOrChallenge(post, state),
           ...(isMultiStepFormRun
             ? {
                 maxFormSteps: Math.max(

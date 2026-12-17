@@ -28,6 +28,7 @@ import {
   POSITIVE_VERIFY_CLAIM_RE,
   SERVER_ERROR_CHECK_RE,
   SERVER_ERROR_RE,
+  SERVER_OUTAGE_PAGE_RE,
   TITLE_STOP_WORDS,
   type ItemReachState,
   type ItemServerError,
@@ -127,6 +128,59 @@ export function hasPassiveContentEvidenceOnPage(
   return { matched: true, matchedValue }
 }
 
+/** Returns true when the current page has a genuine HTTP 5xx outage or anti-bot challenge blocker. */
+export function hasPageBlockingOutageOrChallenge(
+  obs: Observation,
+  state: Pick<RunnerLoopState, 'documentServerError' | 'findingsByStepId'>
+): boolean {
+  if (obs.challenge?.detected) return true
+  const currentPath = normalizeRoutePath(obs.url, obs.url)
+  if (state.documentServerError && state.documentServerError.path === currentPath) {
+    return true
+  }
+  if (SERVER_OUTAGE_PAGE_RE.test(`${obs.title} ${obs.headings.slice(0, 2).join(' ')}`)) {
+    return true
+  }
+  const hasLowContent = Boolean(obs.mainContent?.isEmpty || obs.elements.length <= 5)
+  if (hasLowContent) {
+    const initFindings = state.findingsByStepId.get('init') ?? []
+    if (
+      initFindings.some(
+        (f) =>
+          (f.request && f.request.status >= 500 && f.request.status <= 599) ||
+          SERVER_OUTAGE_PAGE_RE.test(`${f.title} ${f.detail}`)
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Finds the first open (`pending` or `in_progress`) content or layout checklist item. */
+export function findOpenContentOrLayoutItem(
+  scope: TestScope
+): TestScope['items'][number] | undefined {
+  return scope.items.find(
+    (item) =>
+      (item.status === 'pending' || item.status === 'in_progress') &&
+      (inferItemKind(item) === 'content' || item.area === 'layout')
+  )
+}
+
+/** Returns true when a healthy page at 0 recorded steps can run the single bounded scroll inspection fallback. */
+export function canTriggerZeroStepScrollFallback(
+  obs: Observation,
+  memory: RunMemory,
+  state: Pick<RunnerLoopState, 'autoScrollFallbackUsed' | 'documentServerError' | 'findingsByStepId'>,
+  recordedStepsCount: number
+): boolean {
+  if (recordedStepsCount > 0 || state.autoScrollFallbackUsed) return false
+  if (obs.mainContent?.isEmpty) return false
+  if (hasPageBlockingOutageOrChallenge(obs, state)) return false
+  return Boolean(findOpenContentOrLayoutItem(memory.scope))
+}
+
 /** Formats an actionable per-item reason explaining why an open checklist item blocked `finish`. */
 export function describeOpenItemForFinishRejection(
   item: TestScope['items'][number],
@@ -137,26 +191,35 @@ export function describeOpenItemForFinishRejection(
 ): string {
   const kind = inferItemKind(item)
   const evidenceCount = item.evidenceStepIds?.length ?? 0
+  const itemTag = `${item.id} [kind=${kind}, area=${item.area}] ("${item.title}")`
   if (reach.stats?.lastBlockedReason) {
-    return `${item.id} (${item.title}) was blocked (${reach.stats.lastBlockedReason}) — try an alternate route/control or mark it "blocked" with that reason before calling finish`
+    return `${itemTag} was blocked (${reach.stats.lastBlockedReason}) — try an alternate route/control or mark it "blocked" with that reason before calling finish`
   }
   if (reach.allAttributedNonMet) {
     const detail = reach.stats?.lastNonMetDetail || 'last attributed step was not met'
-    return `${item.id} (${item.title}) has no passing step yet (${detail}) — retry/verify it or mark it "failed"/"blocked" with that reason before calling finish`
+    return `${itemTag} has no passing step yet (${detail}) — retry/verify it or mark it "failed"/"blocked" with that reason before calling finish`
   }
-  if (kind === 'content' && evidenceCount === 0) {
-    return `${item.id} (${item.title}) has no verified evidence on the current page yet — navigate/scroll to confirm it or update its status before calling finish`
+  if (kind === 'content' && item.area !== 'search_filter_sort' && item.area !== 'pagination' && item.area !== 'tabs_accordions' && item.area !== 'overlays' && evidenceCount === 0) {
+    return `${itemTag} has no executed page inspection yet — run { "type": "scroll", "direction": "down" } to inspect below-the-fold sections/listings and capture a screenshot before marking it "passed"`
+  }
+  if (
+    kind === 'navigation' ||
+    item.area === 'search_filter_sort' ||
+    item.area === 'pagination' ||
+    item.area === 'tabs_accordions'
+  ) {
+    return `${itemTag} requires interaction evidence — focus/fill search, select filter, or click a category/nav/pagination control to verify interactivity before marking it "passed"`
   }
   if (kind === 'form_submit') {
-    return `${item.id} (${item.title}) has not been submitted and verified yet — complete submission or mark it "failed"/"blocked" before calling finish`
+    return `${itemTag} has not been submitted and verified yet — complete form submission or mark it "failed"/"blocked" before calling finish`
   }
   if (kind === 'form_validation') {
-    return `${item.id} (${item.title}) has no completed validation check yet — run standardChecks or trigger validation feedback before calling finish`
+    return `${itemTag} has no completed validation check yet — run standardChecks or trigger validation feedback before calling finish`
   }
   if (evidenceCount === 0) {
-    return `${item.id} (${item.title}) has not been attempted yet — take a concrete action to verify it or mark it "blocked"/"skipped" with a reason before calling finish`
+    return `${itemTag} has not been attempted yet — execute a concrete browser action to verify it or mark it "blocked"/"skipped" with a reason before calling finish`
   }
-  return `${item.id} (${item.title}) is still ${item.status} without a confirmed pass — verify it or update its status before calling finish`
+  return `${itemTag} is still ${item.status} without a confirmed pass — verify it or update its status before calling finish`
 }
 
 // --- Honest Status & Server-Error Checks ---
@@ -275,7 +338,8 @@ export function getItemReachState(
   currentPathAtFinish: string,
   finishVisibleErr: string | null | undefined,
   memory: RunMemory,
-  state: Pick<RunnerLoopState, 'stepOutcomeById' | 'itemStepStats'>
+  state: Pick<RunnerLoopState, 'stepOutcomeById' | 'itemStepStats' | 'lastMetStepByPath'>,
+  hasBlockingOutage = false
 ): ItemReachState {
   const evidenceIds = item.evidenceStepIds ?? []
   const lastSid = evidenceIds[evidenceIds.length - 1]
@@ -318,23 +382,30 @@ export function getItemReachState(
     memory.scope.items
       .slice(0, itemIdxForReach)
       .some((it) => inferItemKind(it) === 'form_submit')
+  const pageHealthyForInspection =
+    !obs.mainContent?.isEmpty && !finishVisibleErr && !hasBlockingOutage
+  const inspectionStepId = pageHealthyForInspection
+    ? state.lastMetStepByPath.get(currentPathAtFinish)
+    : undefined
   const contentPageReached =
     isPassiveReadOnlyContent &&
-    !finishVisibleErr &&
+    pageHealthyForInspection &&
     !hasOwnNonMet &&
     (hasOwnMet ||
       delayedNavLanded ||
       (evidenceIds.length === 0 &&
         !hasPrecedingFormSubmit &&
-        memory.scope.items.some(
-          (other) =>
-            other.id !== item.id &&
-            other.status === 'passed' &&
-            (inferItemKind(other) === 'navigation' || inferItemKind(other) === 'auth')
-        )))
+        (Boolean(inspectionStepId) ||
+          memory.scope.items.some(
+            (other) =>
+              other.id !== item.id &&
+              other.status === 'passed' &&
+              (inferItemKind(other) === 'navigation' || inferItemKind(other) === 'auth')
+          ))))
   return {
     lastSid,
     lastOutcome,
+    inspectionStepId,
     latestStepPassed,
     delayedNavLanded,
     allAttributedNonMet,
@@ -376,7 +447,7 @@ export function hasServerErrorFailedItem(
 // --- Finish Request Reconciliation ---
 
 export type FinishReconcileResult =
-  | { rejected: true }
+  | { rejected: true; disallowFinishNextTurn: boolean; triggerScrollFallback?: boolean }
   | { rejected: false; hasSiteServerError: boolean; hadForceBlockedItems: boolean }
 
 /** Evaluates premature-finish guards, applies item updates, verifies passive DOM evidence, and reconciles open items. */
@@ -385,6 +456,7 @@ export function reconcileFinishRequest(opts: {
   decision: AgentDecision
   obs: Observation
   stepId: string
+  recordedStepsCount: number
   currentFormContainerSig?: string
   lockedClickIds: Set<string>
   isRegistrationGoal: boolean
@@ -402,6 +474,7 @@ export function reconcileFinishRequest(opts: {
     decision,
     obs,
     stepId,
+    recordedStepsCount,
     currentFormContainerSig,
     lockedClickIds,
     isRegistrationGoal,
@@ -415,6 +488,7 @@ export function reconcileFinishRequest(opts: {
     pendingNotes,
   } = opts
 
+  const hasOutageOrChallenge = hasPageBlockingOutageOrChallenge(obs, state)
   const finishSummaryRaw = finishAction.type === 'finish' ? finishAction.summary || '' : ''
   const claimsRegSuccess =
     (/\b(regist(?:er(?:ed)?|ration)|account\s+created|sign(?:ed)?\s*up|submitted|completed|success(?:fully)?)\b/i.test(
@@ -448,6 +522,7 @@ export function reconcileFinishRequest(opts: {
     )
   })
   if (
+    !hasOutageOrChallenge &&
     isRegistrationGoal &&
     !state.registrationSubmitted &&
     state.prematureRegFinishRejections < 1 &&
@@ -459,7 +534,7 @@ export function reconcileFinishRequest(opts: {
     pendingNotes.push(
       'Registration has NOT been submitted yet ("Register" was never clicked). Do NOT finish yet — click "Preview" (if on edit form) and then click "Register" to actually submit.'
     )
-    return { rejected: true }
+    return { rejected: true, disallowFinishNextTurn: true }
   }
 
   const alreadyAppliedVisible =
@@ -493,6 +568,7 @@ export function reconcileFinishRequest(opts: {
       return !update || update.status === 'passed'
     })
   if (
+    !hasOutageOrChallenge &&
     state.pendingPrimaryWorkflowAfterAuth &&
     budget.stepsLeft() > 0 &&
     state.authPrereqFinishRejections < 2 &&
@@ -510,7 +586,7 @@ export function reconcileFinishRequest(opts: {
     if (!pendingNotes.includes(AUTH_PREREQUISITE_PENDING_NOTE)) {
       pendingNotes.push(AUTH_PREREQUISITE_PENDING_NOTE)
     }
-    return { rejected: true }
+    return { rejected: true, disallowFinishNextTurn: true }
   }
 
   const openSubmitItem = memory.scope.items.find(
@@ -526,6 +602,7 @@ export function reconcileFinishRequest(opts: {
   )
   const previewClickedWithoutFinalSubmit = state.clickedPreviewInRun && !state.clickedFinalSubmitInRun
   if (
+    !hasOutageOrChallenge &&
     state.prematureSubmitNudges < 2 &&
     openSubmitItem &&
     !memory.hasSubmittedForm &&
@@ -535,10 +612,11 @@ export function reconcileFinishRequest(opts: {
     pendingNotes.push(
       `Cannot finish yet: "${openSubmitItem.title}" has not been submitted. A Preview screen showing entered details is NOT a confirmation. Scroll down if needed and click the final "Register" / "Submit" button.`
     )
-    return { rejected: true }
+    return { rejected: true, disallowFinishNextTurn: true }
   }
 
   if (
+    !hasOutageOrChallenge &&
     isCompleteProfileGoal &&
     obs.dialogs.length === 0 &&
     budget.stepsLeft() >= 6 &&
@@ -561,7 +639,7 @@ export function reconcileFinishRequest(opts: {
       pendingNotes.push(
         `Profile is still incomplete — ${remainingGaps.length} empty section(s) remain untouched: [${gapList}]. Open and fill/upload them one by one (click the trigger, complete the modal/inline fields, and click Add/Save) before calling finish.`
       )
-      return { rejected: true }
+      return { rejected: true, disallowFinishNextTurn: true }
     }
   }
 
@@ -581,7 +659,11 @@ export function reconcileFinishRequest(opts: {
       })
     : decision.itemUpdates
   const updateRejections: string[] = []
-  memory.applyItemUpdates(eligibleItemUpdates, updateRejections, currentFormContainerSig)
+  const pageHealthyForUpdates = !obs.mainContent?.isEmpty && !finishVisibleErr && !hasOutageOrChallenge
+  memory.applyItemUpdates(eligibleItemUpdates, updateRejections, currentFormContainerSig, {
+    currentUrl: obs.url,
+    pageHealthy: pageHealthyForUpdates,
+  })
 
   const acceptedPassItemIds = new Set<string>()
   // Reconcile open read-only `content` items when a prior form_submit succeeded and DOM proof is visible now
@@ -603,7 +685,15 @@ export function reconcileFinishRequest(opts: {
     for (let idx = 0; idx < memory.scope.items.length; idx++) {
       const item = memory.scope.items[idx]
       if (item.status !== 'pending' && item.status !== 'in_progress') continue
-      const reach = getItemReachState(item, obs, currentPathAtFinish, finishVisibleErr, memory, state)
+      const reach = getItemReachState(
+        item,
+        obs,
+        currentPathAtFinish,
+        finishVisibleErr,
+        memory,
+        state,
+        hasOutageOrChallenge
+      )
       const passiveCheck = hasPassiveContentEvidenceOnPage({
         item,
         itemIndex: idx,
@@ -634,7 +724,15 @@ export function reconcileFinishRequest(opts: {
     if (u.status !== 'passed') continue
     const item = memory.item(u.itemId)
     if (!item || (item.status !== 'pending' && item.status !== 'in_progress')) continue
-    const reach = getItemReachState(item, obs, currentPathAtFinish, finishVisibleErr, memory, state)
+    const reach = getItemReachState(
+      item,
+      obs,
+      currentPathAtFinish,
+      finishVisibleErr,
+      memory,
+      state,
+      hasOutageOrChallenge
+    )
     if (reach.allAttributedNonMet) continue
     if (alreadyAppliedVisible && reach.isMutatingSubmission) continue
     if (
@@ -651,8 +749,10 @@ export function reconcileFinishRequest(opts: {
       !finishVisibleErr &&
       (!reach.isMutatingSubmission || memory.hasSubmittedForm)
     if (reach.latestStepPassed || reach.contentPageReached || allowDelayedPass) {
+      const passStepId =
+        reach.lastSid && reach.latestStepPassed ? reach.lastSid : reach.inspectionStepId
       memory.transition(item.id, 'passed', {
-        ...(reach.lastSid && reach.latestStepPassed ? { stepId: reach.lastSid } : {}),
+        ...(passStepId ? { stepId: passStepId } : {}),
         reason: u.note || reach.lastOutcome?.detail || 'Verified on reached view',
         force: true,
       })
@@ -667,20 +767,41 @@ export function reconcileFinishRequest(opts: {
   const open = memory.scope.items.filter(
     (i) => i.status === 'pending' || i.status === 'in_progress'
   )
-  if (open.length && state.finishRejections < 2 && budget.stepsLeft() > 1) {
-    state.finishRejections++
-    const openDetails = open.map((item) =>
-      describeOpenItemForFinishRejection(
-        item,
-        getItemReachState(item, obs, currentPathAtFinish, finishVisibleErr, memory, state)
+  if (open.length && !hasOutageOrChallenge) {
+    if (state.finishRejections < 2 && budget.stepsLeft() > 1) {
+      state.finishRejections++
+      const openDetails = open.map((item) =>
+        describeOpenItemForFinishRejection(
+          item,
+          getItemReachState(
+            item,
+            obs,
+            currentPathAtFinish,
+            finishVisibleErr,
+            memory,
+            state,
+            hasOutageOrChallenge
+          )
+        )
       )
-    )
-    const extra = remainingRejections.length
-      ? ` Rejected updates: ${remainingRejections.join(' ')}`
-      : ''
-    const msg = `FINISH REJECTED (do NOT call "finish" again until resolved): ${open.length} open item(s) remain — ${openDetails.join('; ')}.${extra} Take a concrete action now instead of repeating finish.`
-    pendingNotes.push(msg)
-    return { rejected: true }
+      const extra = remainingRejections.length
+        ? ` Rejected updates: ${remainingRejections.join(' ')}`
+        : ''
+      const zeroStepsLead =
+        recordedStepsCount === 0
+          ? 'FINISH REJECTED (0 browser actions executed; "finish" is disabled on the next turn):'
+          : 'FINISH REJECTED ("finish" is disabled on the next turn until resolved):'
+      pendingNotes.push(
+        `${zeroStepsLead} ${open.length} open item(s) still require executed verification — ${openDetails.join('; ')}.${extra} Execute a concrete browser action now instead of calling finish.`
+      )
+      return { rejected: true, disallowFinishNextTurn: true }
+    }
+    if (
+      canTriggerZeroStepScrollFallback(obs, memory, state, recordedStepsCount) &&
+      budget.stepsLeft() >= 1
+    ) {
+      return { rejected: true, disallowFinishNextTurn: false, triggerScrollFallback: true }
+    }
   }
 
   const serverErrorByItemId = new Map<string, ItemServerError>()
@@ -715,9 +836,35 @@ export function reconcileFinishRequest(opts: {
       continue
     }
 
+    if (state.documentServerError && state.documentServerError.path === currentPathAtFinish) {
+      hasSiteServerError = true
+      memory.transition(i.id, 'failed', {
+        reason: `Server error: ${state.documentServerError.method} ${state.documentServerError.path} returned HTTP ${state.documentServerError.status}`,
+        force: true,
+      })
+      continue
+    }
+
+    if (obs.challenge?.detected) {
+      hadForceBlockedItems = true
+      memory.transition(i.id, 'blocked', {
+        reason: `Blocked by ${obs.challenge.kind} challenge: ${obs.challenge.detail}`,
+        force: true,
+      })
+      continue
+    }
+
     const currentIdx = memory.scope.items.findIndex((item) => item.id === i.id)
     const evidenceIds = i.evidenceStepIds ?? []
-    const reach = getItemReachState(i, obs, currentPathAtFinish, finishVisibleErr, memory, state)
+    const reach = getItemReachState(
+      i,
+      obs,
+      currentPathAtFinish,
+      finishVisibleErr,
+      memory,
+      state,
+      hasOutageOrChallenge
+    )
     const awaitingPostAuthTargetSubmit =
       state.pendingPrimaryWorkflowAfterAuth &&
       isMutatingSubmission &&
@@ -807,8 +954,10 @@ export function reconcileFinishRequest(opts: {
         reach.contentPageReached ||
         (reach.isNavOrContent && reach.delayedNavLanded && !finishVisibleErr))
     ) {
+      const passStepId =
+        reach.lastSid && reach.latestStepPassed ? reach.lastSid : reach.inspectionStepId
       memory.transition(i.id, 'passed', {
-        ...(reach.lastSid && reach.latestStepPassed ? { stepId: reach.lastSid } : {}),
+        ...(passStepId ? { stepId: passStepId } : {}),
         reason:
           (reach.latestStepPassed ? reach.lastOutcome?.detail : undefined) ||
           'Verified on reached page/view',
@@ -835,6 +984,17 @@ export function reconcileFinishRequest(opts: {
   }
 
   if (reconcileHonestItemStatuses(memory, state, goal)) {
+    hadForceBlockedItems = true
+  }
+  if (
+    hasServerErrorFailedItem(memory.scope, state) ||
+    (state.documentServerError &&
+      state.documentServerError.path === currentPathAtFinish &&
+      memory.scope.items.some((i) => i.status === 'failed' || i.status === 'blocked'))
+  ) {
+    hasSiteServerError = true
+  }
+  if (obs.challenge?.detected && memory.scope.items.some((i) => i.status === 'blocked')) {
     hadForceBlockedItems = true
   }
 

@@ -51,7 +51,17 @@ const LEGACY_FORM_SUBMIT_RE =
 const EXPLICIT_UPLOAD_REQ_RE =
   /\b(?:upload(?:ed|ing)?|attach(?:ed|ing)?)\s+(?:an?\s+|the\s+|new\s+|at\s+least\s+\d+\s+)?(?:image|photo|picture|avatar|thumbnail|cover|banner|file|pdf|resume|document)s?\b|\b(?:with|and)\s+(?:an?\s+)?uploaded\s+(?:image|photo|picture|file|pdf|resume|document)\b/i
 const INTERACTIVE_ACTION_ITEM_RE =
-  /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site))\b/i
+  /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site)|click(?:ing)?\s+(?:on\s+)?(?:a|the|each|any)|interact(?:ing|ive)?\s+with|paginat\w*|dropdown|toggle)\b/i
+
+/** Normalizes a URL or path to a lowercase trailing-slash-stripped route path for same-page evidence matching. */
+function normalizeStepRoute(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl)
+    return u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+  } catch {
+    return rawUrl.split('?')[0].split('#')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+  }
+}
 
 /** Builds a canonical `pathname|scope` key for tracking per-form validation and submission state. */
 export function buildContainerSig(
@@ -147,7 +157,13 @@ export class RunMemory {
   private readonly unclearStepIds = new Set<string>()
   private readonly stepOutcomes = new Map<
     string,
-    { verdict: 'met' | 'not_met' | 'unclear'; detail: string; isNavOrAuth: boolean }
+    {
+      verdict: 'met' | 'not_met' | 'unclear'
+      detail: string
+      isNavOrAuth: boolean
+      url?: string
+      isPageInspection?: boolean
+    }
   >()
   private readonly zeroChangeAttempts = new Map<string, number>()
   private readonly itemFailureCounts = new Map<string, number>()
@@ -500,6 +516,7 @@ export class RunMemory {
       failedAction?: AgentAction
       isNavOrAuthStep?: boolean
       internal?: boolean
+      pageHealthy?: boolean
     }
   ) {
     const isInternal = Boolean(opts?.internal)
@@ -573,10 +590,13 @@ export class RunMemory {
     const isNavOrAuth = Boolean(
       opts?.isNavOrAuthStep || actions.some((a) => a.type === 'navigate' || a.type === 'goBack')
     )
+    const isPageInspection = Boolean(!isInternal && verdict === 'met' && actions.length > 0)
     this.stepOutcomes.set(stepId, {
       verdict,
       detail: opts?.detail || opts?.diff || decision.thought,
       isNavOrAuth,
+      url,
+      isPageInspection,
     })
 
     if (decision.checklistItemId) {
@@ -633,7 +653,10 @@ export class RunMemory {
 
     const accepted = opts?.skipItemUpdates
       ? 0
-      : this.applyItemUpdates(decision.itemUpdates, opts?.rejectionNotes, opts?.activeFormContainerSig)
+      : this.applyItemUpdates(decision.itemUpdates, opts?.rejectionNotes, opts?.activeFormContainerSig, {
+          currentUrl: url,
+          pageHealthy: opts?.pageHealthy,
+        })
     const metAction =
       verdict === 'met' && actions.some((a) => a.type !== 'scroll' && a.type !== 'hover')
     const madeProgress = isNewState || accepted > 0 || metAction
@@ -664,7 +687,8 @@ export class RunMemory {
   applyItemUpdates(
     updates: AgentDecision['itemUpdates'],
     rejectionNotes: string[] = [],
-    activeFormContainerSig?: string
+    activeFormContainerSig?: string,
+    ctx?: { currentUrl?: string; pageHealthy?: boolean }
   ): number {
     let accepted = 0
     for (const u of updates) {
@@ -706,6 +730,28 @@ export class RunMemory {
           if (latestNavOrAuthId) {
             item.evidenceStepIds.push(latestNavOrAuthId)
             lastStepId = latestNavOrAuthId
+          } else if (itemKind === 'content' && ctx?.pageHealthy && ctx.currentUrl) {
+            // Allow read-only content checks on a healthy page to adopt a passing inspection step (e.g. scroll) on the same route
+            const itemIdx = this.scope.items.findIndex((it) => it.id === item.id)
+            const hasPrecedingFormSubmit =
+              itemIdx > 0 &&
+              this.scope.items.slice(0, itemIdx).some((it) => inferItemKind(it) === 'form_submit')
+            if (!hasPrecedingFormSubmit) {
+              const targetRoute = normalizeStepRoute(ctx.currentUrl)
+              const latestInspectionId = Array.from(this.passedStepIds).reduce<string | undefined>(
+                (best, id) => {
+                  const outcome = this.stepOutcomes.get(id)
+                  if (!outcome?.isPageInspection || !outcome.url) return best
+                  if (normalizeStepRoute(outcome.url) !== targetRoute) return best
+                  return !best || stepNumericIndex(id) >= stepNumericIndex(best) ? id : best
+                },
+                undefined
+              )
+              if (latestInspectionId) {
+                item.evidenceStepIds.push(latestInspectionId)
+                lastStepId = latestInspectionId
+              }
+            }
           }
         }
 

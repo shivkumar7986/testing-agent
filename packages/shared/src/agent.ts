@@ -137,27 +137,29 @@ export const AgentDecision = z.object({
 })
 export type AgentDecision = z.infer<typeof AgentDecision>
 
+// Browser-only action types excluding `finish`, used when a retry turn must execute a concrete action
+export const NON_FINISH_ACTION_TYPES = [
+  'click',
+  'fill',
+  'select',
+  'check',
+  'upload',
+  'hover',
+  'press',
+  'scroll',
+  'wait',
+  'navigate',
+  'goBack',
+  'standardChecks',
+  'listMore',
+  'request_credentials',
+  'request_otp',
+] as const
+
 // Flat wire representation of AgentAction for structured LLM JSON schemas (e.g. Gemini
 // responseJsonSchema) that do not support discriminatedUnion natively
 export const AgentActionWire = z.object({
-  type: z.enum([
-    'click',
-    'fill',
-    'select',
-    'check',
-    'upload',
-    'hover',
-    'press',
-    'scroll',
-    'wait',
-    'navigate',
-    'goBack',
-    'standardChecks',
-    'listMore',
-    'finish',
-    'request_credentials',
-    'request_otp',
-  ]),
+  type: z.enum([...NON_FINISH_ACTION_TYPES, 'finish']),
   region: z.enum(['main', 'sidebar']).optional(),
   agentId: z.string().optional(),
   value: z.string().optional(),
@@ -177,9 +179,23 @@ export const AgentActionWire = z.object({
   length: z.number().int().optional(),
 })
 
+export const AgentActionNoFinishWire = AgentActionWire.extend({
+  type: z.enum(NON_FINISH_ACTION_TYPES),
+})
+
 // Wire-format decision schema parsed into strict AgentDecision after LLM generation
 export const AgentDecisionWire = AgentDecision.extend({
   actions: z.array(AgentActionWire).min(1).max(8),
+})
+
+// Strict and wire schemas disallowing `finish` immediately after a premature-finish rejection
+export const AgentDecisionNoFinish = AgentDecision.refine(
+  (decision) => !decision.actions.some((action) => action.type === 'finish'),
+  { message: 'finish is disallowed on this turn; execute a concrete browser action instead' }
+)
+
+export const AgentDecisionNoFinishWire = AgentDecision.extend({
+  actions: z.array(AgentActionNoFinishWire).min(1).max(8),
 })
 
 export const Finding = z.object({

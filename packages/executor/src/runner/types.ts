@@ -185,6 +185,7 @@ export interface ItemServerError {
 export interface ItemReachState {
   lastSid?: string
   lastOutcome?: StepOutcomeRecord
+  inspectionStepId?: string
   latestStepPassed: boolean
   delayedNavLanded: boolean
   allAttributedNonMet: boolean
@@ -236,6 +237,14 @@ export interface RunnerLoopState {
   runDemoHandle: string
   runDemoEmail: string
   finishRejections: number
+  disallowFinishNextTurn: boolean
+  autoScrollFallbackUsed: boolean
+  documentServerError?: {
+    method: string
+    url: string
+    path: string
+    status: number
+  }
   prematureSubmitNudges: number
   prematureRegFinishRejections: number
   nudgedValidationFormKey: string
@@ -324,7 +333,7 @@ export const INTERACTIVE_CONTENT_TITLE_RE =
   /\b(sort|filter|search|paginat\w*|per[- ]?page|tabs?|accordions?|modal|dialog|edit|update)\b/i
 
 export const INTERACTIVE_OR_FRONTEND_ITEM_RE =
-  /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site))\b/i
+  /\b(public|front[- ]?end|live\s+(?:site|page|post|blog|view)|preview|sort|filter|search|upload|delete|remove|create|add|edit|view\s+(?:post|page|blog|live|site)|click(?:ing)?\s+(?:on\s+)?(?:a|the|each|any)|interact(?:ing|ive)?\s+with|paginat\w*|dropdown|toggle)\b/i
 
 export const POSITIVE_VERIFY_CLAIM_RE =
   /\b(verif(?:y|ied|ying)|confirm(?:ed|ing)?|appear(?:s|ed|ing)?|visible|displayed|listed|shown|present|persisted|found)\b/i
@@ -333,10 +342,13 @@ export const NEGATIVE_VERIFY_CLAIM_RE =
   /\b(not\s+(?:found|visible|displayed|present|appear(?:ing)?|verified)|could\s+not\s+(?:find|verify|confirm)|unable\s+to\s+(?:find|verify|confirm)|missing\s+from|did\s+not\s+appear|failed\s+to\s+(?:appear|verify)|never\s+appeared)\b/i
 
 export const SERVER_ERROR_RE =
-  /something went wrong|server error|internal error|\b500\b|\b502\b|\b503\b/i
+  /something went wrong|server error|internal error|insufficient storage|\b500\b|\b502\b|\b503\b|\b507\b/i
 
 export const SERVER_ERROR_CHECK_RE =
-  /something went wrong|server error|internal(?:\s+server)?\s+error|\bhttp\s+5\d{2}\b|\b(?:500|502|503|504)\b/i
+  /something went wrong|server error|internal(?:\s+server)?\s+error|insufficient\s+storage|\bhttp\s+5\d{2}\b|\b(?:500|502|503|504|507)\b/i
+
+export const SERVER_OUTAGE_PAGE_RE =
+  /\b(?:http\s+5\d{2}|error\s+5\d{2}|50[02347]\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|insufficient\s+storage|server\s+error|error)|internal\s+server\s+error|insufficient\s+storage|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b/i
 
 export const GENERIC_ENTITY_VALUES = new Set([
   'published',
@@ -414,6 +426,9 @@ export function createRunnerLoopState(): RunnerLoopState {
     runDemoHandle,
     runDemoEmail: `${runDemoHandle}@example.com`,
     finishRejections: 0,
+    disallowFinishNextTurn: false,
+    autoScrollFallbackUsed: false,
+    documentServerError: undefined,
     prematureSubmitNudges: 0,
     prematureRegFinishRejections: 0,
     nudgedValidationFormKey: '',

@@ -119,7 +119,8 @@ Core Rules:
 22. AUTH / REGISTRATION IS ONLY A PREREQUISITE, NEVER THE TARGET ACTION: If the user goal asks to perform a primary domain workflow (such as applying for a job, checking out, placing an order, booking, posting, commenting, or submitting a record) and the site redirects you to a "Login", "Sign up", or "Register" screen or modal first, completing registration or login ONLY satisfies the account prerequisite. Even when "Register" / "Sign up" / "Log in" redirects you back to the original target page, you have NOT submitted the job application, order, or target form yet — you MUST trigger the target action on the destination page (e.g., click "Apply Now", "Checkout", "Book", or open the target form), fill any required fields, submit that target form, and verify its own outcome before marking the target checklist item "passed" or calling "finish". Only treat "Register" / "Sign up" / "Log in" as completing the goal when the user's entire goal is solely account registration or login itself.
 23. VERIFY [MAIN] CONTENT — NEVER PASS BLANK PAGES BASED ON SIDEBAR/HEADER LINKS: When a checklist item requires verifying that a page or category loaded articles, cards, listings, or content, inspect [MAIN] specifically. Links or widgets in [SIDEBAR] (e.g., "Trending", "Related", "Recommended") or [HEADER]/[FOOTER] do NOT prove the page loaded its main content.
    - If [MAIN_CONTENT_WARNING] appears (or [MAIN] looks empty right after navigating to a content page), execute ONE bounded { "type": "wait", "ms": 2500 } action so slow AJAX/lazy content can finish rendering before deciding.
-   - If [MAIN] is STILL blank/empty after waiting, do NOT mark the checklist item "passed" — log a finding in "reportedIssues" (category: "functional", severity: "major", title: "Empty main content area on <path>") and mark the item "failed".`
+   - If [MAIN] is STILL blank/empty after waiting, do NOT mark the checklist item "passed" — log a finding in "reportedIssues" (category: "functional", severity: "major", title: "Empty main content area on <path>") and mark the item "failed".
+24. NO ZERO-ACTION FINISH ON HEALTHY PAGES: Never call "finish" with zero executed browser actions on a healthy loaded page. Even for homepage load, visual, or content verification goals, always execute at least one concrete verification action first ({ "type": "scroll", "direction": "down" } to inspect below-the-fold sections/listings and capture screenshots; interact with search, filter, or navigation controls when the checklist asks to test interactivity) before marking items "passed" and calling "finish". (Only call "finish" immediately on Turn 1 when an HTTP 5xx outage, CAPTCHA/challenge, or fatal page error blocks testing.)`
 
 /** Conditional prompt module appended when `[POPUP]` or `[MODAL]` overlays are open. */
 export const MODAL_MODULE_PROMPT = `
@@ -193,6 +194,7 @@ export function buildDecideSystemPrompt(opts: {
   hasOverlay: boolean
   hasForm: boolean
   pageType?: string
+  disallowFinish?: boolean
 }): string {
   const parts = [CORE_DECIDE_PROMPT]
   const isDedicatedFormOrAuthPage =
@@ -208,5 +210,10 @@ export function buildDecideSystemPrompt(opts: {
     parts.push(LIST_NAV_MODULE_PROMPT)
   }
   if (opts.hasOverlay) parts.push(MODAL_MODULE_PROMPT)
+  if (opts.disallowFinish) {
+    parts.push(
+      '\nAction Constraint For This Turn:\n- "finish" is disabled for this turn because open checklist items still require executed browser verification actions. Choose a concrete browser action (e.g., scroll down, click, fill, select, or navigate).'
+    )
+  }
   return parts.join('\n')
 }

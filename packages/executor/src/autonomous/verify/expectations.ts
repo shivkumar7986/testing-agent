@@ -592,15 +592,36 @@ export async function evaluateExpectation(
       }
       break
     }
-    case 'state_toggles':
+    case 'state_toggles': {
+      const isScrollStep = Boolean(ctx?.actionSummaries?.some((s) => /^Scrolled\b/i.test(s)))
+      const scrollYChanged = Boolean(
+        isScrollStep &&
+          pre.scroll &&
+          post.scroll &&
+          post.scroll.scrollY !== pre.scroll.scrollY
+      )
+      const shortPageFitsViewport = Boolean(
+        isScrollStep &&
+          (pre.scroll?.maxScrollY ?? 0) === 0 &&
+          !post.mainContent?.isEmpty &&
+          newErrors.length === 0 &&
+          sameOriginFailedReqs.length === 0
+      )
       if (newlyRevealedPasswordOrOtp && newErrors.length === 0 && clickedTwoStepProgression) {
         met = true
         detail = 'Password/OTP step appeared'
+      } else if (scrollYChanged) {
+        met = true
+        detail = `Scrolled viewport to inspect content (y=${post.scroll?.scrollY ?? 0})`
+      } else if (shortPageFitsViewport) {
+        met = true
+        detail = 'Page content fits within viewport (no scroll overflow)'
       } else {
         met = post.fingerprint !== pre.fingerprint
         detail = met ? `UI state updated (${diffSummary})` : 'UI state did not change'
       }
       break
+    }
     case 'validation_error': {
       const dangerCaptured = (ctx?.capturedFeedback ?? []).find((ev) => ev.tone === 'danger')
       const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i

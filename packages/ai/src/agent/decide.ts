@@ -1,8 +1,11 @@
 // Builds the per-step prompt context and requests the next validated `AgentDecision` from the LLM.
 // Edit this file when changing what runtime state, history, or screenshot data is passed to step decisions.
 
+import type { ZodType } from 'zod'
 import {
   AgentDecision,
+  AgentDecisionNoFinish,
+  AgentDecisionNoFinishWire,
   AgentDecisionWire,
   type ModelRoutingConfig,
   type TestScope,
@@ -31,6 +34,7 @@ export interface DecideContext {
   msLeft: number
   hints: AgentHint[]
   notes: string[]
+  disallowFinish?: boolean
   screenshotBase64?: string
   model?: string
   routing?: ModelRoutingConfig
@@ -84,15 +88,20 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     hasOverlay: Boolean(ctx.hasOverlay),
     hasForm: Boolean(ctx.hasForm),
     pageType: ctx.pageType,
+    disallowFinish: Boolean(ctx.disallowFinish),
   })
 
-  return provider.generateStructured({
+  const schema = (
+    ctx.disallowFinish ? AgentDecisionNoFinish : AgentDecision
+  ) as unknown as ZodType<AgentDecision>
+
+  return provider.generateStructured<AgentDecision>({
     purpose: 'step',
     system: systemPrompt,
     messages: [{ role: 'user', content: userContent }],
-    schema: AgentDecision,
-    // Use simplified wire schema for JSON Schema generation while validating with full AgentDecision
-    wireSchema: AgentDecisionWire,
+    schema,
+    // Omit `finish` from the wire JSON schema on retry turns after a premature-finish rejection
+    wireSchema: ctx.disallowFinish ? AgentDecisionNoFinishWire : AgentDecisionWire,
     images:
       ctx.screenshotBase64 && provider.capabilities.vision
         ? [{ mimeType: 'image/jpeg', base64: ctx.screenshotBase64 }]
