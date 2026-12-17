@@ -476,7 +476,9 @@ export function syncPendingPrimaryWorkflowAfterAuth(opts: {
   )
   const actedOnDestinationPage =
     !isAuthRouteUrl(obs.url) &&
-    executedActions.some((a) => a.type !== 'scroll' && a.type !== 'hover' && a.type !== 'listMore')
+    executedActions.some(
+      (a) => a.type !== 'scroll' && a.type !== 'hover' && a.type !== 'listMore' && a.type !== 'wait'
+    )
 
   if (
     memory.hasSubmittedForm ||

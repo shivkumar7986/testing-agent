@@ -11,10 +11,13 @@ import {
 } from './observe'
 import {
   captureRobustLocator,
+  evaluateLocatorBounded,
   normActOrigin,
   resolveHandle,
   waitForActionSettled,
+  waitForBoundedContentWait,
   waitForElementStable,
+  waitForNavigationInteractive,
   type ActOptions,
   type ActResult,
 } from './act/dom'
@@ -80,7 +83,7 @@ async function executeAction(
     case 'goBack': {
       const preUrl = page.url()
       await page.goBack({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => { })
-      await waitForActionSettled(page)
+      await waitForNavigationInteractive(page)
       const postUrl = page.url()
       if (postUrl === preUrl) {
         return {
@@ -120,8 +123,19 @@ async function executeAction(
         }
       }
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
-      await waitForActionSettled(page)
+      await waitForNavigationInteractive(page)
       return { stale: false, alreadySettled: true, summary: `Opened ${action.path}` }
+    }
+
+    case 'wait': {
+      const waitMs = Math.max(200, Math.min(5_000, Math.round(action.ms ?? 2500)))
+      const waitedMs = await waitForBoundedContentWait(page, waitMs)
+      return {
+        stale: false,
+        alreadySettled: true,
+        waitedMs,
+        summary: `Waited ${waitMs}ms for page content`,
+      }
     }
 
     case 'scroll': {
@@ -308,7 +322,11 @@ async function executeAction(
       if (!loc) return { stale: true, summary: `Stale handle ${action.agentId}` }
 
       if (elInfo?.region !== 'header' && elInfo?.region !== 'popup') {
-        await loc.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => { })
+        await evaluateLocatorBounded(
+          loc,
+          (el) => el.scrollIntoView({ block: 'center', inline: 'nearest' }),
+          1500
+        ).catch(() => { })
       }
       if (elInfo?.inDialog || obs.dialogs.length > 0) {
         await waitForElementStable(page, loc, 800)

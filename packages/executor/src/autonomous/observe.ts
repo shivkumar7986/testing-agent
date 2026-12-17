@@ -21,6 +21,7 @@ export type {
   ElementWidget,
   EmptySectionGap,
   LayoutIssue,
+  MainContentSummary,
   Observation,
   ObservedElement,
   ObservedFormSummary,
@@ -177,6 +178,15 @@ export async function observe(
     scrollBucket: Math.floor((mainRaw.scroll?.scrollY || 0) / 400),
     form: h(mainRaw.formState.join(',')),
     uploadedPreview: mainRaw.uploadedPreviewSig || '',
+    mainContentSig: mainRaw.mainContent
+      ? `${mainRaw.mainContent.isEmpty ? 1 : 0}:${Math.min(
+          10,
+          mainRaw.mainContent.articleCardCount +
+            mainRaw.mainContent.paragraphCount +
+            mainRaw.mainContent.contentLinkCount +
+            mainRaw.mainContent.loadedImageCount
+        )}`
+      : '',
     alerts: h(mergedAlerts.join('~')),
     els: allElements
       .map(
@@ -291,6 +301,7 @@ export async function observe(
     scroll: mainRaw.scroll,
     crossOriginFrames,
     ...(truncatedRegions ? { truncatedRegions } : {}),
+    ...(mainRaw.mainContent ? { mainContent: mainRaw.mainContent } : {}),
     ...(mainRaw.challenge?.detected ? { challenge: mainRaw.challenge } : {}),
     ...(uncheckedCandidateCheckboxes.length ? { uncheckedCandidateCheckboxes } : {}),
     ...(visibleValidationHints.length ? { visibleValidationHints } : {}),

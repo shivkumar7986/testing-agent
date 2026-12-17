@@ -1,6 +1,6 @@
 // Shared action types, frame/locator resolution, pointer feedback, and DOM/loader settlement waits.
 // Edit this file when tuning data-agent-id fallbacks, interceptor hit-testing, or post-submit settlement polling.
-import type { FrameLocator, Locator, Page } from 'playwright'
+import type { FrameLocator, Locator, Page, Request } from 'playwright'
 import type { RecordedLocator } from '@testing-agent/shared'
 import type { StandardCheckResult } from '../../standardsRunner'
 import {
@@ -40,6 +40,7 @@ export type ActPointerPayload = {
 /** Optional callbacks and hints passed to `act()` and `executeAction()`. */
 export interface ActOptions {
   afterMutation?: boolean
+  afterFill?: boolean
   goal?: string
   isSyntheticRegPassword?: boolean
   onPointer?: (payload: ActPointerPayload) => void
@@ -55,6 +56,24 @@ export const LOADER_OVERLAY_RE = /\b(loader|loading|spinner|preloader|busy|progr
 
 const POST_SUBMIT_FEEDBACK_SEL =
   '[role="alert"], [role="status"], .alert-danger, .alert-error, .alert-success, .invalid-feedback, .error-message, .form-error, .text-danger, .text-success, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast, .swal2-popup, .ant-message-notice, .el-message__content'
+
+const NAV_INTERACTIVE_MAX_CAP_MS = 5_500
+const XHR_SETTLE_MAX_MS = 3_000
+const XHR_QUIET_WINDOW_MS = 500
+const XHR_POLL_INTERVAL_MS = 120
+const STALE_XHR_MS = 12_000
+
+// Skip analytics/heartbeat endpoints even on the same origin so background pings never delay navigation settle
+const IGNORED_TRACKER_PATH_RE =
+  /\/(?:analytics|collect|beacon|telemetry|gtag|gtm|pixel|ping|heartbeat|socket\.io|sockjs)(?:\/|$|\?)/i
+
+interface SameOriginXhrTracker {
+  getInFlightCount: () => number
+  getLastActivityAt: () => number
+  hasSeenRequestSince: (sinceMs: number) => boolean
+}
+
+const pageXhrTrackers = new WeakMap<Page, SameOriginXhrTracker>()
 
 // --- Locator & Origin Resolution ---
 
@@ -87,6 +106,15 @@ export async function resolveHandle(
   return null
 }
 
+/** Runs `loc.evaluate` with an explicit timeout so detached locators never wait for Playwright's default timeout. */
+export function evaluateLocatorBounded<R>(
+  loc: Locator,
+  fn: (el: SVGElement | HTMLElement) => R | Promise<R>,
+  timeoutMs: number
+): Promise<R> {
+  return loc.evaluate(fn, undefined, { timeout: Math.max(150, timeoutMs) })
+}
+
 /** Extracts a durable `RecordedLocator` (`role`, `testid`, `label`, or `css`) from a resolved `Locator`. */
 export async function captureRobustLocator(
   locator: Locator,
@@ -96,19 +124,23 @@ export async function captureRobustLocator(
     if (el?.role && el.name.trim()) {
       return { strategy: 'role', role: el.role, name: el.name.trim(), exact: false }
     }
-    const testId = await locator.getAttribute('data-testid').catch(() => null)
+    const testId = await locator.getAttribute('data-testid', { timeout: 1500 }).catch(() => null)
     if (testId) return { strategy: 'testid', id: testId }
 
-    const ariaLabel = await locator.getAttribute('aria-label').catch(() => null)
+    const ariaLabel = await locator.getAttribute('aria-label', { timeout: 1500 }).catch(() => null)
     if (ariaLabel) return { strategy: 'label', text: ariaLabel }
 
-    const css = await locator.evaluate((node) => {
-      const h = node as HTMLElement
-      if (h.id) return `#${CSS.escape(h.id)}`
-      const name = h.getAttribute('name')
-      if (name) return `${h.tagName.toLowerCase()}[name="${name.replace(/"/g, '\\"')}"]`
-      return h.tagName.toLowerCase()
-    })
+    const css = await evaluateLocatorBounded(
+      locator,
+      (node) => {
+        const h = node as HTMLElement
+        if (h.id) return `#${CSS.escape(h.id)}`
+        const name = h.getAttribute('name')
+        if (name) return `${h.tagName.toLowerCase()}[name="${name.replace(/"/g, '\\"')}"]`
+        return h.tagName.toLowerCase()
+      },
+      1500
+    )
     return { strategy: 'css', selector: css }
   } catch {
     return undefined
@@ -129,7 +161,9 @@ export async function waitForElementStable(
   locator: Locator,
   maxWaitMs = 350
 ): Promise<ElementBoundingBox | null> {
-  await locator.scrollIntoViewIfNeeded().catch(() => { })
+  await locator
+    .scrollIntoViewIfNeeded({ timeout: Math.min(800, Math.max(300, maxWaitMs)) })
+    .catch(() => { })
   await page
     .evaluate(
       () =>
@@ -147,14 +181,16 @@ export async function waitForElementStable(
     .catch(() => { })
 
   const deadline = Date.now() + maxWaitMs
-  let b1 = await locator.boundingBox().catch(() => null)
+  let b1 = await locator
+    .boundingBox({ timeout: Math.min(500, Math.max(200, maxWaitMs)) })
+    .catch(() => null)
   if (!b1) return null
 
   while (Date.now() < deadline) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     await new Promise((r) => setTimeout(r, Math.min(60, remaining)))
-    const b2 = await locator.boundingBox().catch(() => null)
+    const b2 = await locator.boundingBox({ timeout: Math.max(150, remaining) }).catch(() => null)
     if (!b2) return b1
     if (
       Math.abs(b2.x - b1.x) <= 2 &&
@@ -171,9 +207,10 @@ export async function waitForElementStable(
 }
 
 /** Hit-tests the center of `loc` via `elementFromPoint` to identify any overlapping interceptor element. */
-export async function diagnoseInterceptor(loc: Locator): Promise<string> {
-  return loc
-    .evaluate((el) => {
+export async function diagnoseInterceptor(loc: Locator, timeoutMs = 800): Promise<string> {
+  return evaluateLocatorBounded(
+    loc,
+    (el) => {
       const r = el.getBoundingClientRect()
       const cx = Math.min(window.innerWidth - 1, Math.max(0, r.left + r.width / 2))
       const cy = Math.min(window.innerHeight - 1, Math.max(0, r.top + r.height / 2))
@@ -187,35 +224,49 @@ export async function diagnoseInterceptor(loc: Locator): Promise<string> {
           : ''
       const txt = (hit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40)
       return `<${tag}${id}${cls}>${txt ? ` ("${txt}")` : ''}`
-    })
-    .catch(() => '')
+    },
+    timeoutMs
+  ).catch(() => '')
 }
 
-/** Waits up to 4s for a transient loading overlay intercepting `loc` to clear, then retries the click. */
+/** Waits up to 4s (bounded by click deadline) for a transient loading overlay to clear, then retries the click. */
 export async function waitForLoaderOverlayAndClick(
   page: Page,
   loc: Locator,
   label: string,
-  initialInterceptor: string
+  initialInterceptor: string,
+  opts?: { deadline?: number; hasNavigated?: () => boolean }
 ): Promise<{ clicked: boolean; interceptor: string; blockedResult?: ActResult }> {
-  const loaderDeadline = Date.now() + 4000
+  const loaderDeadline = Math.min(Date.now() + 4000, opts?.deadline ?? Infinity)
   let activeInterceptor = initialInterceptor
   while (
     Date.now() < loaderDeadline &&
     activeInterceptor &&
     LOADER_OVERLAY_RE.test(activeInterceptor)
   ) {
-    await page.waitForTimeout(200).catch(() => { })
-    activeInterceptor = await diagnoseInterceptor(loc)
+    if (opts?.hasNavigated?.()) return { clicked: true, interceptor: '' }
+    await page.waitForTimeout(Math.min(200, Math.max(50, loaderDeadline - Date.now()))).catch(() => { })
+    if (opts?.hasNavigated?.()) return { clicked: true, interceptor: '' }
+    const probeMs = Math.min(800, Math.max(150, loaderDeadline - Date.now()))
+    activeInterceptor = await diagnoseInterceptor(loc, probeMs)
   }
+  if (opts?.hasNavigated?.()) return { clicked: true, interceptor: '' }
+
   let interceptor = activeInterceptor || initialInterceptor
   if (!activeInterceptor || !LOADER_OVERLAY_RE.test(activeInterceptor)) {
-    try {
-      await loc.click({ timeout: 2500 })
-      return { clicked: true, interceptor }
-    } catch {
-      const postErrInterceptor = await diagnoseInterceptor(loc)
-      if (postErrInterceptor) interceptor = postErrInterceptor
+    const clickTimeout = opts?.deadline ? Math.min(2500, opts.deadline - Date.now()) : 2500
+    if (clickTimeout >= 300) {
+      try {
+        await loc.click({ timeout: clickTimeout, noWaitAfter: true })
+        return { clicked: true, interceptor }
+      } catch {
+        if (opts?.hasNavigated?.()) return { clicked: true, interceptor: '' }
+        const postProbeMs = opts?.deadline ? Math.min(600, opts.deadline - Date.now()) : 600
+        if (postProbeMs >= 150) {
+          const postErrInterceptor = await diagnoseInterceptor(loc, postProbeMs)
+          if (postErrInterceptor) interceptor = postErrInterceptor
+        }
+      }
     }
   }
   if (LOADER_OVERLAY_RE.test(interceptor)) {
@@ -261,7 +312,7 @@ export async function emitPointerFeedback(
   const yPct = (cy / vp.height) * 100
 
   if (onFrame) {
-    const buf = await page.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
+    const buf = await page.screenshot({ type: 'jpeg', quality: 55, timeout: 2000 }).catch(() => null)
     if (buf) {
       await Promise.resolve(onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)).catch(() => { })
     }
@@ -331,33 +382,360 @@ export async function emitPointerFeedback(
 
 // --- Post-Action & Post-Submit Settlement ---
 
-/** Waits for `domcontentloaded`, a 260ms DOM mutation quiet window, and CSS animation settlement. */
-export async function waitForActionSettled(page: Page, maxMs = 2200) {
-  await page.waitForLoadState('domcontentloaded', { timeout: maxMs }).catch(() => { })
-  await page
-    .evaluate((limitMs) => {
-      return new Promise<void>((resolve) => {
-        let timer = setTimeout(done, 260)
-        const hard = setTimeout(done, limitMs)
-        const obs = new MutationObserver(() => {
-          clearTimeout(timer)
-          timer = setTimeout(done, 260)
-        })
-        function done() {
-          clearTimeout(timer)
-          clearTimeout(hard)
-          obs.disconnect()
-          resolve()
+/** Races an async browser wait against a Node-side deadline so stalled renderers never hang settlement. */
+async function raceWithTimeout(task: Promise<unknown>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      task.catch(() => { }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/** Races a value-returning async browser probe against a cleared Node-side timeout, returning `fallback` on timeout. */
+async function raceValueWithTimeout<T>(
+  task: Promise<T>,
+  timeoutMs: number,
+  fallback: T
+): Promise<T> {
+  if (timeoutMs <= 0) return fallback
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      task.catch(() => fallback),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/** Yields for a bounded Node-side delay without depending on Playwright frame liveness. */
+function sleepBounded(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Attaches an idempotent per-page tracker for in-flight same-origin `xhr` / `fetch` data requests. */
+export function attachSameOriginXhrTracker(page: Page): SameOriginXhrTracker {
+  const existing = pageXhrTrackers.get(page)
+  if (existing) return existing
+
+  const inFlight = new Map<Request, number>()
+  let lastActivityAt = 0
+  let lastStartAt = 0
+
+  const isTrackedSameOriginXhr = (req: Request): boolean => {
+    const rType = req.resourceType()
+    // Ignore images, fonts, media, scripts, stylesheets, and third-party ad/analytics domains
+    if (rType !== 'xhr' && rType !== 'fetch') return false
+    let pageOrigin = ''
+    try {
+      const curUrl = page.url()
+      if (!curUrl || curUrl === 'about:blank') return false
+      pageOrigin = normActOrigin(curUrl)
+    } catch {
+      return false
+    }
+    try {
+      const parsed = new URL(req.url())
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+      if (normActOrigin(parsed.origin) !== pageOrigin) return false
+      if (IGNORED_TRACKER_PATH_RE.test(`${parsed.pathname}${parsed.search}`)) return false
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const pruneStale = (now: number) => {
+    for (const [req, startedAt] of inFlight) {
+      if (now - startedAt > STALE_XHR_MS) inFlight.delete(req)
+    }
+  }
+
+  const onRequest = (req: Request) => {
+    if (!isTrackedSameOriginXhr(req)) return
+    const now = Date.now()
+    inFlight.set(req, now)
+    lastActivityAt = now
+    lastStartAt = now
+  }
+
+  const onRequestDone = (req: Request) => {
+    if (inFlight.delete(req)) {
+      lastActivityAt = Date.now()
+    }
+  }
+
+  const onClose = () => {
+    inFlight.clear()
+    page.off('request', onRequest)
+    page.off('requestfinished', onRequestDone)
+    page.off('requestfailed', onRequestDone)
+    page.off('close', onClose)
+  }
+
+  page.on('request', onRequest)
+  page.on('requestfinished', onRequestDone)
+  page.on('requestfailed', onRequestDone)
+  page.on('close', onClose)
+
+  const tracker: SameOriginXhrTracker = {
+    getInFlightCount: () => {
+      pruneStale(Date.now())
+      return inFlight.size
+    },
+    getLastActivityAt: () => lastActivityAt,
+    hasSeenRequestSince: (sinceMs: number) => lastStartAt >= sinceMs,
+  }
+  pageXhrTrackers.set(page, tracker)
+  return tracker
+}
+
+/** Runs a quick bounded probe of visible non-chrome main-region body content to detect render stabilization. */
+async function probeMainContentState(
+  page: Page,
+  timeoutMs = 250
+): Promise<{ hasContent: boolean; sig: string } | null> {
+  if (timeoutMs < 80) return null
+  return raceValueWithTimeout(
+    page
+      .evaluate(() => {
+        const chromeSel =
+          'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"], [role="contentinfo"], .sidebar, #sidebar, [class*="sidebar" i], [id*="sidebar" i], .widget-area, .navbar, .header, .footer, .breadcrumb, .breadcrumbs'
+        const isVis = (el: Element): boolean => {
+          const s = window.getComputedStyle(el)
+          if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+            return false
+          }
+          const r = el.getBoundingClientRect()
+          return r.width > 1 && r.height > 1
         }
-        if (document.body) {
-          obs.observe(document.body, { childList: true, subtree: true, attributes: false })
-        } else {
-          done()
+        const root =
+          document.querySelector('main, [role="main"]') ||
+          document.querySelector('#main, #main-content, #primary, .main-content, .content-area') ||
+          document.body
+        if (!root) return { hasContent: false, sig: '0:0:0:0' }
+
+        const excluded = (el: Element): boolean => {
+          const hit = el.closest(chromeSel)
+          return Boolean(hit && hit !== root && (root === document.body || root.contains(hit)))
         }
+        const loadingRe = /^(?:loading|please\s+wait|fetching|updating)(?:\s+\w+){0,2}[\s.!…]*$/i
+
+        let cards = 0
+        for (const el of Array.from(root.querySelectorAll('article, [role="article"]'))) {
+          if (cards >= 6) break
+          if (!isVis(el) || excluded(el)) continue
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+          if (txt.length >= 25 && !loadingRe.test(txt)) cards++
+        }
+
+        let paras = 0
+        for (const el of Array.from(root.querySelectorAll('p, td, blockquote, dd'))) {
+          if (paras >= 6) break
+          if (!isVis(el) || excluded(el)) continue
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+          if (txt.length >= 25 && !loadingRe.test(txt)) paras++
+        }
+
+        let links = 0
+        for (const a of Array.from(root.querySelectorAll('a[href]'))) {
+          if (links >= 6) break
+          if (!isVis(a) || excluded(a)) continue
+          const href = (a.getAttribute('href') || '').trim()
+          if (!href || href.startsWith('#') || /^(?:javascript|mailto|tel):/i.test(href)) continue
+          const txt = (a.textContent || '').replace(/\s+/g, ' ').trim()
+          if (txt.length >= 12) links++
+        }
+
+        let imgs = 0
+        for (const img of Array.from(root.querySelectorAll('img'))) {
+          if (imgs >= 6) break
+          if (!isVis(img) || excluded(img)) continue
+          const hImg = img as HTMLImageElement
+          const r = img.getBoundingClientRect()
+          if (hImg.complete && hImg.naturalWidth >= 48 && hImg.naturalHeight >= 32 && r.width >= 48 && r.height >= 32) {
+            imgs++
+          }
+        }
+
+        const hasContent = cards > 0 || paras > 0 || imgs > 0 || links >= 2
+        return { hasContent, sig: `${cards}:${paras}:${links}:${imgs}` }
       })
-    }, maxMs)
-    .catch(() => { })
-  await waitForAnimationsSettled(page, 1200)
+      .catch(() => null),
+    timeoutMs,
+    null
+  )
+}
+
+/** Waits boundedly until same-origin `xhr`/`fetch` requests quiet down (~500ms) or main content stabilizes. */
+export async function waitForSameOriginXhrSettled(
+  page: Page,
+  maxMs = XHR_SETTLE_MAX_MS,
+  opts?: { requireContentOrFullWait?: boolean }
+): Promise<void> {
+  const budgetMs = Math.max(0, Math.min(maxMs, 5_000))
+  if (budgetMs < 150) return
+
+  const tracker = attachSameOriginXhrTracker(page)
+  const startedAt = Date.now()
+  const deadline = startedAt + budgetMs
+  const remaining = () => Math.max(0, deadline - Date.now())
+
+  // Short initial yield gives DOMContentLoaded listeners time to launch initial same-origin AJAX calls
+  await sleepBounded(Math.min(180, remaining()))
+  if (remaining() <= 0) return
+
+  let initialSig: string | null = null
+  let lastSig = ''
+  let stableContentSince = 0
+  let lastProbeAt = 0
+
+  while (Date.now() < deadline) {
+    const now = Date.now()
+    const inFlight = tracker.getInFlightCount()
+    const lastActivity = Math.max(startedAt, tracker.getLastActivityAt())
+    const quietMs = inFlight === 0 ? now - lastActivity : 0
+    const sawRecentXhr = tracker.hasSeenRequestSince(startedAt - 2_000)
+
+    let hasContent = stableContentSince > 0
+    if (now - lastProbeAt >= 240 || (inFlight === 0 && quietMs >= 320)) {
+      lastProbeAt = now
+      const probe = await probeMainContentState(page, Math.min(250, remaining()))
+      if (probe) {
+        if (initialSig === null) initialSig = probe.sig
+        hasContent = probe.hasContent
+        if (probe.hasContent && probe.sig === lastSig) {
+          if (!stableContentSince) stableContentSince = now
+        } else {
+          lastSig = probe.sig
+          stableContentSince = probe.hasContent ? now : 0
+        }
+      }
+    }
+
+    const contentStableMs = stableContentSince > 0 ? now - stableContentSince : 0
+    const contentChangedDuringWait = Boolean(initialSig !== null && lastSig && lastSig !== initialSig)
+
+    if (opts?.requireContentOrFullWait) {
+      // Explicit agent wait exits early only when NEW main content actually rendered and XHR quieted
+      if (
+        hasContent &&
+        contentChangedDuringWait &&
+        contentStableMs >= 400 &&
+        inFlight === 0 &&
+        quietMs >= XHR_QUIET_WINDOW_MS
+      ) {
+        return
+      }
+    } else {
+      if (inFlight === 0 && quietMs >= XHR_QUIET_WINDOW_MS) return
+      if (inFlight === 0 && !sawRecentXhr && hasContent && contentStableMs >= 260) return
+    }
+
+    const stepMs = Math.min(XHR_POLL_INTERVAL_MS, remaining())
+    if (stepMs <= 0) break
+    await sleepBounded(stepMs)
+  }
+}
+
+/** Bounded explicit wait used by the `wait` action so slow AJAX/lazy feeds can finish rendering. */
+export async function waitForBoundedContentWait(page: Page, maxMs = 2_500): Promise<number> {
+  const startedAt = Date.now()
+  const budgetMs = Math.max(200, Math.min(maxMs, 5_000))
+  await raceWithTimeout(
+    waitForSameOriginXhrSettled(page, budgetMs, { requireContentOrFullWait: true }),
+    budgetMs + 150
+  )
+  const animBudget = Math.min(300, Math.max(0, startedAt + budgetMs + 300 - Date.now()))
+  if (animBudget >= 100) {
+    await raceWithTimeout(waitForAnimationsSettled(page, animBudget), animBudget + 150)
+  }
+  return Date.now() - startedAt
+}
+
+/** Waits (bounded <= 5s) for `domcontentloaded`, a 260ms DOM mutation quiet window, and CSS animation settlement. */
+export async function waitForActionSettled(page: Page, maxMs = 2200, hardCapMs = 5000) {
+  const startedAt = Date.now()
+  // Single overall cap prevents domcontentloaded + mutation observer + animations from stacking past hardCapMs
+  const totalCapMs = Math.min(hardCapMs, Math.max(400, Math.min(maxMs + 1200, 5000)))
+  const remaining = () => Math.max(0, startedAt + totalCapMs - Date.now())
+
+  await page.waitForLoadState('domcontentloaded', { timeout: Math.min(maxMs, totalCapMs) }).catch(() => { })
+
+  const mutationBudget = Math.min(maxMs, remaining())
+  if (mutationBudget >= 200) {
+    await raceWithTimeout(
+      page
+        .evaluate((limitMs) => {
+          return new Promise<void>((resolve) => {
+            let timer = setTimeout(done, 260)
+            const hard = setTimeout(done, limitMs)
+            const obs = new MutationObserver(() => {
+              clearTimeout(timer)
+              timer = setTimeout(done, 260)
+            })
+            function done() {
+              clearTimeout(timer)
+              clearTimeout(hard)
+              obs.disconnect()
+              resolve()
+            }
+            if (document.body) {
+              obs.observe(document.body, { childList: true, subtree: true, attributes: false })
+            } else {
+              done()
+            }
+          })
+        }, mutationBudget)
+        .catch(() => { }),
+      mutationBudget + 250
+    )
+  }
+
+  const animBudget = Math.min(1200, remaining())
+  if (animBudget >= 150) {
+    await raceWithTimeout(waitForAnimationsSettled(page, animBudget), animBudget + 250)
+  }
+}
+
+/** Waits (bounded <= 5.5s) for `domcontentloaded`, same-origin XHR/fetch quiet settle, and brief DOM stabilization. */
+export async function waitForNavigationInteractive(page: Page, maxMs = 5000): Promise<void> {
+  const startedAt = Date.now()
+  const totalCapMs = Math.max(500, Math.min(maxMs, NAV_INTERACTIVE_MAX_CAP_MS))
+  const deadline = startedAt + totalCapMs
+  const remaining = () => Math.max(0, deadline - Date.now())
+
+  const dclBudget = remaining()
+  if (dclBudget > 0) {
+    await raceWithTimeout(
+      page.waitForLoadState('domcontentloaded', { timeout: dclBudget }),
+      dclBudget
+    )
+  }
+
+  const xhrBudget = Math.min(XHR_SETTLE_MAX_MS, remaining())
+  if (xhrBudget >= 200) {
+    await raceWithTimeout(waitForSameOriginXhrSettled(page, xhrBudget), xhrBudget + 150)
+  }
+
+  const settleBudget = Math.min(1_000, remaining())
+  if (settleBudget >= 200) {
+    await raceWithTimeout(
+      waitForActionSettled(page, settleBudget, settleBudget),
+      settleBudget + 150
+    )
+  }
 }
 
 /** Polls briefly after a dropdown change to detect cascading option reloads or newly revealed fields. */
@@ -563,7 +941,7 @@ export async function waitForPostSubmitSettled(
         if (!exitedEarly && (await hasVisibleLoader(page))) sawLoader = true
         if (!sawLoader) {
           await page.waitForTimeout(250).catch(() => { })
-          await waitForAnimationsSettled(page, 600)
+          await raceWithTimeout(waitForAnimationsSettled(page, 600), 900)
         }
       } else {
         await waitForActionSettled(page, 600)
@@ -584,11 +962,11 @@ export async function waitForPostSubmitSettled(
     }
     await page.waitForTimeout(350).catch(() => { })
     await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => { })
-    await waitForAnimationsSettled(page, 600)
+    await raceWithTimeout(waitForAnimationsSettled(page, 600), 900)
   } else if (hasUrlChanged()) {
     await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => { })
     await page.waitForTimeout(350).catch(() => { })
-    await waitForAnimationsSettled(page, 600)
+    await raceWithTimeout(waitForAnimationsSettled(page, 600), 900)
   }
 
   const waitedMs = Date.now() - startedAt

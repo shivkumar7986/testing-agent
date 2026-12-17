@@ -171,6 +171,8 @@ export function summarizePlannedActions(
           : `Press ${action.key}`
       case 'scroll':
         return `Scroll ${action.direction}`
+      case 'wait':
+        return `Wait ${Math.max(200, Math.min(5_000, Math.round(action.ms ?? 2500)))}ms`
       case 'navigate':
         return `Open ${vault.scrub(action.path)}`
       case 'goBack':

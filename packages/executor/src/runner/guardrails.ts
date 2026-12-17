@@ -636,6 +636,10 @@ export function applyPreActionGuardrails(opts: {
       pendingNotes.push(
         'standardChecks already ran on this form and recorded its findings. Do NOT call standardChecks again and do NOT close/reopen the modal to retry it.'
       )
+    } else if (action.type === 'wait') {
+      pendingNotes.push(
+        'Already waited once on this page and [MAIN] remained unchanged/empty. Do NOT wait again — log an empty main content finding in reportedIssues (category: "functional", severity: "major") and mark the active checklist item "failed".'
+      )
     } else {
       const altIds = cachedFrontier.untriedElementIds.filter((id) => id !== targetId).slice(0, 6)
       pendingNotes.push(

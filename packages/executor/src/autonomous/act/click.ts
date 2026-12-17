@@ -1,6 +1,6 @@
-// Executes click actions with submit heuristics, disabled-CTA waits, overlay/hover fallbacks, popup handling, and post-click settlement.
-// Edit this file when tuning final-submit detection, dropdown hover retries, same-origin popup redirects, or post-click modal/wizard waits.
-import type { FrameLocator, Locator, Page, Request } from 'playwright'
+// Executes click actions with a 15s total budget, navigation-detected short-circuiting, and bounded fallbacks.
+// Edit this file when tuning click retry budgets, autocomplete recovery, submit detection, or post-click waits.
+import type { Frame, FrameLocator, Locator, Page, Request } from 'playwright'
 import type { RecordedLocator } from '@testing-agent/shared'
 import {
   EXPLICIT_MODAL_SELECTOR,
@@ -14,10 +14,12 @@ import {
   collectVisibleFeedbackTexts,
   diagnoseInterceptor,
   emitPointerFeedback,
+  evaluateLocatorBounded,
   hasVisibleLoader,
   normActOrigin,
   waitForActionSettled,
   waitForLoaderOverlayAndClick,
+  waitForNavigationInteractive,
   waitForPostSubmitSettled,
   type ActOptions,
   type ActResult,
@@ -49,6 +51,28 @@ export interface ClickActionParams {
   actOpts?: ActOptions
 }
 
+interface ClickNavTracker {
+  hasTriggeredNavigation: () => boolean
+  hasInFlightNavigation: () => boolean
+  waitForPendingNavigation: (maxMs: number) => Promise<boolean>
+  cleanup: () => void
+}
+
+interface ClickAttemptOutcome {
+  clicked: boolean
+  navigatedDuringClick: boolean
+  blockedResult?: ActResult
+  unexpectedError?: unknown
+}
+
+const CLICK_TOTAL_BUDGET_MS = 15_000
+const PRIMARY_CLICK_TIMEOUT_MS = 4_000
+const POST_FILL_CLICK_TIMEOUT_MS = 3_000
+const FALLBACK_CLICK_TIMEOUT_MS = 2_500
+const HOVER_OPEN_TIMEOUT_MS = 1_200
+const LOCATOR_PROBE_TIMEOUT_MS = 800
+const NAV_INTERACTIVE_WAIT_MS = 5_000
+
 const AUTH_LOGIN_LABEL_RE = /\b(log\s*in|sign\s*in)\b/i
 
 const FINAL_SUBMIT_EXPLICIT_RE =
@@ -61,6 +85,15 @@ const SEARCH_ACTION_RE = /\b(search|filter|find|go)\b/i
 
 const MODAL_CLOSE_LABEL_RE =
   /\b(close|cancel|dismiss|add\s*image|crop|save\s*image|apply\s*(?:crop|filter|changes)|done)\b|×|✕/i
+
+const BLOCKING_OVERLAY_RE =
+  /\b(modal|dialog|swal|confirm|alertdialog|backdrop|cookie|consent|gdpr|paywall|interstitial|block-?ui|blocker)\b/i
+
+const AUTOCOMPLETE_INTERCEPTOR_RE =
+  /\b(autocomplete|auto[-_]?complete|suggest\w*|typeahead|listbox|combobox|dropdown|popover|tooltip|pac-container|ui-menu|ui-autocomplete|tt-menu|awesomplete|results?[-_]?(?:list|drop|menu|box|panel)|search[-_]?(?:list|result|drop|menu|suggest|box|panel|popup))\b/i
+
+const CONTINUE_ERROR_SEL =
+  '[role="alert"], .alert-danger, .alert-error, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast'
 
 // --- Submit Classification ---
 
@@ -91,29 +124,18 @@ function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   return FINAL_SUBMIT_EXPLICIT_RE.test(label)
 }
 
-// --- Click Execution ---
-
-/** Executes a resilient click with disabled-CTA polling, overlay/menu fallbacks, popup redirect, and post-click waits. */
-export async function executeClickAction({
-  page,
-  loc,
-  elInfo,
-  obs,
-  baseUrl,
-  captured,
-  label,
-  pointerLabel,
-  actOpts,
-}: ClickActionParams): Promise<ActResult> {
-  const clickMeta: ClickSubmitMeta = await loc
-    .evaluate((el) => {
+/** Inspects bounded DOM metadata on the click target to classify submit buttons, forms, and new-tab anchors. */
+async function inspectClickSubmitMeta(loc: Locator, obs: Observation): Promise<ClickSubmitMeta> {
+  const meta: ClickSubmitMeta = await evaluateLocatorBounded<ClickSubmitMeta>(
+    loc,
+    (el) => {
       const countVisibleFields = (root: Element | null, selector: string) =>
         root
           ? Array.from(root.querySelectorAll(selector)).filter((n) => {
-            const s = window.getComputedStyle(n)
-            const r = n.getBoundingClientRect()
-            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
-          }).length
+              const s = window.getComputedStyle(n)
+              const r = n.getBoundingClientRect()
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+            }).length
           : 0
 
       const tag = el.tagName.toLowerCase()
@@ -124,9 +146,9 @@ export async function executeClickAction({
       const rawHref = (anchorEl?.getAttribute('href') || '').trim()
       const isLinkWithHref = Boolean(
         (tag === 'a' || el.getAttribute('role') === 'link') &&
-        rawHref &&
-        !rawHref.startsWith('#') &&
-        !/^(javascript|mailto|tel):/i.test(rawHref)
+          rawHref &&
+          !rawHref.startsWith('#') &&
+          !/^(javascript|mailto|tel):/i.test(rawHref)
       )
       const navAnchor = (
         tag === 'a' ? el : el.closest('a') || el.querySelector('a[href]')
@@ -135,12 +157,12 @@ export async function executeClickAction({
       const navTarget = (navAnchor?.getAttribute('target') || '').trim()
       const isModalOrToggleAnchor = Boolean(
         navAnchor &&
-        (navAnchor.hasAttribute('data-toggle') ||
-          navAnchor.hasAttribute('data-bs-toggle') ||
-          navAnchor.hasAttribute('data-target') ||
-          navAnchor.hasAttribute('data-bs-target') ||
-          navAnchor.hasAttribute('data-remote') ||
-          navAnchor.hasAttribute('data-fancybox'))
+          (navAnchor.hasAttribute('data-toggle') ||
+            navAnchor.hasAttribute('data-bs-toggle') ||
+            navAnchor.hasAttribute('data-target') ||
+            navAnchor.hasAttribute('data-bs-target') ||
+            navAnchor.hasAttribute('data-remote') ||
+            navAnchor.hasAttribute('data-fancybox'))
       )
       const opensNewTab = Boolean(
         navTarget && !['_self', '_parent', '_top'].includes(navTarget.toLowerCase())
@@ -202,7 +224,7 @@ export async function executeClickAction({
         scopeRoot?.querySelector(
           '[class*="stepper" i], [class*="wizard" i], [class*="progress-step" i], [aria-current="step"], .step-indicator, .steps-nav, .nav-wizard'
         ) ||
-        /\bstep\s+\d+\s*(?:of|\/)\s*\d+\b/i.test((scopeRoot?.textContent || '').slice(0, 1500))
+          /\bstep\s+\d+\s*(?:of|\/)\s*\d+\b/i.test((scopeRoot?.textContent || '').slice(0, 1500))
       )
 
       return {
@@ -215,22 +237,1047 @@ export async function executeClickAction({
         ...(newTabHref ? { newTabHref } : {}),
         ...(isModalOrToggleAnchor ? { isModalOrToggleAnchor } : {}),
       }
-    })
-    .catch(() => ({
-      isNativeSubmit: false,
-      isLinkWithHref: false,
-      inForm: false,
-      formFieldCount: 0,
-      inCropOrAlertDialog: false,
-      hasWizardIndicator: false,
-      newTabHref: undefined,
-      isModalOrToggleAnchor: false,
-    }))
+    },
+    1500
+  ).catch(() => ({
+    isNativeSubmit: false,
+    isLinkWithHref: false,
+    inForm: false,
+    formFieldCount: 0,
+    inCropOrAlertDialog: false,
+    hasWizardIndicator: false,
+    newTabHref: undefined,
+    isModalOrToggleAnchor: false,
+  }))
 
   if (obs.pageType === 'form_wizard' || Boolean(obs.wizardStep)) {
-    clickMeta.hasWizardIndicator = true
+    meta.hasWizardIndicator = true
+  }
+  return meta
+}
+
+/** Polls up to 2.5s for async client-side validation to enable a disabled submit/CTA button before skipping. */
+async function waitForEnabledIfCta(
+  page: Page,
+  loc: Locator,
+  isSubmitOrCta: boolean
+): Promise<boolean> {
+  const checkDisabled = async (): Promise<boolean> => {
+    const attrDisabled = await loc.isDisabled({ timeout: 1000 }).catch(() => false)
+    if (attrDisabled) return true
+    return evaluateLocatorBounded(
+      loc,
+      (el) => el.classList.contains('disabled') || getComputedStyle(el).pointerEvents === 'none',
+      1000
+    ).catch(() => false)
   }
 
+  let disabled = await checkDisabled()
+  if (!disabled || !isSubmitOrCta) return disabled
+
+  const enableDeadline = Date.now() + 2500
+  while (Date.now() < enableDeadline && disabled) {
+    await page.waitForTimeout(150).catch(() => { })
+    disabled = await checkDisabled()
+  }
+  return disabled
+}
+
+// --- Navigation & DOM Click Helpers ---
+
+/** Reads `page.url()` safely even if the tab is closing or transitioning. */
+function safePageUrl(page: Page): string {
+  try {
+    return page.url()
+  } catch {
+    return ''
+  }
+}
+
+/** Tracks main-frame navigation requests and commits during a click so retries stop the instant navigation begins. */
+function createClickNavTracker(page: Page, urlBeforeClick: string): ClickNavTracker {
+  let mainFrameNavigated = false
+  let mainFrameNavRequested = false
+  let mainFrameNavFailed = false
+  let navWaiters: Array<() => void> = []
+
+  const notifyNav = () => {
+    const pending = navWaiters
+    navWaiters = []
+    for (const resolve of pending) resolve()
+  }
+
+  const onFrameNavigated = (frame: Frame) => {
+    if (frame !== page.mainFrame()) return
+    // Ignore passive same-URL replaceState calls unless a real document navigation request was issued
+    if (frame.url() !== urlBeforeClick || mainFrameNavRequested) {
+      mainFrameNavigated = true
+      notifyNav()
+    }
+  }
+
+  const onDomContentLoaded = () => {
+    mainFrameNavigated = true
+    notifyNav()
+  }
+
+  const isMainFrameNavRequest = (req: Request): boolean => {
+    try {
+      return req.isNavigationRequest() && req.frame() === page.mainFrame()
+    } catch {
+      return false
+    }
+  }
+
+  const onRequest = (req: Request) => {
+    if (isMainFrameNavRequest(req)) {
+      mainFrameNavRequested = true
+      mainFrameNavFailed = false
+    }
+  }
+
+  const onRequestFailed = (req: Request) => {
+    if (isMainFrameNavRequest(req)) {
+      mainFrameNavFailed = true
+    }
+  }
+
+  page.on('framenavigated', onFrameNavigated)
+  page.on('domcontentloaded', onDomContentLoaded)
+  page.on('request', onRequest)
+  page.on('requestfailed', onRequestFailed)
+
+  const hasTriggeredNavigation = (): boolean => {
+    if (mainFrameNavigated) return true
+    const curUrl = safePageUrl(page)
+    return Boolean(curUrl && urlBeforeClick && curUrl !== urlBeforeClick)
+  }
+
+  const hasInFlightNavigation = (): boolean => mainFrameNavRequested && !mainFrameNavFailed
+
+  const waitForPendingNavigation = async (maxMs: number): Promise<boolean> => {
+    if (hasTriggeredNavigation()) return true
+    if (!hasInFlightNavigation() || maxMs < 150) return false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await new Promise<void>((resolve) => {
+        navWaiters.push(resolve)
+        timer = setTimeout(resolve, maxMs)
+      })
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    return hasTriggeredNavigation()
+  }
+
+  const cleanup = () => {
+    page.off('framenavigated', onFrameNavigated)
+    page.off('domcontentloaded', onDomContentLoaded)
+    page.off('request', onRequest)
+    page.off('requestfailed', onRequestFailed)
+    notifyNav()
+  }
+
+  return {
+    hasTriggeredNavigation,
+    hasInFlightNavigation,
+    waitForPendingNavigation,
+    cleanup,
+  }
+}
+
+/** Moves the pointer away and blurs any non-target focused input so collapsible autocomplete dropdowns dismiss without clearing search values. */
+async function dismissAutocompleteFocus(page: Page, loc: Locator, budgetMs: number): Promise<void> {
+  if (budgetMs < 200) return
+  await page.mouse.move(4, 4).catch(() => { })
+  await evaluateLocatorBounded(
+    loc,
+    (targetEl) => {
+      const active = document.activeElement as HTMLElement | null
+      if (!active || active === targetEl || targetEl.contains(active)) return
+      const tag = active.tagName.toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || active.isContentEditable) {
+        active.blur()
+      }
+    },
+    Math.min(400, budgetMs)
+  ).catch(() => { })
+  await page.waitForTimeout(Math.min(140, Math.max(50, budgetMs - 100))).catch(() => { })
+}
+
+/** Invokes a direct DOM `.click()` on a visible, enabled target (or its nearest clickable HTMLElement ancestor for SVG icons). */
+async function triggerDomClick(loc: Locator, timeoutMs: number): Promise<boolean> {
+  if (timeoutMs < 150) return false
+  return evaluateLocatorBounded(
+    loc,
+    (el) => {
+      const clickable =
+        el instanceof HTMLElement
+          ? el
+          : (el.closest('button, a, [role="button"], input, label') as HTMLElement | null)
+      if (!clickable) return false
+      const style = window.getComputedStyle(clickable)
+      const rect = clickable.getBoundingClientRect()
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        rect.width <= 0 ||
+        rect.height <= 0
+      ) {
+        return false
+      }
+      if (
+        (clickable as HTMLButtonElement).disabled ||
+        clickable.getAttribute('aria-disabled') === 'true'
+      ) {
+        return false
+      }
+      clickable.click()
+      return true
+    },
+    timeoutMs
+  ).catch(() => false)
+}
+
+/** Extracts a same-origin navigation path from a blocked header/sidebar/popup link so the agent can use `navigate` instead. */
+async function resolveBlockedNavHref(
+  loc: Locator,
+  elInfo: ObservedElement | undefined,
+  timeoutMs: number
+): Promise<string> {
+  const isNavLinkRegion =
+    elInfo?.region === 'header' || elInfo?.region === 'sidebar' || elInfo?.region === 'popup'
+  if (!isNavLinkRegion || timeoutMs < 150) return ''
+  if ((await loc.count().catch(() => 0)) === 0) return ''
+  return loc
+    .evaluate(
+      (el, fallbackHref) => {
+        const anchor = el.tagName.toLowerCase() === 'a' ? el : el.closest('a')
+        if (!anchor) return ''
+        const cls = typeof anchor.className === 'string' ? anchor.className : ''
+        if (
+          anchor.hasAttribute('data-toggle') ||
+          anchor.hasAttribute('data-bs-toggle') ||
+          anchor.hasAttribute('data-target') ||
+          anchor.hasAttribute('data-bs-target') ||
+          anchor.hasAttribute('data-remote') ||
+          anchor.hasAttribute('data-fancybox') ||
+          anchor.hasAttribute('onclick') ||
+          /\b(modal|popup|btn)\b/i.test(cls)
+        ) {
+          return ''
+        }
+        const raw = (anchor.getAttribute('href') || fallbackHref || '').trim()
+        if (!raw || raw.startsWith('#') || /^(javascript|mailto|tel):/i.test(raw)) return ''
+        try {
+          const u = new URL(raw, window.location.href)
+          if (u.origin !== window.location.origin) return ''
+          if (/_add\b|\badd_|edit_|delete_|modal|popup/i.test(u.pathname)) return ''
+          return `${u.pathname}${u.search}`.replace(/\/{2,}/g, '/').slice(0, 80)
+        } catch {
+          return ''
+        }
+      },
+      elInfo?.hrefPath || '',
+      { timeout: Math.max(150, timeoutMs) }
+    )
+    .catch(() => '')
+}
+
+/** Builds an honest blocked `ActResult` when all bounded click strategies fail without triggering navigation. */
+function buildBlockedClickResult(
+  label: string,
+  obs: Observation,
+  interceptor: string,
+  hrefPath: string
+): ActResult {
+  if (hrefPath) {
+    return {
+      stale: false,
+      error: `Click on "${label}" was blocked (intercepted by ${interceptor || 'overlay/dropdown'}). This link points to "${hrefPath}" — use { "type": "navigate", "path": "${hrefPath}" } instead.`,
+      summary: interceptor
+        ? `Click "${label}" blocked (${interceptor.slice(0, 40)})`
+        : `Click "${label}" blocked (overlay)`,
+    }
+  }
+  return {
+    stale: false,
+    error: interceptor
+      ? `Click on "${label}" was intercepted by ${interceptor} — close that overlay or open its parent menu first.`
+      : obs.dialogs.length > 0
+        ? `Click on "${label}" was blocked by open modal (${obs.dialogs[0]?.title || 'Dialog'}).`
+        : `Click on "${label}" timed out or was blocked by an overlay.`,
+    summary: interceptor
+      ? `Click "${label}" blocked (${interceptor.slice(0, 40)})`
+      : obs.dialogs.length > 0
+        ? `Click "${label}" blocked (modal)`
+        : `Click "${label}" blocked (timeout)`,
+  }
+}
+
+// --- Click Attempt Strategies ---
+
+/** Attempts clicking the associated `<label for="...">` when a styled checkbox/radio input is intercepted. */
+async function tryCheckboxLabelClick(
+  page: Page,
+  loc: Locator,
+  boundedMs: (capMs: number) => number,
+  checkNav: () => Promise<boolean>
+): Promise<boolean> {
+  const idFor = await evaluateLocatorBounded(loc, (el) => el.id || '', boundedMs(LOCATOR_PROBE_TIMEOUT_MS)).catch(
+    () => ''
+  )
+  if (await checkNav()) return true
+  if (!idFor) return false
+
+  const altLabel = page.locator(`label[for="${idFor}"]`).first()
+  if ((await altLabel.count().catch(() => 0)) === 0) return false
+  const clickTimeout = boundedMs(FALLBACK_CLICK_TIMEOUT_MS)
+  if (clickTimeout < 300) return false
+
+  try {
+    await altLabel.click({ timeout: clickTimeout, noWaitAfter: true })
+    return true
+  } catch {
+    return await checkNav()
+  }
+}
+
+/** Fast recovery for autocomplete/floating-dropdown interception: blur input, retry clean click, or dispatch DOM/force click. */
+async function tryAutocompleteRecovery(
+  page: Page,
+  loc: Locator,
+  remainingMs: () => number,
+  boundedMs: (capMs: number) => number,
+  checkNav: () => Promise<boolean>
+): Promise<boolean> {
+  await dismissAutocompleteFocus(page, loc, remainingMs())
+  if (await checkNav()) return true
+  if (remainingMs() < 300) return false
+
+  const afterBlurInterceptor = await diagnoseInterceptor(loc, boundedMs(500))
+  if (await checkNav()) return true
+  if (
+    afterBlurInterceptor &&
+    (BLOCKING_OVERLAY_RE.test(afterBlurInterceptor) || LOADER_OVERLAY_RE.test(afterBlurInterceptor))
+  ) {
+    return false
+  }
+
+  // If blurring dismissed the dropdown, prefer a real trusted Playwright click
+  if (!afterBlurInterceptor && remainingMs() >= 400) {
+    try {
+      await loc.click({ timeout: boundedMs(FALLBACK_CLICK_TIMEOUT_MS), noWaitAfter: true })
+      return true
+    } catch {
+      if (await checkNav()) return true
+    }
+  }
+
+  // When an autocomplete list still physically covers the button center, direct DOM .click() avoids clicking a suggestion row
+  let triedDomClick = false
+  if (afterBlurInterceptor && remainingMs() >= 250) {
+    triedDomClick = true
+    const domClicked = await triggerDomClick(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS))
+    if (domClicked) {
+      await page.waitForTimeout(Math.min(100, remainingMs())).catch(() => { })
+      return true
+    }
+    if (await checkNav()) return true
+  }
+
+  if (remainingMs() >= 400) {
+    const visible = await loc.isVisible().catch(() => false)
+    const disabled = visible
+      ? await loc.isDisabled({ timeout: boundedMs(500) }).catch(() => true)
+      : true
+    if (visible && !disabled) {
+      try {
+        await loc.click({ force: true, timeout: boundedMs(FALLBACK_CLICK_TIMEOUT_MS), noWaitAfter: true })
+        return true
+      } catch {
+        if (await checkNav()) return true
+      }
+    }
+  }
+
+  if (!triedDomClick && remainingMs() >= 250) {
+    const domClicked = await triggerDomClick(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS))
+    if (domClicked) {
+      await page.waitForTimeout(Math.min(100, remainingMs())).catch(() => { })
+      return true
+    }
+  }
+  return await checkNav()
+}
+
+/** Hovers the enclosing dropdown/menu toggle and retries clicking a menu item within the remaining click budget. */
+async function tryHoverMenuClick(
+  page: Page,
+  loc: Locator,
+  elInfo: ObservedElement | undefined,
+  remainingMs: () => number,
+  boundedMs: (capMs: number) => number,
+  checkNav: () => Promise<boolean>
+): Promise<boolean> {
+  const markedParent = await evaluateLocatorBounded(
+    loc,
+    (el) => {
+      const menuRoot = el.closest('.dropdown, .dropdown-menu, [class*="menu" i], li')
+      if (!menuRoot) return false
+      const parentDropdown =
+        menuRoot.classList.contains('dropdown-menu') && menuRoot.parentElement
+          ? menuRoot.parentElement
+          : menuRoot
+      const toggle =
+        parentDropdown.querySelector(
+          '[data-toggle="dropdown"], [data-bs-toggle="dropdown"], [aria-haspopup], .dropdown-toggle, > a, > button'
+        ) || parentDropdown
+      toggle.setAttribute('data-agent-hover-target', '1')
+      return true
+    },
+    boundedMs(LOCATOR_PROBE_TIMEOUT_MS)
+  ).catch(() => false)
+  if (await checkNav()) return true
+  if (!markedParent || remainingMs() < 700) return false
+
+  let hoverScope: Page | FrameLocator = page
+  if (elInfo?.framePath?.length) {
+    for (const frameSel of elInfo.framePath) {
+      hoverScope = hoverScope.frameLocator(frameSel)
+    }
+  }
+  const hoverLoc = hoverScope.locator('[data-agent-hover-target="1"]').first()
+  await hoverLoc.hover({ timeout: boundedMs(HOVER_OPEN_TIMEOUT_MS) }).catch(() => { })
+  await page.waitForTimeout(Math.min(200, remainingMs())).catch(() => { })
+  await evaluateLocatorBounded(
+    hoverLoc,
+    (el) => el.removeAttribute('data-agent-hover-target'),
+    boundedMs(400)
+  ).catch(() => { })
+  if (await checkNav()) return true
+  if (remainingMs() < 400) return false
+
+  try {
+    await loc.click({ timeout: boundedMs(FALLBACK_CLICK_TIMEOUT_MS), noWaitAfter: true })
+    return true
+  } catch {
+    return await checkNav()
+  }
+}
+
+/** Scrolls the target to viewport center, retries a normal click, and uses force-click only when hit-testing shows no covering overlay. */
+async function tryScrollAndForceClick(opts: {
+  page: Page
+  loc: Locator
+  label: string
+  isAttached: boolean
+  clickDeadline: number
+  remainingMs: () => number
+  boundedMs: (capMs: number) => number
+  navTracker: ClickNavTracker
+  getOpenedPopup: () => Page | null
+  checkNav: () => Promise<boolean>
+}): Promise<{ clicked: boolean; interceptor: string; blockedResult?: ActResult }> {
+  const {
+    page,
+    loc,
+    label,
+    isAttached,
+    clickDeadline,
+    remainingMs,
+    boundedMs,
+    navTracker,
+    getOpenedPopup,
+    checkNav,
+  } = opts
+
+  await page.mouse.move(4, 4).catch(() => { })
+  if (isAttached && remainingMs() >= 250) {
+    await evaluateLocatorBounded(
+      loc,
+      (el) => el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior }),
+      boundedMs(LOCATOR_PROBE_TIMEOUT_MS)
+    ).catch(() => { })
+  }
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+  if (remainingMs() < 400) return { clicked: false, interceptor: '' }
+
+  try {
+    await loc.click({ timeout: boundedMs(FALLBACK_CLICK_TIMEOUT_MS), noWaitAfter: true })
+    return { clicked: true, interceptor: '' }
+  } catch (retryErr) {
+    if (await checkNav()) return { clicked: true, interceptor: '' }
+    const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+    const retryAttached = (await loc.count().catch(() => 0)) > 0
+    const retryInterceptor =
+      retryAttached && remainingMs() >= 250
+        ? await diagnoseInterceptor(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS))
+        : ''
+    if (await checkNav()) return { clicked: true, interceptor: '' }
+
+    if (retryInterceptor && LOADER_OVERLAY_RE.test(retryInterceptor) && remainingMs() >= 400) {
+      return await waitForLoaderOverlayAndClick(page, loc, label, retryInterceptor, {
+        deadline: clickDeadline,
+        hasNavigated: () => navTracker.hasTriggeredNavigation() || Boolean(getOpenedPopup()),
+      })
+    }
+
+    // Do not force-click through a real covering element still occupying the button center after scroll
+    if (retryInterceptor) {
+      return { clicked: false, interceptor: retryInterceptor }
+    }
+
+    if (
+      /intercepts pointer events|timeout/i.test(retryMsg) &&
+      retryAttached &&
+      remainingMs() >= 400 &&
+      (await loc.isVisible().catch(() => false)) &&
+      !(await loc.isDisabled({ timeout: boundedMs(500) }).catch(() => true))
+    ) {
+      try {
+        await loc.click({ force: true, timeout: boundedMs(FALLBACK_CLICK_TIMEOUT_MS), noWaitAfter: true })
+        return { clicked: true, interceptor: '' }
+      } catch {
+        if (await checkNav()) return { clicked: true, interceptor: '' }
+      }
+    }
+
+    return { clicked: false, interceptor: retryInterceptor }
+  }
+}
+
+/** Runs primary and fallback click strategies within a hard 15s deadline, short-circuiting immediately on navigation. */
+async function attemptClickWithBudget(opts: {
+  page: Page
+  loc: Locator
+  elInfo?: ObservedElement
+  obs: Observation
+  label: string
+  isPostFillClick: boolean
+  navTracker: ClickNavTracker
+  getOpenedPopup: () => Page | null
+}): Promise<ClickAttemptOutcome> {
+  const { page, loc, elInfo, obs, label, isPostFillClick, navTracker, getOpenedPopup } = opts
+  const clickDeadline = Date.now() + CLICK_TOTAL_BUDGET_MS
+  const remainingMs = () => Math.max(0, clickDeadline - Date.now())
+  const boundedMs = (capMs: number) => Math.min(capMs, remainingMs())
+
+  const checkNav = async (): Promise<boolean> => {
+    if (navTracker.hasTriggeredNavigation() || Boolean(getOpenedPopup())) return true
+    if (navTracker.hasInFlightNavigation()) {
+      // A main-frame navigation request already started; wait briefly for commit instead of retrying on an unloading DOM
+      const waitMs = Math.min(3_000, remainingMs())
+      if (waitMs >= 150 && (await navTracker.waitForPendingNavigation(waitMs))) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const primaryTimeout = boundedMs(isPostFillClick ? POST_FILL_CLICK_TIMEOUT_MS : PRIMARY_CLICK_TIMEOUT_MS)
+  try {
+    await loc.click({ timeout: primaryTimeout, noWaitAfter: true })
+    return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+  } catch (clickErr: any) {
+    if (await checkNav()) {
+      return { clicked: true, navigatedDuringClick: true }
+    }
+
+    const msg = String(clickErr?.message || clickErr)
+    const isIntercepted = /intercepts pointer events/i.test(msg)
+    const isTimeoutOrBlocked = /timeout|intercepts pointer events|disabled/i.test(msg)
+    if (!isTimeoutOrBlocked) {
+      return { clicked: false, navigatedDuringClick: false, unexpectedError: clickErr }
+    }
+
+    if (
+      obs.dialogs.length === 0 &&
+      (elInfo?.role === 'checkbox' || elInfo?.role === 'radio' || elInfo?.role === 'label') &&
+      isIntercepted &&
+      remainingMs() >= 400
+    ) {
+      if (await tryCheckboxLabelClick(page, loc, boundedMs, checkNav)) {
+        return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+      }
+    }
+
+    const isAttached = (await loc.count().catch(() => 0)) > 0
+    if (await checkNav()) {
+      return { clicked: true, navigatedDuringClick: true }
+    }
+
+    const isDisabled =
+      /disabled/i.test(msg) ||
+      (isAttached &&
+        remainingMs() >= 200 &&
+        (await loc.isDisabled({ timeout: boundedMs(LOCATOR_PROBE_TIMEOUT_MS) }).catch(() => false)))
+    if (await checkNav()) {
+      return { clicked: true, navigatedDuringClick: true }
+    }
+    if (isDisabled) {
+      return {
+        clicked: false,
+        navigatedDuringClick: false,
+        blockedResult: {
+          stale: false,
+          error: `Click on "${label}" failed because the control is disabled — fill or fix required/invalid form fields first.`,
+          summary: `Click "${label}" disabled`,
+        },
+      }
+    }
+
+    let interceptor =
+      isAttached && remainingMs() >= 200
+        ? await diagnoseInterceptor(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS))
+        : ''
+    if (await checkNav()) {
+      return { clicked: true, navigatedDuringClick: true }
+    }
+
+    if (interceptor && LOADER_OVERLAY_RE.test(interceptor)) {
+      const loaderRes = await waitForLoaderOverlayAndClick(page, loc, label, interceptor, {
+        deadline: clickDeadline,
+        hasNavigated: () => navTracker.hasTriggeredNavigation() || Boolean(getOpenedPopup()),
+      })
+      if (loaderRes.clicked || (await checkNav())) {
+        return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+      }
+      if (loaderRes.blockedResult) {
+        return { clicked: false, navigatedDuringClick: false, blockedResult: loaderRes.blockedResult }
+      }
+      interceptor = loaderRes.interceptor
+    }
+
+    const blockedByModalOrOverlay =
+      obs.dialogs.length > 0 || Boolean(interceptor && BLOCKING_OVERLAY_RE.test(interceptor))
+
+    if (!blockedByModalOrOverlay) {
+      const isAutocompleteIntercept =
+        (isIntercepted && (isPostFillClick || obs.hasFloatingPopup)) ||
+        Boolean(interceptor && AUTOCOMPLETE_INTERCEPTOR_RE.test(interceptor))
+
+      if (isAutocompleteIntercept && remainingMs() >= 400) {
+        if (await tryAutocompleteRecovery(page, loc, remainingMs, boundedMs, checkNav)) {
+          return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+        }
+      }
+
+      if (!isAutocompleteIntercept && isAttached && remainingMs() >= 1500) {
+        if (await tryHoverMenuClick(page, loc, elInfo, remainingMs, boundedMs, checkNav)) {
+          return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+        }
+      }
+
+      if (!isAutocompleteIntercept && remainingMs() >= 400) {
+        const scrollRes = await tryScrollAndForceClick({
+          page,
+          loc,
+          label,
+          isAttached,
+          clickDeadline,
+          remainingMs,
+          boundedMs,
+          navTracker,
+          getOpenedPopup,
+          checkNav,
+        })
+        if (scrollRes.clicked || (await checkNav())) {
+          return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+        }
+        if (scrollRes.blockedResult) {
+          return {
+            clicked: false,
+            navigatedDuringClick: false,
+            blockedResult: scrollRes.blockedResult,
+          }
+        }
+        if (scrollRes.interceptor) interceptor = scrollRes.interceptor
+      }
+    }
+
+    if (await checkNav()) {
+      return { clicked: true, navigatedDuringClick: true }
+    }
+
+    if (!interceptor && remainingMs() >= 250 && (await loc.count().catch(() => 0)) > 0) {
+      interceptor = await diagnoseInterceptor(loc, boundedMs(500))
+    }
+    const hrefPath =
+      remainingMs() >= 250 ? await resolveBlockedNavHref(loc, elInfo, boundedMs(600)) : ''
+    if (await checkNav()) {
+      return { clicked: true, navigatedDuringClick: true }
+    }
+
+    return {
+      clicked: false,
+      navigatedDuringClick: false,
+      blockedResult: buildBlockedClickResult(label, obs, interceptor, hrefPath),
+    }
+  }
+}
+
+// --- Post-Click Settlement ---
+
+/** Closes an opened popup tab and redirects the active tab to its URL when same-origin, or blocks external origins. */
+async function handleOpenedPopup(opts: {
+  page: Page
+  popupPage: Page
+  sameOriginNewTabHref: string
+  allowedNormOrigin: string
+  captured?: RecordedLocator
+  elInfo?: ObservedElement
+  label: string
+}): Promise<ActResult | null> {
+  const { page, popupPage, sameOriginNewTabHref, allowedNormOrigin, captured, elInfo, label } = opts
+  let popupUrl = ''
+  try {
+    const urlDeadline = Date.now() + 4500
+    while (Date.now() < urlDeadline) {
+      popupUrl = safePageUrl(popupPage)
+      if (popupUrl && popupUrl !== 'about:blank') break
+      await popupPage.waitForTimeout(100).catch(() => { })
+    }
+    await popupPage.waitForLoadState('domcontentloaded', { timeout: 3500 }).catch(() => { })
+    popupUrl = safePageUrl(popupPage) || popupUrl
+  } finally {
+    await popupPage.close().catch(() => { })
+    await page.bringToFront().catch(() => { })
+  }
+
+  const effectiveUrl = popupUrl && popupUrl !== 'about:blank' ? popupUrl : sameOriginNewTabHref
+  if (!effectiveUrl) return null
+
+  try {
+    const parsedPopup = new URL(effectiveUrl)
+    const isHttp = parsedPopup.protocol === 'http:' || parsedPopup.protocol === 'https:'
+    if (!isHttp || (allowedNormOrigin && normActOrigin(parsedPopup.origin) !== allowedNormOrigin)) {
+      return {
+        stale: false,
+        error: `Off-origin external link click blocked (${parsedPopup.origin})`,
+        summary: `Click "${label}" blocked (external popup)`,
+      }
+    }
+    if (safePageUrl(page) !== parsedPopup.href) {
+      await page.goto(parsedPopup.href, { waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => { })
+    }
+    await waitForNavigationInteractive(page, NAV_INTERACTIVE_WAIT_MS)
+    return {
+      stale: false,
+      locator: captured,
+      framePath: elInfo?.framePath,
+      alreadySettled: true,
+      summary: `Clicked "${label}"`,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Runs bounded post-click settlement for non-submission clicks, using `domcontentloaded` when navigation occurred. */
+async function settleAfterStandardClick(opts: {
+  page: Page
+  loc: Locator
+  obs: Observation
+  label: string
+  urlBeforeClick: string
+  sameOriginNewTabHref: string
+  clickMeta: ClickSubmitMeta
+  isTwoStepAuthContinue: boolean
+  preContinueErrors: string[]
+  navTracker: ClickNavTracker
+  navigatedDuringClick: boolean
+}): Promise<void> {
+  const {
+    page,
+    loc,
+    obs,
+    label,
+    urlBeforeClick,
+    sameOriginNewTabHref,
+    clickMeta,
+    isTwoStepAuthContinue,
+    preContinueErrors,
+    navTracker,
+    navigatedDuringClick,
+  } = opts
+
+  if (
+    navigatedDuringClick ||
+    navTracker.hasTriggeredNavigation() ||
+    (navTracker.hasInFlightNavigation() && (await navTracker.waitForPendingNavigation(1_500)))
+  ) {
+    await waitForNavigationInteractive(page, NAV_INTERACTIVE_WAIT_MS)
+    return
+  }
+
+  await waitForActionSettled(page)
+
+  // Handle client-side SPA router transitions or delayed link navigations that changed URL after click settled
+  if (navTracker.hasTriggeredNavigation() || safePageUrl(page) !== urlBeforeClick) {
+    await waitForNavigationInteractive(page, 3_500)
+    return
+  }
+
+  if (sameOriginNewTabHref && !clickMeta.isModalOrToggleAnchor && safePageUrl(page) === urlBeforeClick) {
+    const postDialogCount = await page
+      .evaluate(
+        ({ explicitSel, fallbackSel }) =>
+          Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)).filter((el) => {
+            if (el.getAttribute('aria-hidden') === 'true') return false
+            const s = window.getComputedStyle(el)
+            const r = el.getBoundingClientRect()
+            return (
+              s.display !== 'none' &&
+              s.visibility !== 'hidden' &&
+              parseFloat(s.opacity || '1') > 0.05 &&
+              r.width > 120 &&
+              r.height > 80
+            )
+          }).length,
+        { explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR }
+      )
+      .catch(() => 0)
+    if (postDialogCount <= obs.dialogs.length) {
+      await page.goto(sameOriginNewTabHref, { waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => { })
+      await waitForNavigationInteractive(page, NAV_INTERACTIVE_WAIT_MS)
+      return
+    }
+  }
+
+  if (obs.dialogs.length === 0 && /\b(apply(?:\s+now)?|login|log\s*in|sign\s*in)\b/i.test(label)) {
+    await page
+      .waitForFunction(
+        ({ explicitSel, fallbackSel, startUrl }) => {
+          if (window.location.href !== startUrl) return true
+          const nodes = Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`))
+          return nodes.some((el) => {
+            if (el.getAttribute('aria-hidden') === 'true') return false
+            const s = window.getComputedStyle(el)
+            if (
+              s.display === 'none' ||
+              s.visibility === 'hidden' ||
+              parseFloat(s.opacity || '1') <= 0.05
+            ) {
+              return false
+            }
+            const r = el.getBoundingClientRect()
+            return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
+          })
+        },
+        {
+          explicitSel: EXPLICIT_MODAL_SELECTOR,
+          fallbackSel: FALLBACK_MODAL_SELECTOR,
+          startUrl: obs.url,
+        },
+        { timeout: 900 }
+      )
+      .catch(() => { })
+    await waitForAnimationsSettled(page, 400)
+  }
+
+  if (/\b(next|continue|preview)\b/i.test(label)) {
+    await settleWizardOrContinueClick({
+      page,
+      loc,
+      obs,
+      isTwoStepAuthContinue,
+      preContinueErrors,
+      navTracker,
+    })
+  }
+
+  if (obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
+    await page
+      .waitForFunction(
+        (sel) => {
+          const dialogs = Array.from(document.querySelectorAll(sel))
+          return !dialogs.some((el) => {
+            const s = window.getComputedStyle(el)
+            const r = el.getBoundingClientRect()
+            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 80
+          })
+        },
+        EXPLICIT_MODAL_SELECTOR,
+        { timeout: 3500 }
+      )
+      .catch(() => { })
+    await waitForAnimationsSettled(page, 600)
+  }
+
+  if (obs.dialogs.length > 0 && AUTH_LOGIN_LABEL_RE.test(label)) {
+    await page
+      .waitForFunction(
+        ({ explicitSel, fallbackSel, errSel, startUrl }) => {
+          if (window.location.href !== startUrl) return true
+          const dialogs = Array.from(
+            document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)
+          ).filter((el) => {
+            if (el.getAttribute('aria-hidden') === 'true') return false
+            const s = window.getComputedStyle(el)
+            if (
+              s.display === 'none' ||
+              s.visibility === 'hidden' ||
+              parseFloat(s.opacity || '1') <= 0.05
+            ) {
+              return false
+            }
+            const r = el.getBoundingClientRect()
+            return r.width > 80 && r.height > 80
+          })
+          if (dialogs.length === 0) return true
+          return dialogs.some((dlg) =>
+            Array.from(dlg.querySelectorAll(errSel)).some((errEl) => {
+              const s = window.getComputedStyle(errEl)
+              const r = errEl.getBoundingClientRect()
+              return (
+                s.display !== 'none' &&
+                s.visibility !== 'hidden' &&
+                r.width > 0 &&
+                r.height > 0 &&
+                (errEl.textContent || '').trim().length > 0
+              )
+            })
+          )
+        },
+        {
+          explicitSel: EXPLICIT_MODAL_SELECTOR,
+          fallbackSel: FALLBACK_MODAL_SELECTOR,
+          errSel:
+            '[role="alert"], .alert-danger, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error',
+          startUrl: obs.url,
+        },
+        { timeout: 4500 }
+      )
+      .catch(() => { })
+    await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => { })
+    await waitForAnimationsSettled(page, 600)
+  }
+}
+
+/** Bounded settlement for two-step auth Continue and multi-step wizard Next/Preview clicks without stalling on `networkidle`. */
+async function settleWizardOrContinueClick(opts: {
+  page: Page
+  loc: Locator
+  obs: Observation
+  isTwoStepAuthContinue: boolean
+  preContinueErrors: string[]
+  navTracker: ClickNavTracker
+}): Promise<void> {
+  const { page, loc, obs, isTwoStepAuthContinue, preContinueErrors, navTracker } = opts
+
+  if (isTwoStepAuthContinue) {
+    const authWaitDeadline = Date.now() + 4500
+    const preErrList = Array.from(new Set(preContinueErrors))
+    let authAdvanced = false
+    while (Date.now() < authWaitDeadline) {
+      if (navTracker.hasTriggeredNavigation()) {
+        await waitForNavigationInteractive(page, 2500)
+        return
+      }
+      const probe = await page
+        .evaluate(
+          ({ knownErrs, errSel }) => {
+            const isVis = (el: Element): boolean => {
+              const s = window.getComputedStyle(el)
+              if (
+                s.display === 'none' ||
+                s.visibility === 'hidden' ||
+                parseFloat(s.opacity || '1') <= 0.05
+              ) {
+                return false
+              }
+              const r = el.getBoundingClientRect()
+              return r.width > 0 && r.height > 0
+            }
+            const hasNextAuthInput = Array.from(
+              document.querySelectorAll(
+                'input[type="password"], input[autocomplete="one-time-code"], input[name*="otp" i], [data-otp]'
+              )
+            ).some(isVis)
+            const known = new Set(knownErrs)
+            const hasNewError = Array.from(document.querySelectorAll(errSel)).some((el) => {
+              if (!isVis(el)) return false
+              const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
+              return txt.length > 0 && !known.has(txt)
+            })
+            return { hasNextAuthInput, hasNewError, hrefChanged: window.location.href }
+          },
+          { knownErrs: preErrList, errSel: CONTINUE_ERROR_SEL }
+        )
+        .catch(() => ({ hasNextAuthInput: false, hasNewError: false, hrefChanged: obs.url }))
+
+      if (probe.hasNextAuthInput || probe.hasNewError || probe.hrefChanged !== obs.url) {
+        authAdvanced = true
+        break
+      }
+      await page.waitForTimeout(150).catch(() => { })
+    }
+    if (!authAdvanced && (await hasVisibleLoader(page))) {
+      const loaderDeadline = Date.now() + 2000
+      while (Date.now() < loaderDeadline && (await hasVisibleLoader(page))) {
+        await page.waitForTimeout(200).catch(() => { })
+      }
+    }
+    await waitForAnimationsSettled(page, 400)
+    return
+  }
+
+  if (navTracker.hasTriggeredNavigation()) {
+    await waitForNavigationInteractive(page, 2500)
+    return
+  }
+
+  // Only briefly wait for in-page XHR when staying on the same page; never hang past 1.5s on background ads
+  await page.waitForLoadState('networkidle', { timeout: 1500 }).catch(() => { })
+  if (navTracker.hasTriggeredNavigation()) {
+    await waitForNavigationInteractive(page, 2500)
+    return
+  }
+
+  if (await hasVisibleLoader(page)) {
+    const loaderDeadline = Date.now() + 5_000
+    while (
+      Date.now() < loaderDeadline &&
+      !navTracker.hasTriggeredNavigation() &&
+      (await hasVisibleLoader(page))
+    ) {
+      await page.waitForTimeout(250).catch(() => { })
+    }
+  }
+  if (navTracker.hasTriggeredNavigation()) {
+    await waitForNavigationInteractive(page, 2500)
+    return
+  }
+
+  if ((await loc.count().catch(() => 0)) > 0) {
+    const deadline = Date.now() + 1500
+    while (Date.now() < deadline && !navTracker.hasTriggeredNavigation()) {
+      const btnDisabled = await loc
+        .isDisabled({ timeout: Math.max(150, deadline - Date.now()) })
+        .catch(() => false)
+      if (!btnDisabled) break
+      await page.waitForTimeout(150).catch(() => { })
+    }
+  }
+  await waitForAnimationsSettled(page, 800)
+}
+
+// --- Main Flow ---
+
+/** Executes a resilient click with a 15s total budget, navigation-detected short-circuiting, and bounded settlement. */
+export async function executeClickAction({
+  page,
+  loc,
+  elInfo,
+  obs,
+  baseUrl,
+  captured,
+  label,
+  pointerLabel,
+  actOpts,
+}: ClickActionParams): Promise<ActResult> {
+  const clickMeta = await inspectClickSubmitMeta(loc, obs)
   const isSubmission = isFinalSubmitClick(label, clickMeta)
   const isTwoStepAuthContinue =
     /^(?:continue|next)$/i.test(label.trim()) &&
@@ -248,28 +1295,14 @@ export async function executeClickAction({
       label
     )
 
-  // Allow up to 2.5s for async client-side validation to enable submit/CTA buttons before skipping
-  let isDisabled = await loc.isDisabled().catch(() => false)
-  let cssDisabled = await loc
-    .evaluate((el) => el.classList.contains('disabled') || getComputedStyle(el).pointerEvents === 'none')
-    .catch(() => false)
-  if ((isDisabled || cssDisabled) && isSubmitOrCta) {
-    const enableDeadline = Date.now() + 2500
-    while (Date.now() < enableDeadline && (isDisabled || cssDisabled)) {
-      await page.waitForTimeout(150).catch(() => { })
-      isDisabled = await loc.isDisabled().catch(() => false)
-      cssDisabled = await loc
-        .evaluate((el) => el.classList.contains('disabled') || getComputedStyle(el).pointerEvents === 'none')
-        .catch(() => false)
-    }
-  }
-  if (isDisabled || cssDisabled) {
+  if (await waitForEnabledIfCta(page, loc, isSubmitOrCta)) {
     return {
       stale: false,
       error: `Button "${label}" is DISABLED — fill remaining missing_required fields in FORM_STATUS first.`,
       summary: `Click "${label}" skipped (disabled)`,
     }
   }
+
   const allowedNormOrigin = (() => {
     try {
       return normActOrigin(baseUrl || obs.url)
@@ -277,7 +1310,7 @@ export async function executeClickAction({
       return ''
     }
   })()
-  const preClickUrl = page.url()
+
   let sameOriginNewTabHref = ''
   if (clickMeta.newTabHref) {
     try {
@@ -293,12 +1326,14 @@ export async function executeClickAction({
       // Rewrite same-origin target="_blank" links to _self so navigation stays inside the active Playwright tab
       sameOriginNewTabHref = parsedNewTab.href
       if (!elInfo?.framePath?.length && !clickMeta.isModalOrToggleAnchor) {
-        await loc
-          .evaluate((el) => {
+        await evaluateLocatorBounded(
+          loc,
+          (el) => {
             const a = el.tagName.toLowerCase() === 'a' ? el : el.closest('a') || el.querySelector('a[href]')
             if (a) a.setAttribute('target', '_self')
-          })
-          .catch(() => { })
+          },
+          1000
+        ).catch(() => { })
       }
     } catch {
       // ignore malformed newTabHref
@@ -309,19 +1344,21 @@ export async function executeClickAction({
   let resolveNav: (() => void) | null = null
   const navPromise = isSubmission
     ? new Promise<void>((resolve) => {
-      resolveNav = resolve
-    })
+        resolveNav = resolve
+      })
     : undefined
   const onNavEvent = () => {
     sawNavEvent = true
     resolveNav?.()
   }
+
   let clickOrigin = ''
   try {
     clickOrigin = new URL(obs.url || baseUrl).origin
   } catch {
     clickOrigin = ''
   }
+
   const inFlightReqs = new Set<Request>()
   let sawMutatingReq = false
   const isTrackedReq = (req: Request): boolean => {
@@ -345,25 +1382,23 @@ export async function executeClickAction({
   const onRequestDone = (req: Request) => {
     inFlightReqs.delete(req)
   }
+
   const preContinueErrors = isTwoStepAuthContinue
     ? await page
-      .evaluate(() => {
-        const errSel =
-          '[role="alert"], .alert-danger, .alert-error, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast'
-        return Array.from(document.querySelectorAll(errSel))
-          .filter((el) => {
-            const s = window.getComputedStyle(el)
-            const r = el.getBoundingClientRect()
-            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0
-          })
-          .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
-          .filter(Boolean)
-      })
-      .catch(() => [] as string[])
+        .evaluate((errSel) => {
+          return Array.from(document.querySelectorAll(errSel))
+            .filter((el) => {
+              const s = window.getComputedStyle(el)
+              const r = el.getBoundingClientRect()
+              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0
+            })
+            .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean)
+        }, CONTINUE_ERROR_SEL)
+        .catch(() => [] as string[])
     : []
-  const preSubmitFeedbackTexts = isSubmission
-    ? await collectVisibleFeedbackTexts(page)
-    : []
+  const preSubmitFeedbackTexts = isSubmission ? await collectVisibleFeedbackTexts(page) : []
+
   const trackReqs = isSubmission || isTwoStepAuthContinue
   if (trackReqs) {
     page.on('domcontentloaded', onNavEvent)
@@ -372,6 +1407,7 @@ export async function executeClickAction({
     page.on('requestfinished', onRequestDone)
     page.on('requestfailed', onRequestDone)
   }
+
   let openedPopup: Page | null = null
   const onPopup = (popupPage: Page) => {
     openedPopup = popupPage
@@ -380,443 +1416,53 @@ export async function executeClickAction({
 
   await emitPointerFeedback(page, loc, 'click', pointerLabel, actOpts?.onPointer, actOpts?.onFrame)
 
-  let clicked = false
+  const urlBeforeClick = safePageUrl(page)
+  const navTracker = createClickNavTracker(page, urlBeforeClick)
+  const isPostFillClick = Boolean(actOpts?.afterFill || actOpts?.afterMutation)
+
   try {
-    try {
-      await loc.click({ timeout: 5000 })
-      clicked = true
-    } catch (clickErr: any) {
-      const msg = String(clickErr?.message || clickErr)
-      if (
-        obs.dialogs.length === 0 &&
-        (elInfo?.role === 'checkbox' || elInfo?.role === 'radio' || elInfo?.role === 'label') &&
-        /intercepts pointer events/i.test(msg)
-      ) {
-        const idFor = await loc.evaluate((el) => el.id || '').catch(() => '')
-        const altLabel = idFor ? page.locator(`label[for="${idFor}"]`).first() : null
-        if (altLabel && (await altLabel.count().catch(() => 0)) > 0) {
-          await altLabel.click({ timeout: 3500 })
-          clicked = true
-        }
-      }
-      if (!clicked && /timeout|intercepts pointer events/i.test(msg)) {
-        const markedParent = await loc
-          .evaluate((el) => {
-            const menuRoot = el.closest('.dropdown, .dropdown-menu, [class*="menu" i], li')
-            if (!menuRoot) return false
-            const parentDropdown =
-              menuRoot.classList.contains('dropdown-menu') && menuRoot.parentElement
-                ? menuRoot.parentElement
-                : menuRoot
-            const toggle =
-              parentDropdown.querySelector(
-                '[data-toggle="dropdown"], [data-bs-toggle="dropdown"], [aria-haspopup], .dropdown-toggle, > a, > button'
-              ) || parentDropdown
-            toggle.setAttribute('data-agent-hover-target', '1')
-            return true
-          })
-          .catch(() => false)
-        if (markedParent) {
-          let hoverScope: Page | FrameLocator = page
-          if (elInfo?.framePath?.length) {
-            for (const frameSel of elInfo.framePath) {
-              hoverScope = hoverScope.frameLocator(frameSel)
-            }
-          }
-          const hoverLoc = hoverScope.locator('[data-agent-hover-target="1"]').first()
-          await hoverLoc.hover({ timeout: 1500 }).catch(() => { })
-          await page.waitForTimeout(250).catch(() => { })
-          await hoverLoc
-            .evaluate((el) => el.removeAttribute('data-agent-hover-target'))
-            .catch(() => { })
-          try {
-            await loc.click({ timeout: 2500 })
-            clicked = true
-          } catch {
-            // Fall through to interception error reporting
-          }
-        }
-      }
-      if (!clicked && /timeout|intercepts pointer events|disabled/i.test(msg)) {
-        const isDisabled = /disabled/i.test(msg) || (await loc.isDisabled().catch(() => false))
-        if (isDisabled) {
-          return {
-            stale: false,
-            error: `Click on "${label}" failed because the control is disabled — fill or fix required/invalid form fields first.`,
-            summary: `Click "${label}" disabled`,
-          }
-        }
+    const attempt = await attemptClickWithBudget({
+      page,
+      loc,
+      elInfo,
+      obs,
+      label,
+      isPostFillClick,
+      navTracker,
+      getOpenedPopup: () => openedPopup,
+    })
 
-        let interceptor = await diagnoseInterceptor(loc)
-        if (interceptor && LOADER_OVERLAY_RE.test(interceptor)) {
-          const loaderRes = await waitForLoaderOverlayAndClick(page, loc, label, interceptor)
-          clicked = loaderRes.clicked
-          interceptor = loaderRes.interceptor
-          if (loaderRes.blockedResult) return loaderRes.blockedResult
-        } else if (
-          obs.dialogs.length === 0 &&
-          (!interceptor || !/\b(modal|dialog|swal|confirm|alertdialog)\b/i.test(interceptor))
-        ) {
-          await page.mouse.move(4, 4).catch(() => { })
-          await loc
-            .evaluate((el) =>
-              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior })
-            )
-            .catch(() => { })
-          try {
-            await loc.click({ timeout: 2500 })
-            clicked = true
-          } catch (retryErr) {
-            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
-            const retryInterceptor = await diagnoseInterceptor(loc)
-            if (retryInterceptor && LOADER_OVERLAY_RE.test(retryInterceptor)) {
-              const loaderRes = await waitForLoaderOverlayAndClick(page, loc, label, retryInterceptor)
-              clicked = loaderRes.clicked
-              interceptor = loaderRes.interceptor
-              if (loaderRes.blockedResult) return loaderRes.blockedResult
-            } else if (
-              /intercepts pointer events|timeout/i.test(retryMsg) &&
-              obs.dialogs.length === 0 &&
-              (await loc.isVisible().catch(() => false)) &&
-              !(await loc.isDisabled().catch(() => true))
-            ) {
-              try {
-                await loc.click({ force: true, timeout: 2500 })
-                clicked = true
-              } catch {
-                // Fall through to interception error reporting
-              }
-            }
-          }
-          if (!clicked && !interceptor) {
-            interceptor = await diagnoseInterceptor(loc)
-          }
-        }
-
-        if (!clicked) {
-          const isNavLinkRegion =
-            elInfo?.region === 'header' ||
-            elInfo?.region === 'sidebar' ||
-            elInfo?.region === 'popup'
-          const hrefPath = isNavLinkRegion
-            ? await loc
-              .evaluate((el, fallbackHref) => {
-                const anchor = el.tagName.toLowerCase() === 'a' ? el : el.closest('a')
-                if (!anchor) return ''
-                const cls = typeof anchor.className === 'string' ? anchor.className : ''
-                if (
-                  anchor.hasAttribute('data-toggle') ||
-                  anchor.hasAttribute('data-bs-toggle') ||
-                  anchor.hasAttribute('data-target') ||
-                  anchor.hasAttribute('data-bs-target') ||
-                  anchor.hasAttribute('data-remote') ||
-                  anchor.hasAttribute('data-fancybox') ||
-                  anchor.hasAttribute('onclick') ||
-                  /\b(modal|popup|btn)\b/i.test(cls)
-                ) {
-                  return ''
-                }
-                const raw = (anchor.getAttribute('href') || fallbackHref || '').trim()
-                if (!raw || raw.startsWith('#') || /^(javascript|mailto|tel):/i.test(raw)) return ''
-                try {
-                  const u = new URL(raw, window.location.href)
-                  if (u.origin !== window.location.origin) return ''
-                  if (/_add\b|\badd_|edit_|delete_|modal|popup/i.test(u.pathname)) return ''
-                  return `${u.pathname}${u.search}`.replace(/\/{2,}/g, '/').slice(0, 80)
-                } catch {
-                  return ''
-                }
-              }, elInfo?.hrefPath || '')
-              .catch(() => '')
-            : ''
-          if (hrefPath) {
-            return {
-              stale: false,
-              error: `Click on "${label}" was blocked (intercepted by ${interceptor || 'overlay/dropdown'}). This link points to "${hrefPath}" — use { "type": "navigate", "path": "${hrefPath}" } instead.`,
-              summary: interceptor
-                ? `Click "${label}" blocked (${interceptor.slice(0, 40)})`
-                : `Click "${label}" blocked (overlay)`,
-            }
-          }
-          return {
-            stale: false,
-            error: interceptor
-              ? `Click on "${label}" was intercepted by ${interceptor} — close that overlay or open its parent menu first.`
-              : obs.dialogs.length > 0
-                ? `Click on "${label}" was blocked by open modal (${obs.dialogs[0]?.title || 'Dialog'}).`
-                : `Click on "${label}" timed out or was blocked by an overlay.`,
-            summary: interceptor
-              ? `Click "${label}" blocked (${interceptor.slice(0, 40)})`
-              : obs.dialogs.length > 0
-                ? `Click "${label}" blocked (modal)`
-                : `Click "${label}" blocked (timeout)`,
-          }
-        }
-      }
-      if (!clicked) throw clickErr
+    if (!attempt.clicked) {
+      if (attempt.blockedResult) return attempt.blockedResult
+      throw attempt.unexpectedError ?? new Error(`Click on "${label}" failed`)
     }
 
-    if (!openedPopup && sameOriginNewTabHref && page.url() === preClickUrl) {
+    const popupBeforeWait = openedPopup as Page | null
+    if (!popupBeforeWait && sameOriginNewTabHref && safePageUrl(page) === urlBeforeClick) {
       await page.waitForTimeout(150).catch(() => { })
     }
 
-    if (openedPopup) {
-      const popupPage: Page = openedPopup
-      let popupUrl = ''
-      try {
-        const urlDeadline = Date.now() + 4500
-        while (Date.now() < urlDeadline) {
-          popupUrl = popupPage.url()
-          if (popupUrl && popupUrl !== 'about:blank') break
-          await popupPage.waitForTimeout(100).catch(() => { })
-        }
-        await popupPage.waitForLoadState('domcontentloaded', { timeout: 3500 }).catch(() => { })
-        popupUrl = popupPage.url() || popupUrl
-      } finally {
-        await popupPage.close().catch(() => { })
-        await page.bringToFront().catch(() => { })
-      }
-
-      const effectiveUrl =
-        popupUrl && popupUrl !== 'about:blank' ? popupUrl : sameOriginNewTabHref
-      if (effectiveUrl) {
-        try {
-          const parsedPopup = new URL(effectiveUrl)
-          const isHttp = parsedPopup.protocol === 'http:' || parsedPopup.protocol === 'https:'
-          if (
-            !isHttp ||
-            (allowedNormOrigin && normActOrigin(parsedPopup.origin) !== allowedNormOrigin)
-          ) {
-            return {
-              stale: false,
-              error: `Off-origin external link click blocked (${parsedPopup.origin})`,
-              summary: `Click "${label}" blocked (external popup)`,
-            }
-          }
-          if (page.url() !== parsedPopup.href) {
-            await page.goto(parsedPopup.href, { waitUntil: 'domcontentloaded', timeout: 25_000 })
-          }
-          await waitForActionSettled(page)
-          return {
-            stale: false,
-            locator: captured,
-            framePath: elInfo?.framePath,
-            alreadySettled: true,
-            summary: `Clicked "${label}"`,
-          }
-        } catch {
-          // ignore malformed popup URL
-        }
-      }
-    }
-
-    if (!isSubmission) {
-      await waitForActionSettled(page)
-      if (sameOriginNewTabHref && !clickMeta.isModalOrToggleAnchor && page.url() === preClickUrl) {
-        const postDialogCount = await page
-          .evaluate(
-            ({ explicitSel, fallbackSel }) =>
-              Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)).filter((el) => {
-                if (el.getAttribute('aria-hidden') === 'true') return false
-                const s = window.getComputedStyle(el)
-                const r = el.getBoundingClientRect()
-                return (
-                  s.display !== 'none' &&
-                  s.visibility !== 'hidden' &&
-                  parseFloat(s.opacity || '1') > 0.05 &&
-                  r.width > 120 &&
-                  r.height > 80
-                )
-              }).length,
-            { explicitSel: EXPLICIT_MODAL_SELECTOR, fallbackSel: FALLBACK_MODAL_SELECTOR }
-          )
-          .catch(() => 0)
-        if (postDialogCount <= obs.dialogs.length) {
-          await page.goto(sameOriginNewTabHref, { waitUntil: 'domcontentloaded', timeout: 25_000 })
-          await waitForActionSettled(page)
-        }
-      }
-    }
-
-    if (obs.dialogs.length === 0 && /\b(apply(?:\s+now)?|login|log\s*in|sign\s*in)\b/i.test(label)) {
-      const preUrl = obs.url
-      await page
-        .waitForFunction(
-          ({ explicitSel, fallbackSel, startUrl }) => {
-            if (window.location.href !== startUrl) return true
-            const nodes = Array.from(document.querySelectorAll(`${explicitSel}, ${fallbackSel}`))
-            return nodes.some((el) => {
-              if (el.getAttribute('aria-hidden') === 'true') return false
-              const s = window.getComputedStyle(el)
-              if (
-                s.display === 'none' ||
-                s.visibility === 'hidden' ||
-                parseFloat(s.opacity || '1') <= 0.05
-              ) {
-                return false
-              }
-              const r = el.getBoundingClientRect()
-              return r.width > 120 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight
-            })
-          },
-          {
-            explicitSel: EXPLICIT_MODAL_SELECTOR,
-            fallbackSel: FALLBACK_MODAL_SELECTOR,
-            startUrl: preUrl,
-          },
-          { timeout: 900 }
-        )
-        .catch(() => { })
-      await waitForAnimationsSettled(page, 400)
-    }
-
-    if (/\b(next|continue|preview)\b/i.test(label)) {
-      if (isTwoStepAuthContinue) {
-        const authWaitDeadline = Date.now() + 4500
-        const preErrSet = new Set(preContinueErrors)
-        let authAdvanced = false
-        while (Date.now() < authWaitDeadline) {
-          const probe = await page
-            .evaluate((knownErrs: string[]) => {
-              const isVis = (el: Element): boolean => {
-                const s = window.getComputedStyle(el)
-                if (
-                  s.display === 'none' ||
-                  s.visibility === 'hidden' ||
-                  parseFloat(s.opacity || '1') <= 0.05
-                ) {
-                  return false
-                }
-                const r = el.getBoundingClientRect()
-                return r.width > 0 && r.height > 0
-              }
-              const hasNextAuthInput = Array.from(
-                document.querySelectorAll(
-                  'input[type="password"], input[autocomplete="one-time-code"], input[name*="otp" i], [data-otp]'
-                )
-              ).some(isVis)
-              const known = new Set(knownErrs)
-              const errSel =
-                '[role="alert"], .alert-danger, .alert-error, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error, [data-sonner-toast], .Toastify__toast'
-              const hasNewError = Array.from(document.querySelectorAll(errSel)).some((el) => {
-                if (!isVis(el)) return false
-                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
-                return txt.length > 0 && !known.has(txt)
-              })
-              return {
-                hasNextAuthInput,
-                hasNewError,
-                hrefChanged: window.location.href,
-              }
-            }, Array.from(preErrSet))
-            .catch(() => ({ hasNextAuthInput: false, hasNewError: false, hrefChanged: obs.url }))
-
-          if (probe.hasNextAuthInput || probe.hasNewError || probe.hrefChanged !== obs.url) {
-            authAdvanced = true
-            break
-          }
-          await page.waitForTimeout(150).catch(() => { })
-        }
-        if (!authAdvanced && (await hasVisibleLoader(page))) {
-          const loaderDeadline = Date.now() + 2000
-          while (Date.now() < loaderDeadline && (await hasVisibleLoader(page))) {
-            await page.waitForTimeout(200).catch(() => { })
-          }
-        }
-        await waitForAnimationsSettled(page, 400)
-      } else {
-        await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => { })
-        if (await hasVisibleLoader(page)) {
-          const loaderDeadline = Date.now() + 6_000
-          while (Date.now() < loaderDeadline && (await hasVisibleLoader(page))) {
-            await page.waitForTimeout(250).catch(() => { })
-          }
-        }
-        const deadline = Date.now() + 1500
-        while (Date.now() < deadline) {
-          const btnDisabled = await loc.isDisabled().catch(() => false)
-          if (!btnDisabled) break
-          await page.waitForTimeout(150)
-        }
-        await waitForAnimationsSettled(page, 800)
-      }
-    }
-
-    if (!isSubmission && obs.dialogs.length > 0 && MODAL_CLOSE_LABEL_RE.test(label)) {
-      await page
-        .waitForFunction(
-          (sel) => {
-            const dialogs = Array.from(document.querySelectorAll(sel))
-            return !dialogs.some((el) => {
-              const s = window.getComputedStyle(el)
-              const r = el.getBoundingClientRect()
-              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 80 && r.height > 80
-            })
-          },
-          EXPLICIT_MODAL_SELECTOR,
-          { timeout: 3500 }
-        )
-        .catch(() => { })
-      await waitForAnimationsSettled(page, 600)
-    }
-
-    if (!isSubmission && obs.dialogs.length > 0 && AUTH_LOGIN_LABEL_RE.test(label)) {
-      const preUrl = obs.url
-      await page
-        .waitForFunction(
-          ({ explicitSel, fallbackSel, errSel, startUrl }) => {
-            if (window.location.href !== startUrl) return true
-            const dialogs = Array.from(
-              document.querySelectorAll(`${explicitSel}, ${fallbackSel}`)
-            ).filter((el) => {
-              if (el.getAttribute('aria-hidden') === 'true') return false
-              const s = window.getComputedStyle(el)
-              if (
-                s.display === 'none' ||
-                s.visibility === 'hidden' ||
-                parseFloat(s.opacity || '1') <= 0.05
-              ) {
-                return false
-              }
-              const r = el.getBoundingClientRect()
-              return r.width > 80 && r.height > 80
-            })
-            if (dialogs.length === 0) return true
-            return dialogs.some((dlg) =>
-              Array.from(dlg.querySelectorAll(errSel)).some((errEl) => {
-                const s = window.getComputedStyle(errEl)
-                const r = errEl.getBoundingClientRect()
-                return (
-                  s.display !== 'none' &&
-                  s.visibility !== 'hidden' &&
-                  r.width > 0 &&
-                  r.height > 0 &&
-                  (errEl.textContent || '').trim().length > 0
-                )
-              })
-            )
-          },
-          {
-            explicitSel: EXPLICIT_MODAL_SELECTOR,
-            fallbackSel: FALLBACK_MODAL_SELECTOR,
-            errSel:
-              '[role="alert"], .alert-danger, .invalid-feedback, .error-message, .form-error, .text-danger, [class*="text-red-"], label.error, span.error, p.error',
-            startUrl: preUrl,
-          },
-          { timeout: 4500 }
-        )
-        .catch(() => { })
-      await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => { })
-      await waitForAnimationsSettled(page, 600)
+    const activePopup = openedPopup as Page | null
+    if (activePopup) {
+      const popupResult = await handleOpenedPopup({
+        page,
+        popupPage: activePopup,
+        sameOriginNewTabHref,
+        allowedNormOrigin,
+        captured,
+        elInfo,
+        label,
+      })
+      if (popupResult) return popupResult
     }
 
     if (isSubmission) {
       const settled = await waitForPostSubmitSettled(page, {
         navPromise,
-        hasNavigated: () => sawNavEvent,
+        hasNavigated: () => sawNavEvent || navTracker.hasTriggeredNavigation(),
         getInFlightCount: () => inFlightReqs.size,
         sawMutatingRequest: () => sawMutatingReq,
-        startUrl: obs.url,
+        startUrl: urlBeforeClick || obs.url,
         preFeedbackTexts: preSubmitFeedbackTexts,
         maxLoaderWaitMs: 15_000,
       })
@@ -836,6 +1482,21 @@ export async function executeClickAction({
             : `Clicked "${label}"`,
       }
     }
+
+    await settleAfterStandardClick({
+      page,
+      loc,
+      obs,
+      label,
+      urlBeforeClick,
+      sameOriginNewTabHref,
+      clickMeta,
+      isTwoStepAuthContinue,
+      preContinueErrors,
+      navTracker,
+      navigatedDuringClick: attempt.navigatedDuringClick,
+    })
+
     return {
       stale: false,
       locator: captured,
@@ -843,7 +1504,22 @@ export async function executeClickAction({
       alreadySettled: true,
       summary: `Clicked "${label}"`,
     }
+  } catch (err) {
+    // If navigation already occurred before a transient context-destruction error, report the click as succeeded
+    if (navTracker.hasTriggeredNavigation()) {
+      await waitForNavigationInteractive(page, NAV_INTERACTIVE_WAIT_MS)
+      return {
+        stale: false,
+        locator: captured,
+        framePath: elInfo?.framePath,
+        ...(isSubmission ? { isSubmission: true } : {}),
+        alreadySettled: true,
+        summary: `Clicked "${label}"`,
+      }
+    }
+    throw err
   } finally {
+    navTracker.cleanup()
     page.off('popup', onPopup)
     if (trackReqs) {
       page.off('domcontentloaded', onNavEvent)

@@ -258,6 +258,10 @@ export class RunMemory {
       const sig = containerSig || fingerprint
       return formatActionKey({ fp: sig, type: 'standardChecks', target: sig })
     }
+    if (a.type === 'wait') {
+      // Collapse all wait durations into one key per page state so a blank screen allows at most one wait
+      return formatActionKey({ fp: fingerprint, type: 'wait', target: 'wait' })
+    }
     const target =
       elementSig ||
       ('agentId' in a && a.agentId
@@ -522,7 +526,7 @@ export class RunMemory {
       }
       const elSig = opts?.sigLookup?.(a)
       const key = this.actionKey(preFingerprint, a, elSig, effectiveContainerSig)
-      if (a.type === 'standardChecks') {
+      if (a.type === 'standardChecks' || (a.type === 'wait' && (!stateChanged || verdict !== 'met'))) {
         this.triedActionKeys.add(key)
       } else if (!stateChanged || verdict !== 'met') {
         // Lock an action after 2 consecutive zero-change or non-met attempts (3-step TTL for clicks)

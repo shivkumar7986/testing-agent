@@ -124,6 +124,11 @@ export function serializeObservation(
   const lines: string[] = [
     metaBits,
     `HEADINGS: ${obs.headings.map(esc).join(' | ') || 'none'}${obs.breadcrumbs.length ? ` · BREADCRUMBS: ${obs.breadcrumbs.map(esc).join(' > ')}` : ''}`,
+    ...(obs.mainContent?.isEmpty
+      ? [
+          '[MAIN_CONTENT_WARNING] Main content area appears blank/empty (heading only or empty container — sidebar/header widgets do NOT count as loaded page content).',
+        ]
+      : []),
     ...(pageTextCombined ? [`PAGE_TEXT: ${esc(pageTextCombined)}`] : []),
     ...(obs.sectionSummaries?.length && obs.dialogs.length === 0
       ? [

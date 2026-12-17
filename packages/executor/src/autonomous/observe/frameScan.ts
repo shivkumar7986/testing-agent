@@ -10,6 +10,7 @@ import {
   type EmptySectionGap,
   type FrameScanResult,
   type LayoutIssue,
+  type MainContentSummary,
   type ObservedElement,
   type ObservedFormSummary,
   type PageType,
@@ -3548,6 +3549,307 @@ export async function observeFrameElements(
         }
       }
 
+      let mainContent: MainContentSummary | undefined
+      if (withSummary && !activeDialog && !challenge?.detected) {
+        const CHROME_AND_SIDEBAR_SEL = [
+          'header',
+          'nav',
+          'footer',
+          'aside',
+          '[role="banner"]',
+          '[role="navigation"]',
+          '[role="complementary"]',
+          '[role="contentinfo"]',
+          '#header',
+          '.header',
+          '.site-header',
+          '.top-header',
+          '.main-header',
+          '.navbar',
+          '.topbar',
+          '.top-bar',
+          '#footer',
+          '.footer',
+          '.site-footer',
+          '.page-footer',
+          '.main-footer',
+          '#sidebar',
+          '.sidebar',
+          '[class*="sidebar" i]',
+          '[id*="sidebar" i]',
+          '[class*="side-bar" i]',
+          '.widget-area',
+          '[class*="right-rail" i]',
+          '.breadcrumb',
+          '.breadcrumbs',
+          '[aria-label*="breadcrumb" i]',
+        ].join(',')
+        const AUTH_PATH_RE =
+          /\/(?:log[-_]?in|sign[-_]?in|sign[-_]?up|register|registration|forgot|reset[-_]?password|otp|verify|2fa|auth)(?:\/|$)/i
+        const SEARCH_PATH_RE = /\/search(?:\/|$)/i
+        const LOADING_PLACEHOLDER_RE =
+          /^(?:loading|please\s+wait|fetching|updating|searching)(?:\s+\w+){0,2}[\s.!…]*$/i
+
+        const isFormOrAuthPageType =
+          pageType === 'auth' ||
+          pageType === 'form_single' ||
+          pageType === 'form_wizard' ||
+          pageType === 'form_progressive' ||
+          pageType === 'settings'
+        const hasPopulatedTableOrChart =
+          tables.some((t) => t.rowCount > 0) || hasCanvasOrSvgChart
+        const isAuthOrFormScreen =
+          isFormOrAuthPageType ||
+          visiblePwdCount > 0 ||
+          AUTH_PATH_RE.test(window.location.pathname) ||
+          nonSearchInputCount >= 2 ||
+          (forms.length > 0 && nonSearchInputCount >= 1)
+        const hasMainSearchInput = mainElements.some(
+          (e) =>
+            e.widget === 'search' ||
+            (e.role === 'textbox' && /\b(search|query|find)\b/i.test(e.name || ''))
+        )
+        const isSearchOnlyScreen =
+          SEARCH_PATH_RE.test(window.location.pathname) &&
+          hasMainSearchInput &&
+          mainElements.length <= 6
+
+        if (!hasPopulatedTableOrChart && !isAuthOrFormScreen && !isSearchOnlyScreen) {
+          const pickLargestVisible = (nodes: Element[]): Element | null => {
+            let best: Element | null = null
+            let bestArea = 0
+            for (const node of nodes) {
+              if (!isVis(node)) continue
+              if (
+                node !== document.body &&
+                node.closest(
+                  'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"], [role="contentinfo"]'
+                )
+              ) {
+                continue
+              }
+              const r = node.getBoundingClientRect()
+              const area = r.width * r.height
+              if (area > bestArea) {
+                bestArea = area
+                best = node
+              }
+            }
+            return best
+          }
+
+          const explicitMain = pickLargestVisible(
+            Array.from(document.querySelectorAll('main, [role="main"]'))
+          )
+          const namedMain = explicitMain
+            ? null
+            : pickLargestVisible(
+                Array.from(
+                  document.querySelectorAll(
+                    '#main, #main-content, #primary, #content, .main-content, .primary-content, .content-area, [class*="main-content" i], [id*="main-content" i]'
+                  )
+                )
+              )
+          const mainRoot: Element = explicitMain || namedMain || document.body || document.documentElement
+
+          const dynamicSidebars: Element[] = []
+          const isStaticExcluded = (el: Element): boolean => {
+            if (
+              nonModalOverlays.some((ov) => ov === el || ov.contains(el)) ||
+              visiblePopups.some((pop) => pop === el || pop.contains(el))
+            ) {
+              return true
+            }
+            const hit = el.closest(CHROME_AND_SIDEBAR_SEL)
+            return Boolean(hit && hit !== mainRoot && (mainRoot === document.body || mainRoot.contains(hit)))
+          }
+
+          // Detect narrow side-rails in 2-column grid layouts that omit <aside> or .sidebar classes
+          const hasExplicitSidebarInside = Array.from(
+            mainRoot.querySelectorAll(
+              'aside, [role="complementary"], .sidebar, #sidebar, [class*="sidebar" i], [id*="sidebar" i], [class*="side-bar" i], .widget-area, [class*="right-rail" i]'
+            )
+          ).some((s) => s !== mainRoot && isVis(s))
+          if (!hasExplicitSidebarInside) {
+            const rowCandidates = [
+              mainRoot,
+              ...Array.from(mainRoot.querySelectorAll('div, section')).slice(0, 60),
+            ]
+            for (const row of rowCandidates) {
+              if (!isVis(row) || isStaticExcluded(row)) continue
+              const rowRect = row.getBoundingClientRect()
+              if (rowRect.width < window.innerWidth * 0.6 || rowRect.height < 120) continue
+              // Allow a 0-height empty primary column alongside a populated narrow side-rail
+              const layoutChildren = Array.from(row.children).filter((ch) => {
+                if (['SCRIPT', 'STYLE', 'HEADER', 'NAV', 'FOOTER'].includes(ch.tagName)) return false
+                if (isStaticExcluded(ch)) return false
+                const s = window.getComputedStyle(ch)
+                if (s.display === 'none' || s.visibility === 'hidden') return false
+                return ch.getBoundingClientRect().width >= 100
+              })
+              if (layoutChildren.length !== 2) continue
+              const r0 = layoutChildren[0].getBoundingClientRect()
+              const r1 = layoutChildren[1].getBoundingClientRect()
+              const verticalOverlap = Math.min(r0.bottom, r1.bottom) - Math.max(r0.top, r1.top)
+              const sameRowBand = Math.abs(r0.top - r1.top) <= 40 || verticalOverlap > 20
+              const sideBySide =
+                sameRowBand && (r1.left >= r0.right - 24 || r0.left >= r1.right - 24)
+              if (!sideBySide) continue
+              const [wideCol, narrowCol] =
+                r0.width >= r1.width
+                  ? [layoutChildren[0], layoutChildren[1]]
+                  : [layoutChildren[1], layoutChildren[0]]
+              const wideRatio = wideCol.getBoundingClientRect().width / rowRect.width
+              const narrowRatio = narrowCol.getBoundingClientRect().width / rowRect.width
+              if (wideRatio >= 0.55 && narrowRatio <= 0.42 && !narrowCol.querySelector('h1')) {
+                const narrowLinkCount = Array.from(narrowCol.querySelectorAll('a[href]')).filter(isVis).length
+                if (narrowLinkCount >= 3) {
+                  dynamicSidebars.push(narrowCol)
+                  break
+                }
+              }
+            }
+          }
+
+          const isExcludedInMain = (el: Element): boolean =>
+            isStaticExcluded(el) || dynamicSidebars.some((sb) => sb === el || sb.contains(el))
+
+          const curPathNorm =
+            window.location.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+          const isContentAnchor = (a: Element): boolean => {
+            if (!isVis(a) || isExcludedInMain(a)) return false
+            const rawHref = (a.getAttribute('href') || '').trim()
+            if (!rawHref || rawHref.startsWith('#') || /^(?:javascript|mailto|tel):/i.test(rawHref)) {
+              return false
+            }
+            try {
+              const parsed = new URL(rawHref, window.location.href)
+              const linkPath =
+                parsed.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+              if (parsed.origin === window.location.origin && linkPath === curPathNorm && !parsed.search) {
+                return false
+              }
+            } catch {
+              // treat unparseable relative href as non-self
+            }
+            const txt = norm(a.textContent || '')
+            if (txt.length >= 12 && !LOADING_PLACEHOLDER_RE.test(txt)) return true
+            return Array.from(a.querySelectorAll('img')).some((im) => {
+              if (!isVis(im)) return false
+              const hIm = im as HTMLImageElement
+              const ir = im.getBoundingClientRect()
+              return hIm.complete && hIm.naturalWidth >= 48 && hIm.naturalHeight >= 32 && ir.width >= 48 && ir.height >= 32
+            })
+          }
+
+          const isLoadedContentImg = (img: Element): boolean => {
+            if (!isVis(img) || isExcludedInMain(img)) return false
+            const hImg = img as HTMLImageElement
+            const r = img.getBoundingClientRect()
+            return (
+              hImg.complete &&
+              hImg.naturalWidth >= 48 &&
+              hImg.naturalHeight >= 32 &&
+              r.width >= 48 &&
+              r.height >= 32
+            )
+          }
+
+          let loadedImageCount = 0
+          for (const img of Array.from(mainRoot.querySelectorAll('img'))) {
+            if (loadedImageCount >= 5) break
+            if (isLoadedContentImg(img)) loadedImageCount++
+          }
+
+          let contentLinkCount = 0
+          for (const a of Array.from(mainRoot.querySelectorAll('a[href]'))) {
+            if (contentLinkCount >= 5) break
+            if (isContentAnchor(a)) contentLinkCount++
+          }
+
+          let paragraphCount = 0
+          for (const p of Array.from(mainRoot.querySelectorAll('p, blockquote, dd, td, li'))) {
+            if (paragraphCount >= 5) break
+            if (!isVis(p) || isExcludedInMain(p)) continue
+            if (p.closest('h1, h2, h3, h4, h5, h6, button, form')) continue
+            const txt = norm(p.textContent || '')
+            if (txt.length >= 25 && !LOADING_PLACEHOLDER_RE.test(txt)) {
+              paragraphCount++
+            }
+          }
+
+          let articleCardCount = 0
+          const cardSel =
+            'article, [role="article"], [class*="card" i], [class*="post" i], [class*="article" i], [class*="story" i], [class*="news-item" i], [class*="feed-item" i], [class*="entry" i], [class*="product" i]'
+          for (const card of Array.from(mainRoot.querySelectorAll(cardSel))) {
+            if (articleCardCount >= 5) break
+            if (card === mainRoot || !isVis(card) || isExcludedInMain(card)) continue
+            const hasCardImg = Array.from(card.querySelectorAll('img')).some(isLoadedContentImg)
+            const hasCardLink = Array.from(card.querySelectorAll('a[href]')).some(isContentAnchor)
+            const hasCardPara = Array.from(card.querySelectorAll('p')).some((p) => {
+              if (!isVis(p) || isExcludedInMain(p)) return false
+              const pt = norm(p.textContent || '')
+              return pt.length >= 20 && !LOADING_PLACEHOLDER_RE.test(pt)
+            })
+            if (hasCardImg || hasCardLink || hasCardPara) {
+              articleCardCount++
+            }
+          }
+
+          let nonHeadingTextChars = 0
+          const walkNonHeadingText = (node: Node): void => {
+            if (nonHeadingTextChars >= 200) return
+            if (node.nodeType === Node.TEXT_NODE) {
+              const t = norm(node.textContent || '')
+              if (t && !LOADING_PLACEHOLDER_RE.test(t)) {
+                nonHeadingTextChars += t.length
+              }
+              return
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) return
+            const el = node as Element
+            const tag = el.tagName
+            if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) {
+              return
+            }
+            if (isExcludedInMain(el) || !isVis(el)) return
+            if (/^H[1-6]$/.test(tag)) {
+              // Skip bare section/page titles, but keep headings that link to articles/items
+              const hasHeadlineLink = Array.from(el.querySelectorAll('a[href]')).some(isContentAnchor)
+              if (!hasHeadlineLink) return
+            }
+            for (const child of Array.from(el.childNodes)) {
+              walkNonHeadingText(child)
+              if (nonHeadingTextChars >= 200) return
+            }
+          }
+          walkNonHeadingText(mainRoot)
+
+          const hasMainHeading = Array.from(mainRoot.querySelectorAll('h1, h2, h3')).some(
+            (h) => isVis(h) && !isExcludedInMain(h) && norm(h.textContent || '').length >= 2
+          )
+          const hasHeadingOrContainer =
+            hasMainHeading || Boolean(explicitMain) || Boolean(namedMain) || headings.length > 0
+          const isEmpty =
+            hasHeadingOrContainer &&
+            articleCardCount === 0 &&
+            paragraphCount === 0 &&
+            loadedImageCount === 0 &&
+            contentLinkCount <= 1 &&
+            nonHeadingTextChars < 50
+
+          mainContent = {
+            isEmpty,
+            hasHeadingOrContainer,
+            articleCardCount,
+            paragraphCount,
+            contentLinkCount,
+            loadedImageCount,
+            nonHeadingTextChars,
+          }
+        }
+      }
+
       return {
         url: window.location.href,
         pathname: `${window.location.pathname}${window.location.search}`,
@@ -3571,6 +3873,7 @@ export async function observeFrameElements(
         uploadedPreviewSig,
         elements,
         truncatedRegions,
+        mainContent,
         challenge,
         nextIdx: idx,
         formState,

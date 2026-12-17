@@ -69,6 +69,17 @@ const CHALLENGE_ABORT_RE =
 // Incomplete checklist statuses mean planned steps/views on the route were never fully exercised
 const INCOMPLETE_CHECKLIST_STATUSES = new Set(['blocked', 'in_progress', 'pending'])
 
+// Abnormal run failures (timeout, runtime crash, server outage) prevent proving absent issues are fixed
+const OUTAGE_OR_ABORT_RE =
+  /\b(blocked_by_site_error|server\s+(?:error|outage)|service\s+unavailable|bad\s+gateway|gateway\s+time-?out|insufficient\s+storage|http(?:\/\d(?:\.\d)?)?\s*5\d{2}|timed?\s*out|timeout|aborted|cancelled|canceled|fatal_error|llm_failure|budget_(?:time|steps|tokens)|policy_halt|runtime\s+error|outage|autonomous\s+run\s+error)\b/i
+
+// Matches HTTP 5xx status codes and server-error phrases without false-matching pixel/count numbers
+const HTTP_5XX_RE =
+  /\b(?:http(?:\/\d(?:\.\d)?)?(?:\s+error)?|status(?:\s+of|\s+code)?|returned(?:\s+status)?|responded\s+with(?:\s+a)?\s+status(?:\s+of)?|server\s+error)\s*[:=]?\s*5\d{2}\b|\b50[023478]\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+time-?out|insufficient\s+storage|loop\s+detected)\b/i
+
+const SERVER_ERROR_PHRASE_RE =
+  /\b(internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+time-?out|insufficient\s+storage|origin\s+is\s+unreachable)\b/i
+
 const TRANSACTION_TIMEOUT_MS = 15_000
 
 // --- Helpers ---
@@ -144,8 +155,16 @@ function hasCompletedAutonomousChecklist(
       const item = asRecord(entry)
       const status = typeof item?.status === 'string' ? item.status.trim().toLowerCase() : 'pending'
       if (INCOMPLETE_CHECKLIST_STATUSES.has(status)) return false
-      if (status === 'passed') passedCount += 1
-      else if (status === 'failed') failedCount += 1
+      if (status === 'passed') {
+        passedCount += 1
+      } else if (status === 'failed') {
+        const note = typeof item?.note === 'string' ? item.note.trim() : ''
+        // A checklist failure caused by server outage, timeout, or auth/challenge abort means the run was unhealthy
+        if (note && (OUTAGE_OR_ABORT_RE.test(note) || AUTH_ABORT_RE.test(note) || CHALLENGE_ABORT_RE.test(note))) {
+          return false
+        }
+        failedCount += 1
+      }
     }
 
     return passedCount > 0 || failedCount > 0
@@ -160,7 +179,7 @@ function hasCompletedAutonomousChecklist(
   return true
 }
 
-// Returns true only when the run completed its planned workflow cleanly without aborts or incomplete items.
+// Returns true only when the run completed verification cleanly without aborts, outages, or incomplete items.
 export function isRunHealthyForFixedCheck(run: {
   mode?: string | null
   status: string
@@ -170,28 +189,41 @@ export function isRunHealthyForFixedCheck(run: {
   testScope?: unknown
   reportSummary?: Record<string, unknown> | null
 }): boolean {
-  if (run.status === 'cancelled' || run.status === 'error') return false
-  if (run.status === 'queued' || run.status === 'running') return false
+  const normalizedStatus = (run.status || '').trim().toLowerCase()
+  if (normalizedStatus !== 'passed' && normalizedStatus !== 'failed') return false
   if (run.stepsUsed <= 0) return false
+  if (run.reportSummary?.stoppedByUser === true) return false
 
+  const isPlannedMode = typeof run.mode === 'string' && run.mode.trim().toLowerCase() === 'planned'
   const reason = (run.terminationReason || '').trim().toLowerCase()
-  // Only goal_complete proves an autonomous run finished rather than stopping early on stuck/budget/auth/error
-  if (reason && reason !== 'goal_complete') return false
+  // Autonomous runs must finish with goal_complete; missing or abnormal reasons disqualify auto-fix
+  if (isPlannedMode) {
+    if (reason && reason !== 'goal_complete') return false
+  } else if (reason !== 'goal_complete') {
+    return false
+  }
 
   const detail = (run.terminationDetail || '').trim()
-  if (detail && (AUTH_ABORT_RE.test(detail) || CHALLENGE_ABORT_RE.test(detail))) return false
+  if (
+    detail &&
+    (AUTH_ABORT_RE.test(detail) || CHALLENGE_ABORT_RE.test(detail) || OUTAGE_OR_ABORT_RE.test(detail))
+  ) {
+    return false
+  }
 
   return hasCompletedAutonomousChecklist(run.mode, run.testScope, run.reportSummary)
 }
 
-// Only mark an absent issue fixed when the re-run stayed healthy and visited its path.
+// Only mark an absent issue fixed when the re-run stayed healthy, visited its path, and hit no 5xx there.
 export function canMarkIssueFixed(
   issuePath: string,
   runHealthy: boolean,
-  visitedPaths: Set<string>
+  visitedPaths: Set<string>,
+  serverErrorPaths?: Set<string>
 ): boolean {
   if (!runHealthy) return false
   const normalized = normalizeIssuePath(issuePath)
+  if (serverErrorPaths?.has(normalized)) return false
   if (normalized === '/') return visitedPaths.size > 0
   return visitedPaths.has(normalized)
 }
@@ -271,6 +303,103 @@ function extractEvidencePageUrl(rawEvidence: string | null): string | null {
   }
 }
 
+// Resolves the normalized page path where a finding occurred using step URL, evidence, or fallback path.
+function resolveFindingNormalizedPath(
+  finding: FindingRecord,
+  stepUrlByStepId: Map<string, string>,
+  fallbackPath: string
+): string {
+  const stepKey = (finding.stepId || '').trim()
+  const rawPath =
+    (stepKey ? stepUrlByStepId.get(stepKey) : undefined) ||
+    extractEvidencePageUrl(finding.evidence) ||
+    fallbackPath
+  return normalizeIssuePath(rawPath)
+}
+
+// Inspects serialized finding evidence JSON for HTTP 5xx responses or server-error console logs.
+function inspectServerErrorEvidence(rawEvidence: string | null): {
+  isServerError: boolean
+  failedDocumentPath?: string
+} {
+  if (!rawEvidence) return { isServerError: false }
+  try {
+    const parsed = asRecord(JSON.parse(rawEvidence))
+    if (!parsed) return { isServerError: false }
+
+    const req = asRecord(parsed.request)
+    if (req && typeof req.status === 'number' && req.status >= 500 && req.status <= 599) {
+      const docUrl =
+        req.resourceType === 'document' && typeof req.url === 'string' && req.url.trim()
+          ? normalizeIssuePath(req.url.trim())
+          : undefined
+      return { isServerError: true, failedDocumentPath: docUrl }
+    }
+
+    if (typeof parsed.status === 'number' && parsed.status >= 500 && parsed.status <= 599) {
+      return { isServerError: true }
+    }
+
+    const consoleText = typeof parsed.console === 'string' ? parsed.console : ''
+    if (consoleText && (HTTP_5XX_RE.test(consoleText) || SERVER_ERROR_PHRASE_RE.test(consoleText))) {
+      return { isServerError: true }
+    }
+    return { isServerError: false }
+  } catch {
+    return { isServerError: false }
+  }
+}
+
+// Returns true when a finding indicates an HTTP 5xx response or server-error console/network failure.
+function isServerErrorFinding(finding: FindingRecord): {
+  matched: boolean
+  failedDocumentPath?: string
+} {
+  const evCheck = inspectServerErrorEvidence(finding.evidence)
+  if (evCheck.isServerError) {
+    return { matched: true, failedDocumentPath: evCheck.failedDocumentPath }
+  }
+
+  const combined = `${finding.title || ''} ${finding.detail || ''}`
+  if (HTTP_5XX_RE.test(combined) || SERVER_ERROR_PHRASE_RE.test(combined)) {
+    return { matched: true }
+  }
+
+  const isNetworkCategory = (finding.category || '').trim().toLowerCase() === 'console_network'
+  if (isNetworkCategory && /\bserver\s+error\b/i.test(combined)) {
+    return { matched: true }
+  }
+
+  return { matched: false }
+}
+
+// Returns true when a finding records a fatal runtime crash or timeout rather than a normal page defect.
+function isRuntimeAbortFinding(finding: FindingRecord): boolean {
+  const title = (finding.title || '').trim()
+  if (/^autonomous\s+run\s+error$/i.test(title)) return true
+  return !finding.stepId && OUTAGE_OR_ABORT_RE.test(title)
+}
+
+// Collects every normalized path where the current run recorded any HTTP 5xx or server-error finding.
+export function extractServerErrorPaths(
+  findings: FindingRecord[],
+  stepUrlByStepId: Map<string, string>,
+  fallbackPath: string
+): Set<string> {
+  const serverErrorPaths = new Set<string>()
+
+  for (const finding of findings) {
+    const check = isServerErrorFinding(finding)
+    if (!check.matched) continue
+    serverErrorPaths.add(resolveFindingNormalizedPath(finding, stepUrlByStepId, fallbackPath))
+    if (check.failedDocumentPath) {
+      serverErrorPaths.add(check.failedDocumentPath)
+    }
+  }
+
+  return serverErrorPaths
+}
+
 // Filters trackable findings and collapses duplicates within the same run by issue fingerprint.
 function groupTrackableFindings(
   findings: FindingRecord[],
@@ -282,12 +411,7 @@ function groupTrackableFindings(
   for (const finding of findings) {
     if (!isTrackableSeverity(finding.severity)) continue
 
-    const stepKey = (finding.stepId || '').trim()
-    const rawPath =
-      (stepKey ? stepUrlByStepId.get(stepKey) : undefined) ||
-      extractEvidencePageUrl(finding.evidence) ||
-      fallbackPath
-    const normalizedPath = normalizeIssuePath(rawPath)
+    const normalizedPath = resolveFindingNormalizedPath(finding, stepUrlByStepId, fallbackPath)
 
     const fingerprint = computeIssueFingerprint({
       category: finding.category,
@@ -429,29 +553,41 @@ async function reconcileFindingGroup(
   return { issueId: existing.id, lifecycleTag: 'recurring' }
 }
 
-// Marks previously open/regressed issues as fixed when their path was covered by a healthy run.
+// Marks previously open/regressed same-task issues as fixed when their path was cleanly re-verified.
 async function detectFixedIssues(
   tx: Prisma.TransactionClient,
   ctx: RunReconcileContext,
   seenIssueIds: Set<string>,
   runHealthy: boolean,
   visitedPaths: Set<string>,
+  serverErrorPaths: Set<string>,
   now: Date
 ): Promise<FixedIssueSnapshot[]> {
-  if (!runHealthy || visitedPaths.size === 0) return []
+  // Never auto-close issues on a task's first run or when the run was unhealthy / visited no paths
+  if (!runHealthy || ctx.runNumber <= 1 || visitedPaths.size === 0) return []
 
+  // Only consider open/regressed issues previously seen in an earlier run of this same task
   const candidates = await tx.trackedIssue.findMany({
     where: {
       websiteId: ctx.websiteId,
       status: { in: ['open', 'regressed'] },
       ...(seenIssueIds.size > 0 ? { id: { notIn: Array.from(seenIssueIds) } } : {}),
+      findings: {
+        some: {
+          run: {
+            taskId: ctx.taskId,
+            id: { not: ctx.id },
+            runNumber: { lt: ctx.runNumber },
+          },
+        },
+      },
     },
   })
 
   const fixedIssues: FixedIssueSnapshot[] = []
 
   for (const issue of candidates) {
-    if (!canMarkIssueFixed(issue.normalizedPath, runHealthy, visitedPaths)) continue
+    if (!canMarkIssueFixed(issue.normalizedPath, runHealthy, visitedPaths, serverErrorPaths)) continue
 
     await tx.trackedIssue.update({
       where: { id: issue.id },
@@ -516,9 +652,12 @@ export async function reconcileRunIssues(runId: string): Promise<IssueDeltaSumma
   }
 
   const visitedPaths = extractVisitedPaths(ctx, run.stepLogs, siteInfoUrl)
-  const runHealthy = isRunHealthyForFixedCheck(ctx)
+  const hasRuntimeAbort = run.status === 'failed' && run.findings.some(isRuntimeAbortFinding)
+  const runHealthy = !hasRuntimeAbort && isRunHealthyForFixedCheck(ctx)
   const stepUrlByStepId = buildStepUrlLookup(run.stepLogs)
-  const fallbackPath = normalizeIssuePath(ctx.startPath || siteInfoUrl || '/')
+  const firstStepPreUrl = firstNonEmptyString(asRecord(run.stepLogs[0]?.requestSummary)?.preUrl)
+  const fallbackPath = normalizeIssuePath(ctx.startPath || firstStepPreUrl || siteInfoUrl || '/')
+  const serverErrorPaths = extractServerErrorPaths(run.findings, stepUrlByStepId, fallbackPath)
   const dedupedGroups = groupTrackableFindings(run.findings, stepUrlByStepId, fallbackPath)
   const now = new Date()
 
@@ -537,7 +676,15 @@ export async function reconcileRunIssues(runId: string): Promise<IssueDeltaSumma
         else recurringCount += 1
       }
 
-      const fixedIssues = await detectFixedIssues(tx, ctx, seenIssueIds, runHealthy, visitedPaths, now)
+      const fixedIssues = await detectFixedIssues(
+        tx,
+        ctx,
+        seenIssueIds,
+        runHealthy,
+        visitedPaths,
+        serverErrorPaths,
+        now
+      )
       const openTotal = await tx.trackedIssue.count({
         where: {
           websiteId: ctx.websiteId,

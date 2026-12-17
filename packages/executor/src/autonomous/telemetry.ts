@@ -1,6 +1,7 @@
 // Attaches Playwright listeners for console errors, native dialogs, HTTP failures, and passive Site Info telemetry.
 // Edit this file when changing noisy console/network filters, dialog auto-handling, or allowlisted Site Info headers.
 import type { Page, Request } from 'playwright'
+import { attachSameOriginXhrTracker } from './act/dom'
 
 // --- Types ---
 
@@ -140,6 +141,8 @@ function isLoginLikeUrl(rawUrl: string): boolean {
 
 /** Attaches console, pageerror, dialog, and network listeners to `page` and returns a `TelemetryCollector`. */
 export function attachTelemetry(page: Page, baseOrigin?: string): TelemetryCollector {
+  // Attach early so in-flight same-origin XHR/fetch calls started during navigation are tracked before settle runs
+  attachSameOriginXhrTracker(page)
   let consoleErrors: string[] = []
   let failedRequests: TelemetrySnapshot['failedRequests'] = []
   let dialogMessages: string[] = []

@@ -440,6 +440,7 @@ export async function runAutonomous(
     let stepIndex = 0
     let llmFailures = 0
     let prevObs: Observation | null = null
+    let prevTurnEndedWithFill = false
     let lastVerdict: 'met' | 'not_met' | 'unclear' | undefined
 
     // 3. Main step loop: Observe -> Decide -> Act -> Verify
@@ -1000,6 +1001,9 @@ export async function runAutonomous(
               : undefined,
             {
               afterMutation: turn.mutatedInTurn,
+              afterFill:
+                turn.executedActions.some((a) => a.type === 'fill') ||
+                (actionIdx === 0 && prevTurnEndedWithFill),
               isSyntheticRegPassword: auth.isSyntheticRegPassword,
               onPointer: hooks.onPointer,
               onFrame: opts.onFrame,
@@ -1711,6 +1715,9 @@ export async function runAutonomous(
       await hooks.onBudget?.(budget.snapshot())
 
       prevObs = obs
+      prevTurnEndedWithFill =
+        turn.executedActions.length > 0 &&
+        turn.executedActions[turn.executedActions.length - 1].type === 'fill'
       obs = post
       latestObs = post
       recordBrokenImages(post)

@@ -149,6 +149,17 @@ export interface ChallengeInfo {
   detail: string
 }
 
+/** Lightweight main-region content diagnostic used to flag blank or heading-only pages. */
+export interface MainContentSummary {
+  isEmpty: boolean
+  hasHeadingOrContainer: boolean
+  articleCardCount: number
+  paragraphCount: number
+  contentLinkCount: number
+  loadedImageCount: number
+  nonHeadingTextChars: number
+}
+
 // --- Observation Snapshot Types ---
 
 /** Complete structured snapshot of the current page state, interactive elements, forms, tables, and telemetry. */
@@ -187,6 +198,7 @@ export interface Observation {
   }
   crossOriginFrames: string[]
   truncatedRegions?: Partial<Record<ElementRegion, number>>
+  mainContent?: MainContentSummary
   challenge?: ChallengeInfo
   uncheckedCandidateCheckboxes?: string[]
   visibleValidationHints?: string[]
@@ -219,6 +231,7 @@ export interface FrameScanResult {
   uploadedPreviewSig: string
   elements: ObservedElement[]
   truncatedRegions?: Partial<Record<ElementRegion, number>>
+  mainContent?: MainContentSummary
   challenge?: ChallengeInfo
   nextIdx: number
   formState: string[]
