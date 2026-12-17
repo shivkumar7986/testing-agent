@@ -309,6 +309,9 @@ export const SavedCredentialOption = z.object({
 })
 export type SavedCredentialOption = z.infer<typeof SavedCredentialOption>
 
+export const CredentialFieldKind = z.enum(['username', 'password'])
+export type CredentialFieldKind = z.infer<typeof CredentialFieldKind>
+
 export const CredentialPrompt = z.object({
   requestId: z.string(),
   runId: z.string(),
@@ -320,6 +323,8 @@ export const CredentialPrompt = z.object({
   allowSkipToDummy: z.boolean().default(false),
   mode: z.enum(['select', 'input']),
   savedCredentials: z.array(SavedCredentialOption).default([]),
+  // Subset of credential inputs visible on the active form; defaults to both when omitted
+  requiredFields: z.array(CredentialFieldKind).min(1).max(2).optional(),
   reason: z.string(),
   siteError: z.string().optional(),
   rejectedEmail: z.string().optional(),
@@ -333,7 +338,9 @@ export type CredentialPrompt = z.infer<typeof CredentialPrompt>
 export const CredentialResponse = z.object({
   action: z.enum(['use_saved', 'use_custom', 'use_dummy', 'cancel']),
   credentialId: z.string().optional(),
+  // Optional when requiredFields only requests 'password'; validated against pending prompt
   username: z.string().max(200).optional(),
+  // Optional when requiredFields only requests 'username' (e.g. email-only signup/magic-link)
   password: z.string().max(200).optional(),
   roleName: z.string().max(80).optional(),
   saveToWebsite: z.boolean().default(true),

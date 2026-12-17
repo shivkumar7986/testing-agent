@@ -11,13 +11,18 @@ import {
   detectDuplicateRegistrationEmailError,
   detectRegistrationCredentialError,
   detectRequestedLoginFields,
+  detectRequiredCredentialFields,
   extractLoginFailureError,
   extractOtpFailureError,
   extractPostRegLoginFailureError,
   extractVisibleFieldValidationError,
+  hasVisiblePasswordInput,
+  isFormFieldValidationError,
   isLoginPromptVisible,
   isOtpPromptVisible,
+  isPhoneOnlyInputElement,
   isRegistrationPromptVisible,
+  isSignupOrRegistrationFormActive,
   type PasswordRejectionContext,
 } from './auth/detectors'
 import {
@@ -60,6 +65,7 @@ export {
   detectDuplicateRegistrationEmailError,
   detectRegistrationCredentialError,
   detectRequestedLoginFields,
+  detectRequiredCredentialFields,
   extractVisibleFieldValidationError,
   formatSiteError,
   generateDummyRegEmail,
@@ -67,11 +73,14 @@ export {
   hasVisiblePasswordInput,
   inferRegistrationRoleName,
   isChangePasswordFormVisible,
+  isFormFieldValidationError,
   isLoginPromptVisible,
   isOtpPromptVisible,
   isPasswordInputElement,
   isPasswordPolicyRejection,
+  isPhoneOnlyInputElement,
   isRegistrationPromptVisible,
+  isSignupOrRegistrationFormActive,
 } from './auth/detectors'
 export { attemptAutoLoginOnce } from './auth/session'
 export {
@@ -294,10 +303,13 @@ export class AuthController {
     const loginVisible = !regVisible && isLoginPromptVisible(obs)
     this.state.lastObsIsRegistration = regVisible
     this.state.lastObsIsLogin = loginVisible
+    const signupActive = isSignupOrRegistrationFormActive(obs)
+    const hasEstablishedSession =
+      this.isVerifiedAuthenticated || this.state.hasCompletedLiveLogin
 
-    // Handle mid-run session expiry without overriding user-selected credentials
-    if (this.state.loginState === 'verified' && loginVisible) {
-      if (this.state.loginCredRetries >= 2) {
+    // Handle mid-run session expiry without overriding user-selected credentials or signup forms
+    if (this.state.loginState === 'verified' && loginVisible && !signupActive) {
+      if (this.state.loginCredRetries >= 2 && hasEstablishedSession) {
         this.state.loginState = 'failed'
         return 'auth_lost'
       }
@@ -324,9 +336,26 @@ export class AuthController {
         const outcome = await this.promptForRegistrationCreds(page, pendingNotes, undefined, obs)
         if (outcome === 'run_cancelled') return 'cancelled'
       } else if (this.state.regState === 'provided' && regVisible) {
-        pendingNotes.push(
-          `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
-        )
+        if (
+          hasVisiblePasswordInput(obs) &&
+          !hasVaultSecret(this.opts.vault, 'reg.password') &&
+          this.opts.hooks.onCredentialNeeded
+        ) {
+          const outcome = await this.promptForRegistrationCreds(
+            page,
+            pendingNotes,
+            'Enter a password to continue registration.',
+            obs
+          )
+          if (outcome === 'run_cancelled') return 'cancelled'
+        } else {
+          const hasRegPassword = hasVaultSecret(this.opts.vault, 'reg.password')
+          pendingNotes.push(
+            hasRegPassword || hasVisiblePasswordInput(obs)
+              ? `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+              : `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for the email/username field.`
+          )
+        }
       } else if (this.state.regState === 'dummy' && regVisible) {
         await fitSyntheticRegPasswordToPage(this.opts, this.state, page, obs)
       }
@@ -336,7 +365,7 @@ export class AuthController {
       this.state.hasRegistrationGoal &&
       this.state.regState !== 'completed' &&
       !this.state.postRegLoginVerify
-    const reqLoginFields = loginVisible ? detectRequestedLoginFields(obs) : []
+    const reqLoginFields = loginVisible ? detectRequiredCredentialFields(obs) : []
     if (
       !this.state.postRegLoginVerify &&
       loginVisible &&
@@ -444,9 +473,13 @@ export class AuthController {
         if (this.state.regState === 'dummy') {
           await fitSyntheticRegPasswordToPage(this.opts, this.state, page, obs)
         }
+        const hasRegPwd =
+          hasVaultSecret(this.opts.vault, 'reg.password') || Boolean(obs && hasVisiblePasswordInput(obs))
         pendingNotes.push(
           this.state.regState === 'provided'
-            ? `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+            ? hasRegPwd
+              ? `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+              : `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for the email/username field.`
             : `User skipped custom registration credentials. Proceed with unique dummy email "${this.state.activeRegEmail || nextUniqueDummyEmail(this.state.rejectedRegEmails)}" and strong password "${this.regCapture.password || 'QaPass123!'}".`
         )
       }
@@ -470,7 +503,7 @@ export class AuthController {
     }
 
     if (this.state.loginState === 'unknown') {
-      const outcome = await this.promptForLoginCreds(page, pendingNotes, reason)
+      const outcome = await this.promptForLoginCreds(page, pendingNotes, reason, obs)
       if (outcome === 'run_cancelled') {
         return { ok: false, summary: 'Cancelled', cancelledRun: true }
       }
@@ -545,7 +578,8 @@ export class AuthController {
       {
         promptForRegistrationCreds: (p, notes, curObs) =>
           this.promptForRegistrationCreds(p, notes, undefined, curObs),
-        promptForLoginCreds: (p, notes, reason) => this.promptForLoginCreds(p, notes, reason),
+        promptForLoginCreds: (p, notes, reason, curObs) =>
+          this.promptForLoginCreds(p, notes, reason, curObs),
       },
       page,
       action,
@@ -612,21 +646,34 @@ export class AuthController {
           }
         }
       } else if (this.state.loginState === 'attempting' || this.state.userSelectedCredentials) {
-        if (this.state.hasCompletedLiveLogin) {
-          this.state.liveAutoReloginCount++
-        }
-        const failureMsg = extractLoginFailureError(post, verify.detail, siteErrors)
-        if (failureMsg) {
-          this.state.loginCredRetries++
-          this.state.lastLoginFailureReason = failureMsg
-          if (this.state.loginCredRetries < 2) {
-            this.state.loginState = 'unknown'
+        const postSignupActive =
+          isSignupOrRegistrationFormActive(post) || isSignupOrRegistrationFormActive(obs)
+        const hasEstablishedSession =
+          this.isVerifiedAuthenticated || this.state.hasCompletedLiveLogin
+        if (postSignupActive && !hasEstablishedSession) {
+          const valErr = extractVisibleFieldValidationError(post, siteErrors)
+          if (valErr && !pendingNotes.some((n) => n.includes(valErr))) {
             pendingNotes.push(
-              `Login failed — Website error: "${this.state.lastLoginFailureReason}". Re-prompting the user for valid login credentials on the next turn.`
+              `Signup form validation feedback: "${valErr}". Stay on the signup form, fix the invalid field(s) in place, and resubmit.`
             )
-          } else {
-            this.state.loginState = 'failed'
-            return 'auth_lost'
+          }
+        } else {
+          if (this.state.hasCompletedLiveLogin) {
+            this.state.liveAutoReloginCount++
+          }
+          const failureMsg = extractLoginFailureError(post, verify.detail, siteErrors)
+          if (failureMsg && !isFormFieldValidationError(failureMsg)) {
+            this.state.loginCredRetries++
+            this.state.lastLoginFailureReason = failureMsg
+            if (this.state.loginCredRetries < 2) {
+              this.state.loginState = 'unknown'
+              pendingNotes.push(
+                `Login failed — Website error: "${this.state.lastLoginFailureReason}". Re-prompting the user for valid login credentials on the next turn.`
+              )
+            } else {
+              this.state.loginState = 'failed'
+              return 'auth_lost'
+            }
           }
         }
       }

@@ -2,12 +2,13 @@
 // Edit this file when changing registration prompts, dummy email rotation, or credential persistence.
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
-import type { AgentAction } from '@testing-agent/shared'
+import type { AgentAction, CredentialFieldKind } from '@testing-agent/shared'
 import type { RunMemory } from '@testing-agent/ai'
 import type { Observation } from '../observe'
 import {
   NON_AUTH_PATH_RE,
   detectRegistrationCredentialError,
+  detectRequiredCredentialFields,
   generateDummyRegEmail,
   inferRegistrationRoleName,
   isChangePasswordFormVisible,
@@ -55,6 +56,17 @@ export async function promptForRegistrationCredsFlow(
 ): Promise<'provided' | 'dummy' | 'run_cancelled'> {
   state.regState = 'prompting'
   await emitLiveFrame(page, opts.onFrame)
+  const requiredFields: CredentialFieldKind[] = obs
+    ? detectRequiredCredentialFields(obs)
+    : ['username', 'password']
+  const needsUsername = requiredFields.includes('username')
+  const needsPassword = requiredFields.includes('password')
+  const defaultReason =
+    needsUsername && needsPassword
+      ? 'Enter email and password to register with your own account (saved after signup succeeds), or skip to use dummy details.'
+      : needsUsername
+        ? 'Enter your email to register (saved after signup succeeds), or skip to use dummy details.'
+        : 'Enter a password to continue registration (saved after signup succeeds), or skip to use dummy details.'
   const credRes = opts.hooks.onCredentialNeeded
     ? await withPausedBudget(opts.budget, () =>
       opts.hooks.onCredentialNeeded!({
@@ -68,9 +80,11 @@ export async function promptForRegistrationCredsFlow(
         mode: 'input',
         allowSkipToDummy: true,
         savedCredentials: [],
-        reason:
-          customReason ||
-          'Enter email and password to register with your own account (saved after signup succeeds), or skip to use dummy details.',
+        requiredFields,
+        ...(needsPassword && !needsUsername && state.activeRegEmail
+          ? { prefillEmail: state.activeRegEmail }
+          : {}),
+        reason: customReason || defaultReason,
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
         ttlMs: 60_000,
       })
@@ -81,7 +95,7 @@ export async function promptForRegistrationCredsFlow(
     return 'run_cancelled'
   }
   if (credRes?.ok) {
-    const u = (credRes.username || '').trim()
+    const u = (credRes.username || state.activeRegEmail || state.regCapture.email || '').trim()
     const p = credRes.password || state.regCapture.password || ''
     state.regState = 'provided'
     state.usedDummyRegistration = false
@@ -89,14 +103,21 @@ export async function promptForRegistrationCredsFlow(
       state.isSyntheticRegPassword = false
       state.staleRegPasswordToSync = ''
     }
-    state.activeRegEmail = u
-    state.regCapture.email = u
-    if (p) state.regCapture.password = p
+    if (u) {
+      state.activeRegEmail = u
+      state.regCapture.email = u
+      opts.vault.set('reg.username', u)
+      opts.vault.set('active.username', u)
+    }
+    if (p) {
+      state.regCapture.password = p
+      opts.vault.set('reg.password', p)
+    }
     state.regCapture.sawRegRoute = true
-    if (u) opts.vault.set('reg.username', u)
-    if (p) opts.vault.set('reg.password', p)
     pendingNotes.push(
-      `REGISTRATION CREDENTIALS READY (email: ${state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+      p || needsPassword
+        ? `REGISTRATION CREDENTIALS READY (email: ${state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
+        : `REGISTRATION CREDENTIALS READY (email: ${state.activeRegEmail}). Use valueRef "secret:reg.username" for the email/username field.`
     )
     return 'provided'
   }
@@ -157,6 +178,7 @@ export async function handleRegistrationCredentialErrorFlow(
           mode: 'input',
           allowSkipToDummy: true,
           savedCredentials: [],
+          requiredFields: ['password'],
           reason: `Website error: "${detected.error}". Please enter a password that meets the website requirements.`,
           siteError: detected.error,
           rejectedField: 'password',
@@ -246,6 +268,7 @@ export async function handleRegistrationCredentialErrorFlow(
         mode: 'input',
         allowSkipToDummy: true,
         savedCredentials: [],
+        requiredFields: ['username'],
         reason:
           "That email is already registered on this site. Please enter a different email address or click 'Use dummy'.",
         siteError: detected.error,

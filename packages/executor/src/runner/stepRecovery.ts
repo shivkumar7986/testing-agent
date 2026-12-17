@@ -11,6 +11,7 @@ import {
   isOtpPromptVisible,
   isPasswordInputElement,
   isRegistrationPromptVisible,
+  isSignupOrRegistrationFormActive,
   type AuthController,
 } from '../autonomous/authController'
 import {
@@ -380,9 +381,12 @@ export function recordSuccessfulActionEffects(opts: {
     auth.markLoggedOut()
     state.lastSavedVerifiedAuth = false
   }
+  const isExplicitLoginBtnClick =
+    /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel) &&
+    !/\b(sign\s*up|regist\w*|create\s+account|already\s+have)\b/i.test(clickedLabel)
   const isLoginActionClick =
-    isLoginPromptVisible(currentObs) ||
-    (!auth.isVerifiedAuthenticated && /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel))
+    (!isSignupOrRegistrationFormActive(currentObs) && isLoginPromptVisible(currentObs)) ||
+    (!auth.isVerifiedAuthenticated && isExplicitLoginBtnClick)
   if (action.type === 'click' && isLoginActionClick) {
     turn.attemptedLoginClickInTurn = true
   }

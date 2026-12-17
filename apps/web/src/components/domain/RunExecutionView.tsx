@@ -343,14 +343,17 @@ function CredentialPromptCard({
   const isRegistration = prompt.purpose === 'registration'
   const savedCredentials = prompt.savedCredentials || []
   const hasSaved = !isRegistration && savedCredentials.length > 0
-  const requestedFields: Array<'email' | 'password'> =
-    ((prompt as any).requestedFields as Array<'email' | 'password'> | undefined)?.length
-      ? ((prompt as any).requestedFields as Array<'email' | 'password'>)
-      : ['email', 'password']
-  const showEmailField = isRegistration || requestedFields.includes('email')
-  const showPasswordField = isRegistration || requestedFields.includes('password')
-  const isEmailOnly = !isRegistration && showEmailField && !showPasswordField
-  const isPasswordOnly = !isRegistration && !showEmailField && showPasswordField
+  const legacyRequestedFields = (prompt as CredentialPrompt & { requestedFields?: string[] }).requestedFields
+  const requiredFields: Array<'username' | 'password'> =
+    prompt.requiredFields?.length
+      ? prompt.requiredFields
+      : legacyRequestedFields?.length
+        ? legacyRequestedFields.map((f) => (f === 'password' ? 'password' : 'username'))
+        : ['username', 'password']
+  const showUsernameField = requiredFields.includes('username')
+  const showPasswordField = requiredFields.includes('password')
+  const isEmailOnly = showUsernameField && !showPasswordField
+  const isPasswordOnly = !showUsernameField && showPasswordField
   const [customMode, setCustomMode] = useState<boolean>(
     () => isRegistration || prompt.mode === 'input' || !hasSaved
   )
@@ -437,14 +440,18 @@ function CredentialPromptCard({
           : 'Registration Error — Update Details'
       : 'Login Failed — Check Credentials'
     : isRegistration
-      ? 'Registration Input'
+      ? isEmailOnly
+        ? 'Enter Email to Continue'
+        : isPasswordOnly
+          ? 'Enter Password to Continue'
+          : 'Registration Input'
       : showCustomForm && isEmailOnly
-        ? 'Enter Email / Username to continue'
+        ? 'Enter Email to Continue'
         : showCustomForm && isPasswordOnly
-          ? 'Enter Password to sign in'
+          ? 'Enter Password to Sign In'
           : 'Select Account'
 
-  const isEmailValid = !showEmailField || (Boolean(username.trim()) && !isSameAsRejectedEmail)
+  const isEmailValid = !showUsernameField || (Boolean(username.trim()) && !isSameAsRejectedEmail)
   const isPasswordValid = !showPasswordField || Boolean(password)
   const canSubmitCustom = isEmailValid && isPasswordValid && !busy
 
@@ -458,8 +465,12 @@ function CredentialPromptCard({
     setShowPassword(false)
     onSubmit({
       action: 'use_custom',
-      username: showEmailField ? trimmedUser : (prompt.prefillEmail?.trim() || ''),
-      password: showPasswordField ? rawPass : '',
+      ...(showUsernameField
+        ? { username: trimmedUser }
+        : prompt.prefillEmail?.trim()
+          ? { username: prompt.prefillEmail.trim() }
+          : {}),
+      ...(showPasswordField ? { password: rawPass } : {}),
       ...(!isRegistration && trimmedRole ? { roleName: trimmedRole } : {}),
       saveToWebsite: isRegistration ? false : saveToWebsite,
     })
@@ -560,7 +571,11 @@ function CredentialPromptCard({
         ) : (
           <p className="text-[12.5px] text-[var(--text-muted)]">
             {isRegistration
-              ? 'Enter credentials to register with (saved to Website Config only if signup succeeds), or skip to use dummy details.'
+              ? isEmailOnly
+                ? 'Enter your email to register (saved after signup succeeds), or skip to use dummy details.'
+                : isPasswordOnly
+                  ? 'Enter a password to continue registration (saved after signup succeeds), or skip to use dummy details.'
+                  : 'Enter credentials to register with (saved to Website Config only if signup succeeds), or skip to use dummy details.'
               : prompt.reason}
           </p>
         )}
@@ -634,17 +649,21 @@ function CredentialPromptCard({
             <div
               className={cn(
                 'grid grid-cols-1 gap-3',
-                isRegistration || isEmailOnly || isPasswordOnly ? 'sm:grid-cols-2' : 'sm:grid-cols-3'
+                isRegistration && (isEmailOnly || isPasswordOnly)
+                  ? 'sm:grid-cols-1'
+                  : isRegistration || isEmailOnly || isPasswordOnly
+                    ? 'sm:grid-cols-2'
+                    : 'sm:grid-cols-3'
               )}
             >
-              {showEmailField && (
+              {showUsernameField && (
                 <div className="space-y-1">
                   <label className="block text-[11.5px] font-medium text-[var(--text)]">
                     {isRegistration ? 'Email' : 'Email / Username'}
                   </label>
                   <input
                     type={isRegistration ? 'email' : 'text'}
-                    required={showEmailField}
+                    required={showUsernameField}
                     autoFocus={!isPasswordRejected && !isPasswordOnly}
                     autoComplete="off"
                     disabled={busy}
@@ -736,7 +755,7 @@ function CredentialPromptCard({
                 loading={busy}
                 disabled={!canSubmitCustom}
               >
-                {isRegistration ? 'Use & Continue' : 'Continue with Credentials'}
+                {isRegistration ? 'Use & Continue' : isEmailOnly ? 'Continue' : 'Continue with Credentials'}
               </Button>
               {isRegistration && prompt.allowSkipToDummy && (
                 <Button

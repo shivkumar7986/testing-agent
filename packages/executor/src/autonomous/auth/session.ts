@@ -2,19 +2,20 @@
 // Edit this file when changing startup auto-login, login/OTP prompts, or secret valueRef binding.
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
-import type { AgentAction } from '@testing-agent/shared'
+import type { AgentAction, CredentialFieldKind } from '@testing-agent/shared'
 import type { RunOptions, SecretVault } from '../../index'
 import { submitLoginForm } from '../../inspect'
 import type { Budget } from '../budget'
 import type { Observation } from '../observe'
 import {
   detectDuplicateRegistrationEmailError,
-  detectRequestedLoginFields,
+  detectRequiredCredentialFields,
   formatSiteError,
   isChangePasswordFormVisible,
   isLoginPromptVisible,
   isOtpPromptVisible,
   isPasswordInputElement,
+  isPhoneOnlyInputElement,
   isRegistrationPromptVisible,
 } from './detectors'
 import {
@@ -141,13 +142,15 @@ export async function promptForLoginCredsFlow(
   state.loginState = 'prompting'
   await emitLiveFrame(page, opts.onFrame)
   const savedCreds = opts.availableCredentials ?? []
-  const requestedFields = obs
-    ? detectRequestedLoginFields(obs)
-    : (['email', 'password'] as Array<'email' | 'password'>)
+  const requiredFields: CredentialFieldKind[] = obs
+    ? detectRequiredCredentialFields(obs)
+    : ['username', 'password']
   const isSplitPwdStep =
     state.awaitingSplitPassword &&
-    requestedFields.length === 1 &&
-    requestedFields[0] === 'password'
+    requiredFields.length === 1 &&
+    requiredFields[0] === 'password'
+  const isUsernameOnlyStep =
+    requiredFields.length === 1 && requiredFields[0] === 'username'
   const formattedLoginError = state.lastLoginFailureReason
     ? formatSiteError(state.lastLoginFailureReason)
     : ''
@@ -163,7 +166,7 @@ export async function promptForLoginCredsFlow(
       mode: isSplitPwdStep ? 'input' : savedCreds.length > 0 ? 'select' : 'input',
       allowSkipToDummy: false,
       savedCredentials: isSplitPwdStep ? [] : savedCreds,
-      requestedFields,
+      requiredFields,
       ...(isSplitPwdStep && state.activeLoginLabel
         ? { prefillEmail: state.activeLoginLabel }
         : {}),
@@ -174,7 +177,9 @@ export async function promptForLoginCredsFlow(
           ? 'Enter your password to sign in.'
           : savedCreds.length > 0
             ? 'Select or confirm which saved credentials to use for login.'
-            : 'No saved credentials found for this website. Enter login credentials to continue.'),
+            : isUsernameOnlyStep
+              ? 'No saved credentials found for this website. Enter your email or username to continue.'
+              : 'No saved credentials found for this website. Enter login credentials to continue.'),
       ...(formattedLoginError ? { siteError: formattedLoginError } : {}),
       expiresAt: new Date(Date.now() + 180_000).toISOString(),
       ttlMs: 180_000,
@@ -189,8 +194,7 @@ export async function promptForLoginCredsFlow(
     if (credRes.username) state.activeLoginLabel = credRes.username
     state.lastLoginFailureReason = ''
     if (
-      requestedFields.length === 1 &&
-      requestedFields[0] === 'email' &&
+      isUsernameOnlyStep &&
       !hasVaultSecret(opts.vault, 'active.password')
     ) {
       state.awaitingSplitPassword = true
@@ -423,11 +427,16 @@ export function rewriteAuthFillAction(
     ) {
       const fieldName = targetEl.name || ''
       const isPwdField = isPasswordInputElement(targetEl)
+      const isPhoneOnly = isPhoneOnlyInputElement(targetEl)
+      // Only treat a phone-only textbox as the login identifier if the active login label is numeric (not an email)
+      const loginIdIsNumeric =
+        Boolean(state.activeLoginLabel) && !/[@a-zA-Z]/.test(state.activeLoginLabel)
       const isUserField =
         !isPwdField &&
         (targetEl.widget === 'email' ||
           (targetEl.role === 'textbox' &&
-            /\b(email|e-mail|user\s*name|login|account|phone)\b/i.test(fieldName)))
+            (/\b(email|e-mail|user\s*name|login|account)\b/i.test(fieldName) ||
+              (isPhoneOnly && loginIdIsNumeric))))
       if (isPwdField) {
         return {
           type: 'fill',
@@ -549,7 +558,8 @@ export async function ensureActiveSecretReadyForAction(
     promptForLoginCreds: (
       page: Page,
       pendingNotes: string[],
-      customReason?: string
+      customReason?: string,
+      obs?: Observation
     ) => Promise<'ready' | 'cancelled' | 'run_cancelled'>
   },
   page: Page,
@@ -570,7 +580,10 @@ export async function ensureActiveSecretReadyForAction(
       }
       return { ok: true }
     }
-    if (state.regState === 'unknown' && opts.hooks.onCredentialNeeded) {
+    if (
+      (state.regState === 'unknown' || (state.regState === 'provided' && regKey === 'reg.password')) &&
+      opts.hooks.onCredentialNeeded
+    ) {
       const outcome = await callbacks.promptForRegistrationCreds(page, pendingNotes, obs)
       if (outcome === 'run_cancelled') {
         return { ok: false, cancelledRun: true }
@@ -613,7 +626,13 @@ export async function ensureActiveSecretReadyForAction(
   }
 
   if (state.lastObsIsRegistration) {
-    if (state.regState === 'unknown' && opts.hooks.onCredentialNeeded) {
+    if (
+      (state.regState === 'unknown' ||
+        (state.regState === 'provided' &&
+          fullKey.endsWith('.password') &&
+          !hasVaultSecret(opts.vault, 'reg.password'))) &&
+      opts.hooks.onCredentialNeeded
+    ) {
       const outcome = await callbacks.promptForRegistrationCreds(page, pendingNotes, obs)
       if (outcome === 'run_cancelled') {
         return { ok: false, cancelledRun: true }
@@ -642,7 +661,8 @@ export async function ensureActiveSecretReadyForAction(
     const outcome = await callbacks.promptForLoginCreds(
       page,
       pendingNotes,
-      'Select a saved account or enter login credentials to continue.'
+      'Select a saved account or enter login credentials to continue.',
+      obs
     )
     if (outcome === 'run_cancelled') {
       return { ok: false, cancelledRun: true }

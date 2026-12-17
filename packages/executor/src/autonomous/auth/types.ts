@@ -17,9 +17,7 @@ export type OtpState = 'idle' | 'prompting' | 'ready' | 'cancelled'
 
 /** Callbacks provided by `runAutonomous` / `apps/api` to request credentials, OTPs, and persist verified auth state. */
 export interface AuthPromptHooks {
-  onCredentialNeeded?: (
-    prompt: CredentialPrompt & { requestedFields?: Array<'email' | 'password'> }
-  ) => Promise<{
+  onCredentialNeeded?: (prompt: CredentialPrompt) => Promise<{
     ok: boolean
     username?: string
     password?: string

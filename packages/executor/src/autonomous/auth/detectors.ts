@@ -1,5 +1,6 @@
 // Stateless detectors for login, registration, OTP, change-password screens, and website auth errors.
 // Edit this file when tuning auth screen heuristics, error regexes, or site-error formatting.
+import type { CredentialFieldKind } from '@testing-agent/shared'
 import type { Observation } from '../observe'
 
 // --- Constants ---
@@ -41,11 +42,44 @@ export const EXPLICIT_LOGIN_ROUTE_RE = /\/(log[-_]?in|sign[-_]?in|auth\/log[-_]?
 export const EXPLICIT_REG_ROUTE_RE =
   /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i
 
+const PHONE_ONLY_LABEL_RE =
+  /\b(phone|mobile|tel(?:ephone)?|contact\s*(?:no|num|number)|whatsapp)\b/i
+
+const USERNAME_OR_EMAIL_LABEL_RE =
+  /\b(e-?mail|user\s*name|username|user\s*id|login(?:\s*id)?)\b/i
+
+const NON_AUTH_NAME_LABEL_RE =
+  /\b(company|business|organization|org|first|last|middle|full|contact|your|display|nick)\s*name\b/i
+
+const SIGNUP_HEADING_OR_CTA_RE =
+  /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+|a\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now)?|complete\s+registration)\b/i
+
+const FIELD_VALIDATION_ERR_RE =
+  /\b(field\s+must\s+(?:contain|be|have)|must\s+contain\s+only\s+(?:numbers|digits|letters|alpha)|numbers?\s+only|only\s+numbers|digits?\s+only|(?:this\s+)?field\s+is\s+required|is\s+required|please\s+(?:enter|fill|provide|select|check|fix|correct)|invalid\s+(?:phone|mobile|tel|number|email|format|url|date|zip|postal|gst|pan|tax|name|input|value)|already\s+(?:registered|exists|in\s*use|taken)|too\s+(?:short|long)|at\s+least\s+\d+\s+char|minimum\s+(?:of\s+)?\d+|maximum\s+(?:of\s+)?\d+|do(?:es)?\s+not\s+match|must\s+match)\b/i
+
+const SESSION_OR_CREDENTIAL_FAILURE_RE =
+  /\b(session\s+(?:expired|timed?\s*out|invalid)|token\s+expired|unauthorized|unauthenticated|wrong\s+password|incorrect\s+password|invalid\s+(?:login\s+)?credentials|invalid\s+username\s+or\s+password|authentication\s+failed|please\s+log\s*in\s+again)\b/i
+
 // --- Helpers ---
 
 /** Returns true if an `ObservedElement` is a password widget or password-labeled textbox. */
 export function isPasswordInputElement(e: Observation['elements'][number]): boolean {
-  return e.widget === 'password' || (e.role === 'textbox' && /\bpassword\b/i.test(e.name || ''))
+  return e.widget === 'password' || (e.role === 'textbox' && /\b(password|passcode)\b/i.test(e.name || ''))
+}
+
+/** Returns true when an observed element is a phone/mobile/telephone input (and not an email/login field). */
+export function isPhoneOnlyInputElement(e: Observation['elements'][number]): boolean {
+  if (e.widget === 'email' || isPasswordInputElement(e)) return false
+  const name = e.name || ''
+  return PHONE_ONLY_LABEL_RE.test(name) && !USERNAME_OR_EMAIL_LABEL_RE.test(name)
+}
+
+/** Returns true when an error message represents a form field validation error rather than an auth/session failure. */
+export function isFormFieldValidationError(message: string): boolean {
+  const text = String(message || '').trim()
+  if (!text) return false
+  if (SESSION_OR_CREDENTIAL_FAILURE_RE.test(text)) return false
+  return FIELD_VALIDATION_ERR_RE.test(text)
 }
 
 /** Returns true when at least one visible, enabled password input is present in the observation. */
@@ -315,16 +349,19 @@ export function extractLoginFailureError(
 ): string {
   const authErrRe =
     /\b(invalid|incorrect|wrong|not\s+registered|not\s+found|unverified|activate|failed|denied|unauthorized|credentials)\b/i
-  const matchedSiteErr = (siteErrors ?? []).find((e) => authErrRe.test(e)) || (siteErrors ?? [])[0]
+  const isAuthCandidate = (msg: string) =>
+    Boolean(msg && authErrRe.test(msg) && !isFormFieldValidationError(msg))
+
+  const matchedSiteErr = (siteErrors ?? []).find(isAuthCandidate) || ''
   const matchedInlineErr = post.elements
     .map((e) => e.inlineError || e.constraints?.validationMessage || '')
-    .find((m) => Boolean(m && authErrRe.test(m)))
-  const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
-  const matchedHint = (post.visibleValidationHints ?? []).find((h) => authErrRe.test(h))
+    .find(isAuthCandidate)
+  const matchedAlert = post.alerts.find(isAuthCandidate)
+  const matchedHint = (post.visibleValidationHints ?? []).find(isAuthCandidate)
   const rawVerifyDetail = verifyDetail || ''
   const unwrappedVerifyMatch = rawVerifyDetail.match(/^Website error:\s*"([^"]+)"/i)
   const verifyCandidate = unwrappedVerifyMatch ? unwrappedVerifyMatch[1] : rawVerifyDetail
-  const matchedVerifyErr = authErrRe.test(verifyCandidate) ? verifyCandidate : ''
+  const matchedVerifyErr = isAuthCandidate(verifyCandidate) ? verifyCandidate : ''
   const rawFailureMsg = (
     matchedSiteErr ||
     matchedInlineErr ||
@@ -389,33 +426,81 @@ export function isChangePasswordFormVisible(
   return false
 }
 
+// Resolves the element scope for the currently active auth/signup form (prioritizing open input modals).
+function resolveActiveAuthScopeElements(obs: Observation): Observation['elements'] {
+  if (obs.dialogs.length === 0) return obs.elements
+  const dialogEls = obs.elements.filter((e) => e.inDialog)
+  const dialogHasInputs = dialogEls.some(
+    (e) => isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox'
+  )
+  return dialogHasInputs ? dialogEls : obs.elements
+}
+
+/** Detects which credential fields (`username`, `password`, or both) are visible on the active auth/signup form. */
+export function detectRequiredCredentialFields(obs: Observation): CredentialFieldKind[] {
+  const scopeEls = resolveActiveAuthScopeElements(obs)
+  if (isChangePasswordFormVisible(obs, scopeEls)) {
+    return ['username', 'password']
+  }
+
+  const hasPasswordField = scopeEls.some(
+    (e) => e.state?.enabled !== false && isPasswordInputElement(e)
+  )
+  const hasUsernameField = scopeEls.some((e) => {
+    if (e.state?.enabled === false) return false
+    if (e.region === 'footer' || e.widget === 'search' || isPasswordInputElement(e)) return false
+    const name = e.name || ''
+    if (/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(name)) {
+      return false
+    }
+    if (e.widget === 'email') return true
+    if (e.role !== 'textbox') return false
+    if (isPhoneOnlyInputElement(e)) return false
+    if (NON_AUTH_NAME_LABEL_RE.test(name) && !USERNAME_OR_EMAIL_LABEL_RE.test(name)) return false
+    return USERNAME_OR_EMAIL_LABEL_RE.test(name)
+  })
+
+  if (hasUsernameField && hasPasswordField) return ['username', 'password']
+  if (hasUsernameField && !hasPasswordField) return ['username']
+  if (!hasUsernameField && hasPasswordField) return ['password']
+  return ['username', 'password']
+}
+
 /** Identifies which credential fields (`email`, `password`, or both) are currently visible on a login screen. */
 export function detectRequestedLoginFields(obs: Observation): Array<'email' | 'password'> {
-  const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
-  const scopeEls = obs.dialogs.length > 0 ? dialogEls : obs.elements
-  if (isChangePasswordFormVisible(obs, scopeEls)) {
-    return ['email', 'password']
+  return detectRequiredCredentialFields(obs).map((f) => (f === 'username' ? 'email' : 'password'))
+}
+
+/** Returns true when a Sign Up / Registration form or modal is actively displayed. */
+export function isSignupOrRegistrationFormActive(obs: Observation): boolean {
+  if (isRegistrationPromptVisible(obs)) return true
+  const pathname = obs.pathname || ''
+  if (EXPLICIT_REG_ROUTE_RE.test(pathname) || /regist|sign[-_]?up|create[-_]?account/i.test(pathname)) {
+    return true
   }
-  const hasPasswordField = scopeEls.some(
+  const headingBlob = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings]
+    .filter((h) => !/\b(already\s+have|don'?t\s+have)\b/i.test(h))
+    .join(' ')
+  const scopeEls = resolveActiveAuthScopeElements(obs)
+  const hasFormInputs = scopeEls.some(
     (e) =>
-      e.state.enabled &&
-      isPasswordInputElement(e) &&
-      !/\b(old|current|new|confirm)\s*password\b/i.test(e.name || '')
-  )
-  const hasEmailField = scopeEls.some(
-    (e) =>
-      e.state.enabled &&
       e.region !== 'footer' &&
       e.widget !== 'search' &&
-      !isPasswordInputElement(e) &&
-      !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
-      (e.widget === 'email' ||
-        (e.role === 'textbox' &&
-          /\b(email|e-mail|user\s*name|phone|login|account)\b/i.test(e.name || '')))
+      (e.widget === 'email' || isPasswordInputElement(e) || e.role === 'textbox')
   )
-  if (hasEmailField && !hasPasswordField) return ['email']
-  if (!hasEmailField && hasPasswordField) return ['password']
-  return ['email', 'password']
+  if (!hasFormInputs) return false
+  if (SIGNUP_HEADING_OR_CTA_RE.test(headingBlob)) return true
+
+  return scopeEls.some(
+    (e) =>
+      e.region !== 'header' &&
+      e.region !== 'footer' &&
+      (e.role === 'button' || e.role === 'submit') &&
+      !/\b(already\s+have|don'?t\s+have|edit|back|cancel|close|google|facebook|apple|github|microsoft|linkedin)\b/i.test(
+        e.name || ''
+      ) &&
+      SIGNUP_HEADING_OR_CTA_RE.test(e.name || '')
+  )
 }
 
 /** Returns true if a single-step or two-step login screen or modal is currently displayed. */
@@ -429,7 +514,12 @@ export function isLoginPromptVisible(obs: Observation): boolean {
         ? dialogEls
         : obs.elements
   const passwordCount = scopeEls.filter(isPasswordInputElement).length
-  const hasLoginModal = obs.dialogs.some((d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || ''))
+  const hasExplicitRegHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some((h) =>
+    !/\b(already\s+have|don'?t\s+have)\b/i.test(h) && SIGNUP_HEADING_OR_CTA_RE.test(h)
+  )
+  const hasLoginModal = obs.dialogs.some(
+    (d) => /\b(log\s*in|sign\s*in)\b/i.test(d.title || '') && !hasExplicitRegHeading
+  )
   const pathname = obs.pathname || ''
   if (NON_AUTH_PATH_RE.test(pathname) && !EXPLICIT_LOGIN_ROUTE_RE.test(pathname) && !hasLoginModal) {
     return false
@@ -441,15 +531,10 @@ export function isLoginPromptVisible(obs: Observation): boolean {
     return false
   }
   const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(pathname)
-  const hasRegHeading = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].some((h) =>
-    /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
-      h
-    )
-  )
 
   // Two-step login: email/identifier field + Continue/Next CTA inside a login route, modal, or heading context
   if (passwordCount === 0) {
-    if ((isRegRoute || hasRegHeading) && !hasLoginModal) return false
+    if ((isRegRoute || hasExplicitRegHeading) && !hasLoginModal) return false
     const hasLoginContext =
       /(login|sign[-_]?in|auth)/i.test(obs.pathname || '') ||
       hasLoginModal ||
@@ -511,16 +596,16 @@ export function isRegistrationPromptVisible(obs: Observation): boolean {
   )
   const scopeEls = obs.dialogs.length > 0 && dialogHasInputs ? dialogEls : obs.elements
 
+  const headingBlob = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings]
+    .filter((h) => !/\b(already\s+have|don'?t\s+have)\b/i.test(h))
+    .join(' ')
+  const hasExplicitRegHeading = SIGNUP_HEADING_OR_CTA_RE.test(headingBlob)
+
   const hasLoginModal = obs.dialogs.some((d) => {
     const t = d.title || ''
-    return (
-      /\b(log\s*in|sign\s*in)\b/i.test(t) &&
-      !/\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
-        t
-      )
-    )
+    return /\b(log\s*in|sign\s*in)\b/i.test(t) && !SIGNUP_HEADING_OR_CTA_RE.test(t)
   })
-  if (hasLoginModal && dialogHasInputs) return false
+  if (hasLoginModal && dialogHasInputs && !hasExplicitRegHeading) return false
 
   const pathname = obs.pathname || ''
   if (NON_AUTH_PATH_RE.test(pathname) && !EXPLICIT_REG_ROUTE_RE.test(pathname)) {
@@ -537,12 +622,6 @@ export function isRegistrationPromptVisible(obs: Observation): boolean {
     /\/(register|registration|sign[-_]?up|join(?:[-_a-z0-9]*)?|create[-_]?account)(?:\/|$|\?)/i.test(
       pathname
     ) || /\b(register|registration|sign[-_]?up|create[-_]?account)\b/i.test(pathname)
-
-  const headingBlob = [...obs.dialogs.map((d) => d.title || ''), ...obs.headings].join(' ')
-  const hasExplicitRegHeading =
-    /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?(?:individual\s+|business\s+|new\s+)?account|join(?:\s+us|\s+as\b|\s+now))\b/i.test(
-      headingBlob
-    )
 
   const hasEmailOrUsernameInput = scopeEls.some(
     (e) =>

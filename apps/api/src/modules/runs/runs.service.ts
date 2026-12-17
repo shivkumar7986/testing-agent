@@ -358,6 +358,19 @@ export const runsService = {
           'Credential does not belong to this website'
         )
       }
+    } else if (payload.action === 'use_custom') {
+      const pendingPrompt = getPendingCredentialPrompt(runId)
+      if (pendingPrompt && pendingPrompt.requestId === requestId) {
+        const requiredFields = pendingPrompt.requiredFields?.length
+          ? pendingPrompt.requiredFields
+          : ['username', 'password']
+        if (requiredFields.includes('username') && !payload.username?.trim()) {
+          throw new AppError(400, 'INVALID_CREDENTIAL', 'Email or username is required')
+        }
+        if (requiredFields.includes('password') && !payload.password) {
+          throw new AppError(400, 'INVALID_CREDENTIAL', 'Password is required')
+        }
+      }
     }
 
     const result = resolveRunCredentialRequest(runId, requestId, payload)

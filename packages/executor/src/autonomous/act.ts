@@ -1,6 +1,6 @@
 // Main entry point and dispatcher translating planned AgentAction commands into resilient Playwright interactions.
 // Edit sub-modules in `./act/` for click, upload, form-control, standard-check, or DOM/settlement behavior.
-import type { Page } from 'playwright'
+import type { Locator, Page } from 'playwright'
 import type { AgentAction } from '@testing-agent/shared'
 import { resolveTargetUrl, type SecretVault } from '../index'
 import type { StandardCheckResult } from '../standardsRunner'
@@ -8,6 +8,7 @@ import {
   EXPLICIT_MODAL_SELECTOR,
   FALLBACK_MODAL_SELECTOR,
   type Observation,
+  type ObservedElement,
 } from './observe'
 import {
   captureRobustLocator,
@@ -34,6 +35,57 @@ export {
   type ActPointerPayload,
   type ActResult,
 } from './act/dom'
+
+// --- Helpers ---
+
+const PHONE_FIELD_RE = /\b(phone|mobile|tel(?:ephone)?|contact\s*(?:no|num|number))\b/i
+const LOGIN_IDENTIFIER_FIELD_RE = /\b(e-?mail|user\s*name|username|user\s*id|login(?:\s*id)?)\b/i
+
+/** Refuses filling non-numeric username/email secrets into phone inputs and guides the agent to use digits. */
+async function guardPhoneFieldFromEmailSecret(params: {
+  action: Extract<AgentAction, { type: 'fill' }>
+  loc: Locator
+  elInfo?: ObservedElement
+  vault: SecretVault
+  label: string
+}): Promise<ActResult | null> {
+  const { action, loc, elInfo, vault, label } = params
+  if (!action.valueRef || !/^secret:[a-zA-Z0-9_.-]+\.username$/i.test(action.valueRef)) {
+    return null
+  }
+  let resolvedVal = ''
+  try {
+    resolvedVal = vault.resolve(`{{${action.valueRef}}}`).trim()
+  } catch {
+    return null
+  }
+  if (!resolvedVal || !/[@a-zA-Z]/.test(resolvedVal)) {
+    return null
+  }
+
+  const domMeta = await loc
+    .evaluate((el) => ({
+      type: (el.getAttribute('type') || '').toLowerCase(),
+      name: el.getAttribute('name') || '',
+      placeholder: el.getAttribute('placeholder') || '',
+      ariaLabel: el.getAttribute('aria-label') || '',
+    }))
+    .catch(() => ({ type: '', name: '', placeholder: '', ariaLabel: '' }))
+
+  const metaBlob = [label, elInfo?.name || '', domMeta.name, domMeta.placeholder, domMeta.ariaLabel]
+    .filter(Boolean)
+    .join(' ')
+  const isPhoneTarget =
+    (domMeta.type === 'tel' || PHONE_FIELD_RE.test(metaBlob)) &&
+    !LOGIN_IDENTIFIER_FIELD_RE.test(metaBlob)
+  if (!isPhoneTarget) return null
+
+  return {
+    stale: false,
+    error: `Refused to fill email secret into phone field "${label}" — use a valid 10-digit numeric phone number like "9876543210"`,
+    summary: `Refused to fill email secret into phone field "${label}"`,
+  }
+}
 
 // --- Main Flow ---
 
@@ -386,6 +438,15 @@ async function executeAction(
           actOpts,
         })
       }
+
+      const phoneGuardErr = await guardPhoneFieldFromEmailSecret({
+        action,
+        loc,
+        elInfo,
+        vault,
+        label,
+      })
+      if (phoneGuardErr) return phoneGuardErr
 
       return await executeFillAction({
         page,

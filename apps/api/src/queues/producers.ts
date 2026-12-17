@@ -27,6 +27,7 @@ import {
   normalizeIssueText,
   secretKey,
   type ApprovalPrompt,
+  type CredentialFieldKind,
   type CredentialPrompt,
   type CredentialResponse,
   type IssueDeltaSummary,
@@ -435,6 +436,18 @@ async function resolveTargetIssueCheck(params: {
   }
 }
 
+// Normalizes prompt.requiredFields with backward compatibility for legacy requestedFields metadata.
+function resolvePromptRequiredFields(prompt: CredentialPrompt): CredentialFieldKind[] {
+  if (Array.isArray(prompt.requiredFields) && prompt.requiredFields.length > 0) {
+    return prompt.requiredFields
+  }
+  const legacy = (prompt as CredentialPrompt & { requestedFields?: string[] }).requestedFields
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    return legacy.map((f) => (f === 'password' ? 'password' : 'username'))
+  }
+  return ['username', 'password']
+}
+
 async function executeAutonomousRun(params: {
   run: any
   startedAt: Date
@@ -714,12 +727,16 @@ async function executeAutonomousRun(params: {
         if (signal.aborted) return { ok: false, cancelled: true }
 
         if (prompt.purpose === 'registration') {
+          const reqFields = resolvePromptRequiredFields(prompt)
+          const needsUsername = reqFields.includes('username')
+          const needsPassword = reqFields.includes('password')
           const livePrompt: CredentialPrompt = {
             ...prompt,
             purpose: 'registration',
             mode: 'input',
             allowSkipToDummy: true,
             savedCredentials: [],
+            requiredFields: reqFields,
             runNumber: run.runNumber,
             taskTitle: run.task.title,
           }
@@ -746,11 +763,18 @@ async function executeAutonomousRun(params: {
             })
           })
 
-          if (response?.action === 'use_custom' && response.username?.trim() && response.password) {
-            const u = response.username.trim()
-            const p = response.password
-            vault.set('reg.username', u)
-            vault.set('reg.password', p)
+          const hasValidUsername = !needsUsername || Boolean(response?.username?.trim())
+          const hasValidPassword = !needsPassword || Boolean(response?.password)
+          if (response?.action === 'use_custom' && hasValidUsername && hasValidPassword) {
+            const u = (response.username || prompt.prefillEmail || '').trim()
+            const p = response.password || ''
+            if (u) {
+              vault.set('reg.username', u)
+              vault.set('active.username', u)
+            }
+            if (p) {
+              vault.set('reg.password', p)
+            }
             emitRunEvent(
               runId,
               'run.credential_resolved',
@@ -759,11 +783,15 @@ async function executeAutonomousRun(params: {
                 runId,
                 status: 'provided',
                 purpose: 'registration',
-                username: u,
+                ...(u ? { username: u } : {}),
               },
               ownerUserId
             )
-            return { ok: true, username: u, password: p }
+            return {
+              ok: true,
+              ...(u ? { username: u } : {}),
+              ...(p ? { password: p } : {}),
+            }
           }
 
           pendingCustomLoginCred = null
@@ -797,9 +825,10 @@ async function executeAutonomousRun(params: {
           // Fall back to preloaded credentials
         }
 
-        const reqFields = (prompt as any).requestedFields as Array<'email' | 'password'> | undefined
+        const reqFields = resolvePromptRequiredFields(prompt)
         const isSplitPwdPrompt =
-          prompt.mode === 'input' && reqFields?.length === 1 && reqFields[0] === 'password'
+          prompt.mode === 'input' && reqFields.length === 1 && reqFields[0] === 'password'
+        const isUsernameOnlyPrompt = reqFields.length === 1 && reqFields[0] === 'username'
         const hasFailureReason = Boolean(prompt.reason && /previous login failed|failed/i.test(prompt.reason))
         const livePrompt: CredentialPrompt = {
           ...prompt,
@@ -809,15 +838,17 @@ async function executeAutonomousRun(params: {
           taskTitle: run.task.title,
           savedCredentials: isSplitPwdPrompt ? [] : liveSavedCredentials,
           mode: isSplitPwdPrompt ? 'input' : liveSavedCredentials.length > 0 ? 'select' : 'input',
-          ...(reqFields ? { requestedFields: reqFields } : {}),
+          requiredFields: reqFields,
           reason: hasFailureReason
             ? prompt.reason
             : isSplitPwdPrompt
               ? prompt.reason || 'Enter your password to sign in.'
               : liveSavedCredentials.length > 0
                 ? 'Select or confirm which saved credentials to use for login.'
-                : 'No saved credentials found for this website. Enter login credentials to continue.',
-        } as CredentialPrompt
+                : isUsernameOnlyPrompt
+                  ? prompt.reason || 'No saved credentials found for this website. Enter your email or username to continue.'
+                  : 'No saved credentials found for this website. Enter login credentials to continue.',
+        }
 
         emitRunEvent(runId, 'run.credential_required', livePrompt, ownerUserId)
         const timeoutMs = Math.max(5_000, new Date(livePrompt.expiresAt).getTime() - Date.now())
@@ -845,8 +876,8 @@ async function executeAutonomousRun(params: {
         let ok = false
         let chosenUsername: string | undefined
 
-        const needsEmail = !reqFields || reqFields.includes('email')
-        const needsPassword = !reqFields || reqFields.includes('password')
+        const needsEmail = reqFields.includes('username')
+        const needsPassword = reqFields.includes('password')
 
         if (response?.action === 'use_saved' && response.credentialId) {
           const row = await prisma.credential.findFirst({
