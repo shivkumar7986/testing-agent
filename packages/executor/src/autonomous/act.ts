@@ -11,9 +11,9 @@ import {
 } from './observe'
 import {
   captureRobustLocator,
-  evaluateLocatorBounded,
   normActOrigin,
   resolveHandle,
+  scrollIntoUnobstructedView,
   waitForActionSettled,
   waitForBoundedContentWait,
   waitForElementStable,
@@ -322,11 +322,7 @@ async function executeAction(
       if (!loc) return { stale: true, summary: `Stale handle ${action.agentId}` }
 
       if (elInfo?.region !== 'header' && elInfo?.region !== 'popup') {
-        await evaluateLocatorBounded(
-          loc,
-          (el) => el.scrollIntoView({ block: 'center', inline: 'nearest' }),
-          1500
-        ).catch(() => { })
+        await scrollIntoUnobstructedView(page, loc, 1500).catch(() => { })
       }
       if (elInfo?.inDialog || obs.dialogs.length > 0) {
         await waitForElementStable(page, loc, 800)

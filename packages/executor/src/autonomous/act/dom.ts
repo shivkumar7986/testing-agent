@@ -229,6 +229,266 @@ export async function diagnoseInterceptor(loc: Locator, timeoutMs = 800): Promis
   ).catch(() => '')
 }
 
+/** Returns true if the element covering `loc`'s center is fixed/sticky edge chrome rather than a modal, cookie wall, or loader. */
+export async function isEdgeStickyInterceptor(loc: Locator, timeoutMs = 800): Promise<boolean> {
+  if (timeoutMs < 150) return false
+  return evaluateLocatorBounded(
+    loc,
+    (el) => {
+      const nonChromeRe =
+        /\b(modal|dialog|swal|confirm|alertdialog|backdrop|cookie|consent|gdpr|onetrust|cookiebot|paywall|interstitial|block-?ui|blocker|preloader|spinner|loading|loader|overlay-loader)\b/i
+      const vw = window.innerWidth || 1280
+      const vh = window.innerHeight || 720
+      const r = el.getBoundingClientRect()
+      const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2))
+      const cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2))
+      const hit = document.elementFromPoint(cx, cy) as HTMLElement | null
+      if (!hit || hit === el || el.contains(hit)) return false
+
+      let foundEdgeSticky = false
+      let cur: HTMLElement | null = hit
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const tag = cur.tagName.toLowerCase()
+        const role = (cur.getAttribute('role') || '').toLowerCase()
+        const meta = `${tag} ${cur.id || ''} ${typeof cur.className === 'string' ? cur.className : ''}`
+        if (
+          tag === 'dialog' ||
+          role === 'dialog' ||
+          role === 'alertdialog' ||
+          role === 'progressbar' ||
+          cur.getAttribute('aria-modal') === 'true' ||
+          cur.getAttribute('aria-busy') === 'true' ||
+          cur.matches('.modal, .modal-backdrop, .swal2-container, .jconfirm, .fancybox-container') ||
+          nonChromeRe.test(meta)
+        ) {
+          return false
+        }
+
+        const style = window.getComputedStyle(cur)
+        const rect = cur.getBoundingClientRect()
+        const isPositioned =
+          style.position === 'fixed' || style.position === 'sticky' || style.position === 'absolute'
+        if (isPositioned && rect.width >= vw * 0.75 && rect.height >= vh * 0.55) {
+          return false
+        }
+
+        // Only treat external fixed/sticky edge bars as sticky chrome; skip containers wrapping the target itself
+        if (
+          (style.position === 'fixed' || style.position === 'sticky') &&
+          !cur.contains(el) &&
+          rect.width >= 20 &&
+          rect.height >= 12
+        ) {
+          const isTopChrome = rect.top <= 40 && rect.bottom > 0 && rect.height < vh * 0.35
+          const isBottomChrome = rect.bottom >= vh - 40 && rect.top < vh && rect.height < vh * 0.25
+          if (isTopChrome || isBottomChrome) {
+            foundEdgeSticky = true
+          }
+        }
+        cur = cur.parentElement
+      }
+      return foundEdgeSticky
+    },
+    timeoutMs
+  ).catch(() => false)
+}
+
+/** Scrolls `loc` into the unobstructed vertical viewport center between active sticky top/bottom edge bars. */
+export async function scrollIntoUnobstructedView(
+  page: Page,
+  loc: Locator,
+  timeoutMs = 1500
+): Promise<void> {
+  if (page.isClosed() || timeoutMs < 150) return
+  await evaluateLocatorBounded(
+    loc,
+    (el) => {
+      const nonChromeRe =
+        /\b(modal|dialog|swal|confirm|alertdialog|backdrop|cookie|consent|gdpr|onetrust|cookiebot|paywall|interstitial|block-?ui|blocker|preloader|spinner|loading|loader|overlay-loader)\b/i
+
+      const isBlockingOverlay = (node: HTMLElement, vw: number, vh: number): boolean => {
+        const tag = node.tagName.toLowerCase()
+        const role = (node.getAttribute('role') || '').toLowerCase()
+        const meta = `${tag} ${node.id || ''} ${typeof node.className === 'string' ? node.className : ''}`
+        if (
+          tag === 'dialog' ||
+          role === 'dialog' ||
+          role === 'alertdialog' ||
+          role === 'progressbar' ||
+          node.getAttribute('aria-modal') === 'true' ||
+          node.getAttribute('aria-busy') === 'true' ||
+          node.matches('.modal, .modal-backdrop, .swal2-container, .jconfirm, .fancybox-container') ||
+          nonChromeRe.test(meta)
+        ) {
+          return true
+        }
+        const s = window.getComputedStyle(node)
+        const r = node.getBoundingClientRect()
+        const isPositioned = s.position === 'fixed' || s.position === 'sticky' || s.position === 'absolute'
+        return isPositioned && r.width >= vw * 0.75 && r.height >= vh * 0.55
+      }
+
+      const measureEdgeInsets = (targetEl: Element, vw: number, vh: number) => {
+        const targetRect = targetEl.getBoundingClientRect()
+        const candidates = new Set<Element>()
+        const probeXs = [vw * 0.25, vw * 0.5, vw * 0.75]
+        const probeYs = [4, 24, 56, vh - 56, vh - 24, vh - 4]
+        for (const px of probeXs) {
+          for (const py of probeYs) {
+            if (px < 0 || px >= vw || py < 0 || py >= vh) continue
+            for (const hit of document.elementsFromPoint(px, py)) {
+              let cur: Element | null = hit
+              while (cur && cur !== document.body && cur !== document.documentElement) {
+                candidates.add(cur)
+                cur = cur.parentElement
+              }
+            }
+          }
+        }
+        for (const selNode of Array.from(
+          document.querySelectorAll(
+            'header, nav, [role="banner"], [role="navigation"], [role="contentinfo"], footer, .navbar, .fixed-top, .fixed-bottom'
+          )
+        )) {
+          candidates.add(selNode)
+        }
+
+        let topInset = 0
+        let bottomInset = 0
+        for (const cand of candidates) {
+          if (!(cand instanceof HTMLElement)) continue
+          if (cand === targetEl || cand.contains(targetEl)) continue
+          const s = window.getComputedStyle(cand)
+          if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+            continue
+          }
+          if (s.position !== 'fixed' && s.position !== 'sticky') continue
+          const r = cand.getBoundingClientRect()
+          if (r.width < 20 || r.height < 12) continue
+
+          // Ignore tiny corner badges/FABs that neither span wide nor overlap the target horizontally
+          const spansOrOverlapsX =
+            r.width >= vw * 0.35 || (r.right > targetRect.left && r.left < targetRect.right)
+          if (!spansOrOverlapsX) continue
+
+          let blocked = false
+          let anc: HTMLElement | null = cand
+          while (anc && anc !== document.body && anc !== document.documentElement) {
+            if (isBlockingOverlay(anc, vw, vh)) {
+              blocked = true
+              break
+            }
+            anc = anc.parentElement
+          }
+          if (blocked) continue
+
+          if (r.top <= 40 && r.bottom > 0 && r.height < vh * 0.35) {
+            topInset = Math.max(topInset, Math.ceil(r.bottom))
+          }
+          if (r.bottom >= vh - 40 && r.top < vh && r.height < vh * 0.25) {
+            bottomInset = Math.max(bottomInset, Math.ceil(vh - r.top))
+          }
+        }
+
+        topInset = Math.min(260, Math.max(0, topInset))
+        bottomInset = Math.min(160, Math.max(0, bottomInset))
+        // Ensure a usable unobstructed band remains even on short viewports
+        if (topInset + bottomInset > vh - 80) {
+          const excess = topInset + bottomInset - Math.max(0, vh - 80)
+          bottomInset = Math.max(0, bottomInset - Math.ceil(excess / 2))
+          topInset = Math.max(0, topInset - Math.floor(excess / 2))
+        }
+        return { topInset, bottomInset }
+      }
+
+      const vw = window.innerWidth || 1280
+      const vh = window.innerHeight || 720
+      let rect = el.getBoundingClientRect()
+      let insets = measureEdgeInsets(el, vw, vh)
+
+      const isOutOfSafeBand = (r: DOMRect, i: { topInset: number; bottomInset: number }) =>
+        r.bottom <= 0 || r.top >= vh || r.top < i.topInset + 4 || r.bottom > vh - i.bottomInset - 4
+
+      if (!isOutOfSafeBand(rect, insets)) return
+
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior })
+      rect = el.getBoundingClientRect()
+      insets = measureEdgeInsets(el, vw, vh)
+      if (!isOutOfSafeBand(rect, insets)) return
+
+      const safeBandHeight = Math.max(40, vh - insets.topInset - insets.bottomInset)
+      const safeCenterY = insets.topInset + safeBandHeight / 2
+      const computeDelta = (r: DOMRect) =>
+        r.height > safeBandHeight - 16
+          ? r.top - (insets.topInset + 12)
+          : r.top + r.height / 2 - safeCenterY
+
+      const deltaY = computeDelta(rect)
+      if (Math.abs(deltaY) >= 2) {
+        window.scrollBy({ top: deltaY, behavior: 'instant' as ScrollBehavior })
+        rect = el.getBoundingClientRect()
+      }
+
+      // Fall back to scrollable ancestor containers when the target lives inside an overflow pane
+      let anc = el.parentElement
+      while (anc && anc !== document.body && anc !== document.documentElement && isOutOfSafeBand(rect, insets)) {
+        const s = window.getComputedStyle(anc)
+        if ((s.overflowY === 'auto' || s.overflowY === 'scroll') && anc.scrollHeight > anc.clientHeight + 4) {
+          const remDelta = computeDelta(rect)
+          if (Math.abs(remDelta) < 2) break
+          const beforeTop = anc.scrollTop
+          anc.scrollBy({ top: remDelta, behavior: 'instant' as ScrollBehavior })
+          if (anc.scrollTop !== beforeTop) {
+            rect = el.getBoundingClientRect()
+          }
+        }
+        anc = anc.parentElement
+      }
+    },
+    timeoutMs
+  ).catch(() => { })
+}
+
+/** Finds an unobstructed point inside `loc`'s bounding box when a sticky edge bar partially overlaps its center. */
+export async function findUnobstructedClickPoint(
+  loc: Locator,
+  timeoutMs = 600
+): Promise<{ x: number; y: number } | null> {
+  if (timeoutMs < 150) return null
+  return evaluateLocatorBounded(
+    loc,
+    (el) => {
+      const r = el.getBoundingClientRect()
+      if (r.width < 4 || r.height < 4) return null
+      const vw = window.innerWidth || 1280
+      const vh = window.innerHeight || 720
+      const left = Math.max(1, r.left + 2)
+      const right = Math.min(vw - 2, r.right - 2)
+      const top = Math.max(1, r.top + 2)
+      const bottom = Math.min(vh - 2, r.bottom - 2)
+      if (right < left || bottom < top) return null
+
+      // Probe away from whichever viewport edge is closer first so partially occluded targets find exposed halves
+      const centerInUpperHalf = r.top + r.height / 2 < vh / 2
+      const yFracs = centerInUpperHalf ? [0.85, 0.7, 0.5, 0.25] : [0.15, 0.3, 0.5, 0.75]
+      const xFracs = [0.5, 0.25, 0.75, 0.12, 0.88]
+
+      for (const yf of yFracs) {
+        const py = top + (bottom - top) * yf
+        for (const xf of xFracs) {
+          const px = left + (right - left) * xf
+          const hit = document.elementFromPoint(px, py)
+          if (hit && (hit === el || el.contains(hit))) {
+            return { x: Math.round(px - r.left), y: Math.round(py - r.top) }
+          }
+        }
+      }
+      return null
+    },
+    timeoutMs
+  ).catch(() => null)
+}
+
 /** Waits up to 4s (bounded by click deadline) for a transient loading overlay to clear, then retries the click. */
 export async function waitForLoaderOverlayAndClick(
   page: Page,

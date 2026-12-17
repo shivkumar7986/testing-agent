@@ -15,8 +15,11 @@ import {
   diagnoseInterceptor,
   emitPointerFeedback,
   evaluateLocatorBounded,
+  findUnobstructedClickPoint,
   hasVisibleLoader,
+  isEdgeStickyInterceptor,
   normActOrigin,
+  scrollIntoUnobstructedView,
   waitForActionSettled,
   waitForLoaderOverlayAndClick,
   waitForNavigationInteractive,
@@ -666,7 +669,70 @@ async function tryHoverMenuClick(
   }
 }
 
-/** Scrolls the target to viewport center, retries a normal click, and uses force-click only when hit-testing shows no covering overlay. */
+/** Re-scrolls clear of sticky edge chrome, verifies hit-testing, and retries a clean or exposed-point click. */
+async function tryEdgeStickyClickRecovery(opts: {
+  page: Page
+  loc: Locator
+  remainingMs: () => number
+  boundedMs: (capMs: number) => number
+  checkNav: () => Promise<boolean>
+}): Promise<{ clicked: boolean; interceptor: string }> {
+  const { page, loc, remainingMs, boundedMs, checkNav } = opts
+
+  await scrollIntoUnobstructedView(page, loc, boundedMs(1200))
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+  if (remainingMs() < 200) return { clicked: false, interceptor: '' }
+
+  await page.waitForTimeout(Math.min(100, remainingMs())).catch(() => { })
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+
+  let postInterceptor =
+    remainingMs() >= 250 ? await diagnoseInterceptor(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS)) : ''
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+
+  if (!postInterceptor && remainingMs() >= 350) {
+    try {
+      await loc.click({ timeout: boundedMs(FALLBACK_CLICK_TIMEOUT_MS), noWaitAfter: true })
+      return { clicked: true, interceptor: '' }
+    } catch {
+      if (await checkNav()) return { clicked: true, interceptor: '' }
+      postInterceptor =
+        remainingMs() >= 200 ? await diagnoseInterceptor(loc, boundedMs(500)) : ''
+    }
+  }
+
+  if (!postInterceptor) return { clicked: false, interceptor: '' }
+  if (BLOCKING_OVERLAY_RE.test(postInterceptor) || LOADER_OVERLAY_RE.test(postInterceptor)) {
+    return { clicked: false, interceptor: postInterceptor }
+  }
+
+  // When pinned near top/bottom scroll limits, click an exposed sub-point only if the blocker is still sticky edge chrome
+  const stillSticky =
+    remainingMs() >= 350 && (await isEdgeStickyInterceptor(loc, boundedMs(500)))
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+  if (!stillSticky || remainingMs() < 400) {
+    return { clicked: false, interceptor: postInterceptor }
+  }
+
+  const exposedPt = await findUnobstructedClickPoint(loc, boundedMs(600))
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+  if (exposedPt && remainingMs() >= 350) {
+    try {
+      await loc.click({
+        position: exposedPt,
+        timeout: boundedMs(FALLBACK_CLICK_TIMEOUT_MS),
+        noWaitAfter: true,
+      })
+      return { clicked: true, interceptor: '' }
+    } catch {
+      if (await checkNav()) return { clicked: true, interceptor: '' }
+    }
+  }
+
+  return { clicked: false, interceptor: postInterceptor }
+}
+
+/** Scrolls the target to unobstructed viewport center, retries a normal click, and uses force-click only when hit-testing shows no covering overlay. */
 async function tryScrollAndForceClick(opts: {
   page: Page
   loc: Locator
@@ -694,11 +760,7 @@ async function tryScrollAndForceClick(opts: {
 
   await page.mouse.move(4, 4).catch(() => { })
   if (isAttached && remainingMs() >= 250) {
-    await evaluateLocatorBounded(
-      loc,
-      (el) => el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior }),
-      boundedMs(LOCATOR_PROBE_TIMEOUT_MS)
-    ).catch(() => { })
+    await scrollIntoUnobstructedView(page, loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS)).catch(() => { })
   }
   if (await checkNav()) return { clicked: true, interceptor: '' }
   if (remainingMs() < 400) return { clicked: false, interceptor: '' }
@@ -853,46 +915,69 @@ async function attemptClickWithBudget(opts: {
       obs.dialogs.length > 0 || Boolean(interceptor && BLOCKING_OVERLAY_RE.test(interceptor))
 
     if (!blockedByModalOrOverlay) {
-      const isAutocompleteIntercept =
-        (isIntercepted && (isPostFillClick || obs.hasFloatingPopup)) ||
-        Boolean(interceptor && AUTOCOMPLETE_INTERCEPTOR_RE.test(interceptor))
-
-      if (isAutocompleteIntercept && remainingMs() >= 400) {
-        if (await tryAutocompleteRecovery(page, loc, remainingMs, boundedMs, checkNav)) {
-          return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
-        }
+      const isEdgeSticky =
+        isAttached &&
+        Boolean(interceptor) &&
+        remainingMs() >= 400 &&
+        (await isEdgeStickyInterceptor(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS)))
+      if (await checkNav()) {
+        return { clicked: true, navigatedDuringClick: true }
       }
 
-      if (!isAutocompleteIntercept && isAttached && remainingMs() >= 1500) {
-        if (await tryHoverMenuClick(page, loc, elInfo, remainingMs, boundedMs, checkNav)) {
-          return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
-        }
-      }
-
-      if (!isAutocompleteIntercept && remainingMs() >= 400) {
-        const scrollRes = await tryScrollAndForceClick({
+      if (isEdgeSticky) {
+        const stickyRes = await tryEdgeStickyClickRecovery({
           page,
           loc,
-          label,
-          isAttached,
-          clickDeadline,
           remainingMs,
           boundedMs,
-          navTracker,
-          getOpenedPopup,
           checkNav,
         })
-        if (scrollRes.clicked || (await checkNav())) {
+        if (stickyRes.clicked || (await checkNav())) {
           return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
         }
-        if (scrollRes.blockedResult) {
-          return {
-            clicked: false,
-            navigatedDuringClick: false,
-            blockedResult: scrollRes.blockedResult,
+        if (stickyRes.interceptor) interceptor = stickyRes.interceptor
+      } else {
+        const isAutocompleteIntercept =
+          (isIntercepted && (isPostFillClick || obs.hasFloatingPopup)) ||
+          Boolean(interceptor && AUTOCOMPLETE_INTERCEPTOR_RE.test(interceptor))
+
+        if (isAutocompleteIntercept && remainingMs() >= 400) {
+          if (await tryAutocompleteRecovery(page, loc, remainingMs, boundedMs, checkNav)) {
+            return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
           }
         }
-        if (scrollRes.interceptor) interceptor = scrollRes.interceptor
+
+        if (!isAutocompleteIntercept && isAttached && remainingMs() >= 1500) {
+          if (await tryHoverMenuClick(page, loc, elInfo, remainingMs, boundedMs, checkNav)) {
+            return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+          }
+        }
+
+        if (!isAutocompleteIntercept && remainingMs() >= 400) {
+          const scrollRes = await tryScrollAndForceClick({
+            page,
+            loc,
+            label,
+            isAttached,
+            clickDeadline,
+            remainingMs,
+            boundedMs,
+            navTracker,
+            getOpenedPopup,
+            checkNav,
+          })
+          if (scrollRes.clicked || (await checkNav())) {
+            return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+          }
+          if (scrollRes.blockedResult) {
+            return {
+              clicked: false,
+              navigatedDuringClick: false,
+              blockedResult: scrollRes.blockedResult,
+            }
+          }
+          if (scrollRes.interceptor) interceptor = scrollRes.interceptor
+        }
       }
     }
 
