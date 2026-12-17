@@ -25,6 +25,7 @@ export interface ActResult {
   waitedMs?: number
   revealedNewFields?: boolean
   alreadySettled?: boolean
+  confirmationSnippet?: string
   summary: string
 }
 
@@ -489,6 +490,237 @@ export async function findUnobstructedClickPoint(
   ).catch(() => null)
 }
 
+/** Returns bounding-box drift and carousel-track membership for a click target, rejecting when a modal/backdrop covers it. */
+export async function inspectCarouselClickTarget(
+  loc: Locator,
+  timeoutMs = 600
+): Promise<{ inCarousel: boolean; isDrifting: boolean; blocker: string }> {
+  if (timeoutMs < 150) return { inCarousel: false, isDrifting: false, blocker: '' }
+  const firstBox = await loc.boundingBox({ timeout: Math.min(250, timeoutMs) }).catch(() => null)
+  const meta = await evaluateLocatorBounded<{ inCarousel: boolean; blocker: string }>(
+    loc,
+    (el) => {
+      const vw = window.innerWidth || 1280
+      const vh = window.innerHeight || 720
+      const r = el.getBoundingClientRect()
+      const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2))
+      const cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2))
+      const hit = document.elementFromPoint(cx, cy) as HTMLElement | null
+
+      // Never treat a target behind a blocking modal/backdrop/loader as a safe carousel recovery target
+      if (hit && hit !== el && !el.contains(hit)) {
+        const blockerRe =
+          /\b(modal|dialog|swal|confirm|alertdialog|backdrop|cookie|consent|gdpr|paywall|interstitial|block-?ui|blocker|preloader|spinner|loading|loader)\b/i
+        let cur: HTMLElement | null = hit
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          const role = (cur.getAttribute('role') || '').toLowerCase()
+          const s = window.getComputedStyle(cur)
+          const cr = cur.getBoundingClientRect()
+          const hitMeta = `${cur.tagName.toLowerCase()} ${cur.id || ''} ${typeof cur.className === 'string' ? cur.className : ''}`
+          const isLargeBackdrop =
+            (s.position === 'fixed' || s.position === 'absolute') &&
+            cr.width >= vw * 0.6 &&
+            cr.height >= vh * 0.6 &&
+            !cur.contains(el)
+          if (
+            role === 'dialog' ||
+            role === 'alertdialog' ||
+            cur.getAttribute('aria-modal') === 'true' ||
+            cur.getAttribute('aria-busy') === 'true' ||
+            blockerRe.test(hitMeta) ||
+            isLargeBackdrop
+          ) {
+            return { inCarousel: false, blocker: `<${cur.tagName.toLowerCase()}>` }
+          }
+          cur = cur.parentElement
+        }
+      }
+
+      for (const prev of Array.from(document.querySelectorAll('[data-agent-carousel-hover]'))) {
+        prev.removeAttribute('data-agent-carousel-hover')
+      }
+
+      const carouselRe =
+        /(?:^|[-_\s])(carousel|slider|swiper|slick|owl|splide|glide|flickity|marquee|ticker)(?:[-_\s]|$)/i
+      let carouselHost: Element | null = null
+      let cur: Element | null = el.parentElement
+      for (let hops = 0; hops < 10 && cur && cur !== document.body && cur !== document.documentElement; hops++) {
+        if (cur.tagName === 'MARQUEE') {
+          carouselHost = cur
+        } else {
+          const roleDesc = (cur.getAttribute('aria-roledescription') || '').toLowerCase()
+          const cMeta = `${cur.id || ''} ${typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''}`
+          if (roleDesc === 'carousel' || roleDesc === 'slide' || carouselRe.test(cMeta)) {
+            carouselHost = cur
+          } else if (!cur.matches('html, body, main, header, footer, form, table')) {
+            const cs = window.getComputedStyle(cur)
+            if (
+              cur.clientWidth >= 180 &&
+              cur.clientHeight >= 40 &&
+              cur.clientHeight <= 700 &&
+              ((['auto', 'scroll', 'hidden'].includes(cs.overflowX) && cur.scrollWidth > cur.clientWidth + 24) ||
+                (cs.transform !== 'none' && (cs.display === 'flex' || cs.whiteSpace === 'nowrap')))
+            ) {
+              carouselHost = cur
+            }
+          }
+        }
+        cur = cur.parentElement
+      }
+
+      if (carouselHost) {
+        carouselHost.setAttribute('data-agent-carousel-hover', '1')
+        return { inCarousel: true, blocker: '' }
+      }
+      return { inCarousel: false, blocker: '' }
+    },
+    Math.min(400, timeoutMs)
+  ).catch(() => ({ inCarousel: false, blocker: '' }))
+
+  if (meta.blocker) {
+    return { inCarousel: false, isDrifting: false, blocker: meta.blocker }
+  }
+
+  let isDrifting = false
+  if (firstBox) {
+    await new Promise((r) => setTimeout(r, 85))
+    const secondBox = await loc.boundingBox({ timeout: 200 }).catch(() => null)
+    if (
+      secondBox &&
+      (Math.abs(secondBox.x - firstBox.x) > 1.5 || Math.abs(secondBox.y - firstBox.y) > 1.5)
+    ) {
+      isDrifting = true
+    }
+  }
+  return { inCarousel: meta.inCarousel, isDrifting, blocker: '' }
+}
+
+/** Captures a compact pre-action `[MAIN]` text baseline to distinguish newly rendered in-page confirmations. */
+export async function readMainTextSnippet(page: Page): Promise<string> {
+  return raceValueWithTimeout(
+    page
+      .evaluate(() => {
+        const root =
+          document.querySelector('main, [role="main"], #main, #main-content, .main-content, #content, .content') ||
+          document.body
+        if (!root) return ''
+        const clone = root.cloneNode(true) as HTMLElement
+        clone
+          .querySelectorAll(
+            'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"], [role="contentinfo"], .sidebar, #sidebar, .navbar, .breadcrumb, script, style, noscript, svg'
+          )
+          .forEach((n) => n.remove())
+        return (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 1200)
+      })
+      .catch(() => ''),
+    350,
+    ''
+  )
+}
+
+/** Extracts a concise `[MAIN]` or confirmation-modal heading + instruction snippet before any auto-redirect fires. */
+export async function extractConfirmationSnapshot(
+  page: Page,
+  opts?: { preMainText?: string; routeChanged?: boolean }
+): Promise<string | undefined> {
+  const raw = await raceValueWithTimeout(
+    page
+      .evaluate(
+        ({ preText, didNavigate }) => {
+          const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
+          const isVis = (el: Element): boolean => {
+            const s = window.getComputedStyle(el)
+            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
+              return false
+            }
+            const r = el.getBoundingClientRect()
+            return r.width > 1 && r.height > 1
+          }
+          const titleAndHeadings = norm(
+            `${document.title || ''} ${Array.from(document.querySelectorAll('h1, h2'))
+              .slice(0, 2)
+              .map((h) => h.textContent || '')
+              .join(' ')}`
+          )
+          if (/\b(404|403|500|502|503|not\s+found|server\s+error|something\s+went\s+wrong|access\s+denied)\b/i.test(titleAndHeadings)) {
+            return ''
+          }
+
+          const hasManyInputs = (root: Element): boolean =>
+            root.querySelectorAll(
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+            ).length >= 2 || Boolean(root.querySelector('input[type="password"]'))
+
+          // Check visible non-form confirmation dialog first, then [MAIN] content area
+          const dialogCands = Array.from(
+            document.querySelectorAll(
+              '[role="dialog"], [role="alertdialog"], dialog[open], .modal.show, .modal.in, .swal2-popup, .jconfirm-box'
+            )
+          ).filter((el) => isVis(el) && !hasManyInputs(el))
+
+          const mainRoot =
+            dialogCands[0] ||
+            document.querySelector('main, [role="main"], #main, #main-content, .main-content, #content, .content') ||
+            document.body
+          if (!mainRoot || (!dialogCands[0] && hasManyInputs(mainRoot))) return ''
+
+          const clone = mainRoot.cloneNode(true) as HTMLElement
+          clone
+            .querySelectorAll(
+              'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"], [role="contentinfo"], .sidebar, #sidebar, .header, #header, .footer, #footer, .navbar, .breadcrumb, script, style, noscript, svg, button, input, select, textarea'
+            )
+            .forEach((n) => n.remove())
+
+          const headingEl = mainRoot.querySelector('h1, h2, h3, h4, .modal-title, .swal2-title')
+          const heading = headingEl && isVis(headingEl) ? norm(headingEl.textContent || '') : ''
+          const bodyParts: string[] = []
+          const seen = new Set<string>()
+          if (heading && heading.length >= 3) {
+            seen.add(heading.toLowerCase())
+            bodyParts.push(heading)
+          }
+          for (const node of Array.from(
+            clone.querySelectorAll('h1, h2, h3, h4, p, li, [role="alert"], [role="status"], .alert, .message')
+          )) {
+            const txt = norm(node.textContent || '')
+            if (txt.length < 6 || txt.length > 340) continue
+            const low = txt.toLowerCase()
+            if (seen.has(low) || (heading && low === heading.toLowerCase())) continue
+            seen.add(low)
+            bodyParts.push(txt)
+            if (bodyParts.join(' ').length >= 360) break
+          }
+          let combined = norm(bodyParts.join(' — '))
+          if (!combined || combined.length < 12) {
+            combined = norm(clone.textContent || '')
+          }
+          if (!combined || combined.length < 10) return ''
+
+          const confirmRe =
+            /\b(thank(?:\s*you|\s*s)?|success(?:fully)?|congratulations|confirmed|submitted|registered|account\s+(?:created|registered)|booking\s+confirmed|order\s+(?:placed|confirmed|received)|application\s+(?:submitted|received)|activat(?:e|ion)|verif(?:y|ication)|confirm\s+your\s+(?:email|account)|check\s+your\s+(?:email|inbox|spam|junk|sms)|inbox|spam|pending\s+approval|under\s+review|awaiting\s+approval|admin\s+approval|reference\s*(?:id|number|no|#)|order\s*(?:id|number|no|#)|booking\s*(?:id|number|no|#)|confirmation\s*(?:id|number|code|#))\b/i
+          if (!confirmRe.test(combined)) return ''
+
+          if (!didNavigate && preText) {
+            const preLow = preText.toLowerCase()
+            if (preLow.includes(combined.slice(0, 100).toLowerCase())) return ''
+          }
+
+          if (combined.length > 360) {
+            const cut = combined.slice(0, 357)
+            const sp = cut.lastIndexOf(' ')
+            combined = `${(sp > 200 ? cut.slice(0, sp) : cut).replace(/[,;:\s]+$/, '')}...`
+          }
+          return combined
+        },
+        { preText: opts?.preMainText || '', didNavigate: Boolean(opts?.routeChanged) }
+      )
+      .catch(() => ''),
+    500,
+    ''
+  )
+  return raw ? raw : undefined
+}
+
 /** Waits up to 4s (bounded by click deadline) for a transient loading overlay to clear, then retries the click. */
 export async function waitForLoaderOverlayAndClick(
   page: Page,
@@ -939,9 +1171,28 @@ export async function waitForActionSettled(page: Page, maxMs = 2200, hardCapMs =
       page
         .evaluate((limitMs) => {
           return new Promise<void>((resolve) => {
+            const carouselRe =
+              /(?:^|[-_\s])(carousel|slider|swiper|slick|owl|splide|glide|flickity|marquee|ticker)(?:[-_\s]|$)/i
+            const isCarouselMutation = (target: Node): boolean => {
+              let cur: Element | null =
+                target.nodeType === Node.ELEMENT_NODE ? (target as Element) : target.parentElement
+              for (let hops = 0; hops < 10 && cur && cur !== document.body; hops++) {
+                if (cur.tagName === 'MARQUEE') return true
+                const roleDesc = (cur.getAttribute('aria-roledescription') || '').toLowerCase()
+                if (roleDesc === 'carousel' || roleDesc === 'slide') return true
+                const meta = `${cur.id || ''} ${typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''}`
+                if (carouselRe.test(meta)) return true
+                cur = cur.parentElement
+              }
+              return false
+            }
+
             let timer = setTimeout(done, 260)
             const hard = setTimeout(done, limitMs)
-            const obs = new MutationObserver(() => {
+            const obs = new MutationObserver((mutations) => {
+              // Ignore continuous carousel/slider/ticker DOM churn so rotating banners never stall settle timers
+              const hasNonCarouselChange = mutations.some((m) => !isCarouselMutation(m.target))
+              if (!hasNonCarouselChange) return
               clearTimeout(timer)
               timer = setTimeout(done, 260)
             })
@@ -1149,9 +1400,10 @@ export async function waitForPostSubmitSettled(
     sawMutatingRequest?: () => boolean
     startUrl?: string
     preFeedbackTexts?: string[]
+    preMainText?: string
     maxLoaderWaitMs?: number
   }
-): Promise<{ sawLoader: boolean; stillLoading: boolean; waitedMs: number }> {
+): Promise<{ sawLoader: boolean; stillLoading: boolean; waitedMs: number; confirmationSnippet?: string }> {
   const startedAt = Date.now()
   const loaderWaitCapMs = watch?.maxLoaderWaitMs ?? 15_000
   const preFeedbackSet = new Set((watch?.preFeedbackTexts ?? []).map((t) => t.trim().toLowerCase()))
@@ -1162,7 +1414,20 @@ export async function waitForPostSubmitSettled(
     return texts.some((t) => !preFeedbackSet.has(t.trim().toLowerCase()))
   }
 
+  let confirmationSnippet: string | undefined
+  const captureConfirmationNow = async (routeChanged: boolean) => {
+    if (confirmationSnippet) return
+    confirmationSnippet = await extractConfirmationSnapshot(page, {
+      preMainText: watch?.preMainText,
+      routeChanged,
+    })
+  }
+
   await page.waitForTimeout(350).catch(() => { })
+  if (hasUrlChanged()) {
+    await page.waitForLoadState('domcontentloaded', { timeout: 2_500 }).catch(() => { })
+    await captureConfirmationNow(true)
+  }
   let sawLoader = await hasVisibleLoader(page)
   let exitedEarly = false
 
@@ -1199,8 +1464,13 @@ export async function waitForPostSubmitSettled(
           await page.waitForTimeout(150).catch(() => { })
         }
         if (!exitedEarly && (await hasVisibleLoader(page))) sawLoader = true
+        if (hasUrlChanged()) {
+          await page.waitForLoadState('domcontentloaded', { timeout: 2_500 }).catch(() => { })
+          await captureConfirmationNow(true)
+        }
         if (!sawLoader) {
           await page.waitForTimeout(250).catch(() => { })
+          await captureConfirmationNow(hasUrlChanged())
           await raceWithTimeout(waitForAnimationsSettled(page, 600), 900)
         }
       } else {
@@ -1220,13 +1490,22 @@ export async function waitForPostSubmitSettled(
       }
       await page.waitForTimeout(300).catch(() => { })
     }
-    await page.waitForTimeout(350).catch(() => { })
     await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => { })
+    // Snapshot confirmation before extra animation/redirect settle so short-lived /thanks pages are preserved
+    await captureConfirmationNow(hasUrlChanged())
+    await page.waitForTimeout(350).catch(() => { })
+    await captureConfirmationNow(hasUrlChanged())
     await raceWithTimeout(waitForAnimationsSettled(page, 600), 900)
   } else if (hasUrlChanged()) {
     await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => { })
+    await captureConfirmationNow(true)
     await page.waitForTimeout(350).catch(() => { })
+    await captureConfirmationNow(true)
     await raceWithTimeout(waitForAnimationsSettled(page, 600), 900)
+  }
+
+  if (!confirmationSnippet) {
+    await captureConfirmationNow(hasUrlChanged())
   }
 
   const waitedMs = Date.now() - startedAt
@@ -1235,5 +1514,6 @@ export async function waitForPostSubmitSettled(
     sawLoader: sawLoader || stillLoading || hasUrlChanged(),
     stillLoading,
     waitedMs,
+    ...(confirmationSnippet ? { confirmationSnippet } : {}),
   }
 }

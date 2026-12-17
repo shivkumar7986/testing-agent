@@ -129,7 +129,10 @@ Core Rules:
         - Summing all subcategory counts (if the page splits into subcategories) and explicitly checking the arithmetic against the parent count, AND
         - Checking the listing page's total-results indicator or pagination math (pages * per-page + last page), or picking/drilling into a smaller-count category/subcategory so actual listings vs badge count can be verified directly.
      3. State both the exact expected and observed/computed numbers in the checklist item "note".
-     4. If the numbers clearly mismatch, log a "functional" finding in "reportedIssues" with exact expected vs actual numbers and mark the item "failed". If the UI provides no total/pagination and too many items to count, drill into a smaller category/subcategory first; if still unverifiable, mark "blocked" honestly rather than assuming it matches.`
+     4. If the numbers clearly mismatch, log a "functional" finding in "reportedIssues" with exact expected vs actual numbers and mark the item "failed". If the UI provides no total/pagination and too many items to count, drill into a smaller category/subcategory first; if still unverifiable, mark "blocked" honestly rather than assuming it matches.
+26. SPECIFIC POST-SUBMIT OUTCOME NOTES & NO POST-CONFIRMATION HOMEPAGE SCROLLS:
+   - When marking "form_submit" or "auth" checklist items "passed", the item "note" MUST state the exact observed confirmation outcome AND any follow-up requirement shown on screen or in CAPTURED_UI_FEEDBACK (e.g., email/SMS activation link required, check Inbox/SPAM, admin approval pending, order/reference ID) — NEVER write vague notes like "submitted and redirected".
+   - Once a submission reaches a clear confirmation page/message (e.g., /thanks, "successfully registered", or CAPTURED_UI_FEEDBACK confirmation), do NOT waste extra "scroll" steps on a subsequent auto-redirected homepage before calling "finish" if all remaining checklist items are already satisfied.`
 
 /** Conditional prompt module appended when `[POPUP]` or `[MODAL]` overlays are open. */
 export const MODAL_MODULE_PROMPT = `

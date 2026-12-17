@@ -17,8 +17,10 @@ import {
   evaluateLocatorBounded,
   findUnobstructedClickPoint,
   hasVisibleLoader,
+  inspectCarouselClickTarget,
   isEdgeStickyInterceptor,
   normActOrigin,
+  readMainTextSnippet,
   scrollIntoUnobstructedView,
   waitForActionSettled,
   waitForLoaderOverlayAndClick,
@@ -669,6 +671,93 @@ async function tryHoverMenuClick(
   }
 }
 
+/** Pauses a carousel/slider on hover and retries clicking or invokes bounded `triggerDomClick` when cards drift. */
+async function tryCarouselClickRecovery(opts: {
+  page: Page
+  loc: Locator
+  elInfo?: ObservedElement
+  isDriftError: boolean
+  remainingMs: () => number
+  boundedMs: (capMs: number) => number
+  checkNav: () => Promise<boolean>
+}): Promise<{ clicked: boolean; interceptor: string }> {
+  const { page, loc, elInfo, isDriftError, remainingMs, boundedMs, checkNav } = opts
+  if (remainingMs() < 350) return { clicked: false, interceptor: '' }
+
+  const probe = await inspectCarouselClickTarget(loc, boundedMs(600))
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+  if (probe.blocker) return { clicked: false, interceptor: probe.blocker }
+  if (!probe.inCarousel && !elInfo?.inCarousel) return { clicked: false, interceptor: '' }
+  if (!isDriftError && !probe.isDrifting && !elInfo?.inCarousel) {
+    return { clicked: false, interceptor: '' }
+  }
+
+  // Hovering the carousel wrapper pauses most JS auto-sliders before retrying
+  let hoverScope: Page | FrameLocator = page
+  if (elInfo?.framePath?.length) {
+    for (const frameSel of elInfo.framePath) {
+      hoverScope = hoverScope.frameLocator(frameSel)
+    }
+  }
+  const carouselLoc = hoverScope.locator('[data-agent-carousel-hover="1"]').first()
+  if ((await carouselLoc.count().catch(() => 0)) > 0 && remainingMs() >= 350) {
+    await carouselLoc.hover({ force: true, timeout: boundedMs(500) }).catch(() => { })
+    await page.waitForTimeout(Math.min(150, remainingMs())).catch(() => { })
+  }
+  await page
+    .evaluate(() => {
+      for (const el of Array.from(document.querySelectorAll('[data-agent-carousel-hover]'))) {
+        el.removeAttribute('data-agent-carousel-hover')
+      }
+    })
+    .catch(() => { })
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+
+  const postHoverInterceptor =
+    remainingMs() >= 250 ? await diagnoseInterceptor(loc, boundedMs(400)) : ''
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+  if (
+    postHoverInterceptor &&
+    (BLOCKING_OVERLAY_RE.test(postHoverInterceptor) || LOADER_OVERLAY_RE.test(postHoverInterceptor))
+  ) {
+    return { clicked: false, interceptor: postHoverInterceptor }
+  }
+
+  if (remainingMs() >= 400) {
+    await scrollIntoUnobstructedView(page, loc, boundedMs(600)).catch(() => { })
+    if (await checkNav()) return { clicked: true, interceptor: '' }
+    try {
+      await loc.click({ timeout: boundedMs(1500), noWaitAfter: true })
+      return { clicked: true, interceptor: '' }
+    } catch {
+      if (await checkNav()) return { clicked: true, interceptor: '' }
+    }
+  }
+
+  const finalInterceptor =
+    remainingMs() >= 250 ? await diagnoseInterceptor(loc, boundedMs(350)) : ''
+  if (await checkNav()) return { clicked: true, interceptor: '' }
+  if (
+    finalInterceptor &&
+    (BLOCKING_OVERLAY_RE.test(finalInterceptor) || LOADER_OVERLAY_RE.test(finalInterceptor))
+  ) {
+    return { clicked: false, interceptor: finalInterceptor }
+  }
+
+  // Fall back to direct DOM .click() on the resolved carousel item when motion still defeats pointer stability
+  if (remainingMs() >= 200) {
+    const domClicked = await triggerDomClick(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS))
+    if (await checkNav()) return { clicked: true, interceptor: '' }
+    if (domClicked) {
+      await page.waitForTimeout(Math.min(100, remainingMs())).catch(() => { })
+      await checkNav()
+      return { clicked: true, interceptor: '' }
+    }
+  }
+
+  return { clicked: false, interceptor: finalInterceptor }
+}
+
 /** Re-scrolls clear of sticky edge chrome, verifies hit-testing, and retries a clean or exposed-point click. */
 async function tryEdgeStickyClickRecovery(opts: {
   page: Page
@@ -848,7 +937,9 @@ async function attemptClickWithBudget(opts: {
 
     const msg = String(clickErr?.message || clickErr)
     const isIntercepted = /intercepts pointer events/i.test(msg)
-    const isTimeoutOrBlocked = /timeout|intercepts pointer events|disabled/i.test(msg)
+    const isDriftError = /not stable|outside of the viewport|waiting for element to be.*stable/i.test(msg)
+    const isTimeoutOrBlocked =
+      isDriftError || /timeout|intercepts pointer events|disabled/i.test(msg)
     if (!isTimeoutOrBlocked) {
       return { clicked: false, navigatedDuringClick: false, unexpectedError: clickErr }
     }
@@ -913,6 +1004,22 @@ async function attemptClickWithBudget(opts: {
 
     const blockedByModalOrOverlay =
       obs.dialogs.length > 0 || Boolean(interceptor && BLOCKING_OVERLAY_RE.test(interceptor))
+
+    if (!blockedByModalOrOverlay && isAttached && (isDriftError || elInfo?.inCarousel)) {
+      const carouselRes = await tryCarouselClickRecovery({
+        page,
+        loc,
+        elInfo,
+        isDriftError,
+        remainingMs,
+        boundedMs,
+        checkNav,
+      })
+      if (carouselRes.clicked || (await checkNav())) {
+        return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+      }
+      if (carouselRes.interceptor) interceptor = carouselRes.interceptor
+    }
 
     if (!blockedByModalOrOverlay) {
       const isEdgeSticky =
@@ -1483,6 +1590,7 @@ export async function executeClickAction({
         .catch(() => [] as string[])
     : []
   const preSubmitFeedbackTexts = isSubmission ? await collectVisibleFeedbackTexts(page) : []
+  const preSubmitMainText = isSubmission ? await readMainTextSnippet(page) : ''
 
   const trackReqs = isSubmission || isTwoStepAuthContinue
   if (trackReqs) {
@@ -1549,6 +1657,7 @@ export async function executeClickAction({
         sawMutatingRequest: () => sawMutatingReq,
         startUrl: urlBeforeClick || obs.url,
         preFeedbackTexts: preSubmitFeedbackTexts,
+        preMainText: preSubmitMainText,
         maxLoaderWaitMs: 15_000,
       })
       return {
@@ -1560,6 +1669,7 @@ export async function executeClickAction({
         stillLoading: settled.stillLoading,
         waitedMs: settled.waitedMs,
         alreadySettled: true,
+        ...(settled.confirmationSnippet ? { confirmationSnippet: settled.confirmationSnippet } : {}),
         summary: settled.stillLoading
           ? `Clicked "${label}" (loading screen still active after waiting)`
           : settled.sawLoader

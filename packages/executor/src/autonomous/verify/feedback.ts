@@ -133,9 +133,31 @@ export async function findHttp200SubmissionRejection(
         const unverifiedRe = new RegExp(unverifiedSource, unverifiedFlags)
         const benignRe = new RegExp(benignSource, benignFlags)
 
+        const isFormOrModalContainer = (el: Element): boolean => {
+          if (
+            el.tagName === 'FORM' ||
+            el.matches(
+              'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+            )
+          ) {
+            return true
+          }
+          if (el.querySelector('form')) return true
+          if (
+            el.querySelectorAll(
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+            ).length >= 2
+          ) {
+            return true
+          }
+          if (el.querySelectorAll('label').length >= 2) return true
+          return false
+        }
+
         const isMatch = (raw: string): boolean => {
           const txt = raw.replace(/\s+/g, ' ').trim()
-          if (txt.length < 4 || txt.length > 260) return false
+          if (txt.length < 4 || txt.length > 220) return false
+          if ((txt.match(/\*/g) || []).length >= 2) return false
           if (exemptUnverified && unverifiedRe.test(txt)) return false
           if (benignRe.test(txt)) return false
           return rejectRe.test(txt)
@@ -203,15 +225,16 @@ export async function findHttp200SubmissionRejection(
 
         for (const el of Array.from(document.querySelectorAll(explicitSel))) {
           if (el.closest('button, a, script, style, noscript, svg')) continue
-          if (!isVis(el)) continue
+          if (!isVis(el) || isFormOrModalContainer(el)) continue
           const txt = cleanText(el)
-          if (txt.length <= 260) {
+          if (txt.length <= 220) {
             addIfMatches(explicitMatches, seenExplicit, txt)
           } else {
             for (const child of Array.from(
               el.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
             )) {
-              if (child.closest('button, a') || !isVis(child)) continue
+              if (child.closest('button, a') || !isVis(child) || isFormOrModalContainer(child)) continue
+              if (child.querySelector('input:not([type="hidden"]), select, textarea')) continue
               addIfMatches(explicitMatches, seenExplicit, cleanText(child))
             }
           }
@@ -239,17 +262,20 @@ export async function findHttp200SubmissionRejection(
         }
 
         for (const container of modalContainers) {
-          const containerTxt = cleanText(container)
-          if (containerTxt.length <= 260 && isMatch(containerTxt)) {
-            const red = isRedErrorColor(container)
-            addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, containerTxt)
+          if (!isFormOrModalContainer(container)) {
+            const containerTxt = cleanText(container)
+            if (containerTxt.length <= 220 && isMatch(containerTxt)) {
+              const red = isRedErrorColor(container)
+              addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, containerTxt)
+            }
           }
           for (const child of Array.from(
             container.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
           )) {
-            if (child.closest('button, a') || !isVis(child)) continue
+            if (child.closest('button, a') || !isVis(child) || isFormOrModalContainer(child)) continue
+            if (child.querySelector('input:not([type="hidden"]), select, textarea')) continue
             const childTxt = cleanText(child)
-            if (childTxt.length > 260 || !isMatch(childTxt)) continue
+            if (childTxt.length > 220 || !isMatch(childTxt)) continue
             const red = isRedErrorColor(child)
             addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, childTxt)
           }
@@ -428,6 +454,27 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
       const seenStatuses = new Set<string>()
       const processedNodes = new Set<Element>()
 
+      const isFormOrModalContainer = (el: Element): boolean => {
+        if (
+          el.tagName === 'FORM' ||
+          el.matches(
+            'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+          )
+        ) {
+          return true
+        }
+        if (el.querySelector('form')) return true
+        if (
+          el.querySelectorAll(
+            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+          ).length >= 2
+        ) {
+          return true
+        }
+        if (el.querySelectorAll('label').length >= 2) return true
+        return false
+      }
+
       const inspectGroup = (
         selectors: string[],
         bucketHint: 'error' | 'success' | 'neutral'
@@ -438,8 +485,11 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
             if (processedNodes.has(node)) continue
             const el = node as HTMLElement
             if (el.closest('button, a')) continue
+            if (isFormOrModalContainer(el)) continue
             const isSemanticAlert = el.matches(semanticAlertSel)
-            if (!isSemanticAlert && el.children.length > 2) continue
+            if (!isSemanticAlert && (el.children.length > 2 || el.querySelector('input:not([type="hidden"]), select, textarea'))) {
+              continue
+            }
             const rect = el.getBoundingClientRect()
             const style = window.getComputedStyle(el)
             if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) {
@@ -450,13 +500,15 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
             let txt: string
             if (isSemanticAlert) {
               const clone = el.cloneNode(true) as HTMLElement
-              clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
+              clone
+                .querySelectorAll('button, a, svg, script, style, input, select, textarea')
+                .forEach((n) => n.remove())
               txt = (clone.textContent || '').replace(/\s+/g, ' ').trim()
             } else {
               txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
             }
-            if (/^[*\s]+$/.test(txt)) continue
-            if (txt.length < 4 || txt.length > 240) continue
+            if (/^[*\s]+$/.test(txt) || (txt.match(/\*/g) || []).length >= 2) continue
+            if (txt.length < 4 || txt.length > 220) continue
 
             const cls = `${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('data-type') || ''}`
             const swalPopup = el.closest('.swal2-popup')

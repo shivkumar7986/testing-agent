@@ -56,10 +56,28 @@ export async function waitForAnimationsSettled(page: Page, maxMs = 1400): Promis
             return null
           }
 
+          const carouselTokenRe =
+            /(?:^|[-_\s])(carousel|slider|swiper|slick|owl|splide|glide|flickity|marquee|ticker)(?:[-_\s]|$)/i
+          const isInsideCarousel = (node: unknown): boolean => {
+            if (!(node instanceof Element)) return false
+            let cur: Element | null = node
+            for (let hops = 0; hops < 10 && cur && cur !== document.body; hops++) {
+              if (cur.tagName === 'MARQUEE') return true
+              const roleDesc = (cur.getAttribute('aria-roledescription') || '').toLowerCase()
+              if (roleDesc === 'carousel' || roleDesc === 'slide') return true
+              const meta = `${cur.id || ''} ${typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''}`
+              if (carouselTokenRe.test(meta)) return true
+              cur = cur.parentElement
+            }
+            return false
+          }
+
           const hasRunningFiniteAnimations = () => {
             if (typeof document.getAnimations !== 'function') return false
             return document.getAnimations().some((anim) => {
               if (anim.playState !== 'running') return false
+              const target = (anim.effect as KeyframeEffect | null)?.target
+              if (isInsideCarousel(target)) return false
               const timing = anim.effect?.getTiming?.()
               if (!timing || timing.iterations === Infinity) return false
               const dur = Number(timing.duration || 0)
@@ -91,6 +109,21 @@ export async function waitForAnimationsSettled(page: Page, maxMs = 1400): Promis
     .catch(() => { })
 }
 
+// Returns true when an open modal looks freshly mounted or still loading async AJAX body content.
+function isModalBodyEmptyOrLoading(scan: Awaited<ReturnType<typeof observeFrameElements>>): boolean {
+  if (scan.dialogs.length === 0) return false
+  const nonCloseModalEls = scan.elements.filter(
+    (e) =>
+      e.region === 'modal' &&
+      !/^(?:×|✕|x|close|cancel|dismiss)$/i.test((e.name || '').trim())
+  )
+  const dlgText = scan.dialogs.map((d) => `${d.title} ${d.body || ''}`).join(' ')
+  if (/\b(?:loading|please\s+wait|fetching)\b/i.test(dlgText) && nonCloseModalEls.length <= 1) {
+    return true
+  }
+  return nonCloseModalEls.length === 0
+}
+
 // --- Observation Orchestrator ---
 
 /** Captures a complete `Observation` of the active page and its same-origin iframes, scrubbing secrets and draining telemetry. */
@@ -114,7 +147,7 @@ export async function observe(
     mainOrigin = ''
   }
 
-  const mainRaw = await observeFrameElements(
+  let mainRaw = await observeFrameElements(
     mainFrame,
     1,
     [],
@@ -122,6 +155,24 @@ export async function observe(
     Boolean(opts?.detectEmptySections),
     opts?.expandRegion
   )
+
+  // Brief bounded settle (up to 420ms) when a newly opened AJAX modal initially renders empty/loading
+  if (isModalBodyEmptyOrLoading(mainRaw) && !page.frames().some((f) => f !== mainFrame && !f.isDetached())) {
+    const settleDeadline = Date.now() + 420
+    while (Date.now() < settleDeadline) {
+      await page.waitForTimeout(140).catch(() => { })
+      const retried = await observeFrameElements(
+        mainFrame,
+        1,
+        [],
+        true,
+        Boolean(opts?.detectEmptySections),
+        opts?.expandRegion
+      )
+      mainRaw = retried
+      if (!isModalBodyEmptyOrLoading(retried)) break
+    }
+  }
   // Expand element cap from 150 to 240 only when the agent explicitly calls listMore
   const elementCap = opts?.expandRegion ? 240 : 150
   const allElements: ObservedElement[] = [...mainRaw.elements]
@@ -189,9 +240,10 @@ export async function observe(
       : '',
     alerts: h(mergedAlerts.join('~')),
     els: allElements
-      .map(
-        (e) =>
-          `${e.region}|${e.role}|${e.name}|${e.state.enabled}|${e.state.checked ?? ''}|${e.state.expanded ?? ''}|${e.state.selected ?? ''}|${e.role === 'combobox' || e.role === 'textbox' || e.role === 'file' ? (e.state.value ?? '') : ''}|${e.actionHint?.includes('uploaded=true') ? 'up' : ''}|${e.optionsCount ?? ''}|${e.toggleCls ?? ''}`
+      .map((e) =>
+        e.inCarousel
+          ? `${e.region}|${e.role}|${e.name}|${e.state.enabled}`
+          : `${e.region}|${e.role}|${e.name}|${e.state.enabled}|${e.state.checked ?? ''}|${e.state.expanded ?? ''}|${e.state.selected ?? ''}|${e.role === 'combobox' || e.role === 'textbox' || e.role === 'file' ? (e.state.value ?? '') : ''}|${e.actionHint?.includes('uploaded=true') ? 'up' : ''}|${e.optionsCount ?? ''}|${e.toggleCls ?? ''}`
       )
       .join(';'),
   })

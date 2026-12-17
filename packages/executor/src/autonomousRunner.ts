@@ -28,7 +28,7 @@ import {
   type RunOptions,
   type SecretVault,
 } from './index'
-import { act } from './autonomous/act'
+import { act, extractConfirmationSnapshot } from './autonomous/act'
 import {
   AuthController,
   attemptAutoLoginOnce,
@@ -1138,6 +1138,9 @@ export async function runAutonomous(
         turn.lastActionStartedAt = actionStartedAt
         turn.lastActionEndedAt = actionEndedAt
         turn.lastActionSettled = Boolean(res.alreadySettled)
+        if (res.confirmationSnippet) {
+          turn.confirmationSnippet = res.confirmationSnippet
+        }
         turn.actionSummaries.push(res.summary)
 
         recordStandardChecksOutcome({
@@ -1250,14 +1253,44 @@ export async function runAutonomous(
           obs.alerts
         ).catch(() => [])
       }
-      const capturedFeedback: CapturedFeedbackEvent[] = rawCapturedFeedback.map((ev) => ({
-        ...ev,
-        text: opts.vault.scrub(ev.text),
-      }))
+      if (
+        !turn.confirmationSnippet &&
+        turn.submissionCtx?.isSubmission &&
+        (post.pathname !== obs.pathname || post.dialogs.length !== obs.dialogs.length)
+      ) {
+        turn.confirmationSnippet = await extractConfirmationSnapshot(activePage, {
+          preMainText: obs.bodyTextSample || '',
+          routeChanged: post.pathname !== obs.pathname,
+        })
+      }
+      const scrubbedConfirmation = turn.confirmationSnippet
+        ? opts.vault.scrub(turn.confirmationSnippet).replace(/\s+/g, ' ').trim()
+        : ''
+      const confirmationEvent: CapturedFeedbackEvent | null = scrubbedConfirmation
+        ? { text: scrubbedConfirmation, tone: 'info', kind: 'confirmation', persisted: true }
+        : null
+      const capturedFeedback: CapturedFeedbackEvent[] = [
+        ...(confirmationEvent ? [confirmationEvent] : []),
+        ...rawCapturedFeedback
+          .map((ev) => ({
+            ...ev,
+            text: opts.vault.scrub(ev.text),
+          }))
+          .filter(
+            (ev) =>
+              !scrubbedConfirmation ||
+              ev.text.replace(/\s+/g, ' ').trim().toLowerCase() !== scrubbedConfirmation.toLowerCase()
+          ),
+      ]
       if (capturedFeedback.length > 0) {
         post.capturedFeedback = capturedFeedback
         pendingNotes.push(
           `Captured UI feedback: ${formatCapturedFeedbackSummary(capturedFeedback)}`
+        )
+      }
+      if (confirmationEvent) {
+        pendingNotes.push(
+          `Post-submit confirmation captured: "${confirmationEvent.text}". Include this outcome and any required follow-up instructions (e.g., email/SMS activation, Inbox/SPAM check, admin approval, reference/order ID) in the checklist item note; if all remaining items are satisfied, call "finish" without extra homepage scrolls.`
         )
       }
       state.expandRegionForNextObs = undefined

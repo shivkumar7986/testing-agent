@@ -1295,6 +1295,10 @@ async function executeAutonomousRun(params: {
       detail: step.responseSummary?.detail,
       preUrl: step.requestSummary?.preUrl,
       postUrl: step.requestSummary?.postUrl,
+      ...(typeof step.responseSummary?.capturedFeedback === 'string' &&
+      step.responseSummary.capturedFeedback.trim()
+        ? { capturedFeedback: step.responseSummary.capturedFeedback.trim() }
+        : {}),
       errorMessage: step.errorMessage,
     })),
     findings: mapFindingsForSummary(findings),
@@ -1730,6 +1734,10 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         detail: step.responseSummary?.detail,
         preUrl: step.requestSummary?.preUrl,
         postUrl: step.requestSummary?.postUrl,
+        ...(typeof step.responseSummary?.capturedFeedback === 'string' &&
+        step.responseSummary.capturedFeedback.trim()
+          ? { capturedFeedback: step.responseSummary.capturedFeedback.trim() }
+          : {}),
         errorMessage: step.errorMessage,
       })),
       findings: mapFindingsForSummary(findings),

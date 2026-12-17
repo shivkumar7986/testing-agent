@@ -44,6 +44,13 @@ export type { PageFeedback, VerifyContext, VerifyOutcome }
 
 // --- Helpers ---
 
+/** Returns true when a raw error candidate looks like concatenated form labels/required `*` markers rather than an error message. */
+function isFormLabelErrorNoise(msg: string): boolean {
+  const trimmed = msg.replace(/\s+/g, ' ').trim()
+  if (trimmed.length > 220) return true
+  return (trimmed.match(/\*/g) || []).length >= 2
+}
+
 /** Returns true if a failed request (`status === 0` or `>= 400`) is a non-static same-origin request. */
 function isSameOriginFailedReq(
   req: { url: string; status: number; sameOrigin?: boolean },
@@ -308,6 +315,7 @@ export async function verifyExpectation(
   const postErrors: string[] = []
   const seenPostErrNorm = new Set<string>()
   for (const e of [...postFeedback.errors, ...postInlineErrors, ...postAlertErrors]) {
+    if (isFormLabelErrorNoise(e)) continue
     const n = normFeedbackMsg(e)
     if (!n || seenPostErrNorm.has(n)) continue
     seenPostErrNorm.add(n)
@@ -320,6 +328,9 @@ export async function verifyExpectation(
   const dangerFeedback = findNewDangerFeedback(ctx)
   const capturedSuccesses = capturedFeedback
     .filter((ev) => ev.tone === 'success')
+    .map((ev) => ev.text)
+  const capturedConfirmations = capturedFeedback
+    .filter((ev) => ev.kind === 'confirmation' && ev.text.trim().length > 0)
     .map((ev) => ev.text)
 
   const preAlertSuccesses = pre.alerts.filter(
@@ -388,7 +399,8 @@ export async function verifyExpectation(
       (r) => r.status !== null && r.status >= 200 && r.status < 400
     )
     const confirmed2xxMutatingReqs = findConfirmed2xxMutatingReqs(ctx)
-    const hasNewSuccessFeedback = capturedSuccesses.length > 0 || newSuccesses.length > 0
+    const hasNewSuccessFeedback =
+      capturedSuccesses.length > 0 || newSuccesses.length > 0 || capturedConfirmations.length > 0
     const failedSubmissionReqs = ctx.windowRequests
       ? windowReqs
         .filter(
@@ -714,6 +726,9 @@ export async function verifyExpectation(
         if (routeChangedCleanly) evParts.push(`navigated to ${post.pathname}`)
         if (modalClosedWithPositive) {
           evParts.push(`modal closed: "${newSuccesses[0]}"`)
+        } else if (capturedConfirmations[0]) {
+          const confMsg = capturedConfirmations[0].replace(/\s+/g, ' ').trim().slice(0, 180)
+          evParts.push(`confirmation: "${confMsg}"`)
         } else if (capturedSuccesses[0] || newSuccesses[0]) {
           const successMsg = (capturedSuccesses[0] || newSuccesses[0])
             .replace(/\s+/g, ' ')
@@ -902,6 +917,6 @@ export async function verifyExpectation(
     diffSummary,
     findings,
     submissionVerified,
-    hasNewPositiveFeedback: newSuccesses.length > 0,
+    hasNewPositiveFeedback: newSuccesses.length > 0 || capturedConfirmations.length > 0,
   }
 }

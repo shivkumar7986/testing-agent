@@ -24,6 +24,7 @@ export interface SummarizeRunStepInput {
   detail?: string
   preUrl?: string
   postUrl?: string
+  capturedFeedback?: string | null
   errorMessage?: string | null
 }
 
@@ -95,7 +96,8 @@ Rules:
 4. If the run FAILED / BLOCKED / PARTIAL / ERROR (goalAchieved=false): ALWAYS include "issue" with clear "why", "where", and "how" grounded strictly in the reproduced target issue (when <target_issue_check reproduced="true">) or the actual failed/blocked checklist item(s) and their failing step error(s). Do NOT blame unrelated init console errors or passive Bugs-tab findings unless that error directly caused the failing step or reproduced the target issue. Still include any legitimate non-contradictory steps that succeeded in "achieved".
 5. Distinguish clearly between a real website bug (e.g. broken button, 500 error on submit, missing validation, login failure) vs an unverified check (missing credentials, OTP verification, CAPTCHA, budget reached). Always describe blocked, skipped, or pending checks explicitly as "could not be tested" + the reason — NEVER frame them as product failures.
 6. Keep every sentence short, direct, and honest — NEVER claim all checks passed or goalAchieved=true if any checklist item is skipped, blocked, failed, or pending, or if <target_issue_check reproduced="true">.
-7. When describing blocked checks or "nextStep" / "nextSteps", NEVER advise the client to "optimize the testing sequence to run within the step limit" — translate internal step/budget limits into plain user-facing impact (e.g., "the multi-step registration/application flow could not be completed within a single test pass").`
+7. When describing blocked checks or "nextStep" / "nextSteps", NEVER advise the client to "optimize the testing sequence to run within the step limit" — translate internal step/budget limits into plain user-facing impact (e.g., "the multi-step registration/application flow could not be completed within a single test pass").
+8. Whenever a completed flow displays a required follow-up condition in <checklist> notes, <steps>, or <post_action_confirmations> (such as account activation via email/Inbox/SPAM, OTP/verification, manual/admin approval, or payment/order confirmation), explicitly include that condition in "plainSummary" and lead "nextStep" / "nextSteps" with it rather than assuming the account or action is immediately active.`
 
 // --- Helpers ---
 
@@ -165,7 +167,48 @@ function cleanText(s?: string | null, max = 180): string {
   return truncateWords(normalized, max)
 }
 
-/** Maps a `TerminationReason` code to a plain-English explanation sentence. */
+const CONFIRMATION_SIGNAL_RE =
+  /\b(activat(?:e|ion)|verif(?:y|ication)|confirm\s+your\s+(?:email|account)|check\s+(?:your\s+)?(?:email|inbox|spam|junk|sms)|inbox|spam|pending\s+approval|under\s+review|awaiting\s+approval|admin\s+approval|reference\s*(?:id|number|no|#)|order\s*(?:id|number|no|#)|booking\s*(?:id|number|no|#)|thank(?:\s*you|\s*s)?|registered|submitted|confirmed)\b/i
+
+const FOLLOW_UP_REQUIREMENT_RE =
+  /\b(activat(?:e|ion)|verif(?:y|ication)|confirm\s+your\s+(?:email|account)|check\s+(?:your\s+)?(?:email|inbox|spam|junk|sms)|inbox|spam|pending\s+approval|under\s+review|awaiting\s+approval|admin\s+approval|otp|payment\s+confirmation)\b/i
+
+/** Extracts deduplicated confirmation and follow-up instruction snippets from passed steps and submission notes. */
+function collectPostActionConfirmations(input: SummarizeRunInput): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushClean = (raw: string | null | undefined) => {
+    if (!raw) return
+    const stripped = raw
+      .replace(/^\[(?:info|success|neutral|warning|danger)\/(?:confirmation|alert|dialog|banner|floating)(?:\/transient)?\]\s*/i, '')
+      .replace(/^"(.*)"$/, '$1')
+    const cleaned = cleanText(stripped, 360)
+    if (!cleaned || !CONFIRMATION_SIGNAL_RE.test(cleaned)) return
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(cleaned)
+  }
+
+  for (const s of input.steps) {
+    if (s.status !== 'passed' || !s.capturedFeedback) continue
+    if (
+      /^\[(?:info\/confirmation|success\/)/i.test(s.capturedFeedback) ||
+      CONFIRMATION_SIGNAL_RE.test(s.capturedFeedback)
+    ) {
+      pushClean(s.capturedFeedback)
+    }
+  }
+  for (const item of input.scope?.items ?? []) {
+    if (item.status !== 'passed' || !item.note) continue
+    if (FOLLOW_UP_REQUIREMENT_RE.test(item.note)) {
+      pushClean(item.note)
+    }
+  }
+  return out.slice(0, 4)
+}
+
+/** Formats a `TerminationReason` code to a plain-English explanation sentence. */
 function reasonToPlainText(reason?: string | null): string {
   switch (reason) {
     case 'goal_complete':
@@ -526,17 +569,29 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
     const criticalCount = dedupeActionableFindings(input.findings).filter(
       (f) => f.severity === 'critical'
     ).length
+    const confirmations = collectPostActionConfirmations(input)
+    const followUpNotice = confirmations.find((c) => FOLLOW_UP_REQUIREMENT_RE.test(c))
     const criticalSuffix =
       criticalCount > 0
         ? ` (${criticalCount} critical background error${criticalCount > 1 ? 's' : ''} also logged in Issues.)`
         : ''
-    const nextSteps =
-      criticalCount > 0
-        ? [
-          'Review the critical background issue(s) under the Issues tab before shipping.',
-          'Re-run this flow once the critical error is fixed to confirm a clean pass.',
-        ]
-        : ['No blocking issues were found — review tested checks or share this report anytime.']
+    const followUpSummary = followUpNotice
+      ? ` Follow-up required before the account/action is active: ${cleanText(followUpNotice, 200)}`
+      : ''
+    const nextSteps: string[] = []
+    if (followUpNotice) {
+      nextSteps.push(
+        cleanText(`Complete the required follow-up step shown after submission: ${followUpNotice}`, 190)
+      )
+    }
+    if (criticalCount > 0) {
+      nextSteps.push(
+        'Review the critical background issue(s) under the Issues tab before shipping.',
+        'Re-run this flow once the critical error is fixed to confirm a clean pass.'
+      )
+    } else if (!followUpNotice) {
+      nextSteps.push('No blocking issues were found — review tested checks or share this report anytime.')
+    }
     return {
       verdict: 'passed',
       goalAchieved: true,
@@ -545,15 +600,16 @@ export function buildFallbackRunOverview(input: SummarizeRunInput): RunOverviewS
         `The test ran end-to-end for "${cleanText(input.goal, 140)}" and completed successfully. ${passedItems.length > 0
           ? `All ${passedItems.length} planned test check(s) passed.`
           : 'Every executed step met its expected outcome.'
-        }${criticalSuffix}`,
+        }${followUpSummary}${criticalSuffix}`,
         480
       ),
       achieved: achieved.length ? achieved : ['Completed the requested flow successfully.'],
-      nextStep:
-        criticalCount > 0
+      nextStep: followUpNotice
+        ? cleanText(`Complete the required post-submit follow-up: ${followUpNotice}`, 190)
+        : criticalCount > 0
           ? 'All test checks passed — review the Issues tab for critical background errors logged during the run.'
           : 'All test checks passed — you can review the step trace or re-run anytime.',
-      nextSteps,
+      nextSteps: nextSteps.slice(0, 4),
       generatedBy: 'fallback',
     }
   }
@@ -781,7 +837,11 @@ export async function summarizeRun(
         ? s.actions.join('; ')
         : s.blockedReasons?.[0] || s.checkPerformed || s.thought || ''
       const res = s.detail || s.errorMessage || s.status
-      return `${num}. [${s.status}] ${cleanText(act, 120)} => ${cleanText(res, 140)} (${shortPath(s.postUrl || s.preUrl)})`
+      const fb =
+        s.capturedFeedback && CONFIRMATION_SIGNAL_RE.test(s.capturedFeedback)
+          ? ` | feedback: ${cleanText(s.capturedFeedback, 240)}`
+          : ''
+      return `${num}. [${s.status}] ${cleanText(act, 120)} => ${cleanText(res, 140)} (${shortPath(s.postUrl || s.preUrl)})${fb}`
     }
     const stepLines =
       input.steps.length <= 24
@@ -797,6 +857,7 @@ export async function summarizeRun(
     // Always expose non-info findings so the summary never contradicts detected bugs
     const findingLines = formatFindingsForPrompt(input.findings, input.targetIssueCheck)
     const targetIssueBlock = formatTargetIssueCheckForPrompt(input.targetIssueCheck)
+    const postActionConfirmations = collectPostActionConfirmations(input)
 
     const lockedDirective = passedRun
       ? `<locked_outcome verdict="passed" goalAchieved="true">All ${passedCount || input.steps.length} planned Test Checks passed. Write a positive headline, plainSummary, and achieved list about what succeeded for the goal. Omit "issue" completely and do NOT mention unrelated passive console or audit bugs, unless a finding in <findings> contradicts claiming a specific issue is fixed.</locked_outcome>`
@@ -824,6 +885,9 @@ export async function summarizeRun(
         ? `<failed_or_blocked_checks>\n${problemCheckLines.join('\n')}\n</failed_or_blocked_checks>`
         : '',
       stepLines.length ? `<steps>\n${stepLines.join('\n')}\n</steps>` : '',
+      postActionConfirmations.length
+        ? `<post_action_confirmations>\n${postActionConfirmations.map((c) => `- ${c}`).join('\n')}\n</post_action_confirmations>`
+        : '',
       findingLines.length ? `<findings>\n${findingLines.join('\n')}\n</findings>` : '',
     ]
       .filter(Boolean)

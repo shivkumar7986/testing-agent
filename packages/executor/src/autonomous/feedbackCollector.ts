@@ -4,11 +4,11 @@ import type { Page } from 'playwright'
 
 // --- Types & Constants ---
 
-/** Visual semantic tone classified strictly from computed RGB/HSL styles. */
-export type FeedbackTone = 'danger' | 'warning' | 'success' | 'neutral'
+/** Visual semantic tone classified strictly from computed RGB/HSL styles, or `'info'` for confirmation captures. */
+export type FeedbackTone = 'danger' | 'warning' | 'success' | 'neutral' | 'info'
 
-/** Structural UI container kind detected from ARIA roles, floating layers, or inline colored banners. */
-export type FeedbackKind = 'floating' | 'alert' | 'dialog' | 'banner'
+/** Structural UI container kind detected from ARIA roles, floating layers, banners, or post-submit confirmations. */
+export type FeedbackKind = 'floating' | 'alert' | 'dialog' | 'banner' | 'confirmation'
 
 /** Single transient or persistent UI feedback message captured during an action window. */
 export interface CapturedFeedbackEvent {
@@ -32,16 +32,18 @@ interface BridgeOutput {
 
 const TONE_PRIORITY: Record<FeedbackTone, number> = {
   neutral: 0,
-  success: 1,
-  warning: 2,
-  danger: 3,
+  info: 1,
+  success: 2,
+  warning: 3,
+  danger: 4,
 }
 
 const KIND_PRIORITY: Record<FeedbackKind, number> = {
   banner: 0,
   floating: 1,
   dialog: 2,
-  alert: 3,
+  confirmation: 3,
+  alert: 4,
 }
 
 const PROGRESS_START_RE =
@@ -74,7 +76,8 @@ function mergeCapturedEvents(events: CapturedFeedbackEvent[]): CapturedFeedbackE
   const byKey = new Map<string, CapturedFeedbackEvent>()
   for (const ev of events) {
     const cleanText = ev.text.replace(/\s+/g, ' ').trim()
-    if (cleanText.length < 4 || cleanText.length > 280) continue
+    const maxLen = ev.kind === 'confirmation' ? 400 : 220
+    if (cleanText.length < 4 || cleanText.length > maxLen) continue
     const key = normalizeFeedbackText(cleanText)
     if (!key) continue
     const prev = byKey.get(key)
@@ -128,8 +131,8 @@ async function runFeedbackBridge(
   return page
     .evaluate(
       ({ runMode, shouldReset, prevUrl }): BridgeOutput => {
-        type Tone = 'danger' | 'warning' | 'success' | 'neutral'
-        type Kind = 'floating' | 'alert' | 'dialog' | 'banner'
+        type Tone = 'danger' | 'warning' | 'success' | 'neutral' | 'info'
+        type Kind = 'floating' | 'alert' | 'dialog' | 'banner' | 'confirmation'
         interface StoredEvent {
           text: string
           tone: Tone
@@ -148,8 +151,8 @@ async function runFeedbackBridge(
 
         const COLLECTOR_KEY = '__qaFeedbackCollector'
         const win = window as unknown as Record<string, CollectorState | undefined>
-        const toneRank: Record<Tone, number> = { neutral: 0, success: 1, warning: 2, danger: 3 }
-        const kindRank: Record<Kind, number> = { banner: 0, floating: 1, dialog: 2, alert: 3 }
+        const toneRank: Record<Tone, number> = { neutral: 0, info: 1, success: 2, warning: 3, danger: 4 }
+        const kindRank: Record<Kind, number> = { banner: 0, floating: 1, dialog: 2, confirmation: 3, alert: 4 }
 
         const normText = (s: string): string => s.replace(/\s+/g, ' ').trim()
         const normKey = (s: string): string => normText(s).toLowerCase()
@@ -316,12 +319,15 @@ async function runFeedbackBridge(
           const borderTone = readBorderTone(style, op)
           if (borderTone !== 'neutral') return borderTone
 
-          // Inspect non-button shallow descendants (e.g. colored card/icon/heading inside a wrapper)
+          // Inspect non-button shallow descendants, ignoring standalone red required-field asterisks (*)
           const children = Array.from(el.querySelectorAll('p, span, div, strong, h1, h2, h3, h4, h5, i, svg, path'))
             .slice(0, 12)
           let best: Tone = 'neutral'
           for (const child of children) {
             if (child.closest('button, a, [role="button"], input, select, textarea')) continue
+            const childTxt = normText(child.textContent || '')
+            if (childTxt && /^[*\s•·:;()[\]]+$/i.test(childTxt)) continue
+            if (child.matches('.required, .req, [aria-hidden="true"]') && childTxt.length <= 3) continue
             const cs = window.getComputedStyle(child)
             if (cs.display === 'none' || cs.visibility === 'hidden') continue
             const childOp = readElementOpacity(cs)
@@ -399,6 +405,50 @@ async function runFeedbackBridge(
           return ['button', 'link', 'tab', 'menuitem', 'option', 'checkbox', 'radio', 'switch'].includes(role)
         }
 
+        const carouselTokenRe =
+          /(?:^|[-_\s])(carousel|slider|swiper|slick|owl|splide|glide|flickity|marquee|ticker)(?:[-_\s]|$)/i
+
+        const isInsideCarouselOrTicker = (el: Element): boolean => {
+          let cur: Element | null = el
+          for (let hops = 0; hops < 10 && cur && cur !== document.body && cur !== document.documentElement; hops++) {
+            if (cur.tagName === 'MARQUEE') return true
+            const roleDesc = (cur.getAttribute('aria-roledescription') || '').toLowerCase()
+            if (roleDesc === 'carousel' || roleDesc === 'slide') return true
+            const meta = `${cur.id || ''} ${typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''}`
+            if (carouselTokenRe.test(meta)) return true
+            cur = cur.parentElement
+          }
+          return false
+        }
+
+        const isFormOrModalContainer = (el: Element): boolean => {
+          if (
+            el.tagName === 'FORM' ||
+            el.matches(
+              'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+            )
+          ) {
+            return true
+          }
+          if (el.querySelector('form')) return true
+          if (
+            el.querySelectorAll(
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+            ).length >= 2
+          ) {
+            return true
+          }
+          if (el.querySelectorAll('label').length >= 2) return true
+          return false
+        }
+
+        const isFormFieldTextNoise = (text: string): boolean => {
+          if (text.length > 220) return true
+          if (/^[*\s×✕x]+$/i.test(text)) return true
+          if ((text.match(/\*/g) || []).length >= 2) return true
+          return false
+        }
+
         const isNonFeedbackRegion = (el: Element): boolean => {
           const role = (el.getAttribute('role') || '').trim().toLowerCase()
           if (['menu', 'menubar', 'listbox', 'combobox', 'tooltip', 'navigation', 'banner', 'contentinfo'].includes(role)) {
@@ -452,12 +502,21 @@ async function runFeedbackBridge(
 
         const detectFeedbackKind = (el: Element): Kind | null => {
           if (
-            ['HTML', 'BODY', 'HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'PATH', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'IFRAME'].includes(
+            ['HTML', 'BODY', 'HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'PATH', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'IFRAME', 'MARQUEE'].includes(
               el.tagName
             )
           ) {
             return null
           }
+          if (isFormOrModalContainer(el)) return null
+
+          const isExplicitAlert = el.matches(
+            '[role="alert"], [role="alertdialog"], [role="status"], [data-sonner-toast], .Toastify__toast'
+          )
+          if (!isExplicitAlert && isInsideCarouselOrTicker(el)) {
+            return null
+          }
+
           const role = (el.getAttribute('role') || '').trim().toLowerCase()
           const ariaLive = (el.getAttribute('aria-live') || '').trim().toLowerCase()
 
@@ -627,7 +686,11 @@ async function runFeedbackBridge(
         }
 
         const isNeutralFloatingNoise = (el: Element, text: string): boolean => {
-          return isNavigationOrBreadcrumbChrome(el, text) || isStaticFormAdornment(el, text)
+          return (
+            isInsideCarouselOrTicker(el) ||
+            isNavigationOrBreadcrumbChrome(el, text) ||
+            isStaticFormAdornment(el, text)
+          )
         }
 
         const recordCandidate = (
@@ -661,8 +724,7 @@ async function runFeedbackBridge(
           }
 
           const text = extractCleanText(el)
-          if (text.length < 4 || text.length > 280) return
-          if (/^[*\s×✕x]+$/i.test(text)) return
+          if (text.length < 4 || isFormFieldTextNoise(text)) return
 
           const key = normKey(text)
           const tone = resolveVisualTone(el)
@@ -822,6 +884,14 @@ async function runFeedbackBridge(
           const observer = new MutationObserver((mutations) => {
             if (!state.active) return
             for (const m of mutations) {
+              const targetEl = m.target.nodeType === Node.ELEMENT_NODE ? (m.target as Element) : m.target.parentElement
+              if (
+                targetEl &&
+                isInsideCarouselOrTicker(targetEl) &&
+                !targetEl.matches('[role="alert"], [role="alertdialog"], [role="status"], [data-sonner-toast], .Toastify__toast')
+              ) {
+                continue
+              }
               if (m.type === 'childList') {
                 if (m.addedNodes.length > 0 && m.target.nodeType === Node.ELEMENT_NODE) {
                   recordCandidate(m.target as Element, state.events)

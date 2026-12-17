@@ -118,6 +118,7 @@ export interface ObservedElement {
   inDialog: boolean
   occluded: boolean
   nonSemantic: boolean
+  inCarousel?: boolean
   options?: string[]
   optionsCount?: number
   awaitingParent?: boolean

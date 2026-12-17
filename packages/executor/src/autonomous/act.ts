@@ -31,6 +31,7 @@ import { executeUploadAction } from './act/upload'
 
 export {
   captureRobustLocator,
+  extractConfirmationSnapshot,
   type ActOptions,
   type ActPointerPayload,
   type ActResult,

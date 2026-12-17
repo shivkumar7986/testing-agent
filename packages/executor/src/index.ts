@@ -197,6 +197,7 @@ export async function launchSession(
       viewport,
       userAgent: process.env.PLAYWRIGHT_USER_AGENT || DEFAULT_USER_AGENT,
       locale: 'en-US',
+      reducedMotion: 'reduce',
       ...(opts.recordVideo !== false ? { recordVideo: { dir: shotDir, size: viewport } } : {}),
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
     })

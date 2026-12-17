@@ -324,6 +324,108 @@ export async function observeFrameElements(
           return cards[0] || overlay
         }
 
+        const findActiveBackdrop = (): { el: Element; z: number } | null => {
+          const vw = window.innerWidth || 1280
+          const vh = window.innerHeight || 720
+          let best: { el: Element; z: number } | null = null
+          for (const el of Array.from(document.body ? document.body.querySelectorAll('*') : [])) {
+            if (!isVis(el) || isNonModalWidget(el)) continue
+            if (['HTML', 'BODY', 'MAIN', 'HEADER', 'NAV', 'FOOTER'].includes(el.tagName)) continue
+            if (['root', '__next', 'app'].includes(el.id)) continue
+            if (el.matches('[role="menu"], [role="listbox"], [data-sonner-toast], .Toastify__toast')) {
+              continue
+            }
+            if (el.querySelector('main, header, nav, footer')) continue
+            const s = window.getComputedStyle(el)
+            if (s.position !== 'fixed' && s.position !== 'absolute') continue
+            const r = el.getBoundingClientRect()
+            if (r.width < vw * 0.6 || r.height < vh * 0.6) continue
+            const z = parseInt(s.zIndex || '0', 10)
+            const effZ = Number.isFinite(z) ? z : 0
+            const bgMatch = (s.backgroundColor || '').match(
+              /rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*([0-9.]+))?\s*\)/i
+            )
+            const bgAlpha = bgMatch?.[1] !== undefined ? parseFloat(bgMatch[1]) : 1
+            const hasPaint = bgAlpha >= 0.08 || Boolean(s.backdropFilter && s.backdropFilter !== 'none')
+            if (!hasPaint && effZ < 100) continue
+            if (!best || effZ >= best.z) {
+              best = { el, z: effZ }
+            }
+          }
+          return best
+        }
+
+        const findStructuralLegacyModal = (backdrop: { el: Element; z: number }): Element | null => {
+          const vw = window.innerWidth || 1280
+          const vh = window.innerHeight || 720
+          const candidates: Array<{ el: Element; z: number }> = []
+          const loadingModalRe = /\b(loading|please\s+wait|fetching)\b/i
+
+          for (const el of Array.from(document.body ? document.body.querySelectorAll('*') : [])) {
+            if (el === backdrop.el || !isDialogVis(el) || isNonModalWidget(el)) continue
+            if (['HTML', 'BODY', 'MAIN', 'HEADER', 'NAV', 'FOOTER'].includes(el.tagName)) continue
+            if (['root', '__next', 'app'].includes(el.id)) continue
+            if (el.closest('header, nav, footer')) continue
+            if (
+              el.matches(
+                '[role="menu"], [role="listbox"], [role="tooltip"], [data-sonner-toast], .Toastify__toast, .alert, .toast, .toast-message'
+              )
+            ) {
+              continue
+            }
+            const s = window.getComputedStyle(el)
+            const isNestedInBackdrop = backdrop.el.contains(el)
+            if (!isNestedInBackdrop && s.position !== 'fixed' && s.position !== 'absolute') continue
+            const r = el.getBoundingClientRect()
+            if (r.width < 200 || r.height < 90) continue
+            const coversLessThan95 = r.width < vw * 0.95 || r.height < vh * 0.95
+            const isCentered =
+              Math.abs(r.left + r.width / 2 - vw / 2) <= vw * 0.25 &&
+              Math.abs(r.top + r.height / 2 - vh / 2) <= vh * 0.28
+            if (!coversLessThan95 && !isCentered) continue
+
+            const z = parseInt(s.zIndex || '0', 10)
+            const effZ = Number.isFinite(z) ? z : 0
+            if (!isNestedInBackdrop && effZ < backdrop.z) {
+              const sameZAfter =
+                effZ === backdrop.z &&
+                Boolean(backdrop.el.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+              if (!sameZAfter) continue
+            }
+
+            const hasControls = Boolean(
+              el.querySelector(
+                'form, iframe, input:not([type="hidden"]), select, textarea, button, a[href], a, [role="button"], [onclick]'
+              )
+            )
+            const hasHeading = Array.from(
+              el.querySelectorAll('h1, h2, h3, h4, h5, [class*="title" i], [class*="heading" i], legend')
+            ).some((h) => isVis(h) && Boolean(norm(h.textContent || '')))
+            const hasLoadingBody =
+              loadingModalRe.test(norm(el.textContent || '')) ||
+              Boolean(el.querySelector('[class*="load" i], [class*="spinner" i], [id*="load" i]'))
+            if (!hasControls && !hasHeading && !hasCloseCtrl(el) && !hasLoadingBody) continue
+
+            candidates.push({ el, z: isNestedInBackdrop ? Math.max(effZ, backdrop.z + 1) : effZ })
+          }
+
+          if (candidates.length === 0) return null
+          // Prefer highest z-index; among equals keep the shallowest foreground wrapper holding all controls
+          candidates.sort((a, b) => b.z - a.z)
+          const topZ = candidates[0].z
+          const topTier = candidates.filter((c) => c.z === topZ).map((c) => c.el)
+          const outerTop = topTier.filter(
+            (el) => !topTier.some((other) => other !== el && other.contains(el))
+          )
+          return unwrapModalCard(outerTop[outerTop.length - 1] || topTier[0])
+        }
+
+        const activeBackdrop = findActiveBackdrop()
+        if (activeBackdrop) {
+          const structuralModal = findStructuralLegacyModal(activeBackdrop)
+          if (structuralModal) return structuralModal
+        }
+
         const customOverlays = Array.from(
           document.querySelectorAll(
             'body > div, body > section, #__next > div, #root > div, [class*="overlay" i], [class*="backdrop" i], [class*="fixed" i], [id*="modal" i], [id*="popup" i], [id*="dialog" i], [id*="auth" i], [style*="z-index"]'
@@ -355,7 +457,7 @@ export async function observeFrameElements(
               el.querySelectorAll('input:not([type="hidden"]), select, textarea')
             ).filter(isVis)
             const visBtns = Array.from(
-              el.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
+              el.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a[href]')
             ).filter(isVis)
             const hasFormOrInputs =
               (Boolean(el.querySelector('form')) && visBtns.length >= 1) ||
@@ -441,7 +543,35 @@ export async function observeFrameElements(
         '.flatpickr-calendar.open',
       ].join(',')
 
-      const visiblePopups = Array.from(document.querySelectorAll(floatingPopupSelector)).filter(isVis)
+      const visiblePopups = Array.from(document.querySelectorAll(floatingPopupSelector)).filter((pop) => {
+        if (!isVis(pop)) return false
+        if (!activeDialog || activeDialog.contains(pop)) return true
+        // Exclude floating popups left open behind an active modal overlay
+        const pr = pop.getBoundingClientRect()
+        const cx = Math.min(window.innerWidth - 1, Math.max(0, pr.left + pr.width / 2))
+        const cy = Math.min(window.innerHeight - 1, Math.max(0, pr.top + pr.height / 2))
+        const hit = document.elementFromPoint(cx, cy)
+        return Boolean(!hit || hit === pop || pop.contains(hit))
+      })
+
+      const carouselTokenRe =
+        /(?:^|[-_\s])(carousel|slider|swiper|slick|owl|splide|glide|flickity|marquee|ticker)(?:[-_\s]|$)/i
+      const isInsideCarouselTrack = (el: Element): boolean => {
+        let cur: Element | null = el
+        for (let hops = 0; hops < 10 && cur && cur !== document.body && cur !== document.documentElement; hops++) {
+          if (cur.tagName === 'MARQUEE') return true
+          const roleDesc = (cur.getAttribute('aria-roledescription') || '').toLowerCase()
+          if (roleDesc === 'carousel' || roleDesc === 'slide') return true
+          const meta = `${cur.id || ''} ${typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''}`
+          if (carouselTokenRe.test(meta)) return true
+          cur = cur.parentElement
+        }
+        return false
+      }
+      const isHiddenCarouselSlide = (el: Element): boolean => {
+        const hiddenHost = el.closest('[aria-hidden="true"]')
+        return Boolean(hiddenHost && isInsideCarouselTrack(hiddenHost))
+      }
 
       // --- Interactive Candidate, Thumbnail & Dropzone Collection ---
       for (const prev of queryDeep(
@@ -608,6 +738,7 @@ export async function observeFrameElements(
 
         const pushIfCandidate = (el: Element, fromMatch: boolean) => {
           if (seen.has(el)) return
+          if (isHiddenCarouselSlide(el)) return
           if (inModalContext) {
             if (blockedBrokenThumbnails.has(el)) return
             let anc: Element | null = el.parentElement
@@ -1378,8 +1509,16 @@ export async function observeFrameElements(
           '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .error, .help-block, [role="alert"], .alert-danger, .alert-error, .text-danger, [class*="text-red-"], [id$="-error"]'
         const readErrNode = (node: Element | null): string | undefined => {
           if (!node || !isVis(node) || node.closest('button, a')) return undefined
-          if (node.querySelector('input:not([type="hidden"]), select, textarea')) return undefined
+          if (
+            node.tagName === 'FORM' ||
+            node.matches('dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body') ||
+            node.querySelector('form, input:not([type="hidden"]), select, textarea') ||
+            node.querySelectorAll('label').length >= 2
+          ) {
+            return undefined
+          }
           const t = norm(node.textContent || '')
+          if ((t.match(/\*/g) || []).length >= 2 || /^[*\s]+$/.test(t)) return undefined
           return t.length >= 3 && t.length <= 140 ? t : undefined
         }
         const desc = el.getAttribute('aria-describedby')
@@ -2205,6 +2344,7 @@ export async function observeFrameElements(
           inDialog: region === 'modal' || region === 'popup',
           occluded,
           nonSemantic,
+          ...(isInsideCarouselTrack(el) ? { inCarousel: true } : {}),
           ...(options ? { options } : {}),
           ...(optionsCount !== undefined ? { optionsCount } : {}),
           ...(awaitingParent ? { awaitingParent: true } : {}),
@@ -2375,12 +2515,47 @@ export async function observeFrameElements(
         '[data-sonner-toast], .Toastify__toast, .toast, .toast-error, .toast-message, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .jq-toast-single, .iziToast-message, .noty_text'
       const semanticAlertSel =
         '[role="alert"], [role="status"], .alert, .alert-danger, .alert-error, .toast, .toast-error, .toast-message, [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .jq-toast-single, .iziToast-message, .noty_text'
+      const isFormOrModalAlertNoise = (node: Element, txt: string): boolean => {
+        if (
+          node.tagName === 'FORM' ||
+          node.matches(
+            'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+          )
+        ) {
+          return true
+        }
+        if (node.querySelector('form')) return true
+        if (
+          node.querySelectorAll(
+            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+          ).length >= 2
+        ) {
+          return true
+        }
+        if (node.querySelectorAll('label').length >= 2) return true
+        if (txt.length > 220 || (txt.match(/\*/g) || []).length >= 2) return true
+        return false
+      }
+
       const alertSet = new Set<string>()
       const collectAlertsFrom = (nodes: Element[]) => {
         for (const node of nodes) {
           if (alertSet.size >= 12) break
           if (!isVis(node)) continue
           if (node.closest('button, a')) continue
+          if (
+            node.tagName === 'FORM' ||
+            node.matches(
+              'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+            ) ||
+            node.querySelector('form') ||
+            node.querySelectorAll(
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+            ).length >= 2 ||
+            node.querySelectorAll('label').length >= 2
+          ) {
+            continue
+          }
           const isSemanticAlert = node.matches(semanticAlertSel)
           if (
             !isSemanticAlert &&
@@ -2392,14 +2567,21 @@ export async function observeFrameElements(
           let maxLen: number
           if (isSemanticAlert) {
             const clone = node.cloneNode(true) as HTMLElement
-            clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
+            clone
+              .querySelectorAll('button, a, svg, script, style, input, select, textarea')
+              .forEach((n) => n.remove())
             txt = norm(clone.textContent || '')
             maxLen = 180
           } else {
             txt = norm(node.textContent || '')
             maxLen = 140
           }
-          if (txt.length >= 4 && txt.length <= maxLen && !/^[*\s]+$/.test(txt)) {
+          if (
+            txt.length >= 4 &&
+            txt.length <= maxLen &&
+            !/^[*\s]+$/.test(txt) &&
+            !isFormOrModalAlertNoise(node, txt)
+          ) {
             alertSet.add(txt)
           }
         }
@@ -2422,7 +2604,14 @@ export async function observeFrameElements(
           }
           if (!isVis(node)) continue
           const txt = norm(node.textContent || '')
-          if (txt.length < 4 || txt.length > 140 || /^[*\s]+$/.test(txt)) continue
+          if (
+            txt.length < 4 ||
+            txt.length > 140 ||
+            /^[*\s]+$/.test(txt) ||
+            isFormOrModalAlertNoise(node, txt)
+          ) {
+            continue
+          }
           if (!validationPhraseRe.test(txt)) continue
           const hasChildSameText = Array.from(node.children).some(
             (ch) => isVis(ch) && norm(ch.textContent || '') === txt

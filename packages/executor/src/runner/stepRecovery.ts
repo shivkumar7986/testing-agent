@@ -709,6 +709,7 @@ export function evaluateRegSubmitNeedsLoginVerify(opts: {
   ].join(' ')
   const hasClearRegSuccess =
     Boolean(verify.hasNewPositiveFeedback) ||
+    Boolean(post.capturedFeedback?.some((ev) => ev.kind === 'confirmation')) ||
     /email verification required/i.test(verify.detail) ||
     ACCOUNT_UNVERIFIED_RE.test(postTextForRegBanner) ||
     /verification\s+(?:email|link)|activation\s+(?:email|link)|account\s+created|successfully\s+registered/i.test(

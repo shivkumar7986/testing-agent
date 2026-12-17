@@ -299,6 +299,7 @@ export interface TurnActionState {
   clickedFinalRegSubmitInTurn: boolean
   attemptedPostRegLoginSubmitInTurn: boolean
   lastActionSettled: boolean
+  confirmationSnippet?: string
   requestedPromptResult: { summary: string; ok: boolean } | null
   turnPreFeedback?: PageFeedback
   submissionPreFeedback?: PageFeedback
@@ -485,6 +486,7 @@ export function createTurnActionState(): TurnActionState {
     clickedFinalRegSubmitInTurn: false,
     attemptedPostRegLoginSubmitInTurn: false,
     lastActionSettled: false,
+    confirmationSnippet: undefined,
     requestedPromptResult: null,
     turnPreFeedback: undefined,
     submissionPreFeedback: undefined,
