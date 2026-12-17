@@ -327,40 +327,6 @@ export function IssueCard({
             </div>
           )}
 
-          {hasRealScreenshot && !forceExpandScreenshots && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 no-print">
-              <button
-                type="button"
-                onClick={handleScreenshotTrigger}
-                className="flex items-center gap-3 min-w-0 text-left group cursor-pointer"
-              >
-                <div className="h-12 w-20 rounded border border-[var(--border)] bg-[var(--surface-elevated)] overflow-hidden shrink-0">
-                  <img
-                    src={issue.screenshotUrl!}
-                    alt={`Capture thumbnail for ${issue.title}`}
-                    className="h-full w-full object-cover object-top group-hover:scale-[1.03] transition-transform"
-                  />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[12.5px] font-medium text-[var(--text)]">
-                    Captured screenshot
-                  </div>
-                  <div className="font-mono text-[11.5px] text-[var(--text-muted)] truncate">
-                    {issue.stepLabel} · {issue.pagePath}
-                  </div>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleScreenshotTrigger}
-                className="text-[12px] font-medium text-[var(--text)] hover:text-[var(--primary)] shrink-0 cursor-pointer"
-              >
-                Open capture →
-              </button>
-            </div>
-          )}
-
           {hasRealScreenshot && !onOpenScreenshot && inlineShotOpen && !forceExpandScreenshots && (
             <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2">
               <img
