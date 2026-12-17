@@ -3,7 +3,11 @@
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
 import type { AgentExpect, Finding } from '@testing-agent/shared'
-import { formatSiteError } from './authController'
+import {
+  formatSiteError,
+  isStaticAuthSwitchPrompt,
+  looksLikeFormDump,
+} from './authController'
 import { runDetectors } from './detectors'
 import { isTransientProgressText, type CapturedFeedbackEvent } from './feedbackCollector'
 import type { Observation } from './observe'
@@ -48,7 +52,8 @@ export type { PageFeedback, VerifyContext, VerifyOutcome }
 function isFormLabelErrorNoise(msg: string): boolean {
   const trimmed = msg.replace(/\s+/g, ' ').trim()
   if (trimmed.length > 220) return true
-  return (trimmed.match(/\*/g) || []).length >= 2
+  if ((trimmed.match(/\*/g) || []).length >= 2) return true
+  return isStaticAuthSwitchPrompt(trimmed) || looksLikeFormDump(trimmed)
 }
 
 /** Returns true if a failed request (`status === 0` or `>= 400`) is a non-static same-origin request. */

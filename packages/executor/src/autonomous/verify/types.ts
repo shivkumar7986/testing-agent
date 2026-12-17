@@ -79,8 +79,8 @@ export const HTTP200_SUBMISSION_REJECTION_RE =
 export const FEATURE_UNAVAILABLE_RE =
   /\b(not\s+available\s+yet|coming\s+soon|will\s+be\s+back\s+soon|under\s+(?:construction|maintenance)|temporarily\s+unavailable|feature\s+is\s+(?:disabled|unavailable))\b/i
 
-// Exclude benign prompt links like "Already registered? Log in" from HTTP-200 duplicate rejection matching
+// Exclude benign prompt links like "Already registered? Sign In" from HTTP-200 duplicate rejection matching
 export const BENIGN_ALREADY_PROMPT_RE =
-  /^\s*already\s+registered\s*\?|\balready\s+registered\s*\?\s*(?:log\s*in|sign\s*in)|\bif\s+you(?:'ve|\s+have)?\s+already\s+(?:applied|registered|submitted)/i
+  /^\s*already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|(?:^|[^a-z])already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|\balready\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*[:\-–—|]?\s*(?:log\s*in|sign\s*in|login)\b|\bif\s+you(?:'ve|\s+have)?\s+already\s+(?:applied|registered|submitted)/i
 
 export const NATIVE_VALIDATION_KEYWORD_RE = /required|fill out|please|invalid|error|validation/i

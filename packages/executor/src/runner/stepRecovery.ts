@@ -473,6 +473,50 @@ export function recordSuccessfulActionEffects(opts: {
     state.registrationSubmitted = true
     turn.clickedFinalRegSubmitInTurn = true
   }
+  const isRegFormActiveNow =
+    !isLoginPromptVisible(currentObs) &&
+    (isRegistrationPromptVisible(currentObs) ||
+      isSignupOrRegistrationFormActive(currentObs) ||
+      /\/[^/]*(?:register|registration|sign[-_]?up|create[-_]?account)[^/]*(?:\/|$|\?)/i.test(
+        currentObs.pathname || ''
+      ) ||
+      currentObs.dialogs.some(
+        (d) =>
+          /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account)\b/i.test(d.title || '') &&
+          !/\b(log\s*in|sign\s*in)\b/i.test(d.title || '')
+      ))
+  const isAuthSwitchClick =
+    /\b(already\s+(?:registered|have|a\s+member|signed\s+up)|log\s*in|sign\s*in)\b/i.test(
+      clickedLabel
+    ) && !/\b(register|sign\s*up|create\s+account)\b/i.test(clickedLabel)
+  const isRegSubmitBtnClick =
+    action.type === 'click' &&
+    !isLoginActionClick &&
+    !isNonSubmitDialogBtn &&
+    !isAuthSwitchClick &&
+    targetEl?.region !== 'header' &&
+    targetEl?.region !== 'footer' &&
+    targetEl?.region !== 'sidebar' &&
+    !targetEl?.rowContext &&
+    /\b(preview|register|submit|sign\s*up|create\s*(?:your\s+|an?\s+)?account|complete\s+registration|join(?:\s+\w+)?|next|continue|confirm)\b/i.test(
+      clickedLabel
+    )
+  const isRegEnterSubmit =
+    action.type === 'press' &&
+    action.key.toLowerCase() === 'enter' &&
+    !isLoginPromptVisible(currentObs)
+  const hasRegFormActivity =
+    filledFormCount >= 1 ||
+    turn.mutatedInTurn ||
+    memory.hasMutatedNonAuthForm ||
+    state.filledFieldInDialog ||
+    state.clickedPreviewInRun ||
+    auth.triedRegEmails.size > 0 ||
+    Boolean(auth.regCapture.email || auth.regCapture.password)
+  if (isRegFormActiveNow && hasRegFormActivity && (isRegSubmitBtnClick || isRegEnterSubmit)) {
+    turn.attemptedRegSubmitInTurn = true
+    auth.markRegistrationSubmitAttempted()
+  }
   const isTwoStepLoginStepOne =
     isLoginActionClick && currentObs.elements.filter(isPasswordInputElement).length === 0
   const isPostRegLoginSubmit =
@@ -804,14 +848,23 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
     filledPasswordInTurn ||
     turn.executedActions.some((a) => isPasswordAction(obs, post, a)) ||
     Boolean(turn.lastFailedAction && isPasswordAction(obs, post, turn.lastFailedAction))
+  const hasAttemptedRegSubmit = auth.attemptedRegSubmit || turn.attemptedRegSubmitInTurn
   const hadCredBeforeStep = inRegContextPost
     ? auth.detectRegistrationCredentialError(obs, turn.turnPreFeedback?.errors)
     : null
-  const postCredError = inRegContextPost
+  const rawPostCredError = inRegContextPost
     ? auth.detectRegistrationCredentialError(post, postFeedback.errors, {
         interactedWithPasswordField: interactedWithPasswordInTurn,
+        attemptedRegSubmit: hasAttemptedRegSubmit,
       })
     : null
+  const postCredError =
+    rawPostCredError &&
+    (rawPostCredError.field === 'email'
+      ? hasAttemptedRegSubmit
+      : hasAttemptedRegSubmit || interactedWithPasswordInTurn)
+      ? rawPostCredError
+      : null
   if (
     state.awaitingDuplicateEmailRefill &&
     filledEmailInTurn &&
@@ -869,7 +922,10 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
           post,
           postFeedback.errors,
           page,
-          { interactedWithPasswordField: interactedWithPasswordInTurn }
+          {
+            interactedWithPasswordField: interactedWithPasswordInTurn,
+            attemptedRegSubmit: hasAttemptedRegSubmit,
+          }
         )
         if (credRes.cancelledRun) {
           return {

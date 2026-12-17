@@ -486,7 +486,8 @@ export function rewriteAuthFillAction(
         const shouldAllowPlaintextOverride =
           state.regState === 'dummy' ||
           (currentRegNorm !== '' && state.rejectedRegEmails.has(currentRegNorm)) ||
-          (Boolean(detectDuplicateRegistrationEmailError(obs)) &&
+          (state.attemptedRegSubmit &&
+            Boolean(detectDuplicateRegistrationEmailError(obs)) &&
             (currentRegNorm === '' || state.triedRegEmails.has(currentRegNorm)))
         if (isFreshEmail && shouldAllowPlaintextOverride) {
           state.activeRegEmail = candidateEmail

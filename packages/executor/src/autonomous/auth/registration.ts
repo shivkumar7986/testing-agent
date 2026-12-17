@@ -156,6 +156,18 @@ export async function handleRegistrationCredentialErrorFlow(
   if (!detected) {
     return { handled: false }
   }
+  const hasAttemptedRegSubmit = state.attemptedRegSubmit || Boolean(context?.attemptedRegSubmit)
+  // Never trigger duplicate-email retry prompts passively before an actual registration submit action
+  if (detected.field === 'email' && !hasAttemptedRegSubmit) {
+    return { handled: false }
+  }
+  if (
+    detected.field === 'password' &&
+    !hasAttemptedRegSubmit &&
+    !context?.interactedWithPasswordField
+  ) {
+    return { handled: false }
+  }
 
   const vaultRegEmail = hasVaultSecret(opts.vault, 'reg.username')
     ? opts.vault.resolve('{{secret:reg.username}}').trim()

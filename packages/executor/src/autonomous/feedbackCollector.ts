@@ -425,7 +425,7 @@ async function runFeedbackBridge(
           if (
             el.tagName === 'FORM' ||
             el.matches(
-              'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+              'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal, .swal2-popup, .swal-modal, .bootbox, .ui-dialog, [class*="modal-dialog" i], [class*="modal-content" i]'
             )
           ) {
             return true
@@ -433,7 +433,7 @@ async function runFeedbackBridge(
           if (el.querySelector('form')) return true
           if (
             el.querySelectorAll(
-              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea, [contenteditable="true"], [contenteditable="plaintext-only"]'
             ).length >= 2
           ) {
             return true
@@ -442,11 +442,20 @@ async function runFeedbackBridge(
           return false
         }
 
+        const staticAuthSwitchRe =
+          /(?:^|[^a-z])already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|\balready\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*[:\-–—|]?\s*(?:sign\s*in|log\s*in|login)\b/i
+        const fieldLabelTokenRe =
+          /\b(?:company(?:\s*\/\s*business)?\s*name|business\s*name|first\s*name|last\s*name|full\s*name|user\s*name|username|e-?mail(?:\s+address)?|phone(?:\s+number)?|mobile(?:\s+number)?|password|confirm\s+password)\b/gi
+
         const isFormFieldTextNoise = (text: string): boolean => {
           if (text.length > 220) return true
           if (/^[*\s×✕x]+$/i.test(text)) return true
           if ((text.match(/\*/g) || []).length >= 2) return true
-          return false
+          if (staticAuthSwitchRe.test(text)) return true
+          const matchedLabels = new Set(
+            (text.match(fieldLabelTokenRe) || []).map((m) => m.toLowerCase().replace(/\s+/g, ' '))
+          )
+          return matchedLabels.size >= 3
         }
 
         const isNonFeedbackRegion = (el: Element): boolean => {
@@ -522,6 +531,12 @@ async function runFeedbackBridge(
 
           if (role === 'alertdialog') return 'dialog'
           if (role === 'alert' || role === 'status' || ariaLive === 'assertive' || ariaLive === 'polite') {
+            if (
+              el.querySelector('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea') &&
+              el.querySelector('label')
+            ) {
+              return null
+            }
             const r = el.getBoundingClientRect()
             return isBackdropOrHuge(r) ? null : 'alert'
           }
@@ -530,7 +545,7 @@ async function runFeedbackBridge(
             isNonFeedbackRegion(el) ||
             isInteractiveControl(el) ||
             el.closest(
-              'header, nav, footer, [role="menu"], [role="listbox"], button, a, [role="button"], [role="link"], [role="tab"]'
+              'header, nav, footer, label, [role="menu"], [role="listbox"], button, a, [role="button"], [role="link"], [role="tab"]'
             )
           ) {
             return null

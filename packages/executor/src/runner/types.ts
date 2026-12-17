@@ -296,6 +296,7 @@ export interface TurnActionState {
   clickedPreviewInTurn: boolean
   attemptedLoginClickInTurn: boolean
   attemptedOtpSubmitInTurn: boolean
+  attemptedRegSubmitInTurn: boolean
   clickedFinalRegSubmitInTurn: boolean
   attemptedPostRegLoginSubmitInTurn: boolean
   lastActionSettled: boolean
@@ -483,6 +484,7 @@ export function createTurnActionState(): TurnActionState {
     clickedPreviewInTurn: false,
     attemptedLoginClickInTurn: false,
     attemptedOtpSubmitInTurn: false,
+    attemptedRegSubmitInTurn: false,
     clickedFinalRegSubmitInTurn: false,
     attemptedPostRegLoginSubmitInTurn: false,
     lastActionSettled: false,

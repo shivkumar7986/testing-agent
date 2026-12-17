@@ -23,6 +23,8 @@ import {
   isPhoneOnlyInputElement,
   isRegistrationPromptVisible,
   isSignupOrRegistrationFormActive,
+  isStaticAuthSwitchPrompt,
+  looksLikeFormDump,
   type PasswordRejectionContext,
 } from './auth/detectors'
 import {
@@ -81,6 +83,8 @@ export {
   isPhoneOnlyInputElement,
   isRegistrationPromptVisible,
   isSignupOrRegistrationFormActive,
+  isStaticAuthSwitchPrompt,
+  looksLikeFormDump,
 } from './auth/detectors'
 export { attemptAutoLoginOnce } from './auth/session'
 export {
@@ -123,6 +127,21 @@ export class AuthController {
 
   set otpState(value: OtpState) {
     this.state.otpState = value
+  }
+
+  /** Returns true when a registration form submission/progression action has been attempted. */
+  get attemptedRegSubmit(): boolean {
+    return this.state.attemptedRegSubmit
+  }
+
+  /** Read-only set of registration emails already tried during this run. */
+  get triedRegEmails(): ReadonlySet<string> {
+    return this.state.triedRegEmails
+  }
+
+  /** Marks that a registration form submission/progression action has been attempted in this run. */
+  markRegistrationSubmitAttempted(): void {
+    this.state.attemptedRegSubmit = true
   }
 
   /** Marks the session as logged out mid-run and resets `loginState` to `'unknown'`. */
@@ -251,7 +270,10 @@ export class AuthController {
     page?: Page,
     context?: Partial<PasswordRejectionContext>
   ): Promise<RegistrationErrorOutcome> {
-    return handleRegistrationCredentialErrorFlow(this.opts, this.state, obs, siteErrors, page, context)
+    return handleRegistrationCredentialErrorFlow(this.opts, this.state, obs, siteErrors, page, {
+      attemptedRegSubmit: this.state.attemptedRegSubmit,
+      ...context,
+    })
   }
 
   /** Backward-compatible wrapper delegating duplicate email recovery to `handleRegistrationCredentialError`. */

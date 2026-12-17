@@ -1507,8 +1507,13 @@ export async function observeFrameElements(
       const extractInlineError = (el: Element): string | undefined => {
         const inlineErrSel =
           '.invalid-feedback, .error-message, .form-error, label.error, span.error, p.error, div.error, .error, .help-block, [role="alert"], .alert-danger, .alert-error, .text-danger, [class*="text-red-"], [id$="-error"]'
+        const staticAuthSwitchRe =
+          /(?:^|[^a-z])already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|\balready\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*[:\-–—|]?\s*(?:sign\s*in|log\s*in|login)\b/i
         const readErrNode = (node: Element | null): string | undefined => {
           if (!node || !isVis(node) || node.closest('button, a')) return undefined
+          if (activeDialog && (node === activeDialog || node.contains(activeDialog))) {
+            return undefined
+          }
           if (
             node.tagName === 'FORM' ||
             node.matches('dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body') ||
@@ -1518,7 +1523,9 @@ export async function observeFrameElements(
             return undefined
           }
           const t = norm(node.textContent || '')
-          if ((t.match(/\*/g) || []).length >= 2 || /^[*\s]+$/.test(t)) return undefined
+          if ((t.match(/\*/g) || []).length >= 2 || /^[*\s]+$/.test(t) || staticAuthSwitchRe.test(t)) {
+            return undefined
+          }
           return t.length >= 3 && t.length <= 140 ? t : undefined
         }
         const desc = el.getAttribute('aria-describedby')
@@ -2515,11 +2522,16 @@ export async function observeFrameElements(
         '[data-sonner-toast], .Toastify__toast, .toast, .toast-error, .toast-message, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .jq-toast-single, .iziToast-message, .noty_text'
       const semanticAlertSel =
         '[role="alert"], [role="status"], .alert, .alert-danger, .alert-error, .toast, .toast-error, .toast-message, [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .jq-toast-single, .iziToast-message, .noty_text'
-      const isFormOrModalAlertNoise = (node: Element, txt: string): boolean => {
+      const alertStaticAuthSwitchRe =
+        /(?:^|[^a-z])already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|\balready\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*[:\-–—|]?\s*(?:sign\s*in|log\s*in|login)\b/i
+      const alertFieldLabelTokenRe =
+        /\b(?:company(?:\s*\/\s*business)?\s*name|business\s*name|first\s*name|last\s*name|full\s*name|user\s*name|username|e-?mail(?:\s+address)?|phone(?:\s+number)?|mobile(?:\s+number)?|password|confirm\s+password)\b/gi
+      const isFormOrModalContainer = (node: Element): boolean => {
+        if (activeDialog && (node === activeDialog || node.contains(activeDialog))) return true
         if (
           node.tagName === 'FORM' ||
           node.matches(
-            'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+            'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal, .swal2-popup, .swal-modal, .bootbox, .ui-dialog'
           )
         ) {
           return true
@@ -2527,14 +2539,22 @@ export async function observeFrameElements(
         if (node.querySelector('form')) return true
         if (
           node.querySelectorAll(
-            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea, [contenteditable="true"], [contenteditable="plaintext-only"]'
           ).length >= 2
         ) {
           return true
         }
         if (node.querySelectorAll('label').length >= 2) return true
-        if (txt.length > 220 || (txt.match(/\*/g) || []).length >= 2) return true
         return false
+      }
+      const isFormOrModalAlertNoise = (node: Element, txt: string): boolean => {
+        if (isFormOrModalContainer(node)) return true
+        if (txt.length > 220 || (txt.match(/\*/g) || []).length >= 2) return true
+        if (alertStaticAuthSwitchRe.test(txt)) return true
+        const matchedLabels = new Set(
+          (txt.match(alertFieldLabelTokenRe) || []).map((m) => m.toLowerCase().replace(/\s+/g, ' '))
+        )
+        return matchedLabels.size >= 3
       }
 
       const alertSet = new Set<string>()
@@ -2543,19 +2563,7 @@ export async function observeFrameElements(
           if (alertSet.size >= 12) break
           if (!isVis(node)) continue
           if (node.closest('button, a')) continue
-          if (
-            node.tagName === 'FORM' ||
-            node.matches(
-              'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
-            ) ||
-            node.querySelector('form') ||
-            node.querySelectorAll(
-              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
-            ).length >= 2 ||
-            node.querySelectorAll('label').length >= 2
-          ) {
-            continue
-          }
+          if (isFormOrModalContainer(node)) continue
           const isSemanticAlert = node.matches(semanticAlertSel)
           if (
             !isSemanticAlert &&

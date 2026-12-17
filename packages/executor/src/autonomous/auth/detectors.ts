@@ -6,10 +6,10 @@ import type { Observation } from '../observe'
 // --- Constants ---
 
 export const DUPLICATE_EMAIL_ERROR_RE =
-  /(?:email|account).*(?:already\s*(?:registered|exists|in\s*use|taken))|already\s*(?:registered|exists|in\s*use|taken).*(?:email|account)|this\s+email\s+is\s+already\s+registered|duplicate\s+email/i
+  /(?:e-?mail(?:\s+address)?|account|user)[^.!?;\n*]{0,45}\balready\s*(?:registered|exists?|in\s*use|taken|been\s+taken)\b|\balready\s*(?:registered|exists?|in\s*use|taken)[^.!?;\n*]{0,35}\b(?:e-?mail(?:\s+address)?|account|user)\b|\bthis\s+e-?mail(?:\s+address)?\s+is\s+already\s+(?:registered|in\s+use|taken)\b|\bduplicate\s+e-?mail\b/i
 
 export const INVALID_EMAIL_ERROR_RE =
-  /(?:email|e-?mail).*(?:invalid|not\s+valid|malformed|format)|(?:invalid|enter\s+a\s+valid)\s+e-?mail/i
+  /(?:e-?mail(?:\s+address)?)[^.!?;\n]{0,30}\b(?:invalid|not\s+valid|malformed|format)\b|\b(?:invalid|enter\s+a\s+valid)\s+e-?mail\b/i
 
 export const PASSWORD_POLICY_ERROR_RE =
   /(?:password|passcode|pwd).*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:minimum(?:\s+of)?|at\s+least)\s+\d+\s+char/i
@@ -29,7 +29,15 @@ export interface PasswordRejectionContext {
   interactedWithPasswordField?: boolean
   /** True when the candidate string came from a non-password control's inline/native validation error. */
   fromNonPasswordElement?: boolean
+  /** True once a registration submit/progression action has been attempted on the form. */
+  attemptedRegSubmit?: boolean
 }
+
+const STATIC_AUTH_SWITCH_PROMPT_RE =
+  /(?:^|[^a-z])already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|\balready\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*[:\-–—|]?\s*(?:sign\s*in|log\s*in|login)\b/i
+
+const FORM_FIELD_LABEL_TOKEN_RE =
+  /\b(?:company(?:\s*\/\s*business)?\s*name|business\s*name|first\s*name|last\s*name|full\s*name|user\s*name|username|e-?mail(?:\s+address)?|phone(?:\s+number)?|mobile(?:\s+number)?|password|confirm\s+password)\b/gi
 
 const VISIBLE_FIELD_VALIDATION_RE =
   /(?:must\s+(?:have|be|contain|include)|minimum|at\s+least|is\s+required|invalid|already\s+(?:registered|exists|in\s*use|taken)|not\s+(?:be\s+)?less\s+than|too\s+short|do(?:es)?\s+not\s+match)/i
@@ -72,6 +80,36 @@ export function isPhoneOnlyInputElement(e: Observation['elements'][number]): boo
   if (e.widget === 'email' || isPasswordInputElement(e)) return false
   const name = e.name || ''
   return PHONE_ONLY_LABEL_RE.test(name) && !USERNAME_OR_EMAIL_LABEL_RE.test(name)
+}
+
+/** Returns true when `text` is a static signup-to-login switch prompt (e.g. "Already registered? Sign In"). */
+export function isStaticAuthSwitchPrompt(text: string): boolean {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return false
+  return STATIC_AUTH_SWITCH_PROMPT_RE.test(cleaned)
+}
+
+/** Returns true when `text` looks like concatenated form labels/fields rather than a focused error message. */
+export function looksLikeFormDump(text: string): boolean {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return false
+  if ((cleaned.match(/\*/g) || []).length >= 2) return true
+  const matchedLabels = new Set(
+    (cleaned.match(FORM_FIELD_LABEL_TOKEN_RE) || []).map((m) =>
+      m.toLowerCase().replace(/\s+/g, ' ')
+    )
+  )
+  if (matchedLabels.size >= 3) return true
+  if (
+    matchedLabels.size === 2 &&
+    /\b(sign\s*up|create\s+(?:your\s+|an?\s+)?(?:business\s+|new\s+)?account|join)\b/i.test(cleaned) &&
+    !/\b(must\s+match|do(?:es)?\s+not\s+match|invalid|already\s+(?:registered|exists?|in\s*use|taken)|is\s+required|are\s+required)\b/i.test(
+      cleaned
+    )
+  ) {
+    return true
+  }
+  return false
 }
 
 /** Returns true when an error message represents a form field validation error rather than an auth/session failure. */
@@ -193,10 +231,15 @@ function collectRegistrationErrorCandidates(
   pwdContext: PasswordRejectionContext
 ): CredentialErrorCandidate[] {
   const candidates: CredentialErrorCandidate[] = []
+  const pushCandidate = (text: string, fromNonPasswordElement: boolean) => {
+    const trimmed = text.trim()
+    if (!trimmed || isStaticAuthSwitchPrompt(trimmed) || looksLikeFormDump(trimmed)) return
+    candidates.push({ text: trimmed, fromNonPasswordElement })
+  }
   const pushPageLevel = (items?: string[]) => {
     if (!items?.length) return
     for (const text of items) {
-      if (text) candidates.push({ text, fromNonPasswordElement: false })
+      if (text) pushCandidate(text, false)
     }
   }
 
@@ -204,13 +247,13 @@ function collectRegistrationErrorCandidates(
   for (const e of obs.elements) {
     const nonPwdControl = !isPasswordInputElement(e)
     if (e.inlineError) {
-      candidates.push({ text: e.inlineError, fromNonPasswordElement: nonPwdControl })
+      pushCandidate(e.inlineError, nonPwdControl)
     }
     if (e.constraints?.validationMessage) {
-      candidates.push({ text: e.constraints.validationMessage, fromNonPasswordElement: nonPwdControl })
+      pushCandidate(e.constraints.validationMessage, nonPwdControl)
     }
     if (e.role === 'alert' && e.name) {
-      candidates.push({ text: e.name, fromNonPasswordElement: false })
+      pushCandidate(e.name, false)
     }
   }
   pushPageLevel(obs.alerts)
@@ -219,7 +262,7 @@ function collectRegistrationErrorCandidates(
 
   for (const e of obs.elements) {
     if (e.name && (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox')) {
-      candidates.push({ text: e.name, fromNonPasswordElement: !isPasswordInputElement(e) })
+      pushCandidate(e.name, !isPasswordInputElement(e))
     }
   }
 
@@ -230,15 +273,16 @@ function collectRegistrationErrorCandidates(
       if (!trimmed) continue
       if (DUPLICATE_EMAIL_ERROR_RE.test(trimmed)) {
         if (trimmed.length > 160) {
+          // Extract only the focused duplicate-email clause instead of falling back to a collapsed modal dump
           const subMatch = trimmed.match(
-            /[^.!?;\n]*?(?:(?:email|account)[^.!?\n]{0,40}already\s*(?:registered|exists|in\s*use|taken)|this\s+email\s+is\s+already\s+registered|duplicate\s+email)[^.!?\n]*/i
+            /(?:this\s+e-?mail(?:\s+address)?|an?\s+(?:account|user)\s+with\s+(?:this\s+)?e-?mail(?:\s+address)?|(?:the\s+)?(?:e-?mail(?:\s+address)?|account|user)|duplicate\s+e-?mail)[^.!?\n*]{0,45}?(?:already\s*(?:registered|exists?|in\s*use|taken|been\s+taken)|duplicate\s+e-?mail)[^.!?\n*]{0,60}/i
           )
-          candidates.push({ text: subMatch ? subMatch[0] : trimmed, fromNonPasswordElement: false })
+          if (subMatch) pushCandidate(subMatch[0], false)
         } else {
-          candidates.push({ text: trimmed, fromNonPasswordElement: false })
+          pushCandidate(trimmed, false)
         }
       } else if (trimmed.length <= 160 && isPasswordPolicyRejection(trimmed, pwdContext)) {
-        candidates.push({ text: trimmed, fromNonPasswordElement: false })
+        pushCandidate(trimmed, false)
       }
     }
   }
@@ -295,13 +339,15 @@ export function extractVisibleFieldValidationError(
   if (obs.telemetry?.dialogMessages?.length) directCandidates.push(...obs.telemetry.dialogMessages)
 
   for (const c of directCandidates) {
-    if (!c) continue
+    if (!c || isStaticAuthSwitchPrompt(c) || looksLikeFormDump(c)) continue
     const formatted = formatSiteError(c)
     if (formatted && VISIBLE_FIELD_VALIDATION_RE.test(formatted)) return formatted
   }
   for (const e of obs.elements) {
     if (
       e.name &&
+      !isStaticAuthSwitchPrompt(e.name) &&
+      !looksLikeFormDump(e.name) &&
       (isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox') &&
       VISIBLE_FIELD_VALIDATION_RE.test(e.name)
     ) {
@@ -310,7 +356,7 @@ export function extractVisibleFieldValidationError(
     }
   }
   for (const c of directCandidates) {
-    if (!c) continue
+    if (!c || isStaticAuthSwitchPrompt(c) || looksLikeFormDump(c)) continue
     const formatted = formatSiteError(c)
     if (formatted) return formatted
   }

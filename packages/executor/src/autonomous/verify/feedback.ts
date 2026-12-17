@@ -2,7 +2,11 @@
 // Edit this file when adjusting toast/alert selectors, HTTP-200 error scanning, or HTML5 constraint inspection.
 import type { Page } from 'playwright'
 import type { AgentExpect } from '@testing-agent/shared'
-import { formatSiteError } from '../authController'
+import {
+  formatSiteError,
+  isStaticAuthSwitchPrompt,
+  looksLikeFormDump,
+} from '../authController'
 import type { Observation } from '../observe'
 import type { TelemetryRequestEntry } from '../telemetry'
 import {
@@ -55,6 +59,7 @@ function isHttp200RejectionText(
   if (txt.length < 4 || txt.length > maxLen) return false
   if (allowAccountUnverified && ACCOUNT_UNVERIFIED_RE.test(txt)) return false
   if (BENIGN_ALREADY_PROMPT_RE.test(txt)) return false
+  if (isStaticAuthSwitchPrompt(txt) || looksLikeFormDump(txt)) return false
   return HTTP200_SUBMISSION_REJECTION_RE.test(txt)
 }
 
@@ -104,7 +109,7 @@ export async function findHttp200SubmissionRejection(
     .map((s) => s.trim())
     .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
   for (const seg of postSegments) {
-    if (isHttp200RejectionText(seg, 260, allowAccountUnverified)) {
+    if (isHttp200RejectionText(seg, 220, allowAccountUnverified)) {
       return cleanHttp200RejectionMessage(seg)
     }
   }
@@ -458,7 +463,7 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
         if (
           el.tagName === 'FORM' ||
           el.matches(
-            'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal'
+            'dialog, [role="dialog"], [aria-modal="true"], .modal, .modal-dialog, .modal-content, .modal-body, .jconfirm, .swal2-modal, .swal2-popup, .swal-modal, .bootbox, .ui-dialog'
           )
         ) {
           return true
@@ -466,7 +471,7 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
         if (el.querySelector('form')) return true
         if (
           el.querySelectorAll(
-            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea, [contenteditable="true"], [contenteditable="plaintext-only"]'
           ).length >= 2
         ) {
           return true
@@ -474,6 +479,10 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
         if (el.querySelectorAll('label').length >= 2) return true
         return false
       }
+      const staticAuthSwitchRe =
+        /(?:^|[^a-z])already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|\balready\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*[:\-–—|]?\s*(?:sign\s*in|log\s*in|login)\b/i
+      const fieldLabelTokenRe =
+        /\b(?:company(?:\s*\/\s*business)?\s*name|business\s*name|first\s*name|last\s*name|full\s*name|user\s*name|username|e-?mail(?:\s+address)?|phone(?:\s+number)?|mobile(?:\s+number)?|password|confirm\s+password)\b/gi
 
       const inspectGroup = (
         selectors: string[],
@@ -509,6 +518,11 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
             }
             if (/^[*\s]+$/.test(txt) || (txt.match(/\*/g) || []).length >= 2) continue
             if (txt.length < 4 || txt.length > 220) continue
+            if (staticAuthSwitchRe.test(txt)) continue
+            const matchedLabels = new Set(
+              (txt.match(fieldLabelTokenRe) || []).map((m) => m.toLowerCase().replace(/\s+/g, ' '))
+            )
+            if (matchedLabels.size >= 3) continue
 
             const cls = `${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('data-type') || ''}`
             const swalPopup = el.closest('.swal2-popup')

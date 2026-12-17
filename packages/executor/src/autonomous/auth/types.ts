@@ -90,6 +90,7 @@ export interface AuthControllerState {
   staleRegPasswordToSync: string
   lastObsIsRegistration: boolean
   lastObsIsLogin: boolean
+  attemptedRegSubmit: boolean
   postRegLoginVerify: boolean
   readonly rejectedRegEmails: Set<string>
   readonly triedRegEmails: Set<string>
@@ -135,6 +136,7 @@ export function createInitialAuthState(goal: string): AuthControllerState {
     staleRegPasswordToSync: '',
     lastObsIsRegistration: false,
     lastObsIsLogin: false,
+    attemptedRegSubmit: false,
     postRegLoginVerify: false,
     rejectedRegEmails: new Set<string>(),
     triedRegEmails: new Set<string>(),
