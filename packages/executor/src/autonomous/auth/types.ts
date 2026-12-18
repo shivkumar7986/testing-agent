@@ -108,6 +108,7 @@ export interface RegistrationErrorOutcome {
   newEmail?: string
   newPassword?: string
   note?: string
+  adaptedSpecialCharPolicy?: boolean
 }
 
 // --- State Helpers ---

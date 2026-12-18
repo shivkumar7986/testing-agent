@@ -149,7 +149,8 @@ async function inspectClickSubmitMeta(loc: Locator, obs: Observation): Promise<C
       const tag = el.tagName.toLowerCase()
       const type = ((el as HTMLInputElement).type || '').toLowerCase()
       const isNativeSubmit =
-        (tag === 'button' && (!type || type === 'submit')) || (tag === 'input' && type === 'submit')
+        (tag === 'button' && (!type || type === 'submit')) ||
+        (tag === 'input' && (type === 'submit' || type === 'image'))
       const anchorEl = tag === 'a' ? (el as HTMLAnchorElement) : el.closest('a')
       const rawHref = (anchorEl?.getAttribute('href') || '').trim()
       const isLinkWithHref = Boolean(
@@ -192,7 +193,7 @@ async function inspectClickSubmitMeta(loc: Locator, obs: Observation): Promise<C
       let inForm = Boolean(form)
       let formFieldCount = countVisibleFields(
         form,
-        'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]), select, textarea'
+        'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]):not([type="search"]), select, textarea'
       )
 
       const inStrictCropOrAlert = Boolean(
@@ -205,7 +206,7 @@ async function inspectClickSubmitMeta(loc: Locator, obs: Observation): Promise<C
       if (jconfirm) {
         const jconfirmFieldCount = countVisibleFields(
           jconfirm,
-          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea'
         )
         if (jconfirmFieldCount === 0) {
           inCropOrAlertDialog = true
@@ -218,7 +219,7 @@ async function inspectClickSubmitMeta(loc: Locator, obs: Observation): Promise<C
         if (modalBox) {
           const modalFieldCount = countVisibleFields(
             modalBox,
-            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea'
           )
           if (modalFieldCount >= 1) {
             inForm = true

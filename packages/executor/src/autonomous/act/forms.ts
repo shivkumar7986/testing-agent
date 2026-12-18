@@ -148,7 +148,7 @@ async function countVisibleFormControls(page: Page): Promise<number> {
     .evaluate(() =>
       Array.from(
         document.querySelectorAll(
-          'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]), select, textarea'
+          'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]), select, textarea'
         )
       ).filter((el) => {
         const s = getComputedStyle(el)

@@ -5,7 +5,7 @@ import { describe, it } from 'node:test'
 import type { Page } from 'playwright'
 import type { ChecklistItem, Finding, TestScope } from '@testing-agent/shared'
 import { RunMemory } from '@testing-agent/ai'
-import type { AuthController } from '../authController'
+import { deriveCompliantPassword, type AuthController } from '../authController'
 import type { CapturedFeedbackEvent } from '../feedbackCollector'
 import { FORWARD_SUBMIT_BTN_RE, type Observation, type ObservedElement } from '../observe'
 import {
@@ -1425,5 +1425,33 @@ describe('proofGate Phase 1 replays', () => {
     assert.equal(buildMinWordCountHint('Invalid email address'), null)
     assert.equal(buildMinWordCountHint('Password must be at least 8 characters'), null)
     assert.equal(buildMinWordCountHint(''), null)
+  })
+
+  it('13. Password Constraint Adaptation: deriveCompliantPassword rotates to [A-Za-z0-9_-]-only password on special-char errors and returns null otherwise', () => {
+    const adapted = deriveCompliantPassword(
+      'Qa8x!kM2p9#vR4',
+      'Must 6-50 characters long. Only hyphen and Underscore is allowed, space not allowed'
+    )
+    assert.ok(adapted, 'Expected adapted password for hyphen/underscore restriction error')
+    assert.ok(adapted.length >= 12 && adapted.length <= 16, `Expected 12-16 chars, got ${adapted.length}`)
+    assert.match(adapted, /^[A-Za-z0-9_-]+$/)
+    assert.match(adapted, /[A-Z]/)
+    assert.match(adapted, /[a-z]/)
+    assert.match(adapted, /[0-9]/)
+    assert.match(adapted, /[_-]/)
+    assert.equal(/[@!#$%\s]/.test(adapted), false)
+    assert.notEqual(adapted, 'Qa8x!kM2p9#vR4')
+
+    const adaptedShort = deriveCompliantPassword('QaPass123!', 'Only hyphen and Underscore is allowed')
+    assert.ok(adaptedShort)
+    assert.match(adaptedShort, /^[A-Za-z0-9_-]{12,16}$/)
+
+    assert.equal(deriveCompliantPassword('QaPass123!', 'The Postal Code field is required.'), null)
+    assert.equal(deriveCompliantPassword('QaPass123!', 'Email already registered'), null)
+    assert.equal(
+      deriveCompliantPassword('QaPass123!', 'Username: Only hyphen and Underscore is allowed'),
+      null
+    )
+    assert.equal(deriveCompliantPassword('QaPass123!', ''), null)
   })
 })

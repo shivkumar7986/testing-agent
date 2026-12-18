@@ -89,6 +89,7 @@ export {
 export { attemptAutoLoginOnce } from './auth/session'
 export {
   buildSyntheticRegistrationPassword,
+  deriveCompliantPassword,
   fitSyntheticPasswordToMaxLength,
   getEffectivePasswordMaxLength,
 } from './auth/passwordFit'

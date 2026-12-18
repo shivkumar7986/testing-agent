@@ -339,6 +339,7 @@ export async function verifyExpectation(
   const baseOriginNorm = normalizeOrigin(ctx?.baseOrigin || post.url || pre.url)
   const postFeedback = ctx?.postFeedback ?? (await collectFeedback(page))
 
+  const preObsErrors = pre.errors ?? []
   const preInlineErrors = pre.elements
     .map((e) => e.inlineError || '')
     .filter((s) => s.trim().length > 0)
@@ -347,10 +348,20 @@ export async function verifyExpectation(
       !(POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)) &&
       !REG_EMAIL_VERIFICATION_RE.test(a)
   )
+  const stripFieldPrefix = (s: string) => s.replace(/^[^:]{2,60}:\s*/, '')
   const preErrorSet = new Set(
-    [...(ctx?.preFeedback?.errors ?? []), ...preAlertErrors, ...preInlineErrors].map(normFeedbackMsg)
+    [
+      ...(ctx?.preFeedback?.errors ?? []),
+      ...preObsErrors,
+      ...preAlertErrors,
+      ...preInlineErrors,
+    ].map(normFeedbackMsg)
+  )
+  const preErrorBareSet = new Set(
+    Array.from(preErrorSet).map((s) => normFeedbackMsg(stripFieldPrefix(s))).filter(Boolean)
   )
 
+  const postObsErrors = post.errors ?? []
   const postInlineErrors = post.elements
     .map((e) => e.inlineError || '')
     .filter((s) => s.trim().length > 0)
@@ -362,15 +373,36 @@ export async function verifyExpectation(
   )
   const postErrors: string[] = []
   const seenPostErrNorm = new Set<string>()
-  for (const e of [...postFeedback.errors, ...postInlineErrors, ...postAlertErrors]) {
+  const seenPostErrBare = new Set<string>()
+  for (const e of [
+    ...postObsErrors,
+    ...postFeedback.errors,
+    ...postInlineErrors,
+    ...postAlertErrors,
+  ]) {
     if (isFormLabelErrorNoise(e)) continue
     const n = normFeedbackMsg(e)
     if (!n || seenPostErrNorm.has(n)) continue
+    const bare = normFeedbackMsg(stripFieldPrefix(e))
+    // Skip bare duplicate when a field-labeled error with the identical message was already added
+    if (bare && bare === n && seenPostErrBare.has(bare)) continue
     seenPostErrNorm.add(n)
+    if (bare) seenPostErrBare.add(bare)
     postErrors.push(e)
   }
-  const newErrors = postErrors.filter((e) => !preErrorSet.has(normFeedbackMsg(e)))
-  const formattedNewError = newErrors.length > 0 ? formatSiteErrors(newErrors) : ''
+  const isNewErrCandidate = (e: string): boolean => {
+    const n = normFeedbackMsg(e)
+    if (!n || preErrorSet.has(n)) return false
+    const bare = normFeedbackMsg(stripFieldPrefix(e))
+    return !(bare && bare !== n && preErrorSet.has(bare)) && !(bare && bare === n && preErrorBareSet.has(bare))
+  }
+  const newErrors = postErrors.filter(isNewErrCandidate)
+  const newObsErrors = postObsErrors.filter(isNewErrCandidate)
+  const useFullErrorBudget = newObsErrors.length > 0 || newErrors.length > 1
+  const formattedNewError =
+    newErrors.length > 0
+      ? formatSiteErrors(newErrors, useFullErrorBudget ? 6 : 2, useFullErrorBudget ? 520 : 220)
+      : ''
 
   const capturedFeedback = ctx?.capturedFeedback ?? []
   const dangerFeedback = findNewDangerFeedback(ctx)
@@ -582,7 +614,9 @@ export async function verifyExpectation(
       const serverFailedReq =
         failedSubmissionReqs.find((r) => r.status === 0 || r.status >= 500) ||
         sameOriginFailedReqs.find((r) => r.status === 0 || r.status >= 500)
-      const validationMsg = formattedNewError || (newErrors.length > 0 ? formatSiteErrors(newErrors) : '')
+      const validationMsg =
+        formattedNewError ||
+        (newErrors.length > 0 ? formatSiteErrors(newErrors, 6, 520) : '')
       if (
         expect.kind === 'validation_error' &&
         !serverFailedReq &&
@@ -928,12 +962,22 @@ export async function verifyExpectation(
     }
   }
 
-  // Guard against silent passes when a click/Enter produced a new website error without navigating cleanly
+  // Guard against silent passes when a click/Enter produced new inline obs.errors or a website error
   if (!ctx?.isSubmission && expect.kind !== 'validation_error') {
     const triggeredSubmitOrClick = Boolean(
-      ctx?.actionSummaries?.some((s) => /\b(?:Clicked|Pressed\s+"Enter")\b/i.test(s))
+      ctx === undefined ||
+        ctx.actionType === 'click' ||
+        ctx.actionType === 'press' ||
+        isPreviewSubmitClickOrPress(ctx) ||
+        ctx.actionSummaries?.some((s) => /\b(?:Clicked|Click|Pressed\s+"Enter")\b/i.test(s))
     )
-    if (formattedNewError && triggeredSubmitOrClick && !routeChangedCleanly) {
+    if (newObsErrors.length > 0 && triggeredSubmitOrClick) {
+      const fullObsErr = formatSiteErrors(newObsErrors, 6, 520) || formattedNewError
+      met = false
+      submissionVerdictOverride = 'not_met'
+      submissionVerified = false
+      detail = `Website error: "${fullObsErr}"`
+    } else if (formattedNewError && triggeredSubmitOrClick && !routeChangedCleanly) {
       met = false
       detail = `Website error: "${formattedNewError}"`
     } else if (!met && formattedNewError && !/^Website error:/i.test(detail)) {
@@ -942,7 +986,7 @@ export async function verifyExpectation(
           ? `Website error: "${formattedNewError}"`
           : `Website error: "${formattedNewError}" (${detail})`
     } else if (!met && !formattedNewError && postErrors.length > 0 && /^UI state did not change$/i.test(detail)) {
-      const formattedActiveErr = formatSiteErrors(postErrors)
+      const formattedActiveErr = formatSiteErrors(postErrors, 6, 520)
       if (formattedActiveErr) {
         detail = `Website error: "${formattedActiveErr}" (UI state did not change)`
       }

@@ -752,6 +752,7 @@ export function evaluateRegSubmitNeedsLoginVerify(opts: {
     interactedWithPasswordField: interactedWithPasswordInTurn,
   })
   const hasInlineRegValidationErr =
+    (post.errors?.length ?? 0) > 0 ||
     post.elements.some((e) => Boolean(e.inlineError || e.constraints?.validationMessage)) ||
     postFeedback.errors.length > 0 ||
     /Blocked by native browser validation|Native browser validation triggered/i.test(
@@ -854,7 +855,8 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
   const inRegContextPost =
     isRegistrationPromptVisible(post) ||
     /regist|sign[-_]?up|join|create[-_]?account/i.test(post.pathname || '') ||
-    post.dialogs.some((d) => /regist|sign[-_]?up|join|create\s*account/i.test(d.title || ''))
+    post.dialogs.some((d) => /regist|sign[-_]?up|join|create\s*account/i.test(d.title || '')) ||
+    (vault.has('reg.password') && post.elements.some(isPasswordInputElement))
   const filledEmailInTurn = turn.executedActions.some((a) => {
     if (a.type !== 'fill') return false
     if (a.valueRef === 'secret:reg.username') return true
@@ -874,7 +876,10 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
     filledPasswordInTurn ||
     turn.executedActions.some((a) => isPasswordAction(obs, post, a)) ||
     Boolean(turn.lastFailedAction && isPasswordAction(obs, post, turn.lastFailedAction))
-  const hasAttemptedRegSubmit = auth.attemptedRegSubmit || turn.attemptedRegSubmitInTurn
+  const hasAttemptedRegSubmit =
+    auth.attemptedRegSubmit ||
+    turn.attemptedRegSubmitInTurn ||
+    Boolean(turn.submissionCtx?.isSubmission)
   const hadCredBeforeStep = inRegContextPost
     ? auth.detectRegistrationCredentialError(obs, turn.turnPreFeedback?.errors)
     : null
@@ -1022,11 +1027,18 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
                 memory.triedActionKeys.delete(key)
               }
             }
-            pendingNotes.push(
-              `Registration password was updated ([secret]) to fix Website error: "${credRes.error || postCredError.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`
-            )
+            const pwdNote =
+              credRes.adaptedSpecialCharPolicy && credRes.note
+                ? credRes.note
+                : `Registration password was updated ([secret]) to fix Website error: "${credRes.error || postCredError.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`
+            if (!pendingNotes.includes(pwdNote)) {
+              pendingNotes.push(pwdNote)
+            }
           } else if (credRes.note) {
-            pendingNotes.push(credRes.note.split(credRes.newPassword).join('[secret]'))
+            const scrubbedNote = credRes.note.split(credRes.newPassword).join('[secret]')
+            if (!pendingNotes.includes(scrubbedNote)) {
+              pendingNotes.push(scrubbedNote)
+            }
           }
         } else if (credRes.newEmail) {
           const foundEmailInput = await page

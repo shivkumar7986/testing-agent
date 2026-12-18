@@ -45,6 +45,44 @@ export {
 const PHONE_FIELD_RE = /\b(phone|mobile|tel(?:ephone)?|contact\s*(?:no|num|number))\b/i
 const LOGIN_IDENTIFIER_FIELD_RE = /\b(e-?mail|user\s*name|username|user\s*id|login(?:\s*id)?)\b/i
 
+/** Refuses `fill` on button controls or `input[type=image|submit|button|reset]` and guides the agent to use `click`. */
+async function guardButtonTargetFromFill(params: {
+  action: Extract<AgentAction, { type: 'fill' }>
+  loc: Locator
+  elInfo?: ObservedElement
+  label: string
+}): Promise<ActResult | null> {
+  const { action, loc, elInfo, label } = params
+  const isObservedButton =
+    elInfo?.role === 'button' ||
+    elInfo?.role === 'submit' ||
+    elInfo?.tag === 'button' ||
+    /\btype=(?:image|submit|button|reset)\b/i.test(elInfo?.actionHint || '')
+
+  const isDomButton = isObservedButton
+    ? true
+    : await loc
+        .evaluate((el) => {
+          const tag = el.tagName.toLowerCase()
+          const type = ((el as HTMLInputElement).type || '').toLowerCase()
+          const role = (el.getAttribute('role') || '').toLowerCase()
+          return (
+            role === 'button' ||
+            tag === 'button' ||
+            (tag === 'input' && ['image', 'submit', 'button', 'reset'].includes(type))
+          )
+        })
+        .catch(() => false)
+
+  if (!isDomButton) return null
+
+  return {
+    stale: false,
+    error: `Cannot fill "${label}" because it is a button control — use { "type": "click", "agentId": "${action.agentId}" } instead of fill.`,
+    summary: `Refused fill on button "${label}" (use click instead)`,
+  }
+}
+
 /** Refuses filling non-numeric username/email secrets into phone inputs and guides the agent to use digits. */
 async function guardPhoneFieldFromEmailSecret(params: {
   action: Extract<AgentAction, { type: 'fill' }>
@@ -442,6 +480,14 @@ async function executeAction(
           actOpts,
         })
       }
+
+      const buttonGuardErr = await guardButtonTargetFromFill({
+        action,
+        loc,
+        elInfo,
+        label,
+      })
+      if (buttonGuardErr) return buttonGuardErr
 
       const phoneGuardErr = await guardPhoneFieldFromEmailSecret({
         action,

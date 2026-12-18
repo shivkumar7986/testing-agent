@@ -23,6 +23,20 @@ const FALLBACK_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
 const FALLBACK_LOWER = 'abcdefghjkmnpqrstuvwxyz'
 const FALLBACK_DIGITS = '23456789'
 
+const COMPLIANT_HYPHEN_UNDERSCORE_SEEDS = [
+  'QaTest_8492-Az',
+  'Qp8m_3947-WxKa',
+  'Qr6v_7251-NzBt',
+] as const
+
+const COMPLIANT_ALNUM_ONLY_SEEDS = ['QaTest8492AzKp', 'Qp8m3947WxKaZr'] as const
+
+const PASSWORD_CHAR_RESTRICTION_RE =
+  /(?:only\s+[^.!?\n]*(?:hyphen|underscore|alphanumeric|letters?\s+and\s+numbers?|alpha[- ]?numeric)|(?:special\s+char(?:acter)?s?|symbols?)\s+(?:are\s+|is\s+)?(?:not\s+allowed|prohibited|forbidden|disallowed)|(?:no|without|cannot\s+contain|must\s+not\s+contain)\s+special\s+char(?:acter)?s?|space\s+not\s+allowed)/i
+
+const NON_PWD_ERROR_PREFIX_RE =
+  /^(?:user\s*name|username|company|business|address|postal|zip|phone|mobile|e-?mail)\s*:/i
+
 // --- Helpers ---
 
 // Normalizes an HTML maxLength value into a positive finite integer, ignoring browser defaults.
@@ -168,6 +182,21 @@ export function buildSyntheticRegistrationPassword(
     if (candidate !== excludePassword) return candidate
   }
   return buildRandomComplexPassword(boundedLen)
+}
+
+/** Derives a compliant `[A-Za-z0-9_-]` password when `errorText` rejects special symbols, or `null` otherwise. */
+export function deriveCompliantPassword(currentPassword: string, errorText: string): string | null {
+  const cleanErr = String(errorText || '').replace(/\s+/g, ' ').trim()
+  if (!cleanErr || !PASSWORD_CHAR_RESTRICTION_RE.test(cleanErr)) return null
+  if (NON_PWD_ERROR_PREFIX_RE.test(cleanErr) && !/\b(?:passwords?|passcodes?|pwd)\b/i.test(cleanErr)) {
+    return null
+  }
+  const requiresAlnumOnly =
+    /(?:only\s+[^.!?\n]*(?:alphanumeric|letters?\s+and\s+numbers?)|alphanumeric\s+only)/i.test(
+      cleanErr
+    ) && !/hyphen|underscore/i.test(cleanErr)
+  const pool = requiresAlnumOnly ? COMPLIANT_ALNUM_ONLY_SEEDS : COMPLIANT_HYPHEN_UNDERSCORE_SEEDS
+  return pool.find((cand) => cand !== currentPassword) ?? pool[0]
 }
 
 /** Regenerates a synthetic password when it exceeds `effectiveMaxLen` (>= 6) while preserving complexity. */

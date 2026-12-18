@@ -1592,6 +1592,18 @@ export async function runAutonomous(
         stepId,
         verifyCtx
       )
+      if (
+        lastExecutedAction?.type === 'scroll' &&
+        verify.verdict === 'not_met' &&
+        (/UI state did not change/i.test(verify.detail || '') ||
+          (obs.scroll && post.scroll && post.scroll.scrollY === obs.scroll.scrollY))
+      ) {
+        const dir = lastExecutedAction.direction === 'up' ? 'up' : 'down'
+        const scrollEdgeHint = `Already at the ${dir === 'down' ? 'bottom' : 'top'} of the page — do NOT scroll ${dir} again; inspect and click the required button/control directly.`
+        if (!pendingNotes.includes(scrollEdgeHint)) {
+          pendingNotes.push(scrollEdgeHint)
+        }
+      }
 
       const preErrorSet = new Set(
         (verifyCtx.preFeedback?.errors ?? []).map((e) => e.replace(/\s+/g, ' ').trim().toLowerCase())

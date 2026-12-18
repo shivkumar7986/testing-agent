@@ -29,8 +29,8 @@ export function normFeedbackMsg(s: string): string {
   return s.replace(/\s+/g, ' ').trim().toLowerCase()
 }
 
-/** Deduplicates and formats up to `maxItems` site error strings into a concise summary (`<= 220` chars). */
-export function formatSiteErrors(errors: string[], maxItems = 2): string {
+/** Deduplicates and formats up to `maxItems` site error strings into a concise summary (`<= maxLen` chars). */
+export function formatSiteErrors(errors: string[], maxItems = 2, maxLen = 220): string {
   const out: string[] = []
   const seen = new Set<string>()
   for (const raw of errors) {
@@ -43,8 +43,8 @@ export function formatSiteErrors(errors: string[], maxItems = 2): string {
     if (out.length >= maxItems) break
   }
   const joined = out.join('; ')
-  if (joined.length <= 220) return joined
-  return formatSiteError(out[0])
+  if (joined.length <= maxLen) return joined
+  return out.length > 1 ? joined.slice(0, maxLen - 3).replace(/[;,\s]+$/, '') + '...' : formatSiteError(out[0])
 }
 
 // --- HTTP-200 & Response Rejection Scanners ---
@@ -150,7 +150,7 @@ export async function findHttp200SubmissionRejection(
           if (el.querySelector('form')) return true
           if (
             el.querySelectorAll(
-              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea'
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea'
             ).length >= 2
           ) {
             return true
@@ -397,12 +397,17 @@ export function extractFailedReqRejection(req: TelemetryRequestEntry): string | 
 export async function collectFeedback(page: Page): Promise<PageFeedback> {
   return page
     .evaluate(() => {
-      const explicitErrorSelectors = [
+        const explicitErrorSelectors = [
         '.alert-danger',
         '.alert-error',
         '.invalid-feedback',
+        '.invalid',
         '.error-message',
         '.form-error',
+        '.field-error',
+        '.err',
+        '.validation',
+        '.help-block',
         'label.error',
         'span.error',
         'p.error',
@@ -412,6 +417,8 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
         'span.text-danger',
         'div.text-danger',
         '[class*="text-red-"]',
+        '[class*="field-error" i]',
+        '[class*="validation" i]',
         '[class*="error-text"]',
         '[id$="-error"]',
         '.Toastify__toast--error',
@@ -447,7 +454,7 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
       const positiveRe =
         /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
       const errorHintRe =
-        /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
+        /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:\d+|be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|too\s+(?:short|long)|at\s+least|at\s+most|characters?\s+long|space\s+not\s+allowed|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
       const regEmailVerifyRe =
         /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
 
@@ -471,7 +478,7 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
         if (el.querySelector('form')) return true
         if (
           el.querySelectorAll(
-            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea, [contenteditable="true"], [contenteditable="plaintext-only"]'
+            'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea, [contenteditable="true"], [contenteditable="plaintext-only"]'
           ).length >= 2
         ) {
           return true

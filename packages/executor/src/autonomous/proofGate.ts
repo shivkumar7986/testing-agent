@@ -192,6 +192,8 @@ function isEditableControl(e: ObservedElement): boolean {
   if (e.state?.enabled === false) return false
   if (e.region === 'header' || e.region === 'footer') return false
   if (e.widget === 'search') return false
+  if (e.role === 'button') return false
+  if (/\btype=(?:image|submit|button|reset)\b/i.test(e.actionHint || '')) return false
   return (
     ['textbox', 'combobox', 'spinbutton', 'checkbox', 'radio', 'file'].includes(e.role) ||
     Boolean(e.widget)

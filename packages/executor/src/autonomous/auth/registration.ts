@@ -19,7 +19,9 @@ import {
 import { emitLiveFrame, hasVaultSecret, withPausedBudget } from './session'
 import {
   DEFAULT_DUMMY_REG_PASSWORD,
+  MIN_SYNTHETIC_PASSWORD_LEN,
   buildSyntheticRegistrationPassword,
+  deriveCompliantPassword,
   fitSyntheticPasswordToMaxLength,
   resolveEffectivePasswordMaxLength,
 } from './passwordFit'
@@ -175,6 +177,47 @@ export async function handleRegistrationCredentialErrorFlow(
   const currentRegEmail = (state.regCapture.email || state.activeRegEmail || vaultRegEmail || '').trim()
 
   if (detected.field === 'password') {
+    const vaultRegPwdPre = hasVaultSecret(opts.vault, 'reg.password')
+      ? opts.vault.resolve('{{secret:reg.password}}')
+      : ''
+    const currentPwdPre = vaultRegPwdPre || state.regCapture.password || ''
+    const adaptedCompliantPwd = deriveCompliantPassword(currentPwdPre, detected.error)
+    if (adaptedCompliantPwd) {
+      const effectiveMaxLen = await resolveEffectivePasswordMaxLength(obs, page)
+      const finalPwd =
+        effectiveMaxLen !== null &&
+        effectiveMaxLen >= MIN_SYNTHETIC_PASSWORD_LEN &&
+        adaptedCompliantPwd.length > effectiveMaxLen
+          ? adaptedCompliantPwd.slice(0, effectiveMaxLen)
+          : adaptedCompliantPwd
+      state.isSyntheticRegPassword = true
+      state.staleRegPasswordToSync = ''
+      state.regCapture.password = finalPwd
+      state.regCapture.sawRegRoute = true
+      opts.vault.set('reg.password', finalPwd)
+      if (hasVaultSecret(opts.vault, 'active.password')) {
+        const activePwd = opts.vault.resolve('{{secret:active.password}}')
+        if (!currentPwdPre || activePwd === currentPwdPre) {
+          opts.vault.set('active.password', finalPwd)
+        }
+      }
+      if (hasVaultSecret(opts.vault, 'login.password')) {
+        const loginPwd = opts.vault.resolve('{{secret:login.password}}')
+        if (!currentPwdPre || loginPwd === currentPwdPre) {
+          opts.vault.set('login.password', finalPwd)
+        }
+      }
+      return {
+        handled: true,
+        field: 'password',
+        error: detected.error,
+        formattedError: detected.error,
+        newPassword: finalPwd,
+        adaptedSpecialCharPolicy: true,
+        note: 'Password policy rejects special characters (only letters, digits, hyphen, underscore allowed). Updated secret:reg.password to a compliant value — re-fill BOTH Password and Confirm Password (plus any fields cleared on reload) before submitting again.',
+      }
+    }
+
     if (!state.usedDummyRegistration && opts.hooks.onCredentialNeeded) {
       state.regState = 'prompting'
       if (page) await emitLiveFrame(page, opts.onFrame)

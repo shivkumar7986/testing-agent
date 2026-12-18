@@ -7,13 +7,18 @@ import { after, before, describe, it } from 'node:test'
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright'
 import type { ChecklistItem } from '@testing-agent/shared'
 import { SecretVault } from '../../index'
-import { buildGhostOverlayFinding, checkPreSubmitRequiredInvariant } from '../../autonomousRunner'
+import {
+  buildGhostOverlayFinding,
+  checkPreSubmitRequiredInvariant,
+  findPreviewFinalSubmitCta,
+} from '../../autonomousRunner'
 import { detectForm } from '../../standards/detectForm'
 import { act } from '../act'
 import { DOM_HELPERS_INIT_SCRIPT } from '../domHelpers'
 import { observe, serializeObservation, type Observation, type ObservedElement } from '../observe'
 import { classifyView } from '../proofGate'
 import { attachTelemetry } from '../telemetry'
+import { verifyExpectation } from '../verify'
 
 // --- Local HTTP Fixture Server ---
 
@@ -430,6 +435,61 @@ async function startFixtureServer(): Promise<FixtureServerHandle> {
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
+    if (req.method === 'GET' && url.pathname === '/images/submit-btn.png') {
+      const onePxPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+        'base64'
+      )
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      res.end(onePxPng)
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/preview-image-submit') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Preview Registration</title></head>
+<body>
+  <main>
+    <h1>Preview Registration</h1>
+    <h3>Test Corp</h3>
+    <p>qa.image@example.test · 9876543210 · Mumbai</p>
+    <form id="preview-confirm-form" method="post" action="/preview-image-submit">
+      <button type="button" id="edit-btn">Edit</button>
+      <input type="image" id="img-submit" src="/images/submit-btn.png" width="120" height="40" />
+    </form>
+  </main>
+</body>
+</html>`)
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/inline-red-errors') {
+      const withErrors = url.searchParams.get('errors') === '1'
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Register</title></head>
+<body>
+  <main>
+    <h1>Register Account</h1>
+    <form id="inline-err-form" method="post" action="/inline-red-errors?errors=1">
+      <div class="form-group">
+        <label for="pwd">Password *</label>
+        <input id="pwd" name="password" type="password" />
+        ${withErrors ? '<span style="color: rgb(220, 38, 38);">Must 6-50 characters long. Only hyphen and Underscore is allowed, space not allowed</span>' : ''}
+      </div>
+      <div class="form-group">
+        <label for="postal">Postal Code *</label>
+        <input id="postal" name="postal_code" type="text" />
+        ${withErrors ? '<div style="color: rgb(220, 38, 38);">The Postal Code field is required.</div>' : ''}
+      </div>
+      <button type="submit" id="submit-btn">Submit</button>
+    </form>
+  </main>
+</body>
+</html>`)
+      return
+    }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/register')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
       res.end(html)
@@ -953,6 +1013,121 @@ describe('Phase 2 local fixture execution safeguards', () => {
       })
       assert.equal(allowedCheck.blocked, false)
       assert.equal(freshBlockCounts.size, 0)
+    } finally {
+      await context.close()
+    }
+  })
+
+  it('5. Image Submit Button: classifies <input type="image"> as button with src stem name, blocks fill, and detects preview_confirm', async () => {
+    fixture.resetAccounts()
+    const { context, page, telemetry, vault } = await openFixturePage(
+      browser,
+      `${fixture.baseUrl}/preview-image-submit`,
+      fixture.baseUrl
+    )
+    try {
+      const obs = await observe(page, telemetry, vault)
+      const imgBtn = requireElement(
+        obs,
+        (e) => e.tag === 'input' && /\btype=image\b/i.test(e.actionHint || ''),
+        '<input type="image"> submit button'
+      )
+      assert.equal(imgBtn.role, 'button')
+      assert.equal(imgBtn.widget, undefined)
+      assert.match(imgBtn.name, /submit/i)
+      assert.equal(/test corp/i.test(imgBtn.name), false)
+      assert.equal(obs.forms.length, 0, '<input type="image"> must be excluded from editable form inputs')
+      assert.equal(obs.formState.length, 0)
+
+      const fillErrRes = await act(
+        page,
+        { type: 'fill', agentId: imgBtn.id, value: 'ignored' },
+        obs,
+        fixture.baseUrl,
+        vault
+      )
+      assert.match(fillErrRes.error || '', /use.*click.*instead/i)
+
+      const view = classifyView(obs, ['Test Corp', 'qa.image@example.test', 'Mumbai'], {
+        preEditableCount: 6,
+      })
+      assert.equal(view.kind, 'preview_confirm')
+      assert.equal(view.editableCount, 0)
+      assert.ok(view.submitCtas.some((cta) => /submit/i.test(cta)))
+      assert.equal(findPreviewFinalSubmitCta(obs.elements)?.agentId, imgBtn.id)
+    } finally {
+      await context.close()
+    }
+  })
+
+  it('6. Inline Red Validation Capture: extracts unclassed rgb(220,38,38) field errors into obs.errors and forces verifyExpectation verdict not_met', async () => {
+    fixture.resetAccounts()
+    const { context, page, telemetry, vault } = await openFixturePage(
+      browser,
+      `${fixture.baseUrl}/inline-red-errors`,
+      fixture.baseUrl
+    )
+    try {
+      const preObs = await observe(page, telemetry, vault)
+      assert.deepEqual(preObs.errors ?? [], [])
+
+      await page.goto(`${fixture.baseUrl}/inline-red-errors?errors=1`, { waitUntil: 'domcontentloaded' })
+      const postObs = await observe(page, telemetry, vault)
+      const errs = postObs.errors ?? []
+      assert.ok(
+        errs.some((e) => /Password:.*Must 6-50 characters long\. Only hyphen and Underscore is allowed, space not allowed/i.test(e)),
+        `Expected Password inline red error in obs.errors, got: ${JSON.stringify(errs)}`
+      )
+      assert.ok(
+        errs.some((e) => /Postal Code:.*The Postal Code field is required\./i.test(e)),
+        `Expected Postal Code inline red error in obs.errors, got: ${JSON.stringify(errs)}`
+      )
+
+      const submitOutcome = await verifyExpectation(
+        page,
+        { kind: 'rows_change' },
+        preObs,
+        postObs,
+        'step_025',
+        {
+          actionType: 'click',
+          isSubmission: true,
+          submitLabel: 'Submit',
+          baseOrigin: fixture.baseUrl,
+          actionSummaries: ['Clicked "Submit"'],
+          windowRequests: [
+            {
+              method: 'POST',
+              url: `${fixture.baseUrl}/inline-red-errors?errors=1`,
+              resourceType: 'document',
+              sameOrigin: true,
+              status: 200,
+              startedAt: 1,
+            },
+          ],
+        }
+      )
+      assert.equal(submitOutcome.verdict, 'not_met')
+      assert.match(submitOutcome.detail, /Must 6-50 characters long/i)
+      assert.match(submitOutcome.detail, /The Postal Code field is required/i)
+
+      const previewClickOutcome = await verifyExpectation(
+        page,
+        { kind: 'url_changes' },
+        preObs,
+        postObs,
+        'step_026',
+        {
+          actionType: 'click',
+          isSubmission: false,
+          submitLabel: 'Preview & Submit',
+          baseOrigin: fixture.baseUrl,
+          actionSummaries: ['Clicked "Preview & Submit"'],
+        }
+      )
+      assert.equal(previewClickOutcome.verdict, 'not_met')
+      assert.match(previewClickOutcome.detail, /Must 6-50 characters long/i)
+      assert.match(previewClickOutcome.detail, /The Postal Code field is required/i)
     } finally {
       await context.close()
     }

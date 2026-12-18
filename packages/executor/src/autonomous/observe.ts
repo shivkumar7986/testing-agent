@@ -299,6 +299,17 @@ export async function observe(
 
   const telemetrySnap = telemetry.drain()
   const mergedAlerts = [...mainRaw.alerts, ...telemetrySnap.dialogMessages].slice(0, 12)
+  const mergedErrors: string[] = []
+  const seenObsErrKeys = new Set<string>()
+  for (const rawErr of mainRaw.errors ?? []) {
+    const clean = (vault ? vault.scrub(rawErr) : rawErr).replace(/\s+/g, ' ').trim()
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seenObsErrKeys.has(key)) continue
+    seenObsErrKeys.add(key)
+    mergedErrors.push(clean)
+    if (mergedErrors.length >= 20) break
+  }
   const h = (s: string) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 8)
   // Full UI fingerprint detects any visible state change; structuralFp tracks route/dialog/form/table shape
   const fpSource = JSON.stringify({
@@ -322,6 +333,7 @@ export async function observe(
         )}`
       : '',
     alerts: h(mergedAlerts.join('~')),
+    errors: h(mergedErrors.join('~')),
     els: allElements
       .map((e) =>
         e.inCarousel
@@ -396,6 +408,10 @@ export async function observe(
       pushHint(inv.reason)
     }
   }
+  for (const err of mergedErrors) {
+    if (visibleValidationHints.length >= 3) break
+    pushHint(err)
+  }
   for (const alert of mergedAlerts) {
     if (visibleValidationHints.length >= 3) break
     pushHint(alert)
@@ -423,6 +439,7 @@ export async function observe(
     dialogs,
     hasFloatingPopup: mainRaw.hasFloatingPopup,
     alerts: mergedAlerts,
+    errors: mergedErrors,
     forms: mainRaw.forms,
     ...(mainRaw.emptySections?.length ? { emptySections: mainRaw.emptySections } : {}),
     ...(mainRaw.layoutIssues?.length ? { layoutIssues: mainRaw.layoutIssues } : {}),

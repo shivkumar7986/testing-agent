@@ -20,7 +20,7 @@ export const EDIT_PROFILE_BTN_RE =
 
 /** Returns true if an `ObservedElement` represents a clickable button, link, menuitem, or submit control. */
 export function isClickableObservedElement(e: ObservedElement): boolean {
-  if (/\btype=submit\b/i.test(e.actionHint || '')) return true
+  if (/\btype=(?:submit|image)\b/i.test(e.actionHint || '')) return true
   if (e.widget) return false
   const role = (e.role || '').toLowerCase()
   if (['button', 'submit', 'link', 'generic', 'menuitem', 'div', 'span'].includes(role)) {
@@ -181,6 +181,7 @@ export function serializeObservation(
         .join(', ')
       : 'none'
     }${obs.hasFloatingPopup ? ' · OPEN_POPUP=yes' : ''} · ALERTS: ${obs.alerts.map(esc).join(' | ') || 'none'}`,
+    ...(obs.errors?.length ? [`FORM_ERRORS: ${obs.errors.map(esc).join(' | ')}`] : []),
     ...(obs.capturedFeedback?.length
       ? [
           `CAPTURED_UI_FEEDBACK: ${obs.capturedFeedback

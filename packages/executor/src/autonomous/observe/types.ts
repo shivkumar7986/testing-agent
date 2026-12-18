@@ -206,6 +206,7 @@ export interface Observation {
   dialogs: Array<{ title: string; body?: string; closeId?: string; confirmId?: string; confirmLabel?: string }>
   hasFloatingPopup: boolean
   alerts: string[]
+  errors?: string[]
   capturedFeedback?: CapturedFeedbackEvent[]
   forms: ObservedFormSummary[]
   emptySections?: EmptySectionGap[]
@@ -251,6 +252,7 @@ export interface FrameScanResult {
   dialogs: Array<{ title: string; body?: string; closeId?: string; confirmId?: string; confirmLabel?: string }>
   hasFloatingPopup: boolean
   alerts: string[]
+  errors?: string[]
   forms: ObservedFormSummary[]
   emptySections: EmptySectionGap[]
   layoutIssues: LayoutIssue[]

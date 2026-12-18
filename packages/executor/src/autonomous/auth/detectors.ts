@@ -12,14 +12,17 @@ export const INVALID_EMAIL_ERROR_RE =
   /(?:e-?mail(?:\s+address)?)[^.!?;\n]{0,30}\b(?:invalid|not\s+valid|malformed|format)\b|\b(?:invalid|enter\s+a\s+valid)\s+e-?mail\b/i
 
 export const PASSWORD_POLICY_ERROR_RE =
-  /(?:password|passcode|pwd).*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:minimum(?:\s+of)?|at\s+least)\s+\d+\s+char/i
+  /(?:password|passcode|pwd).*(?:minimum|min|at\s+least|must\s+(?:\d+|have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|only\s+[^.!?\n]*(?:hyphen|underscore|alphanumeric|letters?\s+and\s+numbers?)|not\s+allowed|match|invalid)|(?:minimum(?:\s+of)?|at\s+least)\s+\d+\s+char/i
 
 const EXPLICIT_PASSWORD_TERM_RE = /\b(?:passwords?|passcodes?|pwd)\b/i
 
 const EXPLICIT_PASSWORD_POLICY_RE =
-  /\b(?:passwords?|passcodes?|pwd)\b.*(?:minimum|min|at\s+least|must\s+(?:have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|match|invalid)|(?:weak|too\s+short|invalid)\s+(?:passwords?|passcodes?|pwd)\b/i
+  /\b(?:passwords?|passcodes?|pwd)\b.*(?:minimum|min|at\s+least|must\s+(?:\d+|have|contain|be|include)|too\s+short|weak|character|uppercase|lowercase|number|digit|special|symbol|only\s+[^.!?\n]*(?:hyphen|underscore|alphanumeric|letters?\s+and\s+numbers?)|not\s+allowed|match|invalid)|(?:weak|too\s+short|invalid)\s+(?:passwords?|passcodes?|pwd)\b/i
 
 const GENERIC_MIN_LENGTH_ERROR_RE = /(?:minimum(?:\s+of)?|at\s+least)\s+\d+\s+char/i
+
+const PASSWORD_CHAR_POLICY_RE =
+  /(?:only\s+[^.!?\n]*(?:hyphen|underscore|alphanumeric|letters?\s+and\s+numbers?)|(?:special\s+char(?:acter)?s?|symbols?)\s+(?:are\s+|is\s+)?not\s+allowed|space\s+not\s+allowed)/i
 
 const NON_PASSWORD_FIELD_RE =
   /\b(?:description|about\s+me|bio|summary|comments?|messages?|address(?:es)?|titles?|user\s*name|username|names?|phone|mobile|pin(?:\s*code)?|zip(?:\s*code)?|company|experience|resume|files?)\b/i
@@ -154,8 +157,8 @@ export function isPasswordPolicyRejection(
     return true
   }
 
-  // Generic length errors ("at least N characters") require an active visible password input on screen
-  if (GENERIC_MIN_LENGTH_ERROR_RE.test(text)) {
+  // Generic length or char-restriction errors require an active visible password input on screen
+  if (GENERIC_MIN_LENGTH_ERROR_RE.test(text) || (!context.fromNonPasswordElement && PASSWORD_CHAR_POLICY_RE.test(text))) {
     return hasVisiblePassword
   }
 
@@ -244,6 +247,7 @@ function collectRegistrationErrorCandidates(
   }
 
   pushPageLevel(siteErrors)
+  pushPageLevel(obs.errors)
   for (const e of obs.elements) {
     const nonPwdControl = !isPasswordInputElement(e)
     if (e.inlineError) {
@@ -329,6 +333,7 @@ export function extractVisibleFieldValidationError(
 ): string | null {
   const directCandidates: string[] = []
   if (siteErrors?.length) directCandidates.push(...siteErrors)
+  if (obs.errors?.length) directCandidates.push(...obs.errors)
   for (const e of obs.elements) {
     if (e.inlineError) directCandidates.push(e.inlineError)
     if (e.constraints?.validationMessage) directCandidates.push(e.constraints.validationMessage)
@@ -381,7 +386,9 @@ export function extractPostRegLoginFailureError(post: Observation, siteErrors?: 
     .map((e) => e.inlineError || e.constraints?.validationMessage || '')
     .find((m) => Boolean(m && authErrRe.test(m)))
   const matchedAlert = post.alerts.find((a) => authErrRe.test(a))
-  const matchedHint = (post.visibleValidationHints ?? []).find((h) => authErrRe.test(h))
+  const matchedHint = ([...(post.errors ?? []), ...(post.visibleValidationHints ?? [])]).find((h) =>
+    authErrRe.test(h)
+  )
   return formatSiteError(
     (matchedSiteErr || matchedInlineErr || matchedAlert || matchedHint || '').trim()
   )
@@ -403,7 +410,9 @@ export function extractLoginFailureError(
     .map((e) => e.inlineError || e.constraints?.validationMessage || '')
     .find(isAuthCandidate)
   const matchedAlert = post.alerts.find(isAuthCandidate)
-  const matchedHint = (post.visibleValidationHints ?? []).find(isAuthCandidate)
+  const matchedHint = ([...(post.errors ?? []), ...(post.visibleValidationHints ?? [])]).find(
+    isAuthCandidate
+  )
   const rawVerifyDetail = verifyDetail || ''
   const unwrappedVerifyMatch = rawVerifyDetail.match(/^Website error:\s*"([^"]+)"/i)
   const verifyCandidate = unwrappedVerifyMatch ? unwrappedVerifyMatch[1] : rawVerifyDetail
