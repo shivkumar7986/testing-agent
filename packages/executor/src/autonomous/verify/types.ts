@@ -2,7 +2,7 @@
 // Edit this file when updating VerifyContext/VerifyOutcome shapes or feedback classification patterns.
 import type { Finding } from '@testing-agent/shared'
 import type { CapturedFeedbackEvent } from '../feedbackCollector'
-import type { ViewSnapshot } from '../proofGate'
+import type { ProofActionType, ViewSnapshot } from '../proofGate'
 import type { TelemetryRequestEntry } from '../telemetry'
 
 // --- Types ---
@@ -35,6 +35,7 @@ export interface VerifyContext {
   stillLoading?: boolean
   waitedMs?: number
   submitLabel?: string
+  actionType?: ProofActionType
   baseOrigin?: string
   postView?: ViewSnapshot
   windowRequests?: TelemetryRequestEntry[]

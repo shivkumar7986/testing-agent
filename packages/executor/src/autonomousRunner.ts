@@ -47,6 +47,7 @@ import {
 import {
   captureMaskedVisionJpeg,
   captureViewportVisionJpeg,
+  FORWARD_SUBMIT_BTN_RE,
   isClickableObservedElement,
   observe,
   serializeObservation,
@@ -54,6 +55,7 @@ import {
 } from './autonomous/observe'
 import { ActionPolicy } from './autonomous/policy'
 import {
+  classifyRole,
   classifyView,
   getViewHash,
   makePassGate,
@@ -96,9 +98,12 @@ import {
   buildModelFindings,
   buildRecordedStep,
   clearUploadTriedKeys,
+  filterPrematureRegistrationFindings,
   gotoWithFallback,
   normalizeRoutePath,
   normOrigin,
+  PREMATURE_REG_SUBMIT_NUDGE,
+  resolveNavigationPath,
   safeObserve,
   summarizePlannedActions,
   unlockCredentialRetryKeys,
@@ -151,7 +156,12 @@ export type {
   LaunchedSession,
 } from './runner/types'
 export { hasNonAuthPrimaryGoal, isAuthPrerequisiteSubmitStep } from './runner/authPrerequisiteGuard'
-export { buildGhostOverlayFinding } from './runner/helpers'
+export {
+  buildGhostOverlayFinding,
+  filterPrematureRegistrationFindings,
+  PREMATURE_REG_SUBMIT_NUDGE,
+  resolveNavigationPath,
+} from './runner/helpers'
 export {
   checkPreSubmitRequiredInvariant,
   PRE_SUBMIT_BLOCK_CAP_PER_FORM,
@@ -434,6 +444,10 @@ export async function runAutonomous(
   const isRegistrationGoal = /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+)?account|join)\b/i.test(
     opts.config.goal
   )
+  const effectiveStartPath =
+    opts.scope.startPath && opts.scope.startPath.includes('?')
+      ? opts.scope.startPath
+      : opts.startUrl
 
   let latestObs: Observation | undefined
   const saveStorageStateNow = async () => {
@@ -863,7 +877,11 @@ export async function runAutonomous(
           ),
           findings: [],
         }
-        const finishModelFindings = buildModelFindings(finishDecision, post, stepId, opts.vault)
+        const rawFinishModelFindings = buildModelFindings(finishDecision, post, stepId, opts.vault)
+        const { kept: finishModelFindings } = filterPrematureRegistrationFindings(
+          rawFinishModelFindings,
+          state.ledger.hasConfirmedSubmit()
+        )
         await emitUniqueFindings(finishModelFindings)
         state.stepOutcomeById.set(stepId, {
           verdict: verify.verdict,
@@ -1053,6 +1071,15 @@ export async function runAutonomous(
         if (guardRes.blocked) break
 
         action = guardRes.action
+        if (action.type === 'navigate') {
+          const resolvedNavPath = resolveNavigationPath(action.path, effectiveStartPath)
+          if (resolvedNavPath !== action.path) {
+            pendingNotes.push(
+              `Preserved startPath query token on navigate: "${action.path}" -> "${resolvedNavPath}".`
+            )
+            action = { ...action, path: resolvedNavPath }
+          }
+        }
         const {
           targetId,
           targetEl,
@@ -1453,13 +1480,55 @@ export async function runAutonomous(
         ...Array.from(state.submittedEntityValues),
       ]
       state.ledger.collectEnteredValues(obs, ledgerEnteredValues)
+      const ranOnlyStandardChecks =
+        turn.ranStandardChecksCount > 0 &&
+        (turn.executedActions.length === 0 ||
+          turn.executedActions.every((a) => a.type === 'standardChecks'))
+      const lastExecutedAction =
+        turn.executedActions.length > 0
+          ? turn.executedActions[turn.executedActions.length - 1]
+          : undefined
+      const stepActionType = ranOnlyStandardChecks
+        ? 'standardChecks'
+        : lastExecutedAction
+          ? toProofActionType(lastExecutedAction.type)
+          : 'other'
+      const lastTargetId =
+        lastExecutedAction && 'agentId' in lastExecutedAction ? lastExecutedAction.agentId : undefined
+      const lastTargetEl = lastTargetId ? obs.elements.find((e) => e.id === lastTargetId) : undefined
+      const stepLabel = lastTargetEl?.name || turn.submissionCtx?.submitLabel || ''
+      const stepPressedEnter = Boolean(
+        lastExecutedAction?.type === 'press' && lastExecutedAction.key.toLowerCase() === 'enter'
+      )
+      const stepIsCloseTarget = Boolean(
+        (lastTargetId && obs.dialogs.some((d) => d.closeId === lastTargetId)) ||
+          (lastTargetEl?.iconName && /^(?:close|times|x|x-mark|xmark)$/i.test(lastTargetEl.iconName))
+      )
       const preView = classifyView(obs, state.ledger.getEnteredValues())
+      const stepRole = classifyRole({
+        actionType: stepActionType,
+        label: stepLabel,
+        pressedEnter: stepPressedEnter,
+        isCloseTarget: stepIsCloseTarget,
+        pre: obs,
+        post,
+        preEditableCount: preView.editableCount,
+      })
       const postView = classifyView(post, state.ledger.getEnteredValues(), {
         preEditableCount: preView.editableCount,
         prevViewKind: state.ledger.latestView?.kind,
+        prevPathname: state.ledger.latestView?.pathname,
+        actionType: stepActionType,
+        actionLabel: stepLabel,
+        actionRole: stepRole,
+        isCloseDialog: stepRole === 'close_dialog',
       })
       const verifyCtx: VerifyContext = {
         ...(turn.submissionCtx || {}),
+        actionType: stepActionType,
+        submitLabel:
+          turn.submissionCtx?.submitLabel ||
+          (stepActionType === 'click' || stepActionType === 'press' ? lastTargetEl?.name : undefined),
         isDestructiveItem: Boolean(
           activeChecklistItem &&
             (activeChecklistItem.risk === 'destructive' ||
@@ -1496,22 +1565,6 @@ export async function runAutonomous(
         verifyCtx
       )
 
-      const ranOnlyStandardChecks =
-        turn.ranStandardChecksCount > 0 &&
-        (turn.executedActions.length === 0 ||
-          turn.executedActions.every((a) => a.type === 'standardChecks'))
-      const lastExecutedAction =
-        turn.executedActions.length > 0
-          ? turn.executedActions[turn.executedActions.length - 1]
-          : undefined
-      const stepActionType = ranOnlyStandardChecks
-        ? 'standardChecks'
-        : lastExecutedAction
-          ? toProofActionType(lastExecutedAction.type)
-          : 'other'
-      const lastTargetId =
-        lastExecutedAction && 'agentId' in lastExecutedAction ? lastExecutedAction.agentId : undefined
-      const lastTargetEl = lastTargetId ? obs.elements.find((e) => e.id === lastTargetId) : undefined
       const preErrorSet = new Set(
         (verifyCtx.preFeedback?.errors ?? []).map((e) => e.replace(/\s+/g, ' ').trim().toLowerCase())
       )
@@ -1525,14 +1578,9 @@ export async function runAutonomous(
         preView,
         postView,
         actionType: stepActionType,
-        label: lastTargetEl?.name || turn.submissionCtx?.submitLabel || '',
-        pressedEnter: Boolean(
-          lastExecutedAction?.type === 'press' && lastExecutedAction.key.toLowerCase() === 'enter'
-        ),
-        isCloseTarget: Boolean(
-          (lastTargetId && obs.dialogs.some((d) => d.closeId === lastTargetId)) ||
-            (lastTargetEl?.iconName && /^(?:close|times|x|x-mark|xmark)$/i.test(lastTargetEl.iconName))
-        ),
+        label: stepLabel,
+        pressedEnter: stepPressedEnter,
+        isCloseTarget: stepIsCloseTarget,
         verdict: verify.verdict,
         requests: windowRequests,
         feedback: capturedFeedback,
@@ -1563,17 +1611,38 @@ export async function runAutonomous(
         pendingNotes,
       })
 
-      if ((turn.clickedPreviewInTurn && (verify.verdict === 'met' || verify.intermediate)) || verify.intermediate) {
-        const hasPostFinalSubmit = post.elements.some(
-          (e) =>
-            isClickableObservedElement(e) &&
-            /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
-        )
-        pendingNotes.push(
-          hasPostFinalSubmit
-            ? 'Preview screen is open — the form is NOT submitted yet. Click the final "Register" / "Submit" button now (do NOT click "Preview" again and do NOT call done yet).'
-            : 'Preview screen is open — the form is NOT submitted yet. Scroll down to find and click the final "Register" / "Submit" button (do NOT click "Preview" again and do NOT call done yet).'
-        )
+      if (
+        verify.intermediate === true ||
+        postView.kind === 'preview_confirm' ||
+        (turn.clickedPreviewInTurn && verify.verdict === 'met')
+      ) {
+        const isMainSubmitCandidate = (e: Observation['elements'][number]) =>
+          e.state.enabled !== false &&
+          e.region !== 'header' &&
+          e.region !== 'footer' &&
+          e.region !== 'sidebar' &&
+          !e.rowContext &&
+          isClickableObservedElement(e)
+        const finalSubmitEl =
+          post.elements.find(
+            (e) => isMainSubmitCandidate(e) && FORWARD_SUBMIT_BTN_RE.test((e.name || '').trim())
+          ) ||
+          post.elements.find(
+            (e) =>
+              isMainSubmitCandidate(e) &&
+              /\b(?:submit|register|confirm|complete(?:\s+registration)?|create\s+(?:an?\s+|your\s+)?account|finish|save|apply|proceed|continue|next)\b/i.test(
+                (e.name || '').trim()
+              ) &&
+              !/\b(?:preview|edit|back|modify|cancel|close|previous|sign\s*in|log\s*in|log\s*out|sign\s*out)\b/i.test(
+                (e.name || '').trim()
+              )
+          )
+        const previewNudge = finalSubmitEl
+          ? `PREVIEW SCREEN ACTIVE — form is NOT submitted yet! Do NOT click "Sign in" and do NOT mark registration passed. Scroll to and click the final "${finalSubmitEl.name.trim()}" button [${finalSubmitEl.id}] to complete submission.`
+          : 'PREVIEW SCREEN ACTIVE — form is NOT submitted yet! Do NOT click "Sign in" and do NOT mark registration passed. Scroll down to find and click the final "SUBMIT" / "Register" button to complete submission.'
+        if (!pendingNotes.some((n) => n.startsWith('PREVIEW SCREEN ACTIVE —'))) {
+          pendingNotes.unshift(previewNudge)
+        }
       }
 
       // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
@@ -1666,6 +1735,7 @@ export async function runAutonomous(
         regSubmitNeedsLoginVerify,
         isAuthenticated: auth.isVerifiedAuthenticated,
         memory,
+        ledger: state.ledger,
       })
 
       if (
@@ -1831,7 +1901,15 @@ export async function runAutonomous(
         verify.detail = `Website error: "${postVisibleValidationErr}"`
       }
 
-      const modelFindings = buildModelFindings(decision, post, stepId, opts.vault)
+      const rawModelFindings = buildModelFindings(decision, post, stepId, opts.vault)
+      const { kept: modelFindings, blockedCount: blockedPrematureRegFindings } =
+        filterPrematureRegistrationFindings(rawModelFindings, state.ledger.hasConfirmedSubmit())
+      if (
+        blockedPrematureRegFindings > 0 &&
+        !pendingNotes.includes(PREMATURE_REG_SUBMIT_NUDGE)
+      ) {
+        pendingNotes.push(PREMATURE_REG_SUBMIT_NUDGE)
+      }
       await emitUniqueFindings([...turn.stdFindings, ...verify.findings, ...modelFindings])
 
       const isInternalStep = turn.executedActions.length === 0

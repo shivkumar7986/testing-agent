@@ -140,7 +140,8 @@ const SIGN_IN_TRIGGER_RE =
 
 const LOGOUT_TRIGGER_RE = /\b(log\s*out|sign\s*out|logout|signout)\b/i
 
-const BACK_EDIT_CTA_RE = /\b(edit|back|modify|previous|revise|change)\b/i
+const BACK_EDIT_CTA_RE =
+  /^\s*(?:edit(?:\s+(?:details|profile|info|information))?|go\s+back|back|modify|previous|revise|change)\s*$/i
 
 const CLOSE_DIALOG_LABEL_RE = /^(?:close|cancel|dismiss|×|✕|x)$/i
 
@@ -151,6 +152,8 @@ const FORWARD_CTA_RE =
   /\b(submit|register|sign[\s-]*up|create\s+(?:an?\s+|your\s+)?account|complete(?:\s+registration)?|confirm|finish|preview|next|continue|proceed|save|apply|send)\b/i
 
 const NON_FORWARD_CTA_RE = /\b(edit|back|modify|cancel|close|previous|log\s*out|sign\s*out)\b/i
+
+const PREVIEW_CLICK_RE = /\bpreview\b/i
 
 const LOGIN_LABEL_ONLY_RE = /\b(log\s*in|sign\s*in|login)\b/i
 
@@ -256,8 +259,13 @@ function collectSubmitCtas(obs: Observation): string[] {
     if (e.region === 'header' || e.region === 'footer' || e.region === 'sidebar') continue
     if (!isClickableObservedElement(e)) continue
     const name = normText(e.name || '')
-    if (!name) continue
-    if (FORWARD_SUBMIT_BTN_RE.test(name) || TERMINAL_SUBMIT_CTA_RE.test(name)) {
+    if (!name || PREVIEW_CLICK_RE.test(name)) continue
+    if (NON_FORWARD_CTA_RE.test(name) || LOGIN_LABEL_ONLY_RE.test(name)) continue
+    if (
+      FORWARD_SUBMIT_BTN_RE.test(name) ||
+      TERMINAL_SUBMIT_CTA_RE.test(name) ||
+      FORWARD_CTA_RE.test(name)
+    ) {
       ctas.push(name)
     }
   }
@@ -347,11 +355,22 @@ export function toProofActionType(actionType?: string): ProofActionType {
   }
 }
 
+/** Options controlling view transition classification across steps. */
+export interface ClassifyViewOptions {
+  preEditableCount?: number
+  prevViewKind?: ViewKind
+  prevPathname?: string
+  actionType?: ProofActionType
+  actionLabel?: string
+  actionRole?: ActionRole
+  isCloseDialog?: boolean
+}
+
 /** Classifies the observed DOM into a normalized `ViewSnapshot` with a stable `viewHash`. */
 export function classifyView(
   obs: Observation,
   enteredValues: string[] = [],
-  opts?: { preEditableCount?: number; prevViewKind?: ViewKind }
+  opts?: ClassifyViewOptions
 ): ViewSnapshot {
   const pathname = (obs.pathname || '/').split('?')[0] || '/'
   const unauthTrigger = hasUnauthHeaderTrigger(obs)
@@ -377,28 +396,70 @@ export function classifyView(
     echoRatio = matched / distinctEntered.length
   }
 
-  const hasBackCta = obs.elements.some(
-    (e) =>
-      e.state?.enabled !== false &&
-      e.region !== 'header' &&
-      e.region !== 'footer' &&
-      isClickableObservedElement(e) &&
-      BACK_EDIT_CTA_RE.test(e.name || '')
-  )
-  const editableDroppedSharply =
-    opts?.preEditableCount !== undefined &&
-    opts.preEditableCount >= 2 &&
-    opts.preEditableCount - editableCount >= 2 &&
-    editableCount <= Math.floor(opts.preEditableCount * 0.5)
+  const hasBackCta = obs.elements.some((e) => {
+    if (
+      e.state?.enabled === false ||
+      e.region === 'header' ||
+      e.region === 'footer' ||
+      !isClickableObservedElement(e)
+    ) {
+      return false
+    }
+    const cleanName = normText(e.name || '')
+    return !/\btop\b/i.test(cleanName) && BACK_EDIT_CTA_RE.test(cleanName)
+  })
+  const preEditable = opts?.preEditableCount
+  const droppedBy60Pct =
+    preEditable !== undefined &&
+    preEditable >= 2 &&
+    preEditable - editableCount >= 2 &&
+    editableCount <= Math.floor(preEditable * 0.4)
+  const droppedToQuarterOrCap =
+    preEditable !== undefined &&
+    preEditable >= 2 &&
+    editableCount <= Math.max(2, Math.floor(preEditable * 0.25))
   const stayedOnPreviewNoInputs = opts?.prevViewKind === 'preview_confirm' && editableCount === 0
+  // Preview requires form inputs to have genuinely disappeared, not merely a page "back top" anchor.
+  const sharpEditableDrop =
+    preEditable !== undefined &&
+    ((preEditable >= 4 && editableCount <= Math.max(2, Math.floor(preEditable * 0.25))) ||
+      (obs.forms.length === 0 && preEditable >= 3 && editableCount <= 2))
+  const formsDisappeared =
+    preEditable !== undefined
+      ? sharpEditableDrop
+      : obs.forms.length === 0 && editableCount === 0 && (hasBackCta || stayedOnPreviewNoInputs)
+  const activeMultiFieldFormBlocked =
+    editableCount >= 4 && !(droppedToQuarterOrCap && droppedBy60Pct)
 
-  const isPreviewConfirm =
-    distinctEntered.length >= 3 &&
-    echoRatio >= 0.5 &&
-    submitCtas.length > 0 &&
-    (hasBackCta || editableDroppedSharply || stayedOnPreviewNoInputs)
+  const actionLabel = normText(opts?.actionLabel || '')
+  const isPreviewClick =
+    PREVIEW_CLICK_RE.test(actionLabel) && !/\b(close|cancel|dismiss)\b/i.test(actionLabel)
+  const echoOrPreviewMatched =
+    (distinctEntered.length >= 3 && echoRatio >= 0.5) ||
+    (isPreviewClick && (echoRatio > 0 || hasBackCta))
 
   const isAuthDialog = isLoginPrompt(obs)
+  const samePathname = !opts?.prevPathname || opts.prevPathname.split('?')[0] === pathname
+  const isScrollOrCloseDialog =
+    opts?.actionType === 'scroll' ||
+    (opts?.actionType as string) === 'close_dialog' ||
+    opts?.actionRole === 'close_dialog' ||
+    Boolean(opts?.isCloseDialog)
+  const stickyPreviewConfirm =
+    !isAuthDialog &&
+    opts?.prevViewKind === 'preview_confirm' &&
+    isScrollOrCloseDialog &&
+    samePathname &&
+    obs.forms.length === 0 &&
+    editableCount <= 2 &&
+    submitCtas.length > 0
+
+  const isPreviewConfirm =
+    stickyPreviewConfirm ||
+    (!activeMultiFieldFormBlocked &&
+      submitCtas.length > 0 &&
+      formsDisappeared &&
+      echoOrPreviewMatched)
 
   let kind: ViewKind = 'other'
   if (isPreviewConfirm) {
@@ -605,13 +666,6 @@ export class EvidenceLedger {
     this.collectEnteredValues(input.pre, input.enteredValues ?? [])
     const preView =
       input.preView ?? classifyView(input.pre, this.enteredValues)
-    const postView =
-      input.postView ??
-      classifyView(input.post, this.enteredValues, {
-        preEditableCount: preView.editableCount,
-        prevViewKind: this.latestView?.kind,
-      })
-
     const role = classifyRole({
       actionType: input.actionType,
       label: input.label,
@@ -621,6 +675,17 @@ export class EvidenceLedger {
       post: input.post,
       preEditableCount: preView.editableCount,
     })
+    const postView =
+      input.postView ??
+      classifyView(input.post, this.enteredValues, {
+        preEditableCount: preView.editableCount,
+        prevViewKind: this.latestView?.kind,
+        prevPathname: this.latestView?.pathname,
+        actionType: input.actionType,
+        actionLabel: input.label,
+        actionRole: role,
+        isCloseDialog: role === 'close_dialog',
+      })
 
     // Strictly keep 'info' feedback neutral: never map 'info' to danger or success
     const capturedDanger = (input.feedback ?? [])

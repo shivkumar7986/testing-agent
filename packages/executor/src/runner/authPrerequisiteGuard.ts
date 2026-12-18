@@ -13,6 +13,7 @@ import {
   isRegistrationPromptVisible,
 } from '../autonomous/authController'
 import type { Observation } from '../autonomous/observe'
+import type { EvidenceLedger } from '../autonomous/proofGate'
 import type { VerifyOutcome } from '../autonomous/verify'
 import type { RunnerLoopState } from './types'
 
@@ -49,8 +50,13 @@ const AUTH_SUBMIT_EXCLUDE_RE =
 const NON_AUTH_WORKFLOW_TERM_RE =
   /\b(?:appl(?:y|ying|ied|ication)s?|check[\s-]*out|orders?|ordering|purchas(?:e|es|ing)|book(?:s|ing|ings)?|comments?|commenting|posts?(?!\s*[-–]\s*(?:log[\s-]*in|sign[\s-]*in|sign[\s-]*up|regist\w*|auth))|posting|publish(?:es|ing)?|inquir(?:y|ies)|contact(?:s|ing)?|messages?|messaging|profiles?|resumes?|uploads?|uploading|delet(?:e|es|ing|ion)|edit(?:s|ing)?|updat(?:e|es|ing)|search(?:es|ing)?|carts?)\b/i
 
+const NON_AUTH_MUTATING_WORKFLOW_RE =
+  /\b(?:appl(?:y|ying|ied|ication)s?|check[\s-]*out|orders?|ordering|purchas(?:e|es|ing)|book(?:s|ing|ings)?|comments?|commenting|posts?(?!\s*[-–]\s*(?:log[\s-]*in|sign[\s-]*in|sign[\s-]*up|regist\w*|auth))|posting|publish(?:es|ing)?|inquir(?:y|ies)|contact(?:s|ing)?|messages?|messaging|resumes?|delet(?:e|es|ing|ion)|carts?)\b/i
+
 const PURE_AUTH_OR_REG_RE =
   /\b(?:regist\w*|sign[\s-]*up|create\s+(?:an?\s+|your\s+|my\s+)?account|log[\s-]*in|sign[\s-]*in|authenticat\w*)\b/i
+
+const LOGIN_SUBMIT_LABEL_RE = /\b(?:log[\s-]*in|sign[\s-]*in)\b/i
 
 const CLICK_SUMMARY_LABEL_RE = /^Click\s+"([^"]+)"/i
 
@@ -241,6 +247,30 @@ export function isPureAuthOrRegChecklistItem(item: ChecklistItem): boolean {
   return PURE_AUTH_OR_REG_RE.test(itemText) && !NON_AUTH_WORKFLOW_TERM_RE.test(itemText)
 }
 
+// Form validation, auth, and registration items are never downstream non-auth target workflows.
+function isRegistrationOrValidationItem(item: ChecklistItem): boolean {
+  const kind = inferItemKind(item)
+  if (kind === 'form_validation' || kind === 'auth') return true
+  const itemText = `${item.title || ''} ${(item.scenarios || []).join(' ')}`
+  return (
+    /\b(?:regist\w*|sign[\s-]*up|create\s+(?:an?\s+|your\s+|my\s+)?account|join)\b/i.test(itemText) &&
+    !NON_AUTH_MUTATING_WORKFLOW_RE.test(itemText)
+  )
+}
+
+// Returns true when scope has a separate mutating non-auth/non-registration target workflow.
+function hasMutatingNonAuthTargetInScope(scope: TestScope, goal: string): boolean {
+  return scope.items.some((item) => {
+    if (isRegistrationOrValidationItem(item)) return false
+    const kind = inferItemKind(item)
+    return (
+      kind === 'form_submit' ||
+      kind === 'destructive' ||
+      (item.risk === 'mutating' && hasNonAuthPrimaryGoal(goal, item))
+    )
+  })
+}
+
 // Checks whether another open non-auth target workflow item still remains in scope besides `excludeItemId`.
 function hasOtherOpenNonAuthTargetItem(
   scope: TestScope,
@@ -295,6 +325,7 @@ export function planAuthPrerequisiteGuard(opts: {
   regSubmitNeedsLoginVerify: boolean
   isAuthenticated: boolean
   memory: RunMemory
+  ledger?: Pick<EvidenceLedger, 'hasConfirmedSubmit'>
 }): AuthPrerequisiteGuardPlan {
   const {
     goal,
@@ -309,6 +340,7 @@ export function planAuthPrerequisiteGuard(opts: {
     regSubmitNeedsLoginVerify,
     isAuthenticated,
     memory,
+    ledger,
   } = opts
 
   const noop: AuthPrerequisiteGuardPlan = {
@@ -329,9 +361,10 @@ export function planAuthPrerequisiteGuard(opts: {
   })
   if (!isAuthStep) return noop
 
-  const activeItem = decision.checklistItemId ? memory.item(decision.checklistItemId) : undefined
+  if (!hasMutatingNonAuthTargetInScope(memory.scope, goal)) return noop
+
   const hasNonAuthTarget =
-    hasNonAuthPrimaryGoal(goal, activeItem) ||
+    hasNonAuthPrimaryGoal(goal, decision.checklistItemId ? memory.item(decision.checklistItemId) : undefined) ||
     hasNonAuthPrimaryGoal(goal) ||
     decision.itemUpdates.some(
       (u) => u.status === 'passed' && hasNonAuthPrimaryGoal(goal, memory.item(u.itemId))
@@ -346,6 +379,22 @@ export function planAuthPrerequisiteGuard(opts: {
     isAuthenticated,
     hasCompletedLogin: memory.hasCompletedLogin,
   })
+  // Never stamp prerequisite-completed notes before auth/registration actually progressed.
+  if (!authProgressed) return noop
+
+  const isLoginPrerequisiteClick = executedActions.some((a, idx) => {
+    if (a.type !== 'click') return false
+    const { label } = resolveClickedActionInfo(a, idx, {
+      obs,
+      actionSummaries,
+      actedInsideDialog,
+      submitLabel,
+    })
+    return LOGIN_SUBMIT_LABEL_RE.test(label)
+  })
+  if (!isLoginPrerequisiteClick && ledger && !ledger.hasConfirmedSubmit()) {
+    return noop
+  }
 
   const interceptedItemIds: string[] = []
   const approvedPureRegUpdates: Array<{ itemId: string; note: string }> = []
@@ -361,9 +410,16 @@ export function planAuthPrerequisiteGuard(opts: {
       filteredItemUpdates.push(update)
       continue
     }
+    if (isRegistrationOrValidationItem(targetItem)) {
+      if (isPureAuthOrRegChecklistItem(targetItem) && hasOtherOpenNonAuthTargetItem(memory.scope, targetItem.id, goal)) {
+        approvedPureRegUpdates.push({ itemId: targetItem.id, note: update.note })
+      } else {
+        filteredItemUpdates.push(update)
+      }
+      continue
+    }
     // Allow a dedicated pure-registration item to pass only when a separate non-auth target item stays open
     if (
-      authProgressed &&
       isPureAuthOrRegChecklistItem(targetItem) &&
       hasOtherOpenNonAuthTargetItem(memory.scope, targetItem.id, goal)
     ) {
@@ -372,8 +428,6 @@ export function planAuthPrerequisiteGuard(opts: {
     }
     interceptedItemIds.push(targetItem.id)
   }
-
-  if (!authProgressed && interceptedItemIds.length === 0) return noop
 
   return {
     active: true,
@@ -397,7 +451,7 @@ export function applyAuthPrerequisitePostRecord(opts: {
   pendingNotes: string[]
 }): void {
   const { plan, decision, stepId, goal, memory, state, pendingNotes } = opts
-  if (!plan.active) return
+  if (!plan.active || !plan.authProgressed) return
 
   for (const approved of plan.approvedPureRegUpdates) {
     memory.transition(approved.itemId, 'passed', {
@@ -408,6 +462,8 @@ export function applyAuthPrerequisitePostRecord(opts: {
   }
 
   for (const itemId of plan.interceptedItemIds) {
+    const item = memory.item(itemId)
+    if (!item || isRegistrationOrValidationItem(item)) continue
     memory.transition(itemId, 'in_progress', {
       stepId: decision.checklistItemId === itemId ? stepId : undefined,
       reason: AUTH_PREREQUISITE_ITEM_NOTE,
@@ -420,18 +476,15 @@ export function applyAuthPrerequisitePostRecord(opts: {
     memory.scope.items.length > 0 &&
     memory.scope.items.every((i) => i.status !== 'pending' && i.status !== 'in_progress')
   if (allItemsTerminal && plan.overrideGoalComplete) {
-    const reopenTarget =
-      [...memory.scope.items]
-        .reverse()
-        .find(
-          (i) =>
-            i.status === 'passed' &&
-            hasNonAuthPrimaryGoal(goal, i) &&
-            !isPureAuthOrRegChecklistItem(i)
-        ) ||
-      [...memory.scope.items]
-        .reverse()
-        .find((i) => i.status === 'passed' && hasNonAuthPrimaryGoal(goal, i))
+    const reopenTarget = [...memory.scope.items]
+      .reverse()
+      .find(
+        (i) =>
+          i.status === 'passed' &&
+          !isRegistrationOrValidationItem(i) &&
+          hasNonAuthPrimaryGoal(goal, i) &&
+          !isPureAuthOrRegChecklistItem(i)
+      )
     if (reopenTarget) {
       memory.transition(reopenTarget.id, 'in_progress', {
         reason: AUTH_PREREQUISITE_ITEM_NOTE,

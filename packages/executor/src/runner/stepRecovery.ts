@@ -323,12 +323,11 @@ export function recordSuccessfulActionEffects(opts: {
       !isSearchOrFilterControl &&
       typeof action.option === 'string'
     ) {
-      const scrubbedOpt = vault.scrub(action.option).trim()
-      const lowerOpt = scrubbedOpt.toLowerCase()
-      const isRunSpecificOption =
-        lowerOpt.includes(state.runDemoHandle.toLowerCase()) ||
-        Array.from(state.submittedEntityValues).some((v) => v.toLowerCase() === lowerOpt)
-      if (isMeaningfulCreatedValue(scrubbedOpt) && isRunSpecificOption) {
+      const chosenMatch = res.summary?.match(/^Selected "(.+)" in "/)
+      const rawChosen = chosenMatch ? chosenMatch[1] : action.option
+      const scrubbedOpt = vault.scrub(rawChosen).trim()
+      const isPlaceholderOpt = /^(?:select|choose|please\s+(?:select|choose)|--)/i.test(scrubbedOpt)
+      if (!isPlaceholderOpt && isMeaningfulCreatedValue(scrubbedOpt)) {
         state.pendingSubmittedEntityValues.set(fieldKey, scrubbedOpt)
       }
     }

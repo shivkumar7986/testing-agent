@@ -247,6 +247,32 @@ function buildIntermediatePreviewOutcome(
   }
 }
 
+const PREVIEW_OR_SUBMIT_CLICK_RE =
+  /\b(preview|submit|register|sign[\s-]*up|create\s+(?:an?\s+|your\s+)?account|complete(?:\s+registration)?|confirm|finish|next|continue|proceed|save|apply|send)\b/i
+
+/** Only allow preview_confirm outcomes after an actual click/press submit or preview action. */
+function isPreviewSubmitClickOrPress(ctx?: VerifyContext): boolean {
+  if (!ctx) return false
+  if (ctx.actionType !== undefined) {
+    if (ctx.actionType !== 'click' && ctx.actionType !== 'press') return false
+    if (ctx.isSubmission || ctx.actionType === 'press') return true
+    const summaryHit = (ctx.actionSummaries ?? []).some(
+      (s) =>
+        /\b(?:Clicked|Pressed\s+"Enter"|Submitted)\b/i.test(s) &&
+        PREVIEW_OR_SUBMIT_CLICK_RE.test(s)
+    )
+    return PREVIEW_OR_SUBMIT_CLICK_RE.test(ctx.submitLabel || '') || summaryHit
+  }
+  if (ctx.actionSummaries && ctx.actionSummaries.length > 0) {
+    return ctx.actionSummaries.some(
+      (s) =>
+        /\b(?:Clicked|Pressed\s+"Enter"|Submitted)\b/i.test(s) &&
+        (ctx.isSubmission || PREVIEW_OR_SUBMIT_CLICK_RE.test(s))
+    )
+  }
+  return Boolean(ctx.isSubmission)
+}
+
 // --- Main Flow ---
 
 /** Verifies a step's post-action outcome against `AgentExpect`, DOM/HTTP feedback, passive detectors, and submission rules. */
@@ -466,7 +492,7 @@ export async function verifyExpectation(
         capturedFeedback
       )
       if (rawUnverifiedMatch) {
-        if (ctx.postView?.kind === 'preview_confirm') {
+        if (ctx.postView?.kind === 'preview_confirm' && isPreviewSubmitClickOrPress(ctx)) {
           return buildIntermediatePreviewOutcome(label, diffSummary, findings)
         }
         const formattedNotice = formatSiteError(rawUnverifiedMatch)
@@ -593,7 +619,7 @@ export async function verifyExpectation(
         })
       }
     } else if (regSubmitSucceeded && hasEmailVerificationMsg) {
-      if (ctx.postView?.kind === 'preview_confirm') {
+      if (ctx.postView?.kind === 'preview_confirm' && isPreviewSubmitClickOrPress(ctx)) {
         return buildIntermediatePreviewOutcome(label, diffSummary, findings)
       }
       return {
@@ -746,7 +772,11 @@ export async function verifyExpectation(
           }
         }
 
-        if (ctx.postView?.kind === 'preview_confirm' && expect.kind !== 'validation_error') {
+        if (
+          ctx.postView?.kind === 'preview_confirm' &&
+          expect.kind !== 'validation_error' &&
+          isPreviewSubmitClickOrPress(ctx)
+        ) {
           return buildIntermediatePreviewOutcome(label, diffSummary, findings)
         }
 
@@ -820,7 +850,7 @@ export async function verifyExpectation(
               submissionVerdictOverride = 'not_met'
               detail = 'No validation error shown'
             } else if (postSuccesses.length > 0 || evalResult.met) {
-              if (ctx.postView?.kind === 'preview_confirm') {
+              if (ctx.postView?.kind === 'preview_confirm' && isPreviewSubmitClickOrPress(ctx)) {
                 return buildIntermediatePreviewOutcome(label, diffSummary, findings)
               }
               met = true
@@ -949,7 +979,15 @@ export async function verifyExpectation(
     verdict = 'not_met'
   }
 
-  if (ctx?.postView?.kind === 'preview_confirm' && (verdict === 'met' || submissionVerified)) {
+  if (
+    ctx?.postView?.kind === 'preview_confirm' &&
+    expect.kind !== 'validation_error' &&
+    isPreviewSubmitClickOrPress(ctx) &&
+    submissionVerdictOverride !== 'not_met' &&
+    !dangerFeedback &&
+    newErrors.length === 0 &&
+    sameOriginFailedReqs.length === 0
+  ) {
     return buildIntermediatePreviewOutcome(ctx.submitLabel || 'Preview', diffSummary, findings)
   }
 

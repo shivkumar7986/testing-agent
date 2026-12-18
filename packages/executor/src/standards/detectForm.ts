@@ -51,7 +51,10 @@ export async function detectForm(
           if (
             cur.getAttribute('aria-hidden') === 'true' ||
             cur.hasAttribute('hidden') ||
-            cur.hasAttribute('inert')
+            cur.hasAttribute('inert') ||
+            cur.classList.contains('invisible') ||
+            cur.classList.contains('d-none') ||
+            cur.classList.contains('hidden')
           ) {
             return true
           }
@@ -59,6 +62,7 @@ export async function detectForm(
           if (
             cs.display === 'none' ||
             cs.visibility === 'hidden' ||
+            cs.visibility === 'collapse' ||
             parseFloat(cs.opacity || '1') <= 0.05
           ) {
             return true
@@ -70,9 +74,12 @@ export async function detectForm(
           ) {
             return true
           }
+          if (cs.transform && cs.transform !== 'none' && (cr.width <= 1 || cr.height <= 1)) {
+            return true
+          }
           if (
             (cs.position === 'fixed' || cs.position === 'sticky') &&
-            (cr.right <= 0 || cr.left >= vw || cr.bottom <= 0 || cr.top >= vh)
+            (cr.right <= 2 || cr.left >= vw - 2 || cr.bottom <= 2 || cr.top >= vh - 2)
           ) {
             return true
           }
@@ -80,11 +87,32 @@ export async function detectForm(
         }
         return false
       }
+      const isOffViewportInsideFixedHost = (node: Element): boolean => {
+        let fixedHost: Element | null = null
+        let fixedHostScrollsY = false
+        let cur: Element | null = node.parentElement
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          const cs = window.getComputedStyle(cur)
+          if (cs.position === 'fixed' || cs.position === 'sticky') {
+            fixedHost = cur
+            fixedHostScrollsY =
+              (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+              cur.scrollHeight > cur.clientHeight + 2
+            break
+          }
+          cur = cur.parentElement
+        }
+        if (!fixedHost) return false
+        const r = node.getBoundingClientRect()
+        if (r.right <= 2 || r.left >= vw - 2) return true
+        return !fixedHostScrollsY && (r.bottom <= 2 || r.top >= vh - 2)
+      }
       const isDirectVisibleBox = (node: Element): boolean => {
         if (
           node.getAttribute('aria-hidden') === 'true' ||
           node.hasAttribute('hidden') ||
-          node.hasAttribute('inert')
+          node.hasAttribute('inert') ||
+          node.classList.contains('invisible')
         ) {
           return false
         }
@@ -92,6 +120,7 @@ export async function detectForm(
         if (
           style.display === 'none' ||
           style.visibility === 'hidden' ||
+          style.visibility === 'collapse' ||
           parseFloat(style.opacity || '1') <= 0.05
         ) {
           return false
@@ -100,10 +129,11 @@ export async function detectForm(
         if (rect.width <= 1 || rect.height <= 1) return false
         if (
           (style.position === 'fixed' || style.position === 'sticky') &&
-          (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh)
+          (rect.right <= 2 || rect.left >= vw - 2 || rect.bottom <= 2 || rect.top >= vh - 2)
         ) {
           return false
         }
+        if (isOffViewportInsideFixedHost(node)) return false
         return !isHiddenOrOffViewportAncestor(node)
       }
       const isVisibleEl = (node: Element): boolean => {
@@ -389,6 +419,26 @@ export async function detectForm(
         }
         return false
       }
+      const isFixedOrStickyForm = (formEl: Element): boolean => {
+        let cur: Element | null = formEl
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          const pos = window.getComputedStyle(cur).position
+          if (pos === 'fixed' || pos === 'sticky') return true
+          cur = cur.parentElement
+        }
+        return false
+      }
+      const rankPageForms = (formsList: Element[]): Element[] =>
+        formsList.slice().sort((a, b) => {
+          const fa = isFixedOrStickyForm(a)
+          const fb = isFixedOrStickyForm(b)
+          if (fa !== fb) return fa ? 1 : -1
+          const ma = Boolean(a.closest('main, [role="main"]') && !a.closest('header, nav, footer, aside'))
+          const mb = Boolean(b.closest('main, [role="main"]') && !b.closest('header, nav, footer, aside'))
+          if (ma !== mb) return ma ? -1 : 1
+          return countVisibleInputs(b) - countVisibleInputs(a)
+        })
+
       const shouldSkipForm = (f: Element | null) =>
         Boolean(f && !allowPasswordChangeForm && isPasswordChangeContainer(f))
 
@@ -427,9 +477,7 @@ export async function detectForm(
           } else if (hintContainer) {
             targetForm = hintContainer
           } else if (nonFooterFormsWithInputs.length > 0) {
-            targetForm = nonFooterFormsWithInputs
-              .slice()
-              .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
+            targetForm = rankPageForms(nonFooterFormsWithInputs)[0]
           } else if (
             (hintInNonChrome || countNonChromeInputs(fallbackRoot) >= 2) &&
             !shouldSkipForm(fallbackRoot)
@@ -437,13 +485,9 @@ export async function detectForm(
             targetForm = fallbackRoot
             excludeChromeControls = true
           } else if (nonNavFormsWithInputs.length > 0) {
-            targetForm = nonNavFormsWithInputs
-              .slice()
-              .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
+            targetForm = rankPageForms(nonNavFormsWithInputs)[0]
           } else if (nonNavForms.length > 0) {
-            targetForm = nonNavForms
-              .slice()
-              .sort((a, b) => countVisibleInputs(b) - countVisibleInputs(a))[0]
+            targetForm = rankPageForms(nonNavForms)[0]
           }
         }
 
@@ -604,11 +648,39 @@ export async function detectForm(
             cleanExtractedLabel(containerLabelRaw, placeholder) ||
             safePlaceholder ||
             humanize(name || id || `Field ${idx + 1}`)
+          const hasLabelStarMarker = (lblNode: Element | null | undefined): boolean => {
+            if (!lblNode) return false
+            if (/\*/.test(lblNode.textContent || '')) return true
+            const next = lblNode.nextElementSibling
+            if (next && next.matches('span, sup, abbr, em, strong') && /\*/.test(next.textContent || '')) {
+              return true
+            }
+            const p = lblNode.parentElement
+            return Boolean(
+              p &&
+                p.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 0 &&
+                /\*/.test(p.textContent || '')
+            )
+          }
+          const hasContainerStarMarker = Boolean(
+            container &&
+              Array.from(
+                container.querySelectorAll('input:not([type="hidden"]), select, textarea')
+              ).filter(isVisibleEl).length <= 1 &&
+              Array.from(
+                container.querySelectorAll(
+                  'label:not(.error), .form-label, .control-label, legend, span.required, span.mandatory, span.star, .required, .mandatory, .star, sup, abbr[title*="required" i]'
+                )
+              ).some((n) => /\*/.test(n.textContent || ''))
+          )
           const isOptional = /\(optional\)/i.test(rawLabel) || /\(optional\)/i.test(placeholder)
           const isReq =
             !isOptional &&
             (el.hasAttribute('required') ||
               el.getAttribute('aria-required') === 'true' ||
+              hasLabelStarMarker(labelFor) ||
+              hasLabelStarMarker(closestLabel) ||
+              hasContainerStarMarker ||
               rawLabel.includes('*') ||
               placeholder.includes('*'))
           return {

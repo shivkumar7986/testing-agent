@@ -19,7 +19,7 @@ import {
   hasNonAuthPrimaryGoal,
   isPureAuthOrRegChecklistItem,
 } from './authPrerequisiteGuard'
-import { buildRenderedPageText, normalizeRoutePath, normalizeSectionKey } from './helpers'
+import { buildRenderedPageText, isRegFormSubmitItem, normalizeRoutePath, normalizeSectionKey } from './helpers'
 import {
   EXPLICIT_UPLOAD_REQ_RUNNER_RE,
   INTERACTIVE_CONTENT_TITLE_RE,
@@ -599,6 +599,8 @@ function reconcileFinishRequestInner(opts: {
   const openNonAuthTargetItems = memory.scope.items.filter(
     (i) =>
       (i.status === 'pending' || i.status === 'in_progress') &&
+      inferItemKind(i) !== 'form_validation' &&
+      !isRegFormSubmitItem(i) &&
       hasNonAuthPrimaryGoal(goal, i) &&
       !isPureAuthOrRegChecklistItem(i)
   )
@@ -606,22 +608,28 @@ function reconcileFinishRequestInner(opts: {
     if (u.status !== 'passed') return false
     const target = memory.item(u.itemId)
     return Boolean(
-      target && hasNonAuthPrimaryGoal(goal, target) && !isPureAuthOrRegChecklistItem(target)
+      target &&
+        inferItemKind(target) !== 'form_validation' &&
+        !isRegFormSubmitItem(target) &&
+        hasNonAuthPrimaryGoal(goal, target) &&
+        !isPureAuthOrRegChecklistItem(target)
     )
   })
   const hasUnaddressedMutatingNonAuth =
     !alreadyAppliedVisible &&
     openNonAuthTargetItems.some((i) => {
       const kind = inferItemKind(i)
-      if (kind !== 'form_submit' && kind !== 'destructive' && kind !== 'form_validation') {
+      if (kind !== 'form_submit' && kind !== 'destructive') {
         return false
       }
       const update = decision.itemUpdates.find((u) => u.itemId === i.id)
       return !update || update.status === 'passed'
     })
+  const hasConfirmedPrereq = state.ledger.hasConfirmedSubmit() || memory.hasCompletedLogin
   if (
     !hasOutageOrChallenge &&
     state.pendingPrimaryWorkflowAfterAuth &&
+    hasConfirmedPrereq &&
     budget.stepsLeft() > 0 &&
     state.authPrereqFinishRejections < 2 &&
     (attemptsToPassPendingNonAuth || hasUnaddressedMutatingNonAuth)

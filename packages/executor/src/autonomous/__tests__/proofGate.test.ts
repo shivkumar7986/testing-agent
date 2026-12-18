@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Page } from 'playwright'
-import type { ChecklistItem, TestScope } from '@testing-agent/shared'
+import type { ChecklistItem, Finding, TestScope } from '@testing-agent/shared'
 import { RunMemory } from '@testing-agent/ai'
 import type { AuthController } from '../authController'
 import type { CapturedFeedbackEvent } from '../feedbackCollector'
@@ -19,7 +19,17 @@ import {
 } from '../proofGate'
 import type { TelemetryRequestEntry } from '../telemetry'
 import { ACCOUNT_UNVERIFIED_RE, verifyExpectation } from '../verify'
+import {
+  AUTH_PREREQUISITE_ITEM_NOTE,
+  applyAuthPrerequisitePostRecord,
+  planAuthPrerequisiteGuard,
+} from '../../runner/authPrerequisiteGuard'
 import { reconcilePostRegLoginConfirmation } from '../../runner/reconcile'
+import { createRunnerLoopState } from '../../runner/types'
+import {
+  filterPrematureRegistrationFindings,
+  resolveNavigationPath,
+} from '../../autonomousRunner'
 
 // --- Test Builders ---
 
@@ -128,6 +138,9 @@ function makeMockPage(opts?: {
       }
       if (fnStr.includes('checkValidity')) {
         return { hasForm: false, valid: true, message: '', label: '', validationMessage: '' }
+      }
+      if (fnStr.includes('explicitErrorSelectors') || fnStr.includes('semanticAlertSel')) {
+        return { errors: [], successes: [], statuses: [] }
       }
       return ''
     },
@@ -752,5 +765,461 @@ describe('proofGate Phase 1 replays', () => {
     assert.equal(shadowMem.item('chk-1')?.status, 'passed')
     assert.equal(warnings.length, 1)
     assert.match(warnings[0], /^\[proofGate:shadow\] would deny chk-1:/)
+  })
+
+  it('6. Fix 1 regression: "back top" button and form fills never classify as preview_confirm or return intermediate outcome', async () => {
+    const entered = ['Acme QA Co', 'qa1234@example.com', '9876543210', 'Mumbai']
+    const regFormWithBackTop = makeObs({
+      url: 'https://example.test/register',
+      pathname: '/register',
+      headings: ['Register Business'],
+      bodyTextSample: 'Acme QA Co qa1234@example.com 9876543210 Mumbai',
+      forms: [
+        {
+          id: 'reg-form',
+          fields: ['Company', 'Email', 'Phone', 'City', 'Address', 'Postal Code'],
+          requiredCount: 6,
+          unfilledRequiredIds: [],
+          missingRequired: [],
+        },
+      ],
+      elements: [
+        makeEl({ id: 'e1', tag: 'input', role: 'textbox', name: 'Company', state: { enabled: true, value: 'Acme QA Co' } }),
+        makeEl({ id: 'e2', tag: 'input', role: 'textbox', widget: 'email', name: 'Email', state: { enabled: true, value: 'qa1234@example.com' } }),
+        makeEl({ id: 'e3', tag: 'input', role: 'textbox', name: 'Phone', state: { enabled: true, value: '9876543210' } }),
+        makeEl({ id: 'e4', tag: 'input', role: 'textbox', name: 'City', state: { enabled: true, value: 'Mumbai' } }),
+        makeEl({ id: 'e5', tag: 'input', role: 'textbox', name: 'Address', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e6', tag: 'input', role: 'textbox', name: 'Postal Code', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e7', tag: 'a', role: 'link', name: 'back top' }),
+        makeEl({ id: 'e8', tag: 'button', role: 'button', name: 'Preview & Submit', actionHint: 'type=submit' }),
+      ],
+      fingerprint: 'reg-fill-1',
+      structuralFp: 'reg-fill-sfp',
+    })
+
+    const viewDuringFill = classifyView(regFormWithBackTop, entered, { preEditableCount: 6 })
+    assert.equal(viewDuringFill.kind, 'form')
+
+    // Even if a caller passes postView.kind === 'preview_confirm', fill/select/check/scroll/standardChecks never return intermediate
+    const regAfterFill = makeObs({ ...regFormWithBackTop, fingerprint: 'reg-fill-2' })
+    for (const actionType of ['fill', 'select', 'check', 'scroll', 'standardChecks'] as const) {
+      const outcome = await verifyExpectation(
+        makeMockPage({ url: 'https://example.test/register' }),
+        { kind: 'state_toggles' },
+        regFormWithBackTop,
+        regAfterFill,
+        `step_${actionType}`,
+        {
+          actionType,
+          postView: { ...viewDuringFill, kind: 'preview_confirm' },
+          postFeedback: { errors: [], successes: [], statuses: [] },
+          actionSummaries: [`Executed ${actionType}`],
+        }
+      )
+      assert.notEqual(outcome.intermediate, true)
+      assert.equal(/Intermediate preview\/confirmation view opened/i.test(outcome.detail), false)
+    }
+
+    // Clicking "Preview & Submit" when inputs genuinely disappeared classifies as preview_confirm and returns intermediate
+    const genuinePreview = makeObs({
+      url: 'https://example.test/register',
+      pathname: '/register',
+      headings: ['Preview Registration Details'],
+      bodyTextSample: 'Acme QA Co qa1234@example.com 9876543210 Mumbai',
+      forms: [],
+      elements: [
+        makeEl({ id: 'e10', tag: 'button', role: 'button', name: 'Edit' }),
+        makeEl({ id: 'e11', tag: 'button', role: 'button', name: 'SUBMIT', actionHint: 'type=submit' }),
+      ],
+      fingerprint: 'reg-preview-genuine',
+      structuralFp: 'reg-preview-genuine-sfp',
+    })
+    const genuinePreviewView = classifyView(genuinePreview, entered, { preEditableCount: 6 })
+    assert.equal(genuinePreviewView.kind, 'preview_confirm')
+
+    const previewClickVerify = await verifyExpectation(
+      makeMockPage({ url: 'https://example.test/register' }),
+      { kind: 'url_changes' },
+      regFormWithBackTop,
+      genuinePreview,
+      'step_preview_click',
+      {
+        actionType: 'click',
+        submitLabel: 'Preview & Submit',
+        postView: genuinePreviewView,
+        postFeedback: { errors: [], successes: [], statuses: [] },
+        actionSummaries: ['Click "Preview & Submit"'],
+      }
+    )
+    assert.equal(previewClickVerify.intermediate, true)
+    assert.match(previewClickVerify.detail, /Intermediate preview\/confirmation view opened/i)
+  })
+
+  it('7. Fix 3 regression: never stamps "Registration/login completed (prerequisite only)" before confirmed submit or onto reg/validation items', () => {
+    const regScope = makeScope([
+      makeItem({ id: 'chk-1', title: 'Validate Registration Required Fields', kind: 'form_validation', area: 'forms', risk: 'safe' }),
+      makeItem({ id: 'chk-2', title: 'Register Business Profile Account', kind: 'form_submit', area: 'forms', risk: 'mutating' }),
+      makeItem({ id: 'chk-3', title: 'Sign In with Registered Account', kind: 'auth', area: 'overlays', risk: 'mutating' }),
+      makeItem({ id: 'chk-4', title: 'Verify Business Profile Page', kind: 'content', area: 'other', risk: 'safe' }),
+    ])
+    const ledger = new EvidenceLedger({ mode: 'enforce' })
+    const { memory } = wireMemory(regScope, ledger)
+    const state = createRunnerLoopState()
+    const pendingNotes: string[] = []
+
+    const regPre = makeObs({
+      url: 'https://example.test/register',
+      pathname: '/register',
+      elements: [makeEl({ id: 'e1', tag: 'button', role: 'button', name: 'Register' })],
+    })
+    const regPost = makeObs({
+      url: 'https://example.test/register',
+      pathname: '/register',
+      elements: [makeEl({ id: 'e2', tag: 'button', role: 'button', name: 'SUBMIT' })],
+    })
+
+    const decision = {
+      thought: 'Click Register',
+      checklistItemId: 'chk-2',
+      actions: [{ type: 'click' as const, agentId: 'e1' }],
+      expect: { kind: 'text_appears' as const, text: 'success' },
+      itemUpdates: [
+        { itemId: 'chk-1', status: 'passed' as const, note: 'done' },
+        { itemId: 'chk-2', status: 'passed' as const, note: 'done' },
+      ],
+      reportedIssues: [],
+    }
+
+    // Even before confirmed submit (or on intermediate preview), guard must NOT stamp prerequisite-completed onto chk-1 or chk-2
+    const plan = planAuthPrerequisiteGuard({
+      goal: regScope.goal,
+      obs: regPre,
+      post: regPost,
+      executedActions: [{ type: 'click', agentId: 'e1' }],
+      actionSummaries: ['Click "Register"'],
+      actedInsideDialog: false,
+      submitLabel: 'Register',
+      decision,
+      verify: { verdict: 'unclear', findings: [], detail: 'Intermediate preview' },
+      regSubmitNeedsLoginVerify: false,
+      isAuthenticated: false,
+      memory,
+      ledger,
+    })
+    assert.equal(plan.active, false)
+
+    applyAuthPrerequisitePostRecord({
+      plan,
+      decision,
+      stepId: 'step_001',
+      goal: regScope.goal,
+      memory,
+      state,
+      pendingNotes,
+    })
+    assert.equal(memory.item('chk-1')?.note, undefined)
+    assert.equal(memory.item('chk-2')?.note, undefined)
+
+    // Positive control: login prerequisite before a separate mutating non-auth workflow ("Apply for Job")
+    const applyScope: TestScope = {
+      goal: 'Log in and apply for a software job',
+      startPath: '/',
+      pathPrefixes: ['/'],
+      assumptions: [],
+      items: [
+        makeItem({ id: 'chk-login', title: 'Sign In to Account', kind: 'auth', area: 'overlays', risk: 'mutating' }),
+        makeItem({ id: 'chk-apply', title: 'Submit Job Application', kind: 'form_submit', area: 'forms', risk: 'mutating' }),
+      ],
+    }
+    const applyLedger = new EvidenceLedger({ mode: 'enforce' })
+    const { memory: applyMem } = wireMemory(applyScope, applyLedger)
+    applyMem.hasCompletedLogin = true
+    const applyState = createRunnerLoopState()
+    const applyDecision = {
+      thought: 'Sign in',
+      checklistItemId: 'chk-login',
+      actions: [{ type: 'click' as const, agentId: 'e20' }],
+      expect: { kind: 'dialog_closes' as const },
+      itemUpdates: [
+        { itemId: 'chk-login', status: 'passed' as const, note: 'Signed in' },
+        { itemId: 'chk-apply', status: 'passed' as const, note: 'Premature' },
+      ],
+      reportedIssues: [],
+    }
+    const loginPre = makeObs({
+      url: 'https://example.test/login',
+      pathname: '/login',
+      pageType: 'auth',
+      dialogs: [{ title: 'Sign In' }],
+      elements: [makeEl({ id: 'e20', tag: 'button', role: 'button', name: 'Sign In', region: 'modal', inDialog: true })],
+    })
+    const loginPost = makeObs({
+      url: 'https://example.test/jobs/1',
+      pathname: '/jobs/1',
+      elements: [makeEl({ id: 'e30', tag: 'button', role: 'button', name: 'Apply Now' })],
+    })
+    const applyPlan = planAuthPrerequisiteGuard({
+      goal: applyScope.goal,
+      obs: loginPre,
+      post: loginPost,
+      executedActions: [{ type: 'click', agentId: 'e20' }],
+      actionSummaries: ['Click "Sign In"'],
+      actedInsideDialog: true,
+      submitLabel: 'Sign In',
+      decision: applyDecision,
+      verify: { verdict: 'met', findings: [], detail: 'Overlay closed' },
+      regSubmitNeedsLoginVerify: false,
+      isAuthenticated: true,
+      memory: applyMem,
+      ledger: applyLedger,
+    })
+    assert.equal(applyPlan.active, true)
+    assert.deepEqual(applyPlan.interceptedItemIds, ['chk-apply'])
+
+    applyAuthPrerequisitePostRecord({
+      plan: applyPlan,
+      decision: applyDecision,
+      stepId: 'step_001',
+      goal: applyScope.goal,
+      memory: applyMem,
+      state: applyState,
+      pendingNotes: [],
+    })
+    assert.equal(applyMem.item('chk-apply')?.status, 'in_progress')
+    assert.equal(applyMem.item('chk-apply')?.note, AUTH_PREREQUISITE_ITEM_NOTE)
+  })
+
+  it('8. Run 3 Preview Replay: 2 text fields + selects -> 12->0 drop classifies preview_confirm, returns intermediate, and stays sticky on scroll', async () => {
+    const ledger = new EvidenceLedger({ mode: 'enforce' })
+    const enteredTwoTextFields = ['shivsit6110', 'Shiv Business Corp']
+    const regForm12Inputs = makeObs({
+      url: 'https://epageindia.com/registration?cid=ABC-123',
+      pathname: '/registration',
+      headings: ['Business Registration'],
+      forms: [
+        {
+          id: 'reg-form',
+          fields: [
+            'User Name',
+            'Password',
+            'Confirm Password',
+            'Company/Business Name',
+            'Category',
+            'SubCategory',
+            'Address',
+            'City',
+            'State',
+            'Pin',
+            'Phone',
+            'Website',
+          ],
+          requiredCount: 6,
+          unfilledRequiredIds: [],
+          missingRequired: [],
+        },
+      ],
+      elements: [
+        makeEl({ id: 'e1', tag: 'a', role: 'link', name: 'Sign in', region: 'header' }),
+        makeEl({ id: 'e2', tag: 'input', role: 'textbox', name: 'User Name', state: { enabled: true, value: 'shivsit6110' } }),
+        makeEl({ id: 'e3', tag: 'input', role: 'textbox', widget: 'password', name: 'Password', state: { enabled: true, value: '[secret]' } }),
+        makeEl({ id: 'e4', tag: 'input', role: 'textbox', widget: 'password', name: 'Confirm Password', state: { enabled: true, value: '[secret]' } }),
+        makeEl({ id: 'e5', tag: 'input', role: 'textbox', name: 'Company/Business Name', state: { enabled: true, value: 'Shiv Business Corp' } }),
+        makeEl({ id: 'e6', tag: 'select', role: 'combobox', name: 'Category', state: { enabled: true, value: 'Business Services' } }),
+        makeEl({ id: 'e7', tag: 'select', role: 'combobox', name: 'SubCategory', state: { enabled: true, value: 'Advertising Agencies' } }),
+        makeEl({ id: 'e8', tag: 'input', role: 'textbox', name: 'Address', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e9', tag: 'input', role: 'textbox', name: 'City', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e10', tag: 'input', role: 'textbox', name: 'State', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e11', tag: 'input', role: 'textbox', name: 'Pin', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e12', tag: 'input', role: 'textbox', name: 'Phone', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e13', tag: 'input', role: 'textbox', name: 'Website', state: { enabled: true, value: '' } }),
+        makeEl({ id: 'e14', tag: 'button', role: 'button', name: 'Preview & Submit', actionHint: 'type=submit' }),
+      ],
+      fingerprint: 'run3-reg-pre',
+      structuralFp: 'run3-reg-pre-sfp',
+    })
+
+    const previewPost = makeObs({
+      url: 'https://epageindia.com/registration?cid=ABC-123',
+      pathname: '/registration',
+      headings: ['Preview Business Details'],
+      bodyTextSample: 'shivsit6110 Shiv Business Corp Business Services Advertising Agencies',
+      forms: [],
+      elements: [
+        makeEl({ id: 'e1', tag: 'a', role: 'link', name: 'Sign in', region: 'header' }),
+        makeEl({ id: 'e20', tag: 'a', role: 'link', name: 'Edit' }),
+        makeEl({ id: 'e21', tag: 'a', role: 'link', name: 'SUBMIT' }),
+      ],
+      fingerprint: 'run3-preview-post',
+      structuralFp: 'run3-preview-post-sfp',
+    })
+
+    const preView = classifyView(regForm12Inputs, enteredTwoTextFields)
+    assert.equal(preView.editableCount, 12)
+
+    const postView = classifyView(previewPost, enteredTwoTextFields, {
+      preEditableCount: preView.editableCount,
+      actionType: 'click',
+      actionLabel: 'Preview & Submit',
+    })
+    assert.equal(postView.kind, 'preview_confirm')
+    assert.ok(postView.submitCtas.includes('SUBMIT'))
+
+    const previewVerify = await verifyExpectation(
+      makeMockPage({ url: 'https://epageindia.com/registration?cid=ABC-123' }),
+      { kind: 'text_appears', text: 'success' },
+      regForm12Inputs,
+      previewPost,
+      'step_001',
+      {
+        actionType: 'click',
+        isSubmission: true,
+        submitLabel: 'Preview & Submit',
+        baseOrigin: 'https://epageindia.com',
+        postView,
+        windowRequests: [
+          {
+            method: 'POST',
+            url: 'https://epageindia.com/registration?cid=ABC-123',
+            resourceType: 'document',
+            sameOrigin: true,
+            status: 200,
+            startedAt: 10,
+          },
+        ],
+        postFeedback: { errors: [], successes: [], statuses: [] },
+        capturedFeedback: [],
+        actionSummaries: ['Clicked "Preview & Submit"'],
+      }
+    )
+    assert.equal(previewVerify.intermediate, true)
+    assert.equal(previewVerify.verdict, 'unclear')
+    assert.equal(previewVerify.submissionVerified, false)
+
+    ledger.recordStep({
+      stepId: 'step_001',
+      pre: regForm12Inputs,
+      post: previewPost,
+      actionType: 'click',
+      label: 'Preview & Submit',
+      verdict: previewVerify.verdict,
+      enteredValues: enteredTwoTextFields,
+    })
+    assert.equal(ledger.latestView?.kind, 'preview_confirm')
+
+    // Scrolling on the preview screen keeps view.kind === 'preview_confirm'
+    const scrollStep = ledger.recordStep({
+      stepId: 'step_002',
+      pre: previewPost,
+      post: previewPost,
+      actionType: 'scroll',
+      label: '',
+      verdict: 'met',
+    })
+    assert.equal(scrollStep.postView.kind, 'preview_confirm')
+    assert.equal(ledger.latestView?.kind, 'preview_confirm')
+  })
+
+  it('9. resolveNavigationPath preserves startPath query tokens only on matching bare-path navigations', () => {
+    assert.equal(
+      resolveNavigationPath('/registration', 'registration?cid=ABC-123'),
+      '/registration?cid=ABC-123'
+    )
+    assert.equal(
+      resolveNavigationPath('/login', 'registration?cid=ABC-123'),
+      '/login'
+    )
+    assert.equal(
+      resolveNavigationPath('/registration?step=2', 'registration?cid=ABC-123'),
+      '/registration?step=2'
+    )
+  })
+
+  it('10. Premature Finding Guard filters false activation/verification findings before confirmed submit and allows genuine ones after', () => {
+    const ledger = new EvidenceLedger({ mode: 'enforce' })
+    const prematureFinding: Finding = {
+      id: 'f-premature',
+      category: 'functional',
+      severity: 'major',
+      title: 'Account activation requires email verification but login fails with generic error',
+      detail: 'After successfully registering, login fails with Wrong Username or Password.',
+      source: 'model',
+      stepId: 'step_009',
+      url: 'https://epageindia.com/registration?cid=ABC-123',
+      fingerprint: 'fp-premature',
+      evidence: {},
+    }
+    const genuineFinding: Finding = {
+      id: 'f-genuine',
+      category: 'ui_accessibility',
+      severity: 'minor',
+      title: 'Submit button contrast is slightly low',
+      detail: 'Contrast ratio on SUBMIT link is below 4.5:1.',
+      source: 'model',
+      stepId: 'step_009',
+      url: 'https://epageindia.com/registration?cid=ABC-123',
+      fingerprint: 'fp-genuine',
+      evidence: {},
+    }
+
+    assert.equal(ledger.hasConfirmedSubmit(), false)
+    const beforeSubmit = filterPrematureRegistrationFindings(
+      [prematureFinding, genuineFinding],
+      ledger.hasConfirmedSubmit()
+    )
+    assert.equal(beforeSubmit.blockedCount, 1)
+    assert.deepEqual(
+      beforeSubmit.kept.map((f) => f.id),
+      ['f-genuine']
+    )
+
+    // Record a confirmed non-preview submission
+    const regPre = makeObs({
+      url: 'https://epageindia.com/registration',
+      pathname: '/registration',
+      elements: [makeEl({ id: 'e1', tag: 'a', role: 'link', name: 'SUBMIT' })],
+    })
+    const regSuccess = makeObs({
+      url: 'https://epageindia.com/registration/success',
+      pathname: '/registration/success',
+      alerts: ['Registration completed successfully'],
+      elements: [],
+    })
+    ledger.recordStep({
+      stepId: 'step_010',
+      pre: regPre,
+      post: regSuccess,
+      actionType: 'click',
+      label: 'SUBMIT',
+      verdict: 'met',
+      requests: [
+        {
+          method: 'POST',
+          url: 'https://epageindia.com/registration',
+          resourceType: 'document',
+          sameOrigin: true,
+          status: 200,
+          startedAt: 20,
+        },
+      ],
+      feedback: [
+        {
+          text: 'Registration completed successfully',
+          tone: 'success',
+          kind: 'alert',
+          persisted: true,
+        },
+      ],
+    })
+
+    assert.equal(ledger.hasConfirmedSubmit(), true)
+    const afterSubmit = filterPrematureRegistrationFindings(
+      [prematureFinding, genuineFinding],
+      ledger.hasConfirmedSubmit()
+    )
+    assert.equal(afterSubmit.blockedCount, 0)
+    assert.deepEqual(
+      afterSubmit.kept.map((f) => f.id),
+      ['f-premature', 'f-genuine']
+    )
   })
 })

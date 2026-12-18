@@ -116,22 +116,26 @@ export async function observeFrameElements(
       const choiceProxyCache = new WeakMap<Element, Element | null>()
 
       // Off-viewport check applies ONLY to fixed/sticky containers so below-the-fold page content stays in scope.
+      const isOffViewportRect = (r: DOMRect, win: Window): boolean => {
+        const vw = win.innerWidth || win.document.documentElement?.clientWidth || 1280
+        const vh = win.innerHeight || win.document.documentElement?.clientHeight || 720
+        return r.right <= 2 || r.left >= vw - 2 || r.bottom <= 2 || r.top >= vh - 2
+      }
       const isOffViewportFixedOrSticky = (
         s: CSSStyleDeclaration,
         r: DOMRect,
         win: Window
       ): boolean => {
         if (s.position !== 'fixed' && s.position !== 'sticky') return false
-        const vw = win.innerWidth || win.document.documentElement?.clientWidth || 1280
-        const vh = win.innerHeight || win.document.documentElement?.clientHeight || 720
-        return r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh
+        return isOffViewportRect(r, win)
       }
 
       const isHiddenOrClippedNode = (node: Element, win: Window = window): boolean => {
         if (
           node.getAttribute('aria-hidden') === 'true' ||
           node.hasAttribute('hidden') ||
-          node.hasAttribute('inert')
+          node.hasAttribute('inert') ||
+          node.classList.contains('invisible')
         ) {
           return true
         }
@@ -139,6 +143,7 @@ export async function observeFrameElements(
         if (
           s.display === 'none' ||
           s.visibility === 'hidden' ||
+          s.visibility === 'collapse' ||
           parseFloat(s.opacity || '1') <= 0.05
         ) {
           return true
@@ -147,7 +152,33 @@ export async function observeFrameElements(
         const clipsOverflow =
           s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden'
         if (clipsOverflow && (r.width <= 1 || r.height <= 1)) return true
+        // Collapse via CSS transform (e.g. scale(0) or scaleX(0)) even when overflow is visible.
+        if (s.transform && s.transform !== 'none' && (r.width <= 1 || r.height <= 1)) return true
         return isOffViewportFixedOrSticky(s, r, win)
+      }
+
+      const isOffViewportInFixedAncestor = (el: Element, win: Window = window): boolean => {
+        const doc = el.ownerDocument
+        let fixedHost: Element | null = null
+        let fixedHostScrollsY = false
+        let cur: Element | null = el.parentElement
+        while (cur && cur !== doc?.body && cur !== doc?.documentElement) {
+          const cs = win.getComputedStyle(cur)
+          if (cs.position === 'fixed' || cs.position === 'sticky') {
+            fixedHost = cur
+            fixedHostScrollsY =
+              (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+              cur.scrollHeight > cur.clientHeight + 2
+            break
+          }
+          cur = cur.parentElement
+        }
+        if (!fixedHost) return false
+        const r = el.getBoundingClientRect()
+        const vw = win.innerWidth || win.document.documentElement?.clientWidth || 1280
+        const vh = win.innerHeight || win.document.documentElement?.clientHeight || 720
+        if (r.right <= 2 || r.left >= vw - 2) return true
+        return !fixedHostScrollsY && (r.bottom <= 2 || r.top >= vh - 2)
       }
 
       const isCollapsedAncestor = (el: Element, win: Window = window): boolean => {
@@ -200,7 +231,9 @@ export async function observeFrameElements(
       const isDirectBoxVis = (node: Element): boolean => {
         if (isHiddenOrClippedNode(node)) return false
         const r = node.getBoundingClientRect()
-        return r.width > 1 && r.height > 1 && !isCollapsedAncestor(node)
+        if (r.width <= 1 || r.height <= 1) return false
+        if (isCollapsedAncestor(node)) return false
+        return !isOffViewportInFixedAncestor(node)
       }
 
       // Keep opacity:0 / sr-only checkbox, radio, or file inputs when their <label> or styled wrapper is visible.
@@ -211,13 +244,16 @@ export async function observeFrameElements(
           const t = (el.getAttribute('type') || '').toLowerCase()
           if (t === 'checkbox' || t === 'radio') {
             const s = window.getComputedStyle(el)
-            const selfNotDisplayNone =
+            const selfNotHidden =
               s.display !== 'none' &&
               s.visibility !== 'hidden' &&
+              s.visibility !== 'collapse' &&
               el.getAttribute('aria-hidden') !== 'true' &&
               !el.hasAttribute('hidden') &&
-              !el.hasAttribute('inert')
-            if (selfNotDisplayNone) {
+              !el.hasAttribute('inert') &&
+              !el.classList.contains('invisible') &&
+              !isCollapsedAncestor(el)
+            if (selfNotHidden) {
               const idAttr = el.id || ''
               const forLabels = idAttr
                 ? Array.from(document.querySelectorAll(`label[for="${CSS.escape(idAttr)}"]`))
@@ -273,12 +309,15 @@ export async function observeFrameElements(
             el.tagName === 'SELECT' &&
             s.display !== 'none' &&
             s.visibility !== 'hidden' &&
+            s.visibility !== 'collapse' &&
+            !el.classList.contains('invisible') &&
             el.getAttribute('aria-hidden') !== 'true' &&
             r.width > 1 &&
             r.height > 1 &&
             Boolean(el.parentElement) &&
             !isOffViewportFixedOrSticky(s, r, window) &&
-            !isCollapsedAncestor(el)
+            !isCollapsedAncestor(el) &&
+            !isOffViewportInFixedAncestor(el)
           if (isStyledZeroOpacitySelect || isDirectBoxVis(el)) {
             res = true
           } else if (resolveStyledInputProxy(el)) {
@@ -2362,10 +2401,53 @@ export async function observeFrameElements(
           continue
         }
 
+        const hasStarInLabelOrSiblings = (node: Element | null | undefined): boolean => {
+          if (!node || isErrorLabelNode(node)) return false
+          if (/\*/.test(node.textContent || '')) return true
+          const next = node.nextElementSibling
+          if (
+            next &&
+            !isErrorLabelNode(next) &&
+            next.matches('span, sup, abbr, em, strong') &&
+            /\*/.test(next.textContent || '')
+          ) {
+            return true
+          }
+          const parent = node.parentElement
+          if (
+            parent &&
+            parent.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 0 &&
+            /\*/.test(parent.textContent || '')
+          ) {
+            return true
+          }
+          return false
+        }
+        const fieldGroup = el.closest(
+          '.form-group, .field, .mb-3, .input-group, [class*="form-group" i], [class*="field" i], fieldset, td'
+        )
+        const hasGroupStarMarker = (() => {
+          if (!fieldGroup) return false
+          const groupControls = Array.from(
+            fieldGroup.querySelectorAll(
+              'input:not([type="hidden"]), select, textarea, [contenteditable="true"]'
+            )
+          ).filter(isVis)
+          if (groupControls.length > 1) return false
+          return Array.from(
+            fieldGroup.querySelectorAll(
+              'label:not(.error), .form-label, .control-label, legend, span.required, span.mandatory, span.star, .required, .mandatory, .star, sup, abbr[title*="required" i]'
+            )
+          ).some((n) => !isErrorLabelNode(n) && !n.closest('button, a, [class*="toolbar" i]') && /\*/.test(n.textContent || ''))
+        })()
+
         const required =
           el.hasAttribute('required') ||
           el.getAttribute('aria-required') === 'true' ||
           hostIframeRequired ||
+          forLabelNodes.some(hasStarInLabelOrSiblings) ||
+          hasStarInLabelOrSiblings(closestLbl) ||
+          hasGroupStarMarker ||
           /\*/.test(
             [
               name,
@@ -3111,10 +3193,25 @@ export async function observeFrameElements(
         return pwds.length >= 2 && Boolean(pwds[0].value) && Boolean(pwds[1].value) && pwds[0].value !== pwds[1].value
       }
 
-      const forms: ObservedFormSummary[] = queryDeep(queryRoot, 'form')
-        .filter(isVis)
-        .slice(0, 5)
-        .map((f, fIdx) => {
+      const isFixedOrStickyContainer = (node: Element): boolean => {
+        let cur: Element | null = node
+        const stopAt = activeDialog || document.body
+        while (cur && cur !== stopAt && cur !== document.documentElement) {
+          const pos = window.getComputedStyle(cur).position
+          if (pos === 'fixed' || pos === 'sticky') return true
+          cur = cur.parentElement
+        }
+        return false
+      }
+
+      const rawVisibleForms = queryDeep(queryRoot, 'form').filter((f) => {
+        if (!isVis(f)) return false
+        const r = f.getBoundingClientRect()
+        return r.width > 1 && r.height > 1
+      })
+
+      const candidateForms = rawVisibleForms
+        .map((f, domIdx) => {
           const formTaggedIds = new Set(
             queryDeep(f, '[data-agent-id]')
               .map((n) => n.getAttribute('data-agent-id') || '')
@@ -3124,6 +3221,31 @@ export async function observeFrameElements(
           const formInputEls = taggedInForm.filter((e) =>
             ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
           )
+          return {
+            f,
+            domIdx,
+            taggedInForm,
+            formInputEls,
+            isFixed: !activeDialog && isFixedOrStickyContainer(f),
+            inMain: Boolean(
+              f.closest('main, [role="main"]') && !f.closest('header, nav, footer, aside')
+            ),
+          }
+        })
+        // Exclude hidden/empty forms with zero visible interactive controls after visibility filtering.
+        .filter((item) => item.formInputEls.length > 0)
+        .sort((a, b) => {
+          if (a.isFixed !== b.isFixed) return a.isFixed ? 1 : -1
+          if (a.inMain !== b.inMain) return a.inMain ? -1 : 1
+          if (b.formInputEls.length !== a.formInputEls.length) {
+            return b.formInputEls.length - a.formInputEls.length
+          }
+          return a.domIdx - b.domIdx
+        })
+        .slice(0, 5)
+
+      const forms: ObservedFormSummary[] = candidateForms.map(
+        ({ f, taggedInForm, formInputEls }, fIdx) => {
           const manifest = buildFormManifest(formInputEls, f)
           const missingRequired = formInputEls
             .filter((e) => isMissingControl(e, f))
@@ -3143,7 +3265,9 @@ export async function observeFrameElements(
               !(e.role === 'link' && isAuthSwitchLinkNode(e.id)) &&
               (e.role === 'button'
                 ? NEXT_OR_SUBMIT_RE.test(e.name)
-                : e.role === 'link' && isActionLinkWithoutHref(e.id) && NEXT_OR_SUBMIT_LINK_RE.test(e.name))
+                : e.role === 'link' &&
+                  (isActionLinkWithoutHref(e.id) || /\bbtn\b/i.test(e.actionHint || '')) &&
+                  NEXT_OR_SUBMIT_LINK_RE.test(e.name))
           )
           const buttonOnlyCandidates = btnCandidates.filter((b) => b.role === 'button')
           const candidatePool = buttonOnlyCandidates.length > 0 ? buttonOnlyCandidates : btnCandidates
@@ -3169,7 +3293,8 @@ export async function observeFrameElements(
               : {}),
             manifest,
           }
-        })
+        }
+      )
 
       if (forms.length === 0) {
         const mainInputs = elements.filter(

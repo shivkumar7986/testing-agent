@@ -67,6 +67,37 @@ export function normalizeRoutePath(rawHref: string, currentUrl: string): string 
   }
 }
 
+/** Preserves `startPath` query tokens when `navigate` targets the bare `startPath` pathname without a query string. */
+export function resolveNavigationPath(requestedPath: string, startPath?: string): string {
+  const reqTrimmed = requestedPath.trim()
+  const startTrimmed = startPath?.trim()
+  if (!reqTrimmed || !startTrimmed || !startTrimmed.includes('?') || reqTrimmed.includes('?')) {
+    return requestedPath
+  }
+  try {
+    const parsePath = (raw: string) => {
+      if (/^https?:\/\//i.test(raw)) {
+        const u = new URL(raw)
+        return { pathname: u.pathname, search: u.search, origin: u.origin, isAbsolute: true }
+      }
+      const withSlash = raw.startsWith('/') ? raw : `/${raw}`
+      const u = new URL(withSlash, 'http://local.test')
+      return { pathname: u.pathname, search: u.search, origin: '', isAbsolute: false }
+    }
+    const req = parsePath(reqTrimmed)
+    const start = parsePath(startTrimmed)
+    if (!start.search) return requestedPath
+    const normPath = (p: string) => p.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+    if (normPath(req.pathname) !== normPath(start.pathname)) {
+      return requestedPath
+    }
+    const resolvedRel = `${start.pathname}${start.search}`
+    return req.isAbsolute ? `${req.origin}${resolvedRel}` : resolvedRel
+  } catch {
+    return requestedPath
+  }
+}
+
 /** Normalizes a URL origin by lowercasing, stripping `www.`, and mapping `127.0.0.1` to `localhost`. */
 export function normOrigin(raw: string): string {
   const u = new URL(raw)
@@ -221,6 +252,32 @@ export function buildGhostOverlayFinding(opts: {
     fingerprint,
     evidence: {},
   }
+}
+
+export const PREMATURE_REG_SUBMIT_NUDGE =
+  'Login failed because registration has NOT been finally submitted yet. Complete and click the final SUBMIT button on the registration/preview page before attempting Sign in.'
+
+const PREMATURE_REG_FINDING_RE =
+  /after\s+(?:successfully\s+)?register\w*|email\s+verification.*login\s+fail|activation\s+requires\s+email|requires?\s+email\s+verification.*(?:login|sign\s*in)\s+fail|registration\s+(?:succeeded|completed|was\s+submitted).*(?:login|sign\s*in)\s+fail/i
+
+/** Filters out LLM findings falsely claiming registration/activation succeeded when no submit is confirmed yet. */
+export function filterPrematureRegistrationFindings(
+  findings: Finding[],
+  hasConfirmedSubmit: boolean
+): { kept: Finding[]; blockedCount: number } {
+  if (hasConfirmedSubmit || findings.length === 0) {
+    return { kept: findings, blockedCount: 0 }
+  }
+  const kept: Finding[] = []
+  let blockedCount = 0
+  for (const f of findings) {
+    if (PREMATURE_REG_FINDING_RE.test(`${f.title} ${f.detail}`)) {
+      blockedCount++
+      continue
+    }
+    kept.push(f)
+  }
+  return { kept, blockedCount }
 }
 
 /** Converts model-reported issues (excluding console/network noise) into scrubbed `Finding` records. */

@@ -12,6 +12,7 @@ import { detectForm } from '../../standards/detectForm'
 import { act } from '../act'
 import { DOM_HELPERS_INIT_SCRIPT } from '../domHelpers'
 import { observe, serializeObservation, type Observation, type ObservedElement } from '../observe'
+import { classifyView } from '../proofGate'
 import { attachTelemetry } from '../telemetry'
 
 // --- Local HTTP Fixture Server ---
@@ -92,6 +93,13 @@ function buildFixtureHtml(): string {
       position: fixed; right: 0; top: 140px; width: 260px; padding: 16px;
       background: #ffffff; border: 1px solid #d1d5db; opacity: 0; z-index: 40;
     }
+    /* Off-screen transform-collapsed Feedback drawer */
+    .feedback-drawer-slide {
+      position: fixed; right: 0; top: 260px; width: 260px; padding: 16px;
+      background: #ffffff; border: 1px solid #d1d5db; z-index: 40;
+      transform: translateX(100%); visibility: hidden;
+    }
+    .star { color: #dc2626; margin-left: 2px; }
     /* Sign-in modal */
     .modal-backdrop-wrap {
       display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45);
@@ -132,6 +140,17 @@ function buildFixtureHtml(): string {
       <input type="email" name="Emailf" placeholder="Emailf" required />
       <textarea name="Feedback" placeholder="Feedback" required></textarea>
       <button type="submit" id="feedback-submit-btn">SUBMIT</button>
+    </form>
+  </div>
+
+  <!-- Off-screen CSS transform + visibility:hidden Feedback drawer -->
+  <div id="feedback-drawer-slide" class="feedback-drawer-slide">
+    <h4>Feedback Form</h4>
+    <form id="feedback-slide-form">
+      <input type="text" name="Fname" placeholder="Fname" required />
+      <input type="email" name="Emailf" placeholder="Emailf" required />
+      <textarea name="Feedback" placeholder="Feedback" required></textarea>
+      <button type="submit" id="feedback-slide-submit-btn">SUBMIT</button>
     </form>
   </div>
 
@@ -177,8 +196,8 @@ function buildFixtureHtml(): string {
           </div>
 
           <div class="form-group">
-            <label for="phone">Phone *</label>
-            <input id="phone" name="phone" type="tel" required />
+            <label for="phone">Phone</label><span class="star">*</span>
+            <input id="phone" name="phone" type="tel" />
           </div>
           <div class="form-group">
             <label for="address">Address *</label>
@@ -209,6 +228,7 @@ function buildFixtureHtml(): string {
         </section>
 
         <button type="button" id="preview-submit-btn" class="primary-btn">Preview &amp; Submit</button>
+        <a href="#top" id="back-top-btn" style="margin-left: 12px;">back top</a>
       </form>
     </div>
 
@@ -607,9 +627,18 @@ describe('Phase 2 local fixture execution safeguards', () => {
       )
       assert.equal(detectedStdForm.checkboxes.length, 1, 'Custom opacity:0 Terms checkbox must stay in standardChecks scope')
 
-      // Custom opacity:0 Terms checkbox and all below-the-fold required fields must appear in Form Manifest
+      // Custom opacity:0 Terms checkbox, Bootstrap <span class="star">*</span> Phone field, and all below-the-fold required fields must appear in Form Manifest
       const termsEl = requireElement(obs, (e) => e.role === 'checkbox' && /terms/i.test(e.name), 'Terms checkbox')
       assert.equal(termsEl.required, true)
+      const phoneEl = requireElement(obs, (e) => e.role === 'textbox' && /phone/i.test(e.name), 'Phone')
+      assert.equal(phoneEl.required, true, 'Bootstrap <span class="star">*</span> must flag Phone as required')
+      assert.ok(detectedStdForm.fields.some((f) => f.required && /phone/i.test(f.labelName)))
+
+      // Page with "back top" button and active form inputs must NEVER classify as preview_confirm
+      const activeView = classifyView(obs, ['Apex QA', 'qa@example.test', '9876543210', 'Mumbai'], {
+        preEditableCount: obs.elements.filter((e) => ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)).length,
+      })
+      assert.equal(activeView.kind, 'form')
 
       const manifest = obs.forms[0].manifest ?? []
       const expectedBelowFoldLabels = [
@@ -799,37 +828,81 @@ describe('Phase 2 local fixture execution safeguards', () => {
       fixture.baseUrl
     )
     try {
-      // Fill ONLY above-the-fold fields, leaving all 7 below-the-fold required fields empty
-      let obs = await observe(page, telemetry, vault)
-      const company = requireElement(obs, (e) => e.role === 'textbox' && /company name/i.test(e.name), 'Company Name')
-      const email = requireElement(obs, (e) => e.role === 'textbox' && /^email/i.test(e.name), 'Email')
-      const pwd = requireElement(obs, (e) => e.widget === 'password' && /^password/i.test(e.name), 'Password')
-      const confirmPwd = requireElement(obs, (e) => e.widget === 'password' && /confirm password/i.test(e.name), 'Confirm Password')
+      const emptyObs = await observe(page, telemetry, vault)
+      const emptyPreviewBtn = requireElement(emptyObs, (e) => /preview\s*&\s*submit/i.test(e.name), 'Preview & Submit')
+      const blockCounts = new Map<string, number>()
+      const validationItem = makeChecklistItem('chk-val', 'form_validation', 'Validate required registration errors')
+      const submitItem = makeChecklistItem('chk-sub', 'form_submit', 'Complete business registration')
 
-      await act(page, { type: 'fill', agentId: company.id, value: 'Partial Co' }, obs, fixture.baseUrl, vault)
-      await act(page, { type: 'fill', agentId: email.id, value: 'partial@example.test' }, obs, fixture.baseUrl, vault)
-      await act(page, { type: 'fill', agentId: pwd.id, value: 'QaUserPass123!' }, obs, fixture.baseUrl, vault)
-      await act(page, { type: 'fill', agentId: confirmPwd.id, value: 'QaUserPass123!' }, obs, fixture.baseUrl, vault)
+      // 1) form_validation with 0-1 filled fields MUST skip the pre-submit guard for empty-form tests
+      const emptyValCheck = checkPreSubmitRequiredInvariant({
+        action: { type: 'click', agentId: emptyPreviewBtn.id },
+        obs: emptyObs,
+        activeItem: validationItem,
+        blockCounts,
+      })
+      assert.equal(emptyValCheck.blocked, false)
+      assert.equal(blockCounts.size, 0)
+
+      // Fill ONLY 1 field first: form_validation with 1 filled field (< 2) MUST still skip
+      const company = requireElement(emptyObs, (e) => e.role === 'textbox' && /company name/i.test(e.name), 'Company Name')
+      await act(page, { type: 'fill', agentId: company.id, value: 'Partial Co' }, emptyObs, fixture.baseUrl, vault)
+      const oneFieldObs = await observe(page, telemetry, vault)
+      const oneFieldPreviewBtn = requireElement(oneFieldObs, (e) => /preview\s*&\s*submit/i.test(e.name), 'Preview & Submit')
+      const oneFieldValCheck = checkPreSubmitRequiredInvariant({
+        action: { type: 'click', agentId: oneFieldPreviewBtn.id },
+        obs: oneFieldObs,
+        activeItem: validationItem,
+        blockCounts,
+      })
+      assert.equal(oneFieldValCheck.blocked, false)
+      assert.equal(blockCounts.size, 0)
+
+      // Fill 3 more above-the-fold fields (total 4 filled), leaving all 7 below-the-fold required fields empty
+      const email = requireElement(oneFieldObs, (e) => e.role === 'textbox' && /^email/i.test(e.name), 'Email')
+      const pwd = requireElement(oneFieldObs, (e) => e.widget === 'password' && /^password/i.test(e.name), 'Password')
+      const confirmPwd = requireElement(oneFieldObs, (e) => e.widget === 'password' && /confirm password/i.test(e.name), 'Confirm Password')
+      await act(page, { type: 'fill', agentId: email.id, value: 'partial@example.test' }, oneFieldObs, fixture.baseUrl, vault)
+      await act(page, { type: 'fill', agentId: pwd.id, value: 'QaUserPass123!' }, oneFieldObs, fixture.baseUrl, vault)
+      await act(page, { type: 'fill', agentId: confirmPwd.id, value: 'QaUserPass123!' }, oneFieldObs, fixture.baseUrl, vault)
 
       const partialObs = await observe(page, telemetry, vault)
       const previewBtn = requireElement(partialObs, (e) => /preview\s*&\s*submit/i.test(e.name), 'Preview & Submit')
       const submitClickAction = { type: 'click' as const, agentId: previewBtn.id }
 
-      const blockCounts = new Map<string, number>()
-      const validationItem = makeChecklistItem('chk-val', 'form_validation', 'Validate required registration errors')
-      const submitItem = makeChecklistItem('chk-sub', 'form_submit', 'Complete business registration')
-
-      // 1) form_validation intent MUST skip the pre-submit guard so negative empty-field tests run unhindered
-      const valCheck = checkPreSubmitRequiredInvariant({
+      // 2) Once >= 2 fields are filled, form_validation ALSO enforces the pre-submit guard (prevents chk-1 bypass)
+      const valBlockCounts = new Map<string, number>()
+      const filledValCheck = checkPreSubmitRequiredInvariant({
         action: submitClickAction,
         obs: partialObs,
         activeItem: validationItem,
-        blockCounts,
+        blockCounts: valBlockCounts,
       })
-      assert.equal(valCheck.blocked, false)
-      assert.equal(blockCounts.size, 0)
+      assert.equal(filledValCheck.blocked, true)
+      if (filledValCheck.blocked) {
+        assert.equal(filledValCheck.missingFields.length, 7)
+        assert.match(filledValCheck.nudge, /Phone/)
+        assert.match(filledValCheck.nudge, /Description/)
+      }
 
-      // 2) Completion intent (form_submit) blocks twice per form signature with exact missing labels & agentIds
+      // 2b) role="link" Preview & Submit buttons (.btn) are also enforced once >= 2 fields are filled
+      const linkBtnObs: Observation = {
+        ...partialObs,
+        elements: partialObs.elements.map((e) =>
+          e.id === previewBtn.id
+            ? { ...e, tag: 'a', role: 'link', hrefPath: '/register#preview', actionHint: 'btn primary-btn' }
+            : e
+        ),
+      }
+      const linkValCheck = checkPreSubmitRequiredInvariant({
+        action: submitClickAction,
+        obs: linkBtnObs,
+        activeItem: validationItem,
+        blockCounts: new Map<string, number>(),
+      })
+      assert.equal(linkValCheck.blocked, true)
+
+      // 3) Completion intent (form_submit) blocks twice per form signature with exact missing labels & agentIds
       const firstBlock = checkPreSubmitRequiredInvariant({
         action: submitClickAction,
         obs: partialObs,
@@ -856,7 +929,7 @@ describe('Phase 2 local fixture execution safeguards', () => {
         assert.equal(secondBlock.attempt, 2)
       }
 
-      // 3) Third attempt on the same form signature hits cap of 2 and allows through cleanly
+      // 4) Third attempt on the same form signature hits cap of 2 and allows through cleanly
       const thirdAttempt = checkPreSubmitRequiredInvariant({
         action: submitClickAction,
         obs: partialObs,
@@ -865,7 +938,7 @@ describe('Phase 2 local fixture execution safeguards', () => {
       })
       assert.equal(thirdAttempt.blocked, false)
 
-      // 4) Once all required fields are filled, a fresh guard check allows through immediately on attempt 1
+      // 5) Once all required fields are filled, a fresh guard check allows through immediately on attempt 1
       const completeObs = await fillCompleteRegistrationForm(page, telemetry, fixture.baseUrl, vault, {
         email: 'complete@example.test',
         password: 'QaUserPass123!',

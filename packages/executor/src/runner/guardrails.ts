@@ -380,9 +380,6 @@ export function checkPreSubmitRequiredInvariant(opts: {
   } = opts
   if (action.type !== 'click' || isRunningStandardChecks) return { blocked: false }
 
-  const resolvedKind = opts.activeItemKind ?? (activeItem ? inferItemKind(activeItem) : undefined)
-  if (resolvedKind === 'form_validation') return { blocked: false }
-
   const targetEl = obs.elements.find((e) => e.id === action.agentId)
   if (!targetEl || !isClickableObservedElement(targetEl)) return { blocked: false }
   if (
@@ -393,13 +390,21 @@ export function checkPreSubmitRequiredInvariant(opts: {
   ) {
     return { blocked: false }
   }
-  if (targetEl.role === 'link' && targetEl.hrefPath) return { blocked: false }
 
   const btnLabel = (targetEl.name || '').trim()
   const isNativeSubmitHint = /\btype=submit\b/i.test(targetEl.actionHint || '')
   const matchedDirectForm = obs.forms.find(
     (f) => f.submitId === targetEl.id || f.nextBtn?.id === targetEl.id
   )
+  // Allow role="link" submit/preview buttons (.btn or form-matched), while skipping ordinary nav links.
+  if (
+    targetEl.role === 'link' &&
+    targetEl.hrefPath &&
+    !matchedDirectForm &&
+    !/\bbtn\b/i.test(targetEl.actionHint || '')
+  ) {
+    return { blocked: false }
+  }
   if (!matchedDirectForm) {
     if (NON_SUBMIT_BTN_RE.test(btnLabel)) return { blocked: false }
     if (!isNativeSubmitHint && !PRE_SUBMIT_BTN_RE.test(btnLabel)) return { blocked: false }
@@ -410,6 +415,17 @@ export function checkPreSubmitRequiredInvariant(opts: {
 
   const manifest = getEffectiveFormManifest(targetForm, obs)
   if (manifest.length === 0) return { blocked: false }
+
+  // Only skip for form_validation during empty-form checks (< 2 filled fields); enforce once positive filling begins.
+  const resolvedKind = opts.activeItemKind ?? (activeItem ? inferItemKind(activeItem) : undefined)
+  const filledFormFieldCount = manifest.filter(
+    (entry) =>
+      entry.type !== 'search' &&
+      (entry.filled || Boolean(filledInTurnIds?.has(entry.agentId)))
+  ).length
+  if (resolvedKind === 'form_validation' && filledFormFieldCount < 2) {
+    return { blocked: false }
+  }
 
   const elById = new Map(obs.elements.map((e) => [e.id, e]))
   const missingFields = manifest.filter((entry) => {
