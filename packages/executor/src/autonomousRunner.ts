@@ -48,8 +48,6 @@ import {
 import {
   captureMaskedVisionJpeg,
   captureViewportVisionJpeg,
-  FORWARD_SUBMIT_BTN_RE,
-  isClickableObservedElement,
   observe,
   serializeObservation,
   type Observation,
@@ -116,14 +114,17 @@ import {
 } from './runner/authPrerequisiteGuard'
 import {
   applyPreActionGuardrails,
+  buildMinWordCountHint,
   checkAntiBotChallenge,
   checkPreSubmitRequiredInvariant,
+  ensurePreviewScreenPinnedNote,
   handleStallBreaker,
   hasRemainingEmptySections,
   maybePushFinalSubmitNote,
   maybePushValidationReminder,
   retargetPostLoginAuthItem,
   stripOrRedirectRedundantEmailRefill,
+  syncPreviewScreenState,
 } from './runner/guardrails'
 import {
   canTriggerZeroStepScrollFallback,
@@ -164,9 +165,17 @@ export {
   resolveNavigationPath,
 } from './runner/helpers'
 export {
+  buildMinWordCountHint,
   checkPreSubmitRequiredInvariant,
+  checkPreviewPrematureAuthGuard,
+  didClickPreviewExitControl,
+  ensurePreviewScreenPinnedNote,
+  findPreviewFinalSubmitCta,
   PRE_SUBMIT_BLOCK_CAP_PER_FORM,
+  PREVIEW_AUTH_BLOCK_CAP,
+  syncPreviewScreenState,
   type PreSubmitInvariantResult,
+  type PreviewPrematureAuthResult,
 } from './runner/guardrails'
 
 // --- Runner Scroll & Error Helpers ---
@@ -1610,6 +1619,14 @@ export async function runAutonomous(
         sessionBefore,
         sessionAfter,
       })
+      syncPreviewScreenState({
+        obs,
+        post,
+        postViewKind: postView.kind,
+        postViewHash: postView.viewHash,
+        executedActions: turn.executedActions,
+        state,
+      })
 
       if (
         verify.verdict === 'not_met' &&
@@ -1630,39 +1647,15 @@ export async function runAutonomous(
         pendingNotes,
       })
 
-      if (
-        verify.intermediate === true ||
-        postView.kind === 'preview_confirm' ||
-        (turn.clickedPreviewInTurn && verify.verdict === 'met')
-      ) {
-        const isMainSubmitCandidate = (e: Observation['elements'][number]) =>
-          e.state.enabled !== false &&
-          e.region !== 'header' &&
-          e.region !== 'footer' &&
-          e.region !== 'sidebar' &&
-          !e.rowContext &&
-          isClickableObservedElement(e)
-        const finalSubmitEl =
-          post.elements.find(
-            (e) => isMainSubmitCandidate(e) && FORWARD_SUBMIT_BTN_RE.test((e.name || '').trim())
-          ) ||
-          post.elements.find(
-            (e) =>
-              isMainSubmitCandidate(e) &&
-              /\b(?:submit|register|confirm|complete(?:\s+registration)?|create\s+(?:an?\s+|your\s+)?account|finish|save|apply|proceed|continue|next)\b/i.test(
-                (e.name || '').trim()
-              ) &&
-              !/\b(?:preview|edit|back|modify|cancel|close|previous|sign\s*in|log\s*in|log\s*out|sign\s*out)\b/i.test(
-                (e.name || '').trim()
-              )
-          )
-        const previewNudge = finalSubmitEl
-          ? `PREVIEW SCREEN ACTIVE — form is NOT submitted yet! Do NOT click "Sign in" and do NOT mark registration passed. Scroll to and click the final "${finalSubmitEl.name.trim()}" button [${finalSubmitEl.id}] to complete submission.`
-          : 'PREVIEW SCREEN ACTIVE — form is NOT submitted yet! Do NOT click "Sign in" and do NOT mark registration passed. Scroll down to find and click the final "SUBMIT" / "Register" button to complete submission.'
-        if (!pendingNotes.some((n) => n.startsWith('PREVIEW SCREEN ACTIVE —'))) {
-          pendingNotes.unshift(previewNudge)
-        }
-      }
+      ensurePreviewScreenPinnedNote({
+        post,
+        postViewKind: postView.kind,
+        verifyIntermediate: verify.intermediate,
+        clickedPreviewInTurn: turn.clickedPreviewInTurn,
+        verifyVerdict: verify.verdict,
+        state,
+        pendingNotes,
+      })
 
       // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
       recoverBlockedNavigationItems({
@@ -1918,6 +1911,29 @@ export async function runAutonomous(
         /UI state did not change|skipped\s*[—-]\s*already tried/i.test(verify.detail)
       ) {
         verify.detail = `Website error: "${postVisibleValidationErr}"`
+      }
+      if (
+        !(hasVerifiedSubmitEvidence && verify.verdict === 'met') &&
+        (verify.verdict !== 'met' || Boolean(postVisibleValidationErr) || ledgerNewErrors.length > 0)
+      ) {
+        const minWordSources = [
+          verify.detail,
+          postVisibleValidationErr || '',
+          ...ledgerNewErrors,
+          ...postFeedback.errors,
+          ...post.alerts,
+          ...(post.visibleValidationHints ?? []),
+          ...capturedFeedback.filter((ev) => ev.tone === 'danger').map((ev) => ev.text),
+        ]
+        for (const source of minWordSources) {
+          const minWordHint = buildMinWordCountHint(source)
+          if (minWordHint) {
+            if (!pendingNotes.includes(minWordHint)) {
+              pendingNotes.push(minWordHint)
+            }
+            break
+          }
+        }
       }
 
       const rawModelFindings = buildModelFindings(decision, post, stepId, opts.vault)

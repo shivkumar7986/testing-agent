@@ -28,6 +28,7 @@ import {
   type Observation,
   type ObservedFormSummary,
 } from '../autonomous/observe'
+import type { ViewKind } from '../autonomous/proofGate'
 import {
   hasOpenFormSubmitItem,
   isRegFormSubmitItem,
@@ -464,6 +465,241 @@ export function checkPreSubmitRequiredInvariant(opts: {
   }
 }
 
+// --- Preview Screen & Min-Word Guards ---
+
+export const PREVIEW_AUTH_BLOCK_CAP = 2
+
+const PREVIEW_AUTH_TRIGGER_RE =
+  /\b(?:sign[\s-]*in|log[\s-]*in|login|sign[\s-]*up|join\s+us)\b/i
+
+const PREVIEW_HEADER_AUTH_RE = /\b(?:join|register)\b/i
+
+const PREVIEW_EDIT_BACK_RE =
+  /^\s*(?:edit(?:\s+(?:details|profile|info|information))?|go\s+back|back|modify|previous|revise|change)\s*$/i
+
+const PREVIEW_FINAL_SUBMIT_FALLBACK_RE =
+  /\b(?:submit|register|confirm|complete(?:\s+registration)?|create\s+(?:an?\s+|your\s+)?account|finish|save|apply|proceed|continue|next)\b/i
+
+const PREVIEW_NON_SUBMIT_RE =
+  /\b(?:preview|edit|back|modify|cancel|close|previous|sign[\s-]*in|log[\s-]*in|login|log[\s-]*out|sign[\s-]*out)\b/i
+
+const MIN_WORD_COUNT_ALERT_RE = /minimum\s+(\d+)\s+words?/i
+
+export type PreviewPrematureAuthResult =
+  | { blocked: false }
+  | {
+      blocked: true
+      targetLabel: string
+      cta: { agentId: string; name: string } | null
+      attempt: number
+      reason: string
+      nudge: string
+    }
+
+/** Finds the enabled main-area final submit CTA on a preview/confirmation screen. */
+export function findPreviewFinalSubmitCta(
+  elements: Observation['elements']
+): { agentId: string; name: string } | null {
+  const isCandidate = (e: Observation['elements'][number]) =>
+    e.state.enabled !== false &&
+    e.region !== 'header' &&
+    e.region !== 'footer' &&
+    e.region !== 'sidebar' &&
+    !e.rowContext &&
+    isClickableObservedElement(e)
+
+  const el =
+    elements.find(
+      (e) => isCandidate(e) && FORWARD_SUBMIT_BTN_RE.test((e.name || '').trim())
+    ) ||
+    elements.find((e) => {
+      if (!isCandidate(e)) return false
+      const name = (e.name || '').trim()
+      return PREVIEW_FINAL_SUBMIT_FALLBACK_RE.test(name) && !PREVIEW_NON_SUBMIT_RE.test(name)
+    })
+
+  if (!el) return null
+  return { agentId: el.id, name: (el.name || 'SUBMIT').trim() }
+}
+
+function isPreviewEditOrBackControl(el: Observation['elements'][number]): boolean {
+  if (el.region === 'header' || el.region === 'footer' || el.rowContext) return false
+  if (!isClickableObservedElement(el)) return false
+  const label = (el.name || '').trim()
+  if (!label || /\btop\b/i.test(label)) return false
+  return (
+    PREVIEW_EDIT_BACK_RE.test(label) ||
+    EDIT_PROFILE_BTN_RE.test(label) ||
+    /\b(?:edit|go\s+back|previous|revise)\b/i.test(label)
+  )
+}
+
+function isPreviewFinalSubmitControl(
+  el: Observation['elements'][number],
+  finalSubmitCta: { agentId: string; name: string } | null
+): boolean {
+  if (el.region === 'header' || el.region === 'footer' || el.region === 'sidebar' || el.rowContext) {
+    return false
+  }
+  if (!isClickableObservedElement(el)) return false
+  if (finalSubmitCta && el.id === finalSubmitCta.agentId) return true
+  const label = (el.name || '').trim()
+  if (!label || PREVIEW_NON_SUBMIT_RE.test(label)) return false
+  return FORWARD_SUBMIT_BTN_RE.test(label) || PREVIEW_FINAL_SUBMIT_FALLBACK_RE.test(label)
+}
+
+function isPreviewAuthTriggerControl(el: Observation['elements'][number]): boolean {
+  const isTriggerRoleOrTag =
+    isClickableObservedElement(el) || /\bbtn\b/i.test(el.actionHint || '')
+  if (!isTriggerRoleOrTag) return false
+  const label = (el.name || '').trim()
+  if (!label) return false
+  if (/\b(?:log[\s-]*out|sign[\s-]*out|logout|signout)\b/i.test(label)) return false
+  if (PREVIEW_AUTH_TRIGGER_RE.test(label)) return true
+  return (
+    (el.region === 'header' || el.region === 'footer' || el.region === 'sidebar') &&
+    PREVIEW_HEADER_AUTH_RE.test(label)
+  )
+}
+
+/** Blocks premature auth/login clicks while an unsubmitted `preview_confirm` view is active (capped at 2 blocks). */
+export function checkPreviewPrematureAuthGuard(opts: {
+  action: AgentAction
+  obs: Observation
+  state: Pick<RunnerLoopState, 'activePreviewViewHash' | 'previewAuthBlockCount' | 'ledger'>
+}): PreviewPrematureAuthResult {
+  const { action, obs, state } = opts
+  if (action.type !== 'click') return { blocked: false }
+  if (state.activePreviewViewHash === null || state.ledger.hasConfirmedSubmit()) {
+    return { blocked: false }
+  }
+  if (state.previewAuthBlockCount >= PREVIEW_AUTH_BLOCK_CAP) {
+    return { blocked: false }
+  }
+
+  const targetEl = obs.elements.find((e) => e.id === action.agentId)
+  if (!targetEl) return { blocked: false }
+
+  const finalSubmitCta = findPreviewFinalSubmitCta(obs.elements)
+  if (
+    isPreviewEditOrBackControl(targetEl) ||
+    isPreviewFinalSubmitControl(targetEl, finalSubmitCta)
+  ) {
+    return { blocked: false }
+  }
+  if (!isPreviewAuthTriggerControl(targetEl)) {
+    return { blocked: false }
+  }
+
+  state.previewAuthBlockCount += 1
+  const targetLabel = (targetEl.name || targetEl.id).trim()
+  const nudge = finalSubmitCta
+    ? `Blocked premature "${targetLabel}" click: the current page is still an unsubmitted preview/confirmation screen. Click the final "${finalSubmitCta.name}" button [${finalSubmitCta.agentId}] to submit the form before attempting Sign in.`
+    : `Blocked premature "${targetLabel}" click: the current page is still an unsubmitted preview/confirmation screen. Scroll down and click the final "SUBMIT" button to submit the form before attempting Sign in.`
+
+  return {
+    blocked: true,
+    targetLabel,
+    cta: finalSubmitCta,
+    attempt: state.previewAuthBlockCount,
+    reason: `Blocked premature "${targetLabel}" click on unsubmitted preview screen (${state.previewAuthBlockCount}/${PREVIEW_AUTH_BLOCK_CAP})`,
+    nudge,
+  }
+}
+
+/** Returns true when an executed click targeted a final submit CTA or Edit/Back control on the preview view. */
+export function didClickPreviewExitControl(
+  obs: Observation,
+  executedActions: AgentAction[]
+): boolean {
+  const finalSubmitCta = findPreviewFinalSubmitCta(obs.elements)
+  for (const actItem of executedActions) {
+    if (actItem.type !== 'click') continue
+    const el = obs.elements.find((e) => e.id === actItem.agentId)
+    if (!el) continue
+    if (isPreviewEditOrBackControl(el) || isPreviewFinalSubmitControl(el, finalSubmitCta)) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Updates sticky `activePreviewViewHash` and `previewAuthBlockCount` across scroll, exit, and confirmed submit transitions. */
+export function syncPreviewScreenState(opts: {
+  obs: Observation
+  post: Observation
+  postViewKind: ViewKind
+  postViewHash: string
+  executedActions: AgentAction[]
+  state: Pick<RunnerLoopState, 'activePreviewViewHash' | 'previewAuthBlockCount' | 'ledger'>
+}): void {
+  const { obs, post, postViewKind, postViewHash, executedActions, state } = opts
+  if (state.ledger.hasConfirmedSubmit()) {
+    state.activePreviewViewHash = null
+    state.previewAuthBlockCount = 0
+    return
+  }
+  const pathnameChanged = post.pathname !== obs.pathname
+  const exitedViaClick = didClickPreviewExitControl(obs, executedActions)
+  if (pathnameChanged || exitedViaClick) {
+    state.activePreviewViewHash = null
+    state.previewAuthBlockCount = 0
+  }
+  if (postViewKind === 'preview_confirm') {
+    state.activePreviewViewHash = postViewHash
+  }
+}
+
+/** Keeps the `PREVIEW SCREEN ACTIVE` reminder pinned in `pendingNotes` across scroll/retry steps until final submission. */
+export function ensurePreviewScreenPinnedNote(opts: {
+  post: Observation
+  postViewKind: ViewKind
+  verifyIntermediate?: boolean
+  clickedPreviewInTurn: boolean
+  verifyVerdict: 'met' | 'not_met' | 'unclear'
+  state: Pick<RunnerLoopState, 'activePreviewViewHash' | 'ledger'>
+  pendingNotes: string[]
+}): void {
+  const {
+    post,
+    postViewKind,
+    verifyIntermediate,
+    clickedPreviewInTurn,
+    verifyVerdict,
+    state,
+    pendingNotes,
+  } = opts
+  const stickyActive =
+    state.activePreviewViewHash !== null &&
+    !state.ledger.hasConfirmedSubmit() &&
+    postViewKind !== 'auth_dialog'
+  const isPreviewActive =
+    verifyIntermediate === true ||
+    postViewKind === 'preview_confirm' ||
+    (clickedPreviewInTurn && verifyVerdict === 'met') ||
+    stickyActive
+  if (!isPreviewActive) return
+
+  const finalSubmitCta = findPreviewFinalSubmitCta(post.elements)
+  const previewNudge = finalSubmitCta
+    ? `PREVIEW SCREEN ACTIVE — form is NOT submitted yet! Do NOT click "Sign in" and do NOT mark registration passed. Scroll to and click the final "${finalSubmitCta.name}" button [${finalSubmitCta.agentId}] to complete submission.`
+    : 'PREVIEW SCREEN ACTIVE — form is NOT submitted yet! Do NOT click "Sign in" and do NOT mark registration passed. Scroll down to find and click the final "SUBMIT" / "Register" button to complete submission.'
+  if (!pendingNotes.some((n) => n.startsWith('PREVIEW SCREEN ACTIVE —'))) {
+    pendingNotes.unshift(previewNudge)
+  }
+}
+
+/** Returns a 1-line 1.5x word-count hint when a validation alert specifies a minimum word requirement. */
+export function buildMinWordCountHint(text: string): string | null {
+  if (!text) return null
+  const match = text.match(MIN_WORD_COUNT_ALERT_RE)
+  if (!match) return null
+  const minWords = Number.parseInt(match[1], 10)
+  if (!Number.isFinite(minWords) || minWords <= 0) return null
+  const targetWords = Math.ceil(minWords * 1.5)
+  return `Validation requires at least ${minWords} words — write at least ${targetWords} distinct words in one turn to clear it immediately.`
+}
+
 // --- Pre-Action Batch & Element Guardrails ---
 
 /** Strips redundant email fill actions after direct duplicate-email refill, redirecting to Preview/Register if no actions remain. */
@@ -662,8 +898,25 @@ export function applyPreActionGuardrails(opts: {
     }
   }
 
+  // Preview-screen auth guard: block premature Sign In / Log In / Sign Up clicks while preview_confirm is active
+  const previewAuthCheck = checkPreviewPrematureAuthGuard({
+    action,
+    obs: currentObs,
+    state,
+  })
+  if (previewAuthCheck.blocked) {
+    blockedReasons.push(previewAuthCheck.reason)
+    pendingNotes.push(previewAuthCheck.nudge)
+    barrierNote(
+      actionIdx,
+      `premature "${previewAuthCheck.targetLabel}" click on unsubmitted preview screen was blocked`
+    )
+    return { blocked: true }
+  }
+
   // Premature Login guard: block clicking Login/Sign In while registration has not been submitted yet
   if (
+    !(state.activePreviewViewHash !== null && state.previewAuthBlockCount >= PREVIEW_AUTH_BLOCK_CAP) &&
     isRegistrationGoal &&
     !state.registrationSubmitted &&
     action.type === 'click' &&

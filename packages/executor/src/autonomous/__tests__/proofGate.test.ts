@@ -27,8 +27,13 @@ import {
 import { reconcilePostRegLoginConfirmation } from '../../runner/reconcile'
 import { createRunnerLoopState } from '../../runner/types'
 import {
+  PREVIEW_AUTH_BLOCK_CAP,
+  buildMinWordCountHint,
+  checkPreviewPrematureAuthGuard,
+  ensurePreviewScreenPinnedNote,
   filterPrematureRegistrationFindings,
   resolveNavigationPath,
+  syncPreviewScreenState,
 } from '../../autonomousRunner'
 
 // --- Test Builders ---
@@ -1221,5 +1226,204 @@ describe('proofGate Phase 1 replays', () => {
       afterSubmit.kept.map((f) => f.id),
       ['f-premature', 'f-genuine']
     )
+  })
+
+  it('11. Preview Premature Auth Block + Cap: blocks auth triggers up to cap 2, stays pinned across scroll, allows SUBMIT/Edit and post-submit Sign in', () => {
+    const state = createRunnerLoopState()
+    const entered = ['Acme QA Co', 'qa777@example.com', '9876543210']
+    const headerSignIn = makeEl({ id: 'e1', tag: 'a', role: 'link', name: 'Sign in', region: 'header' })
+    const headerLogIn = makeEl({ id: 'e2', tag: 'a', role: 'link', name: 'Log in', region: 'header' })
+    const headerSignUp = makeEl({ id: 'e3', tag: 'a', role: 'link', name: 'Sign Up', region: 'header' })
+    const headerJoinUs = makeEl({ id: 'e4', tag: 'a', role: 'link', name: 'Join Us', region: 'header' })
+    const editBtn = makeEl({ id: 'e10', tag: 'button', role: 'button', name: 'Edit' })
+    const finalSubmitBtn = makeEl({ id: 'e11', tag: 'button', role: 'button', name: 'SUBMIT', actionHint: 'type=submit' })
+
+    const regPre = makeObs({
+      url: 'https://example.test/registration',
+      pathname: '/registration',
+      forms: [{ id: 'reg-form', fields: ['Company', 'Email', 'Phone'], requiredCount: 3, unfilledRequiredIds: [], missingRequired: [] }],
+      elements: [
+        headerSignIn,
+        makeEl({ id: 'e5', tag: 'input', role: 'textbox', name: 'Company', state: { enabled: true, value: 'Acme QA Co' } }),
+        makeEl({ id: 'e6', tag: 'input', role: 'textbox', widget: 'email', name: 'Email', state: { enabled: true, value: 'qa777@example.com' } }),
+        makeEl({ id: 'e7', tag: 'input', role: 'textbox', name: 'Phone', state: { enabled: true, value: '9876543210' } }),
+        makeEl({ id: 'e8', tag: 'button', role: 'button', name: 'Preview & Submit', actionHint: 'type=submit' }),
+      ],
+    })
+    const previewObs = makeObs({
+      url: 'https://example.test/registration',
+      pathname: '/registration',
+      headings: ['Preview Business Details'],
+      bodyTextSample: 'Acme QA Co qa777@example.com 9876543210',
+      forms: [],
+      elements: [headerSignIn, headerLogIn, headerSignUp, headerJoinUs, editBtn, finalSubmitBtn],
+    })
+
+    const preView = classifyView(regPre, entered)
+    const postView = classifyView(previewObs, entered, {
+      preEditableCount: preView.editableCount,
+      actionType: 'click',
+      actionLabel: 'Preview & Submit',
+    })
+    assert.equal(postView.kind, 'preview_confirm')
+
+    state.ledger.recordStep({
+      stepId: 'step_017',
+      pre: regPre,
+      post: previewObs,
+      preView,
+      postView,
+      actionType: 'click',
+      label: 'Preview & Submit',
+      verdict: 'unclear',
+      enteredValues: entered,
+    })
+    syncPreviewScreenState({
+      obs: regPre,
+      post: previewObs,
+      postViewKind: postView.kind,
+      postViewHash: postView.viewHash,
+      executedActions: [
+        { type: 'fill', agentId: 'e5', value: 'Acme QA Co' },
+        { type: 'click', agentId: 'e8' },
+      ],
+      state,
+    })
+    assert.equal(state.activePreviewViewHash, postView.viewHash)
+    assert.equal(state.ledger.hasConfirmedSubmit(), false)
+
+    // Subsequent scroll on the same pathname keeps activePreviewViewHash and pins PREVIEW SCREEN ACTIVE
+    const scrollNotes: string[] = []
+    state.ledger.recordStep({
+      stepId: 'step_018',
+      pre: previewObs,
+      post: previewObs,
+      actionType: 'scroll',
+      label: '',
+      verdict: 'met',
+    })
+    syncPreviewScreenState({
+      obs: previewObs,
+      post: previewObs,
+      postViewKind: 'other',
+      postViewHash: postView.viewHash,
+      executedActions: [{ type: 'scroll', direction: 'down' }],
+      state,
+    })
+    ensurePreviewScreenPinnedNote({
+      post: previewObs,
+      postViewKind: 'other',
+      clickedPreviewInTurn: false,
+      verifyVerdict: 'met',
+      state,
+      pendingNotes: scrollNotes,
+    })
+    assert.equal(state.activePreviewViewHash, postView.viewHash)
+    assert.equal(scrollNotes.length, 1)
+    assert.match(scrollNotes[0], /^PREVIEW SCREEN ACTIVE — .*\[e11\]/)
+
+    // Final SUBMIT and Edit are allowed immediately while preview_confirm is active
+    assert.equal(
+      checkPreviewPrematureAuthGuard({
+        action: { type: 'click', agentId: 'e11' },
+        obs: previewObs,
+        state,
+      }).blocked,
+      false
+    )
+    assert.equal(
+      checkPreviewPrematureAuthGuard({
+        action: { type: 'click', agentId: 'e10' },
+        obs: previewObs,
+        state,
+      }).blocked,
+      false
+    )
+
+    // Auth triggers are blocked up to PREVIEW_AUTH_BLOCK_CAP (2) with exact [e11] message
+    const firstBlock = checkPreviewPrematureAuthGuard({
+      action: { type: 'click', agentId: 'e1' },
+      obs: previewObs,
+      state,
+    })
+    assert.equal(firstBlock.blocked, true)
+    if (firstBlock.blocked) {
+      assert.equal(firstBlock.attempt, 1)
+      assert.equal(
+        firstBlock.nudge,
+        'Blocked premature "Sign in" click: the current page is still an unsubmitted preview/confirmation screen. Click the final "SUBMIT" button [e11] to submit the form before attempting Sign in.'
+      )
+    }
+
+    const secondBlock = checkPreviewPrematureAuthGuard({
+      action: { type: 'click', agentId: 'e3' },
+      obs: previewObs,
+      state,
+    })
+    assert.equal(secondBlock.blocked, true)
+    if (secondBlock.blocked) {
+      assert.equal(secondBlock.attempt, 2)
+      assert.match(secondBlock.nudge, /\[e11\]/)
+    }
+    assert.equal(state.previewAuthBlockCount, PREVIEW_AUTH_BLOCK_CAP)
+
+    // 3rd attempt exceeds cap so guard does not trap the agent in a loop
+    const thirdAttempt = checkPreviewPrematureAuthGuard({
+      action: { type: 'click', agentId: 'e4' },
+      obs: previewObs,
+      state,
+    })
+    assert.equal(thirdAttempt.blocked, false)
+
+    // Once final submission confirms, state resets and Sign in is allowed
+    const submittedObs = makeObs({
+      url: 'https://example.test/registration/success',
+      pathname: '/registration/success',
+      alerts: ['Registration successful'],
+      elements: [headerSignIn],
+    })
+    state.ledger.recordStep({
+      stepId: 'step_020',
+      pre: previewObs,
+      post: submittedObs,
+      actionType: 'click',
+      label: 'SUBMIT',
+      verdict: 'met',
+      requests: [{ method: 'POST', url: 'https://example.test/registration', resourceType: 'document', sameOrigin: true, status: 200, startedAt: 5 }],
+      feedback: [{ text: 'Registration successful', tone: 'success', kind: 'alert', persisted: true }],
+    })
+    assert.equal(state.ledger.hasConfirmedSubmit(), true)
+    syncPreviewScreenState({
+      obs: previewObs,
+      post: submittedObs,
+      postViewKind: 'other',
+      postViewHash: 'post-submit-hash',
+      executedActions: [{ type: 'click', agentId: 'e11' }],
+      state,
+    })
+    assert.equal(state.activePreviewViewHash, null)
+    assert.equal(state.previewAuthBlockCount, 0)
+    assert.equal(
+      checkPreviewPrematureAuthGuard({
+        action: { type: 'click', agentId: 'e1' },
+        obs: submittedObs,
+        state,
+      }).blocked,
+      false
+    )
+  })
+
+  it('12. Min-Word Hint Helper: recommends 1.5x words on min-word alerts and returns null for unrelated alerts', () => {
+    assert.equal(
+      buildMinWordCountHint('Minimum 100 words is required.'),
+      'Validation requires at least 100 words — write at least 150 distinct words in one turn to clear it immediately.'
+    )
+    assert.equal(
+      buildMinWordCountHint('Description error: minimum 101 words needed.'),
+      'Validation requires at least 101 words — write at least 152 distinct words in one turn to clear it immediately.'
+    )
+    assert.equal(buildMinWordCountHint('Invalid email address'), null)
+    assert.equal(buildMinWordCountHint('Password must be at least 8 characters'), null)
+    assert.equal(buildMinWordCountHint(''), null)
   })
 })

@@ -253,6 +253,8 @@ export interface RunnerLoopState {
   attemptedSubmitClick: boolean
   clickedPreviewInRun: boolean
   clickedFinalSubmitInRun: boolean
+  activePreviewViewHash: string | null
+  previewAuthBlockCount: number
   filledFieldInDialog: boolean
   confirmedUploadKeys: Set<string>
   lastUploadTargetKey: string
@@ -448,6 +450,8 @@ export function createRunnerLoopState(): RunnerLoopState {
     attemptedSubmitClick: false,
     clickedPreviewInRun: false,
     clickedFinalSubmitInRun: false,
+    activePreviewViewHash: null,
+    previewAuthBlockCount: 0,
     filledFieldInDialog: false,
     confirmedUploadKeys: new Set<string>(),
     lastUploadTargetKey: '',
