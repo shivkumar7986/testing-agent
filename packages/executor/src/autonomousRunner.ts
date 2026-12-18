@@ -46,13 +46,27 @@ import {
 } from './autonomous/feedbackCollector'
 import {
   captureMaskedVisionJpeg,
+  captureViewportVisionJpeg,
   isClickableObservedElement,
   observe,
   serializeObservation,
-  wantsVision,
   type Observation,
 } from './autonomous/observe'
 import { ActionPolicy } from './autonomous/policy'
+import {
+  classifyView,
+  getViewHash,
+  makePassGate,
+  sessionFingerprint,
+  toProofActionType,
+} from './autonomous/proofGate'
+import {
+  didTurnTransitionView,
+  recordVisionAttached,
+  shouldAttachPlannerVision,
+  shouldAttachVision,
+  type VisionMode,
+} from './autonomous/visionTrigger'
 import { attachTelemetry, type TelemetryCollector } from './autonomous/telemetry'
 import {
   buildSiteInfoSummary,
@@ -78,6 +92,7 @@ import {
   type LaunchedSession,
 } from './runner/types'
 import {
+  buildGhostOverlayFinding,
   buildModelFindings,
   buildRecordedStep,
   clearUploadTriedKeys,
@@ -96,6 +111,7 @@ import {
 import {
   applyPreActionGuardrails,
   checkAntiBotChallenge,
+  checkPreSubmitRequiredInvariant,
   handleStallBreaker,
   hasRemainingEmptySections,
   maybePushFinalSubmitNote,
@@ -135,6 +151,12 @@ export type {
   LaunchedSession,
 } from './runner/types'
 export { hasNonAuthPrimaryGoal, isAuthPrerequisiteSubmitStep } from './runner/authPrerequisiteGuard'
+export { buildGhostOverlayFinding } from './runner/helpers'
+export {
+  checkPreSubmitRequiredInvariant,
+  PRE_SUBMIT_BLOCK_CAP_PER_FORM,
+  type PreSubmitInvariantResult,
+} from './runner/guardrails'
 
 // --- Runner Scroll & Error Helpers ---
 
@@ -234,6 +256,8 @@ export async function openSessionForScope(
     recordVideo?: boolean
     viewport?: 'desktop' | 'tablet' | 'mobile'
     onFrame?: RunOptions['onFrame']
+    vision?: VisionMode
+    providerHasVision?: boolean
   } = {}
 ): Promise<{
   session: LaunchedSession
@@ -242,6 +266,7 @@ export async function openSessionForScope(
   observationText: string
   observation: Observation
   autoLoggedIn?: boolean
+  initialScreenshotBase64?: string
 }> {
   const session = await launchSession(policy, {
     runId: opts.runId,
@@ -265,6 +290,12 @@ export async function openSessionForScope(
       await session.page.waitForTimeout(400)
     }
     const observation = await observe(session.page, telemetry, opts.vault)
+    const initialScreenshotBase64 = shouldAttachPlannerVision(
+      opts.vision ?? 'on_demand',
+      opts.providerHasVision ?? true
+    )
+      ? (await captureViewportVisionJpeg(session.page, { annotateSom: false })) ?? undefined
+      : undefined
     return {
       session,
       telemetry,
@@ -272,6 +303,7 @@ export async function openSessionForScope(
       observationText: serializeObservation(observation),
       observation,
       autoLoggedIn,
+      ...(initialScreenshotBase64 ? { initialScreenshotBase64 } : {}),
     }
   } catch (err) {
     await session.close({ saveStorageState: false }).catch(() => {})
@@ -523,6 +555,20 @@ export async function runAutonomous(
 
     let pendingHints: AgentHint[] = []
     let pendingNotes: string[] = [...(opts.initialNotes ?? [])]
+
+    state.ledger.preAuthenticated = Boolean(
+      opts.preparedSession?.autoLoggedIn || auth.isVerifiedAuthenticated || memory.hasCompletedLogin
+    )
+    state.ledger.seedInitialView(obs)
+    memory.setPassGate(
+      makePassGate(state.ledger, () => memory.scope.items),
+      (_itemId, gateDecision) => {
+        if (gateDecision.nudge && !pendingNotes.includes(gateDecision.nudge)) {
+          pendingNotes.push(gateDecision.nudge)
+        }
+      }
+    )
+
     let stepIndex = 0
     let llmFailures = 0
     let prevObs: Observation | null = null
@@ -624,14 +670,20 @@ export async function runAutonomous(
       }
       const observationText = serializeObservation(obs, { confirmedUploadSigs, lockedClickIds })
 
-      const useVision = wantsVision(
-        opts.config.vision,
-        opts.provider.capabilities.vision,
-        obs,
+      const currentViewHash = getViewHash(obs)
+      const visionDecision = shouldAttachVision({
+        visionMode: opts.config.vision,
+        providerHasVision: opts.provider.capabilities.vision,
+        currentViewHash,
+        state,
         lastVerdict,
-        { stepIndex, prevObs }
-      )
-      const screenshotBase64 = useVision ? await captureMaskedVisionJpeg(activePage) : undefined
+        hadBlockedAction: state.lastTurnHadBlockedAction,
+        prevActionTransitionedView: state.lastTurnTransitionedView,
+      })
+      const capturedVisionShot = visionDecision.attach
+        ? await captureMaskedVisionJpeg(activePage)
+        : null
+      const screenshotBase64 = capturedVisionShot ?? undefined
 
       const isRegFlow = /regist|sign[-_]?up|join|create[-_]?account/i.test(
         `${opts.config.goal} ${obs.url} ${obs.pathname}`
@@ -695,6 +747,9 @@ export async function runAutonomous(
         continue
       }
       llmFailures = 0
+      if (capturedVisionShot) {
+        recordVisionAttached(state, currentViewHash, opts.config.vision)
+      }
       state.disallowFinishNextTurn = false
       pendingHints = []
       pendingNotes = []
@@ -900,6 +955,17 @@ export async function runAutonomous(
       // 3d. Execute planned action batch (guardrails, policy/approval gates, secrets, act())
       emitStepThought()
 
+      const shouldCaptureSession =
+        !skipActionBatch &&
+        (isLoginPromptVisible(currentObs) ||
+          auth.isPostRegLoginVerify ||
+          memory.scope.items.some(
+            (i) =>
+              (i.status === 'pending' || i.status === 'in_progress') &&
+              inferItemKind(i) === 'auth'
+          ))
+      const sessionBefore = shouldCaptureSession ? await sessionFingerprint(activePage) : ''
+
       if (!skipActionBatch) {
         for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
         let action: AgentAction = decision.actions[actionIdx]
@@ -946,6 +1012,23 @@ export async function runAutonomous(
           break
         }
 
+        const filledInTurnIds = new Set<string>()
+        for (const prevAct of turn.executedActions) {
+          if (
+            prevAct.type === 'fill' &&
+            Boolean((prevAct.value && prevAct.value.trim()) || prevAct.valueRef)
+          ) {
+            filledInTurnIds.add(prevAct.agentId)
+          } else if (prevAct.type === 'select' && Boolean(prevAct.option && prevAct.option.trim())) {
+            filledInTurnIds.add(prevAct.agentId)
+          } else if (prevAct.type === 'check' && prevAct.checked) {
+            filledInTurnIds.add(prevAct.agentId)
+          }
+        }
+        const isRunningStandardChecks =
+          turn.attemptedStandardChecksInTurn ||
+          decision.actions.some((a) => a.type === 'standardChecks')
+
         const guardRes = applyPreActionGuardrails({
           action,
           actionIdx,
@@ -956,6 +1039,9 @@ export async function runAutonomous(
           mutatedInTurn: turn.mutatedInTurn,
           cachedFrontier,
           isRegistrationGoal,
+          activeItem: selectedItem,
+          isRunningStandardChecks,
+          filledInTurnIds,
           memory,
           auth,
           state,
@@ -1141,6 +1227,18 @@ export async function runAutonomous(
         if (res.confirmationSnippet) {
           turn.confirmationSnippet = res.confirmationSnippet
         }
+        if (res.ghostOverlayBypassed) {
+          await emitUniqueFindings([
+            buildGhostOverlayFinding({
+              bypass: res.ghostOverlayBypassed,
+              url: currentObs.url,
+              fingerprint: currentObs.fingerprint,
+              stepId,
+              checklistItemId: decision.checklistItemId,
+              vault: opts.vault,
+            }),
+          ])
+        }
         turn.actionSummaries.push(res.summary)
 
         recordStandardChecksOutcome({
@@ -1236,6 +1334,7 @@ export async function runAutonomous(
         skipSettle: turn.lastActionSettled,
         expandRegion: state.expandRegionForNextObs,
       })
+      const sessionAfter = shouldCaptureSession ? await sessionFingerprint(activePage) : ''
       syncDocumentServerError(post, normalizeRoutePath(obs.url, obs.url), state)
       const postFeedback = await collectFeedback(activePage)
       const rawCapturedFeedback: CapturedFeedbackEvent[] = turn.feedbackPreSnapshot
@@ -1349,6 +1448,16 @@ export async function runAutonomous(
       const activeChecklistItem = decision.checklistItemId
         ? memory.item(decision.checklistItemId)
         : undefined
+      const ledgerEnteredValues = [
+        ...Array.from(state.pendingSubmittedEntityValues.values()),
+        ...Array.from(state.submittedEntityValues),
+      ]
+      state.ledger.collectEnteredValues(obs, ledgerEnteredValues)
+      const preView = classifyView(obs, state.ledger.getEnteredValues())
+      const postView = classifyView(post, state.ledger.getEnteredValues(), {
+        preEditableCount: preView.editableCount,
+        prevViewKind: state.ledger.latestView?.kind,
+      })
       const verifyCtx: VerifyContext = {
         ...(turn.submissionCtx || {}),
         isDestructiveItem: Boolean(
@@ -1359,6 +1468,7 @@ export async function runAutonomous(
         isPostRegLoginVerify: auth.isPostRegLoginVerify,
         isRegistrationGoal,
         baseOrigin: origin,
+        postView,
         windowRequests,
         preFeedback: turn.submissionPreFeedback || turn.turnPreFeedback,
         postFeedback,
@@ -1386,6 +1496,54 @@ export async function runAutonomous(
         verifyCtx
       )
 
+      const ranOnlyStandardChecks =
+        turn.ranStandardChecksCount > 0 &&
+        (turn.executedActions.length === 0 ||
+          turn.executedActions.every((a) => a.type === 'standardChecks'))
+      const lastExecutedAction =
+        turn.executedActions.length > 0
+          ? turn.executedActions[turn.executedActions.length - 1]
+          : undefined
+      const stepActionType = ranOnlyStandardChecks
+        ? 'standardChecks'
+        : lastExecutedAction
+          ? toProofActionType(lastExecutedAction.type)
+          : 'other'
+      const lastTargetId =
+        lastExecutedAction && 'agentId' in lastExecutedAction ? lastExecutedAction.agentId : undefined
+      const lastTargetEl = lastTargetId ? obs.elements.find((e) => e.id === lastTargetId) : undefined
+      const preErrorSet = new Set(
+        (verifyCtx.preFeedback?.errors ?? []).map((e) => e.replace(/\s+/g, ' ').trim().toLowerCase())
+      )
+      const ledgerNewErrors = postFeedback.errors.filter(
+        (e) => !preErrorSet.has(e.replace(/\s+/g, ' ').trim().toLowerCase())
+      )
+      const ledgerStep = state.ledger.recordStep({
+        stepId,
+        pre: obs,
+        post,
+        preView,
+        postView,
+        actionType: stepActionType,
+        label: lastTargetEl?.name || turn.submissionCtx?.submitLabel || '',
+        pressedEnter: Boolean(
+          lastExecutedAction?.type === 'press' && lastExecutedAction.key.toLowerCase() === 'enter'
+        ),
+        isCloseTarget: Boolean(
+          (lastTargetId && obs.dialogs.some((d) => d.closeId === lastTargetId)) ||
+            (lastTargetEl?.iconName && /^(?:close|times|x|x-mark|xmark)$/i.test(lastTargetEl.iconName))
+        ),
+        verdict: verify.verdict,
+        requests: windowRequests,
+        feedback: capturedFeedback,
+        preFeedback: verifyCtx.preFeedback,
+        postFeedback,
+        newErrors: ledgerNewErrors,
+        enteredValues: ledgerEnteredValues,
+        sessionBefore,
+        sessionAfter,
+      })
+
       if (
         verify.verdict === 'not_met' &&
         effectiveExpect.kind !== 'validation_error' &&
@@ -1405,7 +1563,7 @@ export async function runAutonomous(
         pendingNotes,
       })
 
-      if (turn.clickedPreviewInTurn && verify.verdict === 'met') {
+      if ((turn.clickedPreviewInTurn && (verify.verdict === 'met' || verify.intermediate)) || verify.intermediate) {
         const hasPostFinalSubmit = post.elements.some(
           (e) =>
             isClickableObservedElement(e) &&
@@ -1485,13 +1643,16 @@ export async function runAutonomous(
           r.status >= 200 &&
           r.status < 400
       )
-      const hasVerifiedSubmitEvidence = turn.submissionCtx?.isSubmission
-        ? Boolean(verify.submissionVerified)
-        : Boolean(
-            hasVerifiedMutatingReq ||
-              post.pathname !== obs.pathname ||
-              (post.dialogs.length < obs.dialogs.length && verify.hasNewPositiveFeedback)
-          )
+      const hasVerifiedSubmitEvidence =
+        verify.intermediate || postView.kind === 'preview_confirm'
+          ? false
+          : turn.submissionCtx?.isSubmission
+            ? Boolean(verify.submissionVerified)
+            : Boolean(
+                hasVerifiedMutatingReq ||
+                  post.pathname !== obs.pathname ||
+                  (post.dialogs.length < obs.dialogs.length && verify.hasNewPositiveFeedback)
+              )
       const authPrereqPlan = planAuthPrerequisiteGuard({
         goal: opts.config.goal,
         obs,
@@ -1877,6 +2038,7 @@ export async function runAutonomous(
           memory,
           auth,
           pendingNotes,
+          ledger: state.ledger,
         })
       }
 
@@ -1902,6 +2064,16 @@ export async function runAutonomous(
       prevTurnEndedWithFill =
         turn.executedActions.length > 0 &&
         turn.executedActions[turn.executedActions.length - 1].type === 'fill'
+      state.lastTurnHadBlockedAction =
+        turn.blockedReasons.length > 0 || Boolean(turn.lastFailedAction)
+      state.lastTurnTransitionedView = didTurnTransitionView({
+        preObs: obs,
+        postObs: post,
+        preViewKind: preView.kind,
+        postViewKind: postView.kind,
+        ledgerRole: ledgerStep.role,
+        executedActions: turn.executedActions,
+      })
       obs = post
       latestObs = post
       recordBrokenImages(post)

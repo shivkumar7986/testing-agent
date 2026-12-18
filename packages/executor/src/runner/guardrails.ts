@@ -1,7 +1,13 @@
 // Pre-decision reminders, loop/stall/challenge guards, and pre-action safety/dedup guardrails.
 // Edit this file when tuning form validation nudges, registration/preview guards, or duplicate-action locks.
 import type { Page } from 'playwright'
-import type { AgentAction, AgentDecision, AutonomousConfig, TestScope } from '@testing-agent/shared'
+import type {
+  AgentAction,
+  AgentDecision,
+  AutonomousConfig,
+  ChecklistItemKind,
+  TestScope,
+} from '@testing-agent/shared'
 import {
   buildContainerSig,
   inferItemKind,
@@ -18,7 +24,9 @@ import {
   EDIT_PROFILE_BTN_RE,
   FORWARD_SUBMIT_BTN_RE,
   isClickableObservedElement,
+  type FormFieldManifestEntry,
   type Observation,
+  type ObservedFormSummary,
 } from '../autonomous/observe'
 import {
   hasOpenFormSubmitItem,
@@ -282,6 +290,164 @@ export function handleStallBreaker(opts: {
   return { status: 'ok' }
 }
 
+// --- Pre-Submit Required-Field Invariant ---
+
+const PRE_SUBMIT_BTN_RE =
+  /\b(preview(?:\s*(?:&|and)\s*submit)?|submit|register|sign\s*up|create\s*account|complete\s*registration|join(?:\s+\w+)?|continue|next|save|apply|confirm|finish|place\s*order)\b/i
+
+const NON_SUBMIT_BTN_RE =
+  /\b(cancel|close|dismiss|back|previous|edit|reset|clear|search|filter|forgot|already\s+have|google|facebook|apple|github|microsoft|linkedin)\b/i
+
+const CAPTCHA_FIELD_LABEL_RE =
+  /\b(captcha|recaptcha|hcaptcha|turnstile|security\s*code|verification\s*image)\b/i
+
+export const PRE_SUBMIT_BLOCK_CAP_PER_FORM = 2
+
+export type PreSubmitInvariantResult =
+  | { blocked: false }
+  | {
+      blocked: true
+      formId: string
+      formSig: string
+      attempt: number
+      missingFields: FormFieldManifestEntry[]
+      nudge: string
+    }
+
+/** Synthesizes manifest entries from `obs.elements` when a mock `ObservedFormSummary` omitted `manifest`. */
+function getEffectiveFormManifest(
+  form: ObservedFormSummary,
+  obs: Observation
+): FormFieldManifestEntry[] {
+  if (form.manifest && form.manifest.length > 0) return form.manifest
+  const missingIds = new Set(form.unfilledRequiredIds || form.missingRequired.map((m) => m.id))
+  return obs.elements
+    .filter(
+      (e) =>
+        (e.region === 'main' || e.region === 'modal') &&
+        ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
+    )
+    .map((e) => {
+      const type: FormFieldManifestEntry['type'] =
+        e.widget === 'richtext'
+          ? 'richtext'
+          : e.role === 'combobox'
+            ? 'select'
+            : e.role === 'file' || e.widget === 'file_trigger'
+              ? 'file'
+              : e.role === 'checkbox'
+                ? 'checkbox'
+                : e.role === 'radio'
+                  ? 'radio'
+                  : 'text'
+      const val = (e.state.value || '').trim()
+      const filled =
+        missingIds.has(e.id)
+          ? false
+          : type === 'checkbox' || type === 'radio'
+            ? Boolean(e.state.checked)
+            : type === 'file'
+              ? Boolean(e.actionHint?.includes('uploaded=true'))
+              : Boolean(val) && !/^(select|choose|--)/i.test(val)
+      return {
+        agentId: e.id,
+        label: e.name || e.id,
+        type,
+        required: Boolean(e.required || missingIds.has(e.id)),
+        filled,
+        inViewport: Boolean(e.inView),
+      }
+    })
+}
+
+/** Guards submit-class clicks on completion-intent items when required fillable form fields remain empty (capped at 2 blocks/form). */
+export function checkPreSubmitRequiredInvariant(opts: {
+  action: AgentAction
+  obs: Observation
+  activeItem?: TestScope['items'][number]
+  activeItemKind?: ChecklistItemKind
+  isRunningStandardChecks?: boolean
+  filledInTurnIds?: ReadonlySet<string>
+  blockCounts: Map<string, number>
+}): PreSubmitInvariantResult {
+  const {
+    action,
+    obs,
+    activeItem,
+    isRunningStandardChecks = false,
+    filledInTurnIds,
+    blockCounts,
+  } = opts
+  if (action.type !== 'click' || isRunningStandardChecks) return { blocked: false }
+
+  const resolvedKind = opts.activeItemKind ?? (activeItem ? inferItemKind(activeItem) : undefined)
+  if (resolvedKind === 'form_validation') return { blocked: false }
+
+  const targetEl = obs.elements.find((e) => e.id === action.agentId)
+  if (!targetEl || !isClickableObservedElement(targetEl)) return { blocked: false }
+  if (
+    targetEl.region === 'header' ||
+    targetEl.region === 'footer' ||
+    targetEl.region === 'sidebar' ||
+    Boolean(targetEl.rowContext)
+  ) {
+    return { blocked: false }
+  }
+  if (targetEl.role === 'link' && targetEl.hrefPath) return { blocked: false }
+
+  const btnLabel = (targetEl.name || '').trim()
+  const isNativeSubmitHint = /\btype=submit\b/i.test(targetEl.actionHint || '')
+  const matchedDirectForm = obs.forms.find(
+    (f) => f.submitId === targetEl.id || f.nextBtn?.id === targetEl.id
+  )
+  if (!matchedDirectForm) {
+    if (NON_SUBMIT_BTN_RE.test(btnLabel)) return { blocked: false }
+    if (!isNativeSubmitHint && !PRE_SUBMIT_BTN_RE.test(btnLabel)) return { blocked: false }
+  }
+
+  const targetForm = matchedDirectForm || obs.forms[0]
+  if (!targetForm) return { blocked: false }
+
+  const manifest = getEffectiveFormManifest(targetForm, obs)
+  if (manifest.length === 0) return { blocked: false }
+
+  const elById = new Map(obs.elements.map((e) => [e.id, e]))
+  const missingFields = manifest.filter((entry) => {
+    if (!entry.required || entry.filled) return false
+    if (filledInTurnIds?.has(entry.agentId)) return false
+    if (entry.type === 'file' || entry.type === 'search') return false
+    if (CAPTCHA_FIELD_LABEL_RE.test(entry.label)) return false
+    const obsEl = elById.get(entry.agentId)
+    if (obsEl && !obsEl.state.enabled && !obsEl.awaitingParent) return false
+    return true
+  })
+
+  if (missingFields.length === 0) return { blocked: false }
+
+  const formSig =
+    buildContainerSig(obs.pathname, obs.dialogs[0]?.title, targetForm.id) || targetForm.id
+  const prevBlocks = blockCounts.get(formSig) ?? 0
+  if (prevBlocks >= PRE_SUBMIT_BLOCK_CAP_PER_FORM) {
+    return { blocked: false }
+  }
+
+  const attempt = prevBlocks + 1
+  blockCounts.set(formSig, attempt)
+  const formattedMissing = missingFields
+    .map((f) => `${f.agentId} "${f.label}"${!f.inViewport ? ' [below fold]' : ''}`)
+    .join(', ')
+  const nudge = `PRE-SUBMIT GUARD (${attempt}/${PRE_SUBMIT_BLOCK_CAP_PER_FORM}): Blocked premature click on "${btnLabel || targetEl.id}" because ${missingFields.length} required field(s) in ${targetForm.id} are still unfilled: [${formattedMissing}]. Fill/select/check all required fields (including below-the-fold controls, rich-text editors, and dependent dropdowns) before clicking "${btnLabel || 'Submit'}".`
+
+  return {
+    blocked: true,
+    formId: targetForm.id,
+    formSig,
+    attempt,
+    missingFields,
+    nudge,
+  }
+}
+
 // --- Pre-Action Batch & Element Guardrails ---
 
 /** Strips redundant email fill actions after direct duplicate-email refill, redirecting to Preview/Register if no actions remain. */
@@ -388,6 +554,9 @@ export function applyPreActionGuardrails(opts: {
   mutatedInTurn: boolean
   cachedFrontier: ReturnType<FrontierCache['update']>
   isRegistrationGoal: boolean
+  activeItem?: TestScope['items'][number]
+  isRunningStandardChecks?: boolean
+  filledInTurnIds?: ReadonlySet<string>
   memory: RunMemory
   auth: AuthController
   state: RunnerLoopState
@@ -405,6 +574,9 @@ export function applyPreActionGuardrails(opts: {
     mutatedInTurn,
     cachedFrontier,
     isRegistrationGoal,
+    activeItem,
+    isRunningStandardChecks,
+    filledInTurnIds,
     memory,
     auth,
     state,
@@ -532,6 +704,28 @@ export function applyPreActionGuardrails(opts: {
   }
 
   action = auth.rewriteFillAction(currentObs, action, targetEl)
+
+  // Pre-submit required-field invariant: block premature submit clicks on completion-intent items (capped at 2 blocks/form)
+  const preSubmitCheck = checkPreSubmitRequiredInvariant({
+    action,
+    obs: currentObs,
+    activeItem,
+    isRunningStandardChecks,
+    filledInTurnIds,
+    blockCounts: state.preSubmitBlockCounts,
+  })
+  if (preSubmitCheck.blocked) {
+    const btnLabel = targetEl?.name?.trim() || targetId || 'Submit'
+    blockedReasons.push(
+      `Blocked premature submit "${btnLabel}" — ${preSubmitCheck.missingFields.length} required field(s) unfilled`
+    )
+    pendingNotes.push(preSubmitCheck.nudge)
+    barrierNote(
+      actionIdx,
+      `premature submit "${btnLabel}" blocked (${preSubmitCheck.missingFields.length} unfilled required fields)`
+    )
+    return { blocked: true }
+  }
 
   // Mid-form reload guardrail: compare exact normalized pathname + non-dialog link identity
   if (

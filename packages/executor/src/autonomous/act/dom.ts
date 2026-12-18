@@ -12,6 +12,21 @@ import {
 
 // --- Types ---
 
+/** Metadata recorded when an invisible/ghost overlay intercepted pointer clicks and forced a DOM click fallback. */
+export interface GhostOverlayBypassInfo {
+  targetLabel: string
+  interceptorSelector: string
+}
+
+/** Classification returned by pre-click `elementFromPoint` hit-testing at the target's visible center. */
+export type HitTestClassification =
+  | { kind: 'clear' }
+  | { kind: 'checkbox_label' }
+  | { kind: 'loader'; selector: string; description: string }
+  | { kind: 'genuine_overlay'; selector: string; description: string }
+  | { kind: 'ghost_overlay'; selector: string; description: string }
+  | { kind: 'other_interceptor'; selector: string; description: string }
+
 /** Outcome returned by `act()` describing staleness, errors, replay locator, settlement flags, and summary. */
 export interface ActResult {
   stale: boolean
@@ -26,6 +41,7 @@ export interface ActResult {
   revealedNewFields?: boolean
   alreadySettled?: boolean
   confirmationSnippet?: string
+  ghostOverlayBypassed?: GhostOverlayBypassInfo
   summary: string
 }
 
@@ -228,6 +244,183 @@ export async function diagnoseInterceptor(loc: Locator, timeoutMs = 800): Promis
     },
     timeoutMs
   ).catch(() => '')
+}
+
+/** Classifies any element intercepting `loc`'s visible center into genuine overlay, ghost overlay, loader, or label. */
+export async function inspectClickHitTest(
+  loc: Locator,
+  opts?: { hasOpenDialog?: boolean; timeoutMs?: number }
+): Promise<HitTestClassification> {
+  const timeoutMs = opts?.timeoutMs ?? 800
+  if (timeoutMs < 150) return { kind: 'clear' }
+  return evaluateLocatorBounded<HitTestClassification>(
+    loc,
+    (el) => {
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 720
+      const isChoiceInput =
+        el.tagName === 'INPUT' &&
+        ['checkbox', 'radio'].includes(((el as HTMLInputElement).type || '').toLowerCase())
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) {
+        return isChoiceInput ? { kind: 'checkbox_label' } : { kind: 'clear' }
+      }
+
+      const visLeft = Math.max(0, r.left)
+      const visRight = Math.min(vw, r.right)
+      const visTop = Math.max(0, r.top)
+      const visBottom = Math.min(vh, r.bottom)
+      if (visRight <= visLeft || visBottom <= visTop) {
+        return { kind: 'clear' }
+      }
+
+      const cx = Math.min(vw - 1, Math.max(0, visLeft + (visRight - visLeft) / 2))
+      const cy = Math.min(vh - 1, Math.max(0, visTop + (visBottom - visTop) / 2))
+      const hit = document.elementFromPoint(cx, cy) as HTMLElement | null
+      if (!hit || hit === el || el.contains(hit)) return { kind: 'clear' }
+      if (hit.contains(el) && hit.matches('button, a, label, [role="button"]')) {
+        return { kind: 'clear' }
+      }
+
+      if (isChoiceInput) {
+        const closestLbl = el.closest('label')
+        if (closestLbl && closestLbl.contains(hit)) return { kind: 'checkbox_label' }
+        if (el.id) {
+          const forLbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
+          if (forLbl && (forLbl === hit || forLbl.contains(hit))) return { kind: 'checkbox_label' }
+        }
+        const wrap = el.parentElement
+        if (
+          wrap &&
+          wrap.contains(hit) &&
+          wrap.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 1
+        ) {
+          return { kind: 'checkbox_label' }
+        }
+      }
+
+      const formatSelector = (node: HTMLElement): string => {
+        const tag = node.tagName.toLowerCase()
+        const id = node.id ? `#${node.id}` : ''
+        const cls =
+          typeof node.className === 'string' && node.className.trim()
+            ? `.${node.className.trim().split(/\s+/).slice(0, 3).join('.')}`
+            : ''
+        return `${tag}${id}${cls}`
+      }
+      const formatDescription = (node: HTMLElement): string => {
+        const sel = formatSelector(node)
+        const txt = (node.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+        return `<${sel}>${txt ? ` ("${txt}")` : ''}`
+      }
+
+      const chain: HTMLElement[] = []
+      let cur: HTMLElement | null = hit
+      while (cur && cur !== document.body && cur !== document.documentElement && !cur.contains(el)) {
+        chain.push(cur)
+        cur = cur.parentElement
+      }
+      if (chain.length === 0) return { kind: 'clear' }
+
+      const invisibleClassRe = /(?:^|\s)(invisible|sr-only|visually-hidden)(?:\s|$)/i
+      const ghostNode = chain.find((node) => {
+        const s = window.getComputedStyle(node)
+        const cls = typeof node.className === 'string' ? node.className : ''
+        return (
+          s.display === 'none' ||
+          s.visibility === 'hidden' ||
+          parseFloat(s.opacity || '1') <= 0.05 ||
+          node.getAttribute('aria-hidden') === 'true' ||
+          invisibleClassRe.test(cls)
+        )
+      })
+
+      const hasBlockingVisibleDialog = Array.from(
+        document.querySelectorAll(
+          '[role="dialog"], [role="alertdialog"], dialog[open], [aria-modal="true"], .modal.show, .modal.in, .swal2-popup, .jconfirm-open'
+        )
+      ).some((dlg) => {
+        if (dlg.contains(el) || (ghostNode && ghostNode.contains(dlg))) return false
+        if (dlg.getAttribute('aria-hidden') === 'true') return false
+        const ds = window.getComputedStyle(dlg)
+        if (ds.display === 'none' || ds.visibility === 'hidden' || parseFloat(ds.opacity || '1') <= 0.05) {
+          return false
+        }
+        const dr = dlg.getBoundingClientRect()
+        return dr.width > 120 && dr.height > 80 && dr.bottom > 0 && dr.top < vh
+      })
+
+      if (ghostNode && !hasBlockingVisibleDialog) {
+        return {
+          kind: 'ghost_overlay',
+          selector: formatSelector(ghostNode),
+          description: formatDescription(ghostNode),
+        }
+      }
+
+      const loaderRe = /\b(loader|loading|spinner|preloader|busy|progress|overlay-loader)\b/i
+      const loaderNode = chain.find((node) => {
+        const role = (node.getAttribute('role') || '').toLowerCase()
+        const meta = `${node.id || ''} ${typeof node.className === 'string' ? node.className : ''}`
+        return role === 'progressbar' || node.getAttribute('aria-busy') === 'true' || loaderRe.test(meta)
+      })
+      if (loaderNode) {
+        return {
+          kind: 'loader',
+          selector: formatSelector(loaderNode),
+          description: formatDescription(loaderNode),
+        }
+      }
+
+      const genuineOverlayRe =
+        /\b(modal|dialog|swal|confirm|alertdialog|backdrop|cookie|consent|gdpr|onetrust|cookiebot|paywall|interstitial|block-?ui|blocker)\b/i
+      const genuineNode = chain.find((node) => {
+        const tag = node.tagName.toLowerCase()
+        const role = (node.getAttribute('role') || '').toLowerCase()
+        const cls = typeof node.className === 'string' ? node.className : ''
+        const meta = `${tag} ${node.id || ''} ${cls} ${node.getAttribute('aria-label') || ''}`
+        if (
+          tag === 'dialog' ||
+          role === 'dialog' ||
+          role === 'alertdialog' ||
+          node.getAttribute('aria-modal') === 'true' ||
+          node.matches('.modal, .modal-backdrop, .swal2-container, .jconfirm, .fancybox-container, .ui-dialog') ||
+          genuineOverlayRe.test(meta)
+        ) {
+          return true
+        }
+        const s = window.getComputedStyle(node)
+        if (s.position !== 'fixed' && s.position !== 'absolute') return false
+        const nr = node.getBoundingClientRect()
+        if (nr.width < vw * 0.6 || nr.height < vh * 0.5) return false
+        const bgMatch = (s.backgroundColor || '').match(
+          /rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*([0-9.]+))?\s*\)/i
+        )
+        const bgAlpha = bgMatch?.[1] !== undefined ? parseFloat(bgMatch[1]) : 1
+        return bgAlpha >= 0.08 || Boolean(s.backdropFilter && s.backdropFilter !== 'none')
+      })
+      if (genuineNode || hasBlockingVisibleDialog) {
+        const targetOverlay = genuineNode || chain[0]
+        return {
+          kind: 'genuine_overlay',
+          selector: formatSelector(targetOverlay),
+          description: formatDescription(targetOverlay),
+        }
+      }
+
+      return {
+        kind: 'other_interceptor',
+        selector: formatSelector(hit),
+        description: formatDescription(hit),
+      }
+    },
+    timeoutMs
+  ).catch((): HitTestClassification => {
+    if (opts?.hasOpenDialog) {
+      return { kind: 'genuine_overlay', selector: 'dialog', description: '<dialog>' }
+    }
+    return { kind: 'clear' }
+  })
 }
 
 /** Returns true if the element covering `loc`'s center is fixed/sticky edge chrome rather than a modal, cookie wall, or loader. */

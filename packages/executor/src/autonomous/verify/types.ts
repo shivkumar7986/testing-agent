@@ -2,6 +2,7 @@
 // Edit this file when updating VerifyContext/VerifyOutcome shapes or feedback classification patterns.
 import type { Finding } from '@testing-agent/shared'
 import type { CapturedFeedbackEvent } from '../feedbackCollector'
+import type { ViewSnapshot } from '../proofGate'
 import type { TelemetryRequestEntry } from '../telemetry'
 
 // --- Types ---
@@ -21,6 +22,7 @@ export interface VerifyOutcome {
   findings: Finding[]
   submissionVerified?: boolean
   hasNewPositiveFeedback?: boolean
+  intermediate?: boolean
 }
 
 /** Contextual runtime signals supplied by `autonomousRunner.ts` to disambiguate submissions, prompts, and standard checks. */
@@ -34,6 +36,7 @@ export interface VerifyContext {
   waitedMs?: number
   submitLabel?: string
   baseOrigin?: string
+  postView?: ViewSnapshot
   windowRequests?: TelemetryRequestEntry[]
   preFeedback?: PageFeedback
   postFeedback?: PageFeedback
@@ -70,8 +73,9 @@ export const ERROR_FEEDBACK_RE =
 export const REG_EMAIL_VERIFICATION_RE =
   /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
 
+// Exclude credential rejections ("Wrong Username or Password", "Invalid credentials") from matching account-unverified
 export const ACCOUNT_UNVERIFIED_RE =
-  /(?:verify|confirm|activate)\s+(?:your\s+)?(?:email|account)|account\s+(?:is\s+)?(?:not\s+(?:yet\s+)?(?:verified|activated|active)|pending\s+(?:verification|activation|approval))|check\s+your\s+(?:email|inbox)|activation\s+(?:link|email)|verification\s+(?:link|email)/i
+  /^(?!.*\b(?:wrong|incorrect|invalid)\s+(?:user\s*name|username|e-?mail|password|credentials?|login)\b)(?:.*(?:(?:verify|confirm|activate)\s+(?:your\s+)?(?:email|account)|account\s+(?:is\s+)?(?:not\s+(?:yet\s+)?(?:verified|activated|active)|pending\s+(?:verification|activation|approval))|check\s+your\s+(?:email|inbox)|activation\s+(?:link|email)|verification\s+(?:link|email)))/i
 
 export const HTTP200_SUBMISSION_REJECTION_RE =
   /(?:email|e-mail|account|user|candidate|phone|mobile|record)\s+(?:id\s+|address\s+)?(?:is\s+)?already\s+(?:exist|exists|registered|applied|in\s+use|taken)|already\s+(?:applied|submitted|registered|exists?)|duplicate\s+(?:email|entry|application)|invalid\s+(?:security\s+code|captcha|verification\s+code|email|phone)|(?:wrong|incorrect)\s+(?:security\s+code|captcha|code)|security\s+code\s+(?:does\s+not\s+match|mismatch|invalid)/i

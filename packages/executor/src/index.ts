@@ -201,8 +201,8 @@ export async function launchSession(
       ...(opts.recordVideo !== false ? { recordVideo: { dir: shotDir, size: viewport } } : {}),
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
     })
-    // Guard against esbuild/tsx keepNames helper (__name) inside browser evaluate() calls
-    await context.addInitScript('window.__name = window.__name || function(t){ return t; };')
+    // Guard against esbuild/tsx keepNames helper (__name) inside browser evaluate() calls across frames
+    await context.addInitScript('if (typeof globalThis.__name === "undefined") { globalThis.__name = function(t) { return t; }; }')
     await context.addInitScript("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
     await context.addInitScript(DOM_HELPERS_INIT_SCRIPT)
     await context.addInitScript(`(() => {
@@ -398,3 +398,40 @@ export * from './standardsRunner'
 export * from './autonomousRunner'
 export { observe, serializeObservation } from './autonomous/observe'
 export { createUsageTracker, type UsageTracker } from './autonomous/usageTracker'
+export {
+  EvidenceLedger,
+  classifyRole,
+  classifyView,
+  compileContract,
+  evaluatePass,
+  getViewHash,
+  makePassGate,
+  sessionFingerprint,
+  toProofActionType,
+  type ActionRole,
+  type ContractCategory,
+  type LatchKind,
+  type LatchRecord,
+  type LedgerStepRecord,
+  type ProofActionType,
+  type ProofContract,
+  type ProofFeedbackSnapshot,
+  type ProofGateMode,
+  type ProofPredicate,
+  type RecordStepInput,
+  type ViewKind,
+  type ViewSnapshot,
+} from './autonomous/proofGate'
+export {
+  MAX_AUTO_VISION_PER_RUN,
+  createVisionTriggerState,
+  didTurnTransitionView,
+  recordVisionAttached,
+  shouldAttachPlannerVision,
+  shouldAttachVision,
+  type VisionAttachReason,
+  type VisionMode,
+  type VisionTriggerDecision,
+  type VisionTriggerInput,
+  type VisionTriggerState,
+} from './autonomous/visionTrigger'

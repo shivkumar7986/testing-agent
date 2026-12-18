@@ -1,12 +1,18 @@
 // Compact prompt text serialization and button-priority helpers for structured Observations.
 // Edit this file when changing how observed elements, forms, tables, or overlays are formatted for LLM prompts.
-import type { ElementRegion, Observation, ObservedElement } from './types'
+import type {
+  ElementRegion,
+  FormFieldManifestEntry,
+  Observation,
+  ObservedElement,
+  ObservedFormSummary,
+} from './types'
 
 // --- Button Priority Patterns ---
 
-/** Regex matching final forward-submission button labels prioritized over secondary edit buttons. */
+/** Regex matching final forward-submission button labels prioritized over secondary edit or preview buttons. */
 export const FORWARD_SUBMIT_BTN_RE =
-  /^(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:registration|profile|submission|(?:&|and)\s+(?:register|submit|continue)))?|complete\s+registration|create\s+account)$/i
+  /^(?!.*\bpreview\b)(?:register(?:\s+now)?|submit(?:\s+(?:form|application|registration))?|confirm(?:\s+(?:registration|profile|submission|(?:&|and)\s+(?:register|submit|continue)))?|complete\s+registration|create\s+account)$/i
 
 /** Regex matching secondary edit-profile buttons deprioritized on preview/review screens. */
 export const EDIT_PROFILE_BTN_RE =
@@ -22,6 +28,18 @@ export function isClickableObservedElement(e: ObservedElement): boolean {
   }
   const tag = (e.tag || '').toLowerCase()
   return tag === 'button' || tag === 'a'
+}
+
+/** Resolves a form's manifest entries, applying confirmed-upload overrides for file inputs. */
+function resolveFormManifestEntries(
+  form: ObservedFormSummary,
+  fileElIds: Set<string> | null
+): FormFieldManifestEntry[] {
+  if (!form.manifest || form.manifest.length === 0) return []
+  if (!fileElIds || fileElIds.size === 0) return form.manifest
+  return form.manifest.map((entry) =>
+    fileElIds.has(entry.agentId) ? { ...entry, filled: true } : entry
+  )
 }
 
 // --- Element Line Formatting ---
@@ -207,6 +225,23 @@ export function serializeObservation(
         ? ' | PASSWORD_MISMATCH=true (re-fill Password & Confirm Password in the SAME turn with the exact same value)'
         : ''
       lines.push(`FORM_STATUS ${f.id}: ${btnPart} | ${missPart}${emptyPart}${invalidPart}${pwdPart}`)
+    }
+    const manifestEntries = resolveFormManifestEntries(f, fileElIds)
+    if (manifestEntries.length > 0) {
+      lines.push(`FORM_MANIFEST ${esc(f.id)} (${manifestEntries.length} fields):`)
+      for (const m of manifestEntries) {
+        lines.push(
+          `  ${m.agentId} "${esc(m.label)}" type=${m.type} required=${m.required} filled=${m.filled} inViewport=${m.inViewport}`
+        )
+      }
+      const unfilledReq = manifestEntries.filter((m) => m.required && !m.filled && m.type !== 'file')
+      if (unfilledReq.some((m) => !m.inViewport)) {
+        const cleanLbl = (raw: string) => esc(raw.replace(/\s*\*+\s*$/, '').trim() || raw)
+        const summaryItems = unfilledReq.map(
+          (m) => `${cleanLbl(m.label)} (${m.agentId})${!m.inViewport ? ' [below fold]' : ''}`
+        )
+        lines.push(`  Unfilled required (${unfilledReq.length}): ${summaryItems.join(', ')}`)
+      }
     }
   }
   const hasDisabledNextBtn = obs.forms.some((f) => Boolean(f.nextBtn && !f.nextBtn.enabled))

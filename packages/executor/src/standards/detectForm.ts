@@ -43,17 +43,103 @@ export async function detectForm(
           .replace(/([a-z])([A-Z])/g, '$1 $2')
           .replace(/\b\w/g, (c) => c.toUpperCase())
           .trim()
-      const isVisibleEl = (node: Element) => {
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 720
+      const isHiddenOrOffViewportAncestor = (node: Element): boolean => {
+        let cur: Element | null = node.parentElement
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          if (
+            cur.getAttribute('aria-hidden') === 'true' ||
+            cur.hasAttribute('hidden') ||
+            cur.hasAttribute('inert')
+          ) {
+            return true
+          }
+          const cs = window.getComputedStyle(cur)
+          if (
+            cs.display === 'none' ||
+            cs.visibility === 'hidden' ||
+            parseFloat(cs.opacity || '1') <= 0.05
+          ) {
+            return true
+          }
+          const cr = cur.getBoundingClientRect()
+          if (
+            (cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden') &&
+            (cr.width <= 1 || cr.height <= 1)
+          ) {
+            return true
+          }
+          if (
+            (cs.position === 'fixed' || cs.position === 'sticky') &&
+            (cr.right <= 0 || cr.left >= vw || cr.bottom <= 0 || cr.top >= vh)
+          ) {
+            return true
+          }
+          cur = cur.parentElement
+        }
+        return false
+      }
+      const isDirectVisibleBox = (node: Element): boolean => {
+        if (
+          node.getAttribute('aria-hidden') === 'true' ||
+          node.hasAttribute('hidden') ||
+          node.hasAttribute('inert')
+        ) {
+          return false
+        }
         const style = window.getComputedStyle(node)
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          parseFloat(style.opacity || '1') <= 0.05
+        ) {
+          return false
+        }
         const rect = node.getBoundingClientRect()
-        return (
-          style.display !== 'none' &&
-          style.visibility !== 'hidden' &&
-          style.opacity !== '0' &&
-          rect.width > 0 &&
-          rect.height > 0 &&
-          (style.position === 'fixed' || (node as HTMLElement).offsetParent !== null)
-        )
+        if (rect.width <= 1 || rect.height <= 1) return false
+        if (
+          (style.position === 'fixed' || style.position === 'sticky') &&
+          (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh)
+        ) {
+          return false
+        }
+        return !isHiddenOrOffViewportAncestor(node)
+      }
+      const isVisibleEl = (node: Element): boolean => {
+        if (isDirectVisibleBox(node)) return true
+        if (node.tagName === 'INPUT') {
+          const t = (node.getAttribute('type') || '').toLowerCase()
+          if (t === 'checkbox' || t === 'radio') {
+            const s = window.getComputedStyle(node)
+            if (
+              s.display === 'none' ||
+              s.visibility === 'hidden' ||
+              node.getAttribute('aria-hidden') === 'true' ||
+              node.hasAttribute('hidden') ||
+              node.hasAttribute('inert')
+            ) {
+              return false
+            }
+            const idAttr = node.getAttribute('id') || ''
+            const forLbl = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null
+            if (forLbl && isDirectVisibleBox(forLbl)) return true
+            const closestLbl = node.closest('label')
+            if (closestLbl && isDirectVisibleBox(closestLbl)) return true
+            const nextSib = node.nextElementSibling
+            if (nextSib?.tagName === 'LABEL' && isDirectVisibleBox(nextSib)) return true
+            const parentWrap = node.parentElement
+            if (
+              parentWrap &&
+              !['BODY', 'HTML', 'MAIN', 'FORM', 'FIELDSET'].includes(parentWrap.tagName) &&
+              isDirectVisibleBox(parentWrap) &&
+              parentWrap.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 1
+            ) {
+              return true
+            }
+          }
+        }
+        return false
       }
       const countVisibleInputs = (root: Element) =>
         Array.from(root.querySelectorAll('input, textarea, select')).filter((el) => {

@@ -45,7 +45,15 @@ export const DOM_HELPERS_INIT_SCRIPT = `(function(){
   }
 
   function isEditableRoot(el) {
-    return Boolean(el && el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable));
+    if (!el) return false;
+    var doc = el.ownerDocument;
+    if (doc && el === doc.body) {
+      return Boolean(el.isContentEditable || String(doc.designMode || '').toLowerCase() === 'on');
+    }
+    if (!el.isContentEditable) return false;
+    var parent = el.parentElement;
+    if (!parent || (doc && parent === doc.documentElement)) return true;
+    return !parent.isContentEditable;
   }
 
   window.__sentinelDom = {

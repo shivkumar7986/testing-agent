@@ -142,7 +142,7 @@ function matchOptionTiered<T extends { text: string; value?: string }>(
 
 // --- Check Execution ---
 
-/** Sets a checkbox/radio state with label-click fallback when styled overlays intercept `setChecked`. */
+/** Sets a checkbox/radio state with label-click and force/DOM fallback when custom styling hides the native input. */
 export async function executeCheckAction({
   page,
   action,
@@ -151,22 +151,85 @@ export async function executeCheckAction({
   captured,
   label,
 }: CheckActionParams): Promise<ActResult> {
-  try {
-    await loc.setChecked(action.checked, { timeout: 3500 })
-  } catch {
-    const tagAndId = await loc
-      .evaluate((el) => ({ tag: el.tagName.toLowerCase(), id: el.id || '' }))
-      .catch(() => ({ tag: '', id: '' }))
-    const labelLoc =
-      tagAndId.tag !== 'label' && tagAndId.id
-        ? page.locator(`label[for="${tagAndId.id}"]`).first()
-        : null
-    if (labelLoc && (await labelLoc.count().catch(() => 0)) > 0) {
-      await labelLoc.click({ timeout: 3500 })
-    } else {
-      await loc.click({ timeout: 3500 })
+  const readChecked = async (): Promise<boolean | null> =>
+    loc
+      .evaluate((el) => {
+        if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+          return el.checked
+        }
+        if (el.hasAttribute('aria-checked')) return el.getAttribute('aria-checked') === 'true'
+        return null
+      })
+      .catch(() => null)
+
+  const initialChecked = await readChecked()
+  if (initialChecked !== action.checked) {
+    let toggled = false
+    try {
+      await loc.setChecked(action.checked, { timeout: 2500 })
+      toggled = (await readChecked()) === action.checked
+    } catch {
+      toggled = false
+    }
+
+    if (!toggled) {
+      const token = `chk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+      const markedLabel = await loc
+        .evaluate((el, attrVal) => {
+          const idAttr = el.id || ''
+          const forLbl = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null
+          const closestLbl = el.closest('label')
+          const nextLbl = el.nextElementSibling?.tagName === 'LABEL' ? el.nextElementSibling : null
+          const prevLbl = el.previousElementSibling?.tagName === 'LABEL' ? el.previousElementSibling : null
+          const target = forLbl || closestLbl || nextLbl || prevLbl
+          if (!target) return false
+          target.setAttribute('data-agent-check-label', attrVal)
+          return true
+        }, token)
+        .catch(() => false)
+
+      if (markedLabel) {
+        let scope: Page | FrameLocator = page
+        if (elInfo?.framePath?.length) {
+          for (const sel of elInfo.framePath) scope = scope.frameLocator(sel)
+        }
+        const labelLoc = scope.locator(`[data-agent-check-label="${token}"]`).first()
+        try {
+          await labelLoc.click({ timeout: 2500 })
+        } catch {
+          // fall through to force/DOM toggle
+        } finally {
+          await labelLoc
+            .evaluate((el) => el.removeAttribute('data-agent-check-label'))
+            .catch(() => { })
+        }
+        toggled = (await readChecked()) === action.checked
+      }
+    }
+
+    if (!toggled) {
+      try {
+        await loc.setChecked(action.checked, { force: true, timeout: 2000 })
+        toggled = (await readChecked()) === action.checked
+      } catch {
+        await loc
+          .evaluate((el, desired) => {
+            if (el instanceof HTMLInputElement) {
+              if (el.checked !== desired) el.click()
+              if (el.checked !== desired) {
+                el.checked = desired
+                el.dispatchEvent(new Event('input', { bubbles: true }))
+                el.dispatchEvent(new Event('change', { bubbles: true }))
+              }
+            } else {
+              ;(el as HTMLElement).click()
+            }
+          }, action.checked)
+          .catch(() => { })
+      }
     }
   }
+
   await waitForActionSettled(page, 1200)
   return {
     stale: false,
@@ -695,9 +758,16 @@ export async function executeFillAction({
     .evaluate((el) => ({
       readOnly: Boolean((el as HTMLInputElement).readOnly),
       inputType: ((el as HTMLInputElement).type || '').toLowerCase(),
-      isContentEditable: Boolean((el as HTMLElement).isContentEditable),
+      isContentEditable: Boolean(
+        (el as HTMLElement).isContentEditable ||
+          String(el.ownerDocument?.designMode || '').toLowerCase() === 'on'
+      ),
     }))
-    .catch(() => ({ readOnly: false, inputType: '', isContentEditable: false }))
+    .catch(() => ({
+      readOnly: false,
+      inputType: '',
+      isContentEditable: elInfo?.widget === 'richtext',
+    }))
 
   await emitPointerFeedback(page, loc, 'fill', pointerLabel, actOpts?.onPointer, actOpts?.onFrame)
 
@@ -776,13 +846,85 @@ export async function executeFillAction({
       }
     }
   }
-  // Rich-text editors require real keyboard selection/typing; readonly inputs use the prototype setter
-  if (inputMeta.isContentEditable) {
-    await loc.click({ timeout: 4000 })
-    await page.keyboard.press('ControlOrMeta+A').catch(() => { })
-    await page.keyboard.press('Backspace').catch(() => { })
-    await page.keyboard.type(rawVal, { delay: 10 })
-    await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => { })
+  // Rich-text editors ([contenteditable] and WYSIWYG iframe bodies) use real keyboard typing + readback verification
+  if (inputMeta.isContentEditable || elInfo?.widget === 'richtext') {
+    const readEditableText = async (): Promise<string> =>
+      loc
+        .evaluate((el) => {
+          const h = el as HTMLElement
+          return (h.innerText || h.textContent || '')
+            .replace(/[\u200B\uFEFF]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+        })
+        .catch(() => '')
+
+    await loc.click({ timeout: 3500 }).catch(() => loc.click({ force: true, timeout: 2000 }).catch(() => { }))
+    await loc.evaluate((el) => (el as HTMLElement).focus()).catch(() => { })
+    await loc.press('Control+A').catch(() => page.keyboard.press('ControlOrMeta+A').catch(() => { }))
+    await loc.press('Backspace').catch(() => page.keyboard.press('Backspace').catch(() => { }))
+    if ((await readEditableText()).length > 0) {
+      await loc
+        .evaluate((el) => {
+          const doc = el.ownerDocument
+          const sel = doc?.getSelection?.()
+          if (doc && sel) {
+            const range = doc.createRange()
+            range.selectNodeContents(el)
+            sel.removeAllRanges()
+            sel.addRange(range)
+          }
+        })
+        .catch(() => { })
+      await loc.press('Backspace').catch(() => page.keyboard.press('Backspace').catch(() => { }))
+    }
+
+    if (rawVal.length > 0) {
+      await loc.pressSequentially(rawVal, { delay: 5 })
+    }
+    await loc
+      .evaluate((el) => {
+        const h = el as HTMLElement
+        h.dispatchEvent(new Event('input', { bubbles: true }))
+        h.dispatchEvent(new FocusEvent('blur', { bubbles: true }))
+        h.blur()
+      })
+      .catch(() => { })
+
+    const expectedTrimmed = rawVal.replace(/\s+/g, ' ').trim()
+    let actualText = await readEditableText()
+    if (expectedTrimmed.length > 0 && actualText.length === 0) {
+      // Fallback once to direct text assignment + input/keyup/change/blur dispatch if keyboard typing didn't stick
+      await loc
+        .evaluate((el, text) => {
+          const h = el as HTMLElement
+          h.focus()
+          h.innerText = text
+          h.dispatchEvent(new Event('input', { bubbles: true }))
+          h.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }))
+          h.dispatchEvent(new Event('change', { bubbles: true }))
+          try {
+            const win = h.ownerDocument?.defaultView as any
+            const jq = win?.jQuery || win?.$
+            if (jq && typeof jq === 'function') {
+              jq(h).trigger('input').trigger('keyup').trigger('change')
+            }
+          } catch {
+            // ignore non-jQuery pages
+          }
+          h.dispatchEvent(new FocusEvent('blur', { bubbles: true }))
+          h.blur()
+        }, rawVal)
+        .catch(() => { })
+      actualText = await readEditableText()
+      if (actualText.length === 0) {
+        return {
+          stale: false,
+          error: `Rich-text fill on "${label}" did not stick (editor remained empty after fallback)`,
+          summary: `Fill "${label}" failed (editor remained empty)`,
+        }
+      }
+    }
     await waitForBlurLoader()
   } else if (inputMeta.readOnly) {
     await loc.evaluate((el, v) => {

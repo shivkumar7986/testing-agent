@@ -126,7 +126,34 @@ export interface ObservedElement {
   actionHint?: string
   hrefPath?: string
   toggleCls?: string
+  rect?: { x: number; y: number; width: number; height: number }
+  position?: string
+  inPasswordForm?: boolean
   sig: string
+}
+
+/** Per-field status entry in a form's full-DOM manifest (including below-the-fold controls). */
+export interface FormFieldManifestEntry {
+  agentId: string
+  label: string
+  type:
+    | 'text'
+    | 'email'
+    | 'password'
+    | 'number'
+    | 'date'
+    | 'search'
+    | 'textarea'
+    | 'select'
+    | 'richtext'
+    | 'checkbox'
+    | 'radio'
+    | 'switch'
+    | 'file'
+    | 'otp'
+  required: boolean
+  filled: boolean
+  inViewport: boolean
 }
 
 /** Aggregated state of a visible `<form>` or inferred page/modal form container. */
@@ -141,6 +168,7 @@ export interface ObservedFormSummary {
   passwordMismatch?: boolean
   submitId?: string
   nextBtn?: { id: string; name: string; enabled: boolean }
+  manifest?: FormFieldManifestEntry[]
 }
 
 /** Anti-bot or CAPTCHA challenge metadata detected on the page. */

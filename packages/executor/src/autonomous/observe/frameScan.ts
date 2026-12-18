@@ -8,6 +8,7 @@ import {
   type ElementRegion,
   type ElementWidget,
   type EmptySectionGap,
+  type FormFieldManifestEntry,
   type FrameScanResult,
   type LayoutIssue,
   type MainContentSummary,
@@ -74,12 +75,19 @@ export async function observeFrameElements(
         if (sentinelDom?.queryDeep) return sentinelDom.queryDeep(root, sel)
         return Array.from(root.querySelectorAll(sel))
       }
-      const isEditableRoot = (el: Element): boolean =>
-        Boolean(
-          sentinelDom?.isEditableRoot?.(el) ??
-          ((el as HTMLElement).isContentEditable &&
-            !(el.parentElement as HTMLElement | null)?.isContentEditable)
-        )
+      const isEditableRoot = (el: Element): boolean => {
+        const doc = el.ownerDocument
+        if (doc && el === doc.body) {
+          return Boolean(
+            (el as HTMLElement).isContentEditable ||
+              String(doc.designMode || '').toLowerCase() === 'on'
+          )
+        }
+        if (!(el as HTMLElement).isContentEditable) return false
+        const parent = el.parentElement as HTMLElement | null
+        if (!parent || (doc && parent === doc.documentElement)) return true
+        return !parent.isContentEditable
+      }
       const norm = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim()
       const firstNonEmpty = (...vals: Array<unknown>): string => {
         for (const v of vals) {
@@ -105,45 +113,159 @@ export async function observeFrameElements(
 
       const collapsedCache = new WeakMap<Element, boolean>()
       const visCache = new WeakMap<Element, boolean>()
+      const choiceProxyCache = new WeakMap<Element, Element | null>()
 
-      const isCollapsedAncestor = (el: Element): boolean => {
+      // Off-viewport check applies ONLY to fixed/sticky containers so below-the-fold page content stays in scope.
+      const isOffViewportFixedOrSticky = (
+        s: CSSStyleDeclaration,
+        r: DOMRect,
+        win: Window
+      ): boolean => {
+        if (s.position !== 'fixed' && s.position !== 'sticky') return false
+        const vw = win.innerWidth || win.document.documentElement?.clientWidth || 1280
+        const vh = win.innerHeight || win.document.documentElement?.clientHeight || 720
+        return r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh
+      }
+
+      const isHiddenOrClippedNode = (node: Element, win: Window = window): boolean => {
+        if (
+          node.getAttribute('aria-hidden') === 'true' ||
+          node.hasAttribute('hidden') ||
+          node.hasAttribute('inert')
+        ) {
+          return true
+        }
+        const s = win.getComputedStyle(node)
+        if (
+          s.display === 'none' ||
+          s.visibility === 'hidden' ||
+          parseFloat(s.opacity || '1') <= 0.05
+        ) {
+          return true
+        }
+        const r = node.getBoundingClientRect()
+        const clipsOverflow =
+          s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden'
+        if (clipsOverflow && (r.width <= 1 || r.height <= 1)) return true
+        return isOffViewportFixedOrSticky(s, r, win)
+      }
+
+      const isCollapsedAncestor = (el: Element, win: Window = window): boolean => {
+        const doc = el.ownerDocument
         const chain: Element[] = []
         let cur: Element | null = el.parentElement
-        let hops = 0
         let collapsed = false
-        while (cur && cur !== document.body && hops < 8) {
-          const cached = collapsedCache.get(cur)
+        while (cur && cur !== doc?.body && cur !== doc?.documentElement) {
+          const cached = win === window ? collapsedCache.get(cur) : undefined
           if (cached !== undefined) {
             collapsed = cached
             break
           }
           chain.push(cur)
-          const s = window.getComputedStyle(cur)
-          const r = cur.getBoundingClientRect()
-          if (
-            s.display === 'none' ||
-            s.visibility === 'hidden' ||
-            parseFloat(s.opacity || '1') <= 0.05 ||
-            ((s.overflow === 'hidden' || s.overflowY === 'hidden') && (r.height <= 1 || r.width <= 1))
-          ) {
+          if (isHiddenOrClippedNode(cur, win)) {
             collapsed = true
             break
           }
           cur = cur.parentElement
-          hops++
         }
-        for (const ancestor of chain) {
-          collapsedCache.set(ancestor, collapsed)
+        if (win === window) {
+          for (const ancestor of chain) {
+            collapsedCache.set(ancestor, collapsed)
+          }
         }
         return collapsed
       }
 
+      // Inspect same-origin host <iframe> when scanning a WYSIWYG editor child frame.
+      const getSameOriginFrameHost = (): HTMLElement | null => {
+        if (fPath.length === 0) return null
+        try {
+          return (window.frameElement as HTMLElement | null) || null
+        } catch {
+          return null
+        }
+      }
+      const frameHostEl = getSameOriginFrameHost()
+      const isFrameHostHiddenInParent = (() => {
+        if (!frameHostEl) return false
+        try {
+          const pWin = frameHostEl.ownerDocument?.defaultView
+          if (!pWin) return false
+          return isHiddenOrClippedNode(frameHostEl, pWin) || isCollapsedAncestor(frameHostEl, pWin)
+        } catch {
+          return false
+        }
+      })()
+
+      const isDirectBoxVis = (node: Element): boolean => {
+        if (isHiddenOrClippedNode(node)) return false
+        const r = node.getBoundingClientRect()
+        return r.width > 1 && r.height > 1 && !isCollapsedAncestor(node)
+      }
+
+      // Keep opacity:0 / sr-only checkbox, radio, or file inputs when their <label> or styled wrapper is visible.
+      const resolveStyledInputProxy = (el: Element): Element | null => {
+        if (choiceProxyCache.has(el)) return choiceProxyCache.get(el) || null
+        let proxy: Element | null = null
+        if (el.tagName === 'INPUT') {
+          const t = (el.getAttribute('type') || '').toLowerCase()
+          if (t === 'checkbox' || t === 'radio') {
+            const s = window.getComputedStyle(el)
+            const selfNotDisplayNone =
+              s.display !== 'none' &&
+              s.visibility !== 'hidden' &&
+              el.getAttribute('aria-hidden') !== 'true' &&
+              !el.hasAttribute('hidden') &&
+              !el.hasAttribute('inert')
+            if (selfNotDisplayNone) {
+              const idAttr = el.id || ''
+              const forLabels = idAttr
+                ? Array.from(document.querySelectorAll(`label[for="${CSS.escape(idAttr)}"]`))
+                : []
+              const visForLbl = forLabels.find((n) => !isErrorLabelNode(n) && isDirectBoxVis(n))
+              const closestLbl = el.closest('label')
+              const nextSib = el.nextElementSibling
+              const prevSib = el.previousElementSibling
+              const parentWrap = el.parentElement
+              if (visForLbl) {
+                proxy = visForLbl
+              } else if (closestLbl && !isErrorLabelNode(closestLbl) && isDirectBoxVis(closestLbl)) {
+                proxy = closestLbl
+              } else if (nextSib?.tagName === 'LABEL' && !isErrorLabelNode(nextSib) && isDirectBoxVis(nextSib)) {
+                proxy = nextSib
+              } else if (prevSib?.tagName === 'LABEL' && !isErrorLabelNode(prevSib) && isDirectBoxVis(prevSib)) {
+                proxy = prevSib
+              } else if (
+                parentWrap &&
+                !['BODY', 'HTML', 'MAIN', 'FORM', 'FIELDSET'].includes(parentWrap.tagName) &&
+                isDirectBoxVis(parentWrap) &&
+                parentWrap.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 1
+              ) {
+                proxy = parentWrap
+              }
+            }
+          }
+        }
+        choiceProxyCache.set(el, proxy)
+        return proxy
+      }
+
       const isVis = (el: Element): boolean => {
+        if (isFrameHostHiddenInParent) return false
         const cached = visCache.get(el)
         if (cached !== undefined) return cached
         let res = false
         if (el.matches('select.select2-hidden-accessible')) {
-          res = true
+          res = !isCollapsedAncestor(el)
+        } else if (el === document.body && isEditableRoot(el)) {
+          const s = window.getComputedStyle(el)
+          res =
+            s.display !== 'none' &&
+            s.visibility !== 'hidden' &&
+            el.getAttribute('aria-hidden') !== 'true' &&
+            parseFloat(s.opacity || '1') > 0.05 &&
+            (window.innerWidth > 1 || el.getBoundingClientRect().width > 1) &&
+            (window.innerHeight > 1 || el.getBoundingClientRect().height > 1)
         } else {
           const s = window.getComputedStyle(el)
           const r = el.getBoundingClientRect()
@@ -151,19 +273,15 @@ export async function observeFrameElements(
             el.tagName === 'SELECT' &&
             s.display !== 'none' &&
             s.visibility !== 'hidden' &&
+            el.getAttribute('aria-hidden') !== 'true' &&
             r.width > 1 &&
             r.height > 1 &&
             Boolean(el.parentElement) &&
+            !isOffViewportFixedOrSticky(s, r, window) &&
             !isCollapsedAncestor(el)
-          if (
-            isStyledZeroOpacitySelect ||
-            (s.display !== 'none' &&
-              s.visibility !== 'hidden' &&
-              parseFloat(s.opacity || '1') > 0.05 &&
-              r.width > 1 &&
-              r.height > 1 &&
-              !isCollapsedAncestor(el))
-          ) {
+          if (isStyledZeroOpacitySelect || isDirectBoxVis(el)) {
+            res = true
+          } else if (resolveStyledInputProxy(el)) {
             res = true
           }
         }
@@ -775,8 +893,15 @@ export async function observeFrameElements(
           const isPointerLabel =
             el.tagName === 'LABEL' &&
             !isErrorLabelNode(el) &&
-            (Boolean(el.getAttribute('for')) ||
-              Boolean(el.querySelector('input[type="checkbox"], input[type="radio"], input[type="file"]')))
+            (() => {
+              const forId = el.getAttribute('for') || ''
+              const linked =
+                (forId ? document.getElementById(forId) : null) ||
+                el.querySelector('input[type="checkbox"], input[type="radio"], input[type="file"]')
+              // Skip redundant <label> candidate when its linked choice input is already kept in scope
+              if (linked && linked !== el && isVis(linked)) return false
+              return Boolean(forId || linked)
+            })()
           const style = window.getComputedStyle(el)
           const isPointerControl =
             style.cursor === 'pointer' || (el.tagName === 'A' && hasBtnClass) || isPointerLabel
@@ -844,8 +969,17 @@ export async function observeFrameElements(
 
         for (const fileInp of Array.from(scanRoot.querySelectorAll('input[type="file"]'))) {
           if (isVis(fileInp)) continue
+          const idAttr = fileInp.id || ''
+          const forLblNode = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null
+          const hasVisibleForLbl = Boolean(
+            forLblNode && !isErrorLabelNode(forLblNode) && isVis(forLblNode)
+          )
           const immParent = fileInp.parentElement
-          if (!immParent || isAncestorHidden(immParent) || isCollapsedAncestor(immParent)) {
+          if (
+            !immParent ||
+            isAncestorHidden(immParent) ||
+            (!hasVisibleForLbl && isCollapsedAncestor(immParent))
+          ) {
             continue
           }
 
@@ -872,10 +1006,10 @@ export async function observeFrameElements(
               }
             }
           }
+          if (!group && hasVisibleForLbl && forLblNode) {
+            group = forLblNode
+          }
           if (!group || !isVis(group) || isCollapsedAncestor(group)) continue
-
-          const idAttr = fileInp.id || ''
-          const forLblNode = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null
           const rawForText =
             forLblNode && !isErrorLabelNode(forLblNode) ? norm(forLblNode.textContent || '') : ''
           const safeForLabel =
@@ -1286,6 +1420,7 @@ export async function observeFrameElements(
       }
 
       const isPriorityFormControl = (el: Element): boolean => {
+        if (isEditableRoot(el)) return true
         const tag = el.tagName.toLowerCase()
         if (tag === 'select' || tag === 'textarea') return true
         if (tag === 'input') {
@@ -1675,16 +1810,85 @@ export async function observeFrameElements(
           if (rClose.width < 10 || rClose.height < 10 || !isVis(el)) continue
         }
 
-        const rect = el.getBoundingClientRect()
-        const inView =
-          isFileTrigger ||
-          (rect.bottom > 0 &&
+        const styledProxy = resolveStyledInputProxy(el)
+        const rawRect = el.getBoundingClientRect()
+        const isBodyEditable = el === document.body && isEditableRoot(el)
+        const rect =
+          isBodyEditable && (rawRect.width <= 1 || rawRect.height <= 1)
+            ? ({
+                left: 0,
+                top: 0,
+                right: window.innerWidth || 300,
+                bottom: window.innerHeight || 120,
+                width: window.innerWidth || 300,
+                height: window.innerHeight || 120,
+              } as DOMRect)
+            : styledProxy && (rawRect.width <= 1 || rawRect.height <= 1)
+              ? styledProxy.getBoundingClientRect()
+              : rawRect
+        const elRect = {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        }
+        const ownPosition = window.getComputedStyle(el).position
+        let topNavPosition: string | undefined =
+          ownPosition === 'fixed' || ownPosition === 'sticky' ? ownPosition : undefined
+        if (!topNavPosition) {
+          let cur: Element | null = el.parentElement
+          while (cur && cur !== document.body && cur !== activeDialog) {
+            const pos = window.getComputedStyle(cur).position
+            if ((pos === 'fixed' || pos === 'sticky') && cur.getBoundingClientRect().top < 150) {
+              topNavPosition = pos
+              break
+            }
+            cur = cur.parentElement
+          }
+        }
+        const inPasswordForm = Boolean(el.closest('form')?.querySelector('input[type="password"]'))
+        const inView = (() => {
+          if (frameHostEl) {
+            try {
+              const pWin = frameHostEl.ownerDocument?.defaultView
+              if (pWin) {
+                const hr = frameHostEl.getBoundingClientRect()
+                const pVw = pWin.innerWidth || 1280
+                const pVh = pWin.innerHeight || 720
+                return hr.bottom > 0 && hr.top < pVh && hr.right > 0 && hr.left < pVw
+              }
+            } catch {
+              // ignore sandboxed parent frame access
+            }
+          }
+          if (isFileTrigger) {
+            const tr = el.getBoundingClientRect()
+            if (tr.width > 1 && tr.height > 1) {
+              return (
+                tr.bottom > 0 &&
+                tr.top < window.innerHeight &&
+                tr.right > 0 &&
+                tr.left < window.innerWidth
+              )
+            }
+            return true
+          }
+          return (
+            rect.bottom > 0 &&
             rect.top < window.innerHeight &&
             rect.right > 0 &&
-            rect.left < window.innerWidth)
+            rect.left < window.innerWidth
+          )
+        })()
 
         let occluded = false
-        if (inView && !el.matches('select.select2-hidden-accessible') && !(tag === 'input' && typeAttr === 'file')) {
+        if (
+          inView &&
+          !styledProxy &&
+          !isBodyEditable &&
+          !el.matches('select.select2-hidden-accessible') &&
+          !(tag === 'input' && typeAttr === 'file')
+        ) {
           const cx = Math.min(window.innerWidth - 1, Math.max(0, rect.left + rect.width / 2))
           const cy = Math.min(window.innerHeight - 1, Math.max(0, rect.top + rect.height / 2))
           const topEl = sentinelDom?.deepElementFromPoint
@@ -1783,26 +1987,140 @@ export async function observeFrameElements(
 
         let containerLabel = ''
         let fallbackHeadingLabel = ''
-        const noisyCounterRe = /^\s*(?:text\s*count\s*:?\s*)?\d*\s*\/\s*\d+\s*$/i
+        let hostIframeRequired = false
+        const noisyCounterRe =
+          /^\s*(?:(?:text|word|char(?:acter)?)\s*count\s*:?\s*)?\d+\s*(?:\/\s*\d+|\s*(?:words?|chars?|characters?)(?:\s*(?:left|remaining|max))?)?\s*$/i
         const noisyUnitRe = /^(?:years?|months?|days?|hrs?|hours?|mins?|inr|usd|eur|gbp|rs\.?|%|\+\d{1,3})$/i
         const genericSectionHeadingRe =
           /^(?:personal|account|contact|address|professional|profile|basic|company|business|other|additional)\s+(?:details|info|information)$/i
-        if (!forLabel && !parentLabel && (tag === 'input' || tag === 'textarea' || tag === 'select' || isContentEditable)) {
-          const group = el.closest('.form-group, .field, .mb-3, .input-group, fieldset, td')
-          if (group && group.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 2) {
-            const lbl = group.querySelector('label:not(.error), .form-label, .control-label')
-            if (lbl && !isErrorLabelNode(lbl)) {
+        const genericIframeTitleRe = /^(?:rich\s*text(?:\s*area|\s*editor)?|wysiwyg(?:\s*editor)?|editor|iframe)$/i
+
+        // Resolve label from parent document when scanning a same-origin WYSIWYG editor <iframe> body.
+        let hostIframeLabel = ''
+        if (isBodyEditable && frameHostEl) {
+          try {
+            const pDoc = frameHostEl.ownerDocument
+            const pWin = pDoc?.defaultView
+            const isParentNodeVis = (n: Element | null): boolean =>
+              Boolean(n && pWin && !isHiddenOrClippedNode(n, pWin) && !isCollapsedAncestor(n, pWin))
+            const hostId = frameHostEl.id || ''
+            const hostForLbl =
+              hostId && pDoc
+                ? Array.from(pDoc.querySelectorAll(`label[for="${CSS.escape(hostId)}"]`))
+                    .filter((n) => !isErrorLabelNode(n))
+                    .map((n) => norm(n.textContent))
+                    .find(Boolean) || ''
+                : ''
+            const hostAriaLabelledBy = (frameHostEl.getAttribute('aria-labelledby') || '')
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((lid) => norm(pDoc?.getElementById(lid)?.textContent || ''))
+              .filter(Boolean)
+              .join(' ')
+            const hostGroup = frameHostEl.closest(
+              '.form-group, .field, .mb-3, .input-group, [class*="form-group" i], [class*="field" i], fieldset, td'
+            )
+            let hostGroupLbl = ''
+            if (hostGroup) {
+              const lblNode = Array.from(
+                hostGroup.querySelectorAll('label:not(.error), .form-label, .control-label, legend, h4, h5, h6')
+              ).find(
+                (n) =>
+                  isParentNodeVis(n) &&
+                  !isErrorLabelNode(n) &&
+                  !n.closest('button, a, [class*="toolbar" i]') &&
+                  !noisyCounterRe.test(norm(n.textContent))
+              )
+              if (lblNode) hostGroupLbl = norm(lblNode.textContent)
+              if (
+                hostGroup.querySelector('textarea[required], input[required], [aria-required="true"]') ||
+                frameHostEl.getAttribute('aria-required') === 'true'
+              ) {
+                hostIframeRequired = true
+              }
+            }
+            let hostPrevLbl = ''
+            if (!hostGroupLbl) {
+              let walk: Element | null = frameHostEl
+              for (let depth = 0; depth < 3 && walk && walk !== pDoc?.body; depth++) {
+                let prev: Element | null = walk.previousElementSibling
+                while (prev) {
+                  if (
+                    isParentNodeVis(prev) &&
+                    !isErrorLabelNode(prev) &&
+                    !prev.matches('[class*="toolbar" i]') &&
+                    !prev.querySelector('input:not([type="hidden"]), select, textarea')
+                  ) {
+                    if (prev.matches('label, h4, h5, h6, strong, .form-label')) {
+                      const t = norm(prev.textContent)
+                      if (t && t.length <= 80 && !noisyCounterRe.test(t)) {
+                        hostPrevLbl = t
+                        break
+                      }
+                    }
+                    const innerLbl = Array.from(
+                      prev.querySelectorAll('label:not(.error), h4, h5, h6, .form-label')
+                    )
+                      .filter((n) => isParentNodeVis(n) && !n.closest('button, a, [class*="toolbar" i]'))
+                      .map((n) => norm(n.textContent))
+                      .find((t) => Boolean(t && t.length <= 80 && !noisyCounterRe.test(t)))
+                    if (innerLbl) {
+                      hostPrevLbl = innerLbl
+                      break
+                    }
+                  }
+                  prev = prev.previousElementSibling
+                }
+                if (hostPrevLbl) break
+                walk = walk.parentElement
+              }
+            }
+            const rawHostTitle = norm(frameHostEl.getAttribute('title') || '')
+            const cleanHostTitle = genericIframeTitleRe.test(rawHostTitle) ? '' : rawHostTitle
+            hostIframeLabel = firstNonEmpty(
+              frameHostEl.getAttribute('aria-label'),
+              hostAriaLabelledBy,
+              hostForLbl,
+              hostGroupLbl,
+              hostPrevLbl,
+              cleanHostTitle,
+              humanizeId(frameHostEl.getAttribute('name') || hostId),
+              rawHostTitle
+            )
+            if (/\*/.test(`${hostForLbl} ${hostGroupLbl} ${hostPrevLbl} ${hostIframeLabel}`)) {
+              hostIframeRequired = true
+            }
+          } catch {
+            // ignore cross-frame parent inspection error
+          }
+        }
+
+        if (
+          !forLabel &&
+          !parentLabel &&
+          !hostIframeLabel &&
+          (tag === 'input' || tag === 'textarea' || tag === 'select' || isContentEditable)
+        ) {
+          const group = el.closest(
+            '.form-group, .field, .mb-3, .input-group, [class*="form-group" i], [class*="field" i], fieldset, td'
+          )
+          const countGroupControls = (root: Element): number =>
+            Array.from(
+              root.querySelectorAll('input:not([type="hidden"]), select, textarea, [contenteditable="true"]')
+            ).filter(isVis).length
+          if (group && countGroupControls(group) <= 2) {
+            const lbl = Array.from(
+              group.querySelectorAll('label:not(.error), .form-label, .control-label, legend')
+            ).find((n) => !isErrorLabelNode(n) && !n.closest('button, a, [class*="toolbar" i]'))
+            if (lbl) {
               const txt = norm(lbl.textContent)
               if (txt && !noisyCounterRe.test(txt) && !noisyUnitRe.test(txt)) {
                 containerLabel = txt
               }
             }
-          } else if (
-            el.parentElement &&
-            el.parentElement.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 1
-          ) {
+          } else if (el.parentElement && countGroupControls(el.parentElement) === 1) {
             const lbl = el.parentElement.querySelector('label:not(.error)')
-            if (lbl && !isErrorLabelNode(lbl)) {
+            if (lbl && !isErrorLabelNode(lbl) && !lbl.closest('button, a, [class*="toolbar" i]')) {
               const txt = norm(lbl.textContent)
               if (txt && !noisyCounterRe.test(txt) && !noisyUnitRe.test(txt)) {
                 containerLabel = txt
@@ -1811,17 +2129,16 @@ export async function observeFrameElements(
           }
 
           if (!containerLabel) {
-            const headingLabelSel = 'h4, h5, h6, label, p, span, strong, .form-label'
+            const headingLabelSel = 'label, h4, h5, h6, .form-label, strong, p, span'
             const isValidHeadingLabel = (node: Element | null, allowMajorHeading = false): string => {
-              if (!node || node === el || node.contains(el) || !isVis(node) || isErrorLabelNode(node)) return ''
+              if (!node || node === el || node.contains(el) || el.contains(node) || !isVis(node) || isErrorLabelNode(node)) {
+                return ''
+              }
+              if (node.closest('button, a, [class*="toolbar" i]')) return ''
               const nTag = node.tagName.toLowerCase()
               if (!allowMajorHeading && ['h1', 'h2', 'h3'].includes(nTag)) return ''
               if (['h1', 'h2', 'h3'].includes(nTag)) {
-                const parentInputs = node.parentElement
-                  ? Array.from(
-                    node.parentElement.querySelectorAll('input:not([type="hidden"]), select, textarea')
-                  ).filter(isVis).length
-                  : 0
+                const parentInputs = node.parentElement ? countGroupControls(node.parentElement) : 0
                 if (parentInputs > 1) return ''
               }
               if (node.querySelector('input:not([type="hidden"]), select, textarea, button')) return ''
@@ -1830,24 +2147,46 @@ export async function observeFrameElements(
               if (noisyCounterRe.test(t) || noisyUnitRe.test(t)) return ''
               return t
             }
-            const prevSibTxt = isValidHeadingLabel(el.previousElementSibling, true)
+            const findPrecedingSiblingLabel = (startNode: Element, allowMajor: boolean): string => {
+              let prev: Element | null = startNode.previousElementSibling
+              while (prev) {
+                const direct = isValidHeadingLabel(prev, allowMajor)
+                if (direct) return direct
+                // Skip past formatting toolbars (e.g. B / I / U buttons) to reach the field's preceding <label>
+                const isToolbarLike =
+                  prev.matches('[class*="toolbar" i], [role="toolbar"]') ||
+                  (prev.querySelectorAll('button').length > 0 &&
+                    !prev.querySelector('input:not([type="hidden"]), select, textarea, [contenteditable="true"]'))
+                if (!isToolbarLike && prev.querySelector('input:not([type="hidden"]), select, textarea, [contenteditable="true"]')) {
+                  break
+                }
+                if (!isToolbarLike) {
+                  const nested = Array.from(prev.querySelectorAll('label:not(.error), h4, h5, h6, .form-label'))
+                    .map((n) => isValidHeadingLabel(n, allowMajor))
+                    .find(Boolean)
+                  if (nested) return nested
+                }
+                prev = prev.previousElementSibling
+              }
+              return ''
+            }
+            const prevSibTxt = findPrecedingSiblingLabel(el, true)
             if (prevSibTxt) {
               fallbackHeadingLabel = prevSibTxt
             } else {
               let wrapper: Element | null = el.parentElement
               for (let depth = 0; depth < 3 && wrapper && wrapper !== document.body; depth++) {
-                const visInputs = Array.from(
-                  wrapper.querySelectorAll('input:not([type="hidden"]), select, textarea')
-                ).filter(isVis).length
+                const visInputs = countGroupControls(wrapper)
                 if (visInputs > 2) break
+                const parentPrev = findPrecedingSiblingLabel(wrapper, visInputs <= 1)
                 const cand = Array.from(wrapper.querySelectorAll(headingLabelSel))
+                  .filter((n) => Boolean(n.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
                   .map((n) => isValidHeadingLabel(n, visInputs <= 1))
                   .find(Boolean)
                 if (cand) {
                   fallbackHeadingLabel = cand
                   break
                 }
-                const parentPrev = isValidHeadingLabel(wrapper.previousElementSibling, visInputs <= 1)
                 if (parentPrev) {
                   fallbackHeadingLabel = parentPrev
                   break
@@ -1858,7 +2197,11 @@ export async function observeFrameElements(
           }
         }
 
-        const rawPlaceholder = el.getAttribute('placeholder') || inp.placeholder || ''
+        const rawPlaceholder =
+          el.getAttribute('placeholder') ||
+          el.getAttribute('data-placeholder') ||
+          inp.placeholder ||
+          ''
         const safePlaceholder =
           rawPlaceholder && !/^[•*·.\-\s]+$/.test(rawPlaceholder.trim())
             ? norm(rawPlaceholder)
@@ -1918,6 +2261,7 @@ export async function observeFrameElements(
             isFileTrigger ? fileTriggerMap.get(el) : '',
             el.getAttribute('aria-label'),
             ariaLabelledByText,
+            hostIframeLabel,
             el.getAttribute('title'),
             isInputButton ? inp.value : '',
             forLabel,
@@ -1925,9 +2269,14 @@ export async function observeFrameElements(
             siblingOrWrapperLabel,
             containerLabel,
             resolvedPlaceholderOrHeading,
-            tag === 'select' ? (el as HTMLSelectElement).options[0]?.text : el.textContent,
-            humanizeId(inp.name || ''),
+            tag === 'select'
+              ? (el as HTMLSelectElement).options[0]?.text
+              : isContentEditable
+                ? ''
+                : el.textContent,
+            humanizeId(el.getAttribute('name') || inp.name || ''),
             humanizeId(idAttr),
+            isContentEditable ? 'Rich Text Editor' : '',
             iconName ? `icon:${iconName}` : ''
           ).slice(0, 80)
         }
@@ -2016,8 +2365,17 @@ export async function observeFrameElements(
         const required =
           el.hasAttribute('required') ||
           el.getAttribute('aria-required') === 'true' ||
+          hostIframeRequired ||
           /\*/.test(
-            [name, forLabel, parentLabel, containerLabel, fallbackHeadingLabel, rawPlaceholder]
+            [
+              name,
+              forLabel,
+              parentLabel,
+              siblingOrWrapperLabel,
+              containerLabel,
+              fallbackHeadingLabel,
+              rawPlaceholder,
+            ]
               .filter(Boolean)
               .join(' ')
           )
@@ -2359,6 +2717,9 @@ export async function observeFrameElements(
           ...(hintParts ? { actionHint: hintParts } : {}),
           ...(hrefPath ? { hrefPath } : {}),
           ...(toggleCls ? { toggleCls } : {}),
+          rect: elRect,
+          ...(topNavPosition ? { position: topNavPosition } : {}),
+          ...(inPasswordForm ? { inPasswordForm: true } : {}),
           sig: `${baseSig}|${occ}`,
         })
       }
@@ -2664,14 +3025,63 @@ export async function observeFrameElements(
         return !rawHref || rawHref === '#' || /^javascript:/i.test(rawHref)
       }
 
-      const isMissingControl = (e: ObservedElement): boolean => {
-        if (!e.required || !e.state.enabled) return false
-        if (e.role === 'file' || e.widget === 'file_trigger') {
-          return !e.actionHint?.includes('uploaded=true')
+      const toManifestFieldType = (e: ObservedElement): FormFieldManifestEntry['type'] => {
+        if (e.widget === 'richtext') return 'richtext'
+        if (e.widget === 'native_select' || e.widget === 'custom_select' || e.role === 'combobox') {
+          return 'select'
         }
-        if (e.role === 'checkbox' || e.role === 'radio') return !e.state.checked
+        if (e.widget === 'password') return 'password'
+        if (e.widget === 'email') return 'email'
+        if (e.widget === 'number') return 'number'
+        if (e.widget === 'date') return 'date'
+        if (e.widget === 'search') return 'search'
+        if (e.widget === 'textarea') return 'textarea'
+        if (e.widget === 'otp_group') return 'otp'
+        if (e.role === 'file' || e.widget === 'file' || e.widget === 'file_trigger') return 'file'
+        if (e.widget === 'switch') return 'switch'
+        if (e.role === 'checkbox' || e.widget === 'checkbox') return 'checkbox'
+        if (e.role === 'radio' || e.widget === 'radio') return 'radio'
+        return 'text'
+      }
+
+      const isControlFilled = (e: ObservedElement, scopeRoot: Element | Document): boolean => {
+        if (e.role === 'file' || e.widget === 'file' || e.widget === 'file_trigger') {
+          return Boolean(e.actionHint?.includes('uploaded=true'))
+        }
+        if (e.role === 'radio' || e.widget === 'radio') {
+          if (e.state.checked) return true
+          const domNode = agentElMap.get(e.id) as HTMLInputElement | undefined
+          const radioName = domNode?.name || ''
+          if (radioName) {
+            return Array.from(
+              scopeRoot.querySelectorAll(`input[type="radio"][name="${CSS.escape(radioName)}"]`)
+            ).some((r) => (r as HTMLInputElement).checked)
+          }
+          return false
+        }
+        if (e.role === 'checkbox' || e.widget === 'checkbox' || e.widget === 'switch') {
+          return Boolean(e.state.checked)
+        }
         const val = (e.state.value || '').trim()
-        return !val || /^(select|choose|--)/i.test(val)
+        return Boolean(val) && !/^(select|choose|--)/i.test(val)
+      }
+
+      const buildFormManifest = (
+        inputEls: ObservedElement[],
+        scopeRoot: Element | Document
+      ): FormFieldManifestEntry[] =>
+        inputEls.slice(0, 60).map((e) => ({
+          agentId: e.id,
+          label: e.name || e.id,
+          type: toManifestFieldType(e),
+          required: Boolean(e.required),
+          filled: isControlFilled(e, scopeRoot),
+          inViewport: Boolean(e.inView),
+        }))
+
+      const isMissingControl = (e: ObservedElement, scopeRoot: Element | Document): boolean => {
+        if (!e.required || !e.state.enabled) return false
+        return !isControlFilled(e, scopeRoot)
       }
 
       const isEmptyControl = (e: ObservedElement): boolean => {
@@ -2714,14 +3124,15 @@ export async function observeFrameElements(
           const formInputEls = taggedInForm.filter((e) =>
             ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
           )
+          const manifest = buildFormManifest(formInputEls, f)
           const missingRequired = formInputEls
-            .filter(isMissingControl)
+            .filter((e) => isMissingControl(e, f))
             .map((e) => ({ id: e.id, name: e.name || e.id }))
-            .slice(0, 15)
+            .slice(0, 30)
           const emptyFields = formInputEls
             .filter(isEmptyControl)
             .map((e) => ({ id: e.id, name: e.name || e.id }))
-            .slice(0, 15)
+            .slice(0, 30)
           const invalidFields = collectInvalidFields(formInputEls)
           const passwordMismatch = detectPasswordMismatch(f)
           const requiredCount = formInputEls.filter((e) => e.required).length
@@ -2745,7 +3156,7 @@ export async function observeFrameElements(
 
           return {
             id: f.id || `form-${fIdx + 1}`,
-            fields: formInputEls.map((e) => e.name || e.id).slice(0, 20),
+            fields: formInputEls.map((e) => e.name || e.id).slice(0, 30),
             requiredCount,
             unfilledRequiredIds: missingRequired.map((m) => m.id),
             missingRequired,
@@ -2756,6 +3167,7 @@ export async function observeFrameElements(
             ...(primaryBtn
               ? { nextBtn: { id: primaryBtn.id, name: primaryBtn.name, enabled: primaryBtn.state.enabled } }
               : {}),
+            manifest,
           }
         })
 
@@ -2773,19 +3185,20 @@ export async function observeFrameElements(
             NEXT_OR_SUBMIT_RE.test(e.name)
         )
         if (mainInputs.length >= 2 || mainNextBtn) {
+          const manifest = buildFormManifest(mainInputs, queryRoot)
           const missingRequired = mainInputs
-            .filter(isMissingControl)
+            .filter((e) => isMissingControl(e, queryRoot))
             .map((e) => ({ id: e.id, name: e.name || e.id }))
-            .slice(0, 15)
+            .slice(0, 30)
           const emptyFields = mainInputs
             .filter(isEmptyControl)
             .map((e) => ({ id: e.id, name: e.name || e.id }))
-            .slice(0, 15)
+            .slice(0, 30)
           const invalidFields = collectInvalidFields(mainInputs)
           const passwordMismatch = detectPasswordMismatch(queryRoot)
           forms.push({
             id: activeDialog ? 'modal-form' : 'page-form',
-            fields: mainInputs.map((e) => e.name || e.id).slice(0, 20),
+            fields: mainInputs.map((e) => e.name || e.id).slice(0, 30),
             requiredCount: mainInputs.filter((e) => e.required).length,
             unfilledRequiredIds: missingRequired.map((m) => m.id),
             missingRequired,
@@ -2796,6 +3209,7 @@ export async function observeFrameElements(
             ...(mainNextBtn
               ? { nextBtn: { id: mainNextBtn.id, name: mainNextBtn.name, enabled: mainNextBtn.state.enabled } }
               : {}),
+            manifest,
           })
         }
       }
@@ -3045,7 +3459,7 @@ export async function observeFrameElements(
               x.parentElement
             return isVis(x) || Boolean(grp && isVis(grp) && !isCollapsedAncestor(grp))
           }
-          return isVis(x) || t === 'checkbox' || t === 'radio'
+          return isVis(x)
         })
         .map((x) => {
           const f = x as HTMLInputElement

@@ -15,6 +15,7 @@ export interface DraftScopeInput {
   loginPath?: string
   formValidation?: 'auto' | 'always' | 'off'
   observationText: string
+  screenshotBase64?: string
   model?: string
   routing?: ModelRoutingConfig
   signal?: AbortSignal
@@ -73,6 +74,10 @@ export async function draftTestScope(provider: LLMProvider, input: DraftScopeInp
     system: SCOPE_SYSTEM_PROMPT,
     messages: [{ role: 'user', content: userContent }],
     schema: TestScope,
+    images:
+      input.screenshotBase64 && provider.capabilities.vision
+        ? [{ mimeType: 'image/jpeg', base64: input.screenshotBase64 }]
+        : undefined,
     model: input.model,
     routing: input.routing,
     signal: input.signal,

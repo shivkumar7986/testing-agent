@@ -11,6 +11,7 @@ import {
   serializeObservation,
   type Observation,
 } from '../autonomous/observe'
+import type { EvidenceLedger, LatchRecord } from '../autonomous/proofGate'
 import { ACCOUNT_UNVERIFIED_RE } from '../autonomous/verify'
 import {
   AUTH_PREREQUISITE_ITEM_NOTE,
@@ -331,6 +332,26 @@ export function findItemServerError(
   return undefined
 }
 
+/** Returns the active failure latch in `ledger` that applies to `item`, if any. */
+function getOpenLatchForItem(
+  item: TestScope['items'][number],
+  ledger?: EvidenceLedger
+): LatchRecord | undefined {
+  if (!ledger) return undefined
+  const kind = inferItemKind(item)
+  if (kind === 'form_submit') {
+    return ledger.openLatch('submit')
+  }
+  if (kind === 'auth') {
+    const isRegTitle =
+      /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+|your\s+)?account|join)\b/i.test(
+        item.title || ''
+      ) && !/\b(log[\s-]*in|sign[\s-]*in)\b/i.test(item.title || '')
+    return ledger.openLatch(isRegTitle ? 'submit' : 'auth')
+  }
+  return undefined
+}
+
 /** Summarizes step evidence, delayed navigation, and passive-content eligibility for an item at `finish`. */
 export function getItemReachState(
   item: TestScope['items'][number],
@@ -338,13 +359,16 @@ export function getItemReachState(
   currentPathAtFinish: string,
   finishVisibleErr: string | null | undefined,
   memory: RunMemory,
-  state: Pick<RunnerLoopState, 'stepOutcomeById' | 'itemStepStats' | 'lastMetStepByPath'>,
+  state: Pick<RunnerLoopState, 'stepOutcomeById' | 'itemStepStats' | 'lastMetStepByPath'> & {
+    ledger?: EvidenceLedger
+  },
   hasBlockingOutage = false
 ): ItemReachState {
   const evidenceIds = item.evidenceStepIds ?? []
   const lastSid = evidenceIds[evidenceIds.length - 1]
   const lastOutcome = lastSid ? state.stepOutcomeById.get(lastSid) : undefined
   const stats = state.itemStepStats.get(item.id)
+  const openLatch = getOpenLatchForItem(item, state.ledger)
   const hasOwnMet =
     (stats?.met ?? 0) > 0 ||
     evidenceIds.some((sid) => state.stepOutcomeById.get(sid)?.verdict === 'met')
@@ -354,9 +378,10 @@ export function getItemReachState(
       const v = state.stepOutcomeById.get(sid)?.verdict
       return v !== undefined && v !== 'met'
     })
-  const allAttributedNonMet = hasOwnNonMet && !hasOwnMet
-  const latestStepPassed = !allAttributedNonMet && lastOutcome?.verdict === 'met'
+  const allAttributedNonMet = Boolean(openLatch) || (hasOwnNonMet && !hasOwnMet)
+  const latestStepPassed = !openLatch && !allAttributedNonMet && lastOutcome?.verdict === 'met'
   const delayedNavLanded =
+    !openLatch &&
     !allAttributedNonMet &&
     evidenceIds.some((sid) => {
       const o = state.stepOutcomeById.get(sid)
@@ -388,6 +413,7 @@ export function getItemReachState(
     ? state.lastMetStepByPath.get(currentPathAtFinish)
     : undefined
   const contentPageReached =
+    !openLatch &&
     isPassiveReadOnlyContent &&
     pageHealthyForInspection &&
     !hasOwnNonMet &&
@@ -452,6 +478,32 @@ export type FinishReconcileResult =
 
 /** Evaluates premature-finish guards, applies item updates, verifies passive DOM evidence, and reconciles open items. */
 export function reconcileFinishRequest(opts: {
+  finishAction: AgentAction
+  decision: AgentDecision
+  obs: Observation
+  stepId: string
+  recordedStepsCount: number
+  currentFormContainerSig?: string
+  lockedClickIds: Set<string>
+  isRegistrationGoal: boolean
+  isCompleteProfileGoal: boolean
+  goal: string
+  memory: RunMemory
+  budget: Budget
+  auth: AuthController
+  vault: SecretVault
+  state: RunnerLoopState
+  pendingNotes: string[]
+}): FinishReconcileResult {
+  opts.state.ledger.finishing = true
+  try {
+    return reconcileFinishRequestInner(opts)
+  } finally {
+    opts.state.ledger.finishing = false
+  }
+}
+
+function reconcileFinishRequestInner(opts: {
   finishAction: AgentAction
   decision: AgentDecision
   obs: Observation
@@ -710,12 +762,15 @@ export function reconcileFinishRequest(opts: {
       })
       if (passiveCheck.matched) {
         const matchedPreview = vault.scrub(passiveCheck.matchedValue)
-        memory.transition(item.id, 'passed', {
-          stepId: passiveEvidenceStepId,
-          reason: `Verified on current page — observed "${matchedPreview}" in rendered page content`,
-          force: true,
-        })
-        acceptedPassItemIds.add(item.id)
+        if (
+          memory.transition(item.id, 'passed', {
+            stepId: passiveEvidenceStepId,
+            reason: `Verified on current page — observed "${matchedPreview}" in rendered page content`,
+            force: true,
+          })
+        ) {
+          acceptedPassItemIds.add(item.id)
+        }
       }
     }
   }
@@ -751,12 +806,15 @@ export function reconcileFinishRequest(opts: {
     if (reach.latestStepPassed || reach.contentPageReached || allowDelayedPass) {
       const passStepId =
         reach.lastSid && reach.latestStepPassed ? reach.lastSid : reach.inspectionStepId
-      memory.transition(item.id, 'passed', {
-        ...(passStepId ? { stepId: passStepId } : {}),
-        reason: u.note || reach.lastOutcome?.detail || 'Verified on reached view',
-        force: true,
-      })
-      acceptedPassItemIds.add(item.id)
+      if (
+        memory.transition(item.id, 'passed', {
+          ...(passStepId ? { stepId: passStepId } : {}),
+          reason: u.note || reach.lastOutcome?.detail || 'Verified on reached view',
+          force: true,
+        })
+      ) {
+        acceptedPassItemIds.add(item.id)
+      }
     }
   }
   const remainingRejections = updateRejections.filter(
@@ -904,11 +962,15 @@ export function reconcileFinishRequest(opts: {
         )
         if (priorSubmitEntry && priorSubmitConfirmed) {
           const [priorSubmitSid] = priorSubmitEntry
-          memory.transition(i.id, 'passed', {
-            stepId: priorSubmitSid,
-            reason: `Confirmed created/submitted in earlier step (${priorSubmitSid}) and verified on current page`,
-            force: true,
-          })
+          if (
+            !memory.transition(i.id, 'passed', {
+              stepId: priorSubmitSid,
+              reason: `Confirmed created/submitted in earlier step (${priorSubmitSid}) and verified on current page`,
+              force: true,
+            })
+          ) {
+            hadForceBlockedItems = true
+          }
           continue
         }
       }
@@ -939,10 +1001,14 @@ export function reconcileFinishRequest(opts: {
         return normalizeRoutePath(laterErr.url, obs.url) === ownPath
       })
       if (laterServerFailed) {
-        memory.transition(i.id, 'passed', {
-          reason: `Completed; flow progressed to "${laterServerFailed.title}"`,
-          force: true,
-        })
+        if (
+          !memory.transition(i.id, 'passed', {
+            reason: `Completed; flow progressed to "${laterServerFailed.title}"`,
+            force: true,
+          })
+        ) {
+          hadForceBlockedItems = true
+        }
         continue
       }
     }
@@ -956,17 +1022,22 @@ export function reconcileFinishRequest(opts: {
     ) {
       const passStepId =
         reach.lastSid && reach.latestStepPassed ? reach.lastSid : reach.inspectionStepId
-      memory.transition(i.id, 'passed', {
-        ...(passStepId ? { stepId: passStepId } : {}),
-        reason:
-          (reach.latestStepPassed ? reach.lastOutcome?.detail : undefined) ||
-          'Verified on reached page/view',
-        force: true,
-      })
+      if (
+        !memory.transition(i.id, 'passed', {
+          ...(passStepId ? { stepId: passStepId } : {}),
+          reason:
+            (reach.latestStepPassed ? reach.lastOutcome?.detail : undefined) ||
+            'Verified on reached page/view',
+          force: true,
+        })
+      ) {
+        hadForceBlockedItems = true
+      }
       continue
     }
 
     hadForceBlockedItems = true
+    const itemLatch = getOpenLatchForItem(i, state.ledger)
     const ownDetail =
       (reach.lastOutcome && reach.lastOutcome.verdict !== 'met'
         ? reach.lastOutcome.detail
@@ -979,8 +1050,8 @@ export function reconcileFinishRequest(opts: {
     const blockNote =
       finishVisibleErr && isGenericNonMet
         ? `Website error: "${finishVisibleErr}"`
-        : ownDetail || 'Not confirmed passed before finish'
-    memory.transition(i.id, 'blocked', { reason: blockNote, force: true })
+        : ownDetail || itemLatch?.reason || 'Not confirmed passed before finish'
+    memory.transition(i.id, itemLatch ? 'failed' : 'blocked', { reason: blockNote, force: true })
   }
 
   if (reconcileHonestItemStatuses(memory, state, goal)) {
@@ -1011,8 +1082,13 @@ export function reconcilePostRegLoginConfirmation(opts: {
   memory: RunMemory
   auth: AuthController
   pendingNotes: string[]
+  ledger?: EvidenceLedger
 }): void {
-  const { verifyDetail, stepId, goal, memory, auth, pendingNotes } = opts
+  const { verifyDetail, stepId, goal, memory, auth, pendingNotes, ledger } = opts
+  // Gate Path E: never credit registration via post-reg login unless a terminal non-preview submit succeeded
+  if (!ledger || !ledger.hasConfirmedSubmit()) {
+    return
+  }
   const unverifiedMatch = verifyDetail.match(
     /^Account creation confirmed via login check — Website error:\s*"([^"]+)"/i
   )

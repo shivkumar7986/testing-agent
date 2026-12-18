@@ -42,6 +42,17 @@ export interface TransitionOptions {
   internal?: boolean
 }
 
+/** Result returned by a deterministic pass gate before allowing an item to become `'passed'`. */
+export interface PassGateDecision {
+  allowed: boolean
+  downgradeTo: 'in_progress' | 'failed' | 'blocked'
+  reason: string
+  nudge?: string
+}
+
+/** Predicate evaluated on every `'passed'` transition to enforce deterministic proof contracts. */
+export type PassGateFn = (itemId: string) => PassGateDecision
+
 // --- Helpers ---
 
 const LEGACY_FORM_VALIDATION_RE =
@@ -181,6 +192,8 @@ export class RunMemory {
   private consecutiveScrolls = 0
   private forcedChanges = 0
   private activeItemId: string | undefined
+  private passGate?: PassGateFn
+  onPassDenied?: (itemId: string, decision: PassGateDecision) => void
   hasUploadedImage = false
   hasUploadedFileInRun = false
   hasCompletedLogin = false
@@ -188,6 +201,17 @@ export class RunMemory {
 
   constructor(scope: TestScope) {
     this.scope = structuredClone(scope)
+  }
+
+  /** Attaches a deterministic pass gate evaluated on every `'passed'` transition (including `force: true`). */
+  setPassGate(
+    gate: PassGateFn | undefined,
+    onDenied?: (itemId: string, decision: PassGateDecision) => void
+  ): void {
+    this.passGate = gate
+    if (onDenied !== undefined) {
+      this.onPassDenied = onDenied
+    }
   }
 
   // -- Validation & Submission Ledgers --
@@ -456,6 +480,18 @@ export class RunMemory {
       }
     }
 
+    let passDenied = false
+    // Evaluate deterministic proof gate on every 'passed' transition, even when opts.force is true
+    if (to === 'passed' && this.passGate) {
+      const decision = this.passGate(itemId)
+      if (!decision.allowed) {
+        passDenied = true
+        to = decision.downgradeTo
+        opts = { ...opts, reason: decision.reason }
+        this.onPassDenied?.(itemId, decision)
+      }
+    }
+
     if (item.status === to) {
       if (opts.reason !== undefined) {
         const clipped = opts.reason.slice(0, 200)
@@ -473,7 +509,7 @@ export class RunMemory {
     } else if (to === 'in_progress') {
       item.note = undefined
     }
-    return true
+    return !passDenied
   }
 
   /** Credits a completed login step and moves open `auth` checklist items to `in_progress`. */

@@ -381,12 +381,18 @@ export function recordSuccessfulActionEffects(opts: {
     auth.markLoggedOut()
     state.lastSavedVerifiedAuth = false
   }
+  const isNonSubmitDialogBtn =
+    /\b(close|cancel|dismiss|back|previous|reset|clear|add\s*image|crop|upload|apply\s*(?:now|filter|crop))\b|×|✕/i.test(
+      clickedLabel
+    )
+  const isPreviewLabel = /\bpreview\b/i.test(clickedLabel)
   const isExplicitLoginBtnClick =
     /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel) &&
     !/\b(sign\s*up|regist\w*|create\s+account|already\s+have)\b/i.test(clickedLabel)
   const isLoginActionClick =
-    (!isSignupOrRegistrationFormActive(currentObs) && isLoginPromptVisible(currentObs)) ||
-    (!auth.isVerifiedAuthenticated && isExplicitLoginBtnClick)
+    !isNonSubmitDialogBtn &&
+    ((!isSignupOrRegistrationFormActive(currentObs) && isLoginPromptVisible(currentObs)) ||
+      (!auth.isVerifiedAuthenticated && isExplicitLoginBtnClick))
   if (action.type === 'click' && isLoginActionClick) {
     turn.attemptedLoginClickInTurn = true
   }
@@ -398,14 +404,11 @@ export function recordSuccessfulActionEffects(opts: {
   ) {
     turn.attemptedOtpSubmitInTurn = true
   }
-  const isNonSubmitDialogBtn =
-    /\b(close|cancel|dismiss|back|previous|reset|clear|add\s*image|crop|upload|apply\s*(?:now|filter|crop))\b|×|✕/i.test(
-      clickedLabel
-    )
   const isNamedSubmitClick =
     action.type === 'click' &&
     !isLoginActionClick &&
     !isNonSubmitDialogBtn &&
+    !isPreviewLabel &&
     (currentObs.forms.length > 0 || currentObs.dialogs.length > 0 || Boolean(targetEl?.inDialog)) &&
     /\b(submit|register|join(?:\s+\w+)?|create\s*account|sign\s*up|processing|apply\s+(?:temporary|details|for\s+this\s+job)|confirm\s+application)\b/i.test(
       clickedLabel
@@ -414,17 +417,19 @@ export function recordSuccessfulActionEffects(opts: {
     action.type === 'click' &&
     !isLoginActionClick &&
     !isNonSubmitDialogBtn &&
+    !isPreviewLabel &&
     currentObs.dialogs.length > 0 &&
     currentObs.forms.length > 0 &&
     (state.filledFieldInDialog || filledFormCount >= 1) &&
     (targetEl?.role === 'button' || targetEl?.role === 'submit')
-  if (!isLoginActionClick && (res.isSubmission || isNamedSubmitClick || isDialogFormActionClick)) {
+  if (!isLoginActionClick && !isPreviewLabel && (res.isSubmission || isNamedSubmitClick || isDialogFormActionClick)) {
     state.attemptedSubmitClick = true
   }
   const isFinalSubmitClick =
     action.type === 'click' &&
     !isLoginActionClick &&
     !isNonSubmitDialogBtn &&
+    !isPreviewLabel &&
     targetEl?.region !== 'header' &&
     targetEl?.region !== 'footer' &&
     targetEl?.region !== 'sidebar' &&
@@ -446,6 +451,7 @@ export function recordSuccessfulActionEffects(opts: {
     ) ||
     (isRegistrationGoal && state.clickedPreviewInRun)
   const isExplicitRegSubmitName =
+    !isPreviewLabel &&
     /\b(register|sign\s*up|create\s+account|complete\s+registration)\b/i.test(
       clickedLabel
     ) && !/\b(already\s+have|edit|back|cancel|close)\b/i.test(clickedLabel)
@@ -453,6 +459,7 @@ export function recordSuccessfulActionEffects(opts: {
     action.type === 'click' &&
     !isLoginActionClick &&
     !isNonSubmitDialogBtn &&
+    !isPreviewLabel &&
     targetEl?.region !== 'header' &&
     targetEl?.region !== 'footer' &&
     targetEl?.region !== 'sidebar' &&
@@ -737,6 +744,10 @@ export function evaluateRegSubmitNeedsLoginVerify(opts: {
     )
   if (turn.clickedFinalRegSubmitInTurn && (Boolean(postCredErrCheck) || hasInlineRegValidationErr)) {
     state.registrationSubmitted = false
+  }
+  if (state.ledger.latestView?.kind === 'preview_confirm') {
+    state.registrationSubmitted = false
+    state.clickedFinalSubmitInRun = false
   }
   const postRegPath = /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i.test(
     post.pathname || ''

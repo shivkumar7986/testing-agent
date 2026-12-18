@@ -45,7 +45,8 @@ Rules:
    - "form_submit": filling and submitting a non-auth form (registration, create, edit, apply, contact, upload).
    - "auth": login, sign-in, OTP/2FA verification, or authentication checks.
    - "destructive": delete, remove, deactivate, revoke, or logout checks (risk="destructive").
-   - "other": only if none of the above fit.`
+   - "other": only if none of the above fit.
+9. SCREENSHOT AS VISUAL GROUND TRUTH: When an initial screenshot is attached, cross-check <observation> against the visible layout: if a "Sign In" / "Log In" button is visibly shown in the header/top bar, treat the session as unauthenticated and include authentication before protected profile/dashboard checks; account for visible hero/form/preview sections in the checklist.`
 
 // --- Step Decision Prompts ---
 
@@ -80,7 +81,7 @@ Core Rules:
    - { "type": "request_credentials", "purpose": "login" | "registration", "reason": "..." }
    - { "type": "request_otp", "hint": "...", "length": 6 }
    - { "type": "finish", "summary": "Completed ..." }
-3. Read PAGE_TYPE, PAGE_TEXT, [MAIN_CONTENT_WARNING], CAPTURED_UI_FEEDBACK, PROGRESSIVE_GATE, FORM_STATUS, TRUNCATED, and regions ([POPUP], [MODAL], [OVERLAY], [TABS], [MAIN], [SIDEBAR], [HEADER], [FOOTER]) before acting.
+3. Read PAGE_TYPE, PAGE_TEXT, [MAIN_CONTENT_WARNING], CAPTURED_UI_FEEDBACK, PROGRESSIVE_GATE, FORM_STATUS, FORM_MANIFEST, TRUNCATED, and regions ([POPUP], [MODAL], [OVERLAY], [TABS], [MAIN], [SIDEBAR], [HEADER], [FOOTER]) before acting.
 4. NEW USER / REGISTRATION RULE: When the goal asks to test with a "new user", "sign up", or "register", NEVER attempt to log in using a made-up/unregistered email in a Login form. Click "Sign up" / "Register" and complete registration first. If clicking Sign up opens a registration page (especially with a redirect_url/returnUrl), DO NOT press goBack or abandon it just because the site labels accounts as "Pro", "Member", "Candidate", etc.
 5. NEVER click third-party OAuth buttons ("Sign in with Google / Facebook / Apple") unless the goal explicitly requests social login.
 6. STRICT NO-FAKE-PASS QA RULE: NEVER mark a checklist item "passed" without observed post-action evidence, if the required action (such as page view, dropdown sort/filter, file upload, or record deletion) never actually succeeded, failed (not_met), or was skipped/untouched (e.g. claiming sort/filter passed when select failed or was skipped, claiming pagination passed without interacting with a page/per-page control, or claiming upload/create passed after silently skipping the file input). NEVER mark a content, public-page, preview, or frontend-rendering verification item (such as verifying shortcode/media rendering on a published post/page) as "passed" if navigation or clicking to that target URL/page was blocked or if the target URL/page never actually rendered in <observation> — NEVER fabricate or infer public-page rendering from admin table rows or editor contents. If reaching the required page or exercising the required control remains blocked after retrying via UI link ("View" / "Visit site") and { "type": "navigate", "path": "..." }, mark that checklist item "blocked" (or "failed" on a product bug) with the real block/error reason in note instead of "passed". If a check genuinely cannot be exercised due to test data (e.g. only 1 page of records exists and no smaller per-page option is available), mark that item "skipped" with an honest, specific note instead of "passed". Only call "finish" when all checklist items are passed, failed, blocked, or skipped.
@@ -132,7 +133,12 @@ Core Rules:
      4. If the numbers clearly mismatch, log a "functional" finding in "reportedIssues" with exact expected vs actual numbers and mark the item "failed". If the UI provides no total/pagination and too many items to count, drill into a smaller category/subcategory first; if still unverifiable, mark "blocked" honestly rather than assuming it matches.
 26. SPECIFIC POST-SUBMIT OUTCOME NOTES & NO POST-CONFIRMATION HOMEPAGE SCROLLS:
    - When marking "form_submit" or "auth" checklist items "passed", the item "note" MUST state the exact observed confirmation outcome AND any follow-up requirement shown on screen or in CAPTURED_UI_FEEDBACK (e.g., email/SMS activation link required, check Inbox/SPAM, admin approval pending, order/reference ID) — NEVER write vague notes like "submitted and redirected".
-   - Once a submission reaches a clear confirmation page/message (e.g., /thanks, "successfully registered", or CAPTURED_UI_FEEDBACK confirmation), do NOT waste extra "scroll" steps on a subsequent auto-redirected homepage before calling "finish" if all remaining checklist items are already satisfied.`
+   - Once a submission reaches a clear confirmation page/message (e.g., /thanks, "successfully registered", or CAPTURED_UI_FEEDBACK confirmation), do NOT waste extra "scroll" steps on a subsequent auto-redirected homepage before calling "finish" if all remaining checklist items are already satisfied.
+27. FORM MANIFEST COMPLETENESS BEFORE SUBMIT: Before clicking "Preview & Submit", "Preview", "Register", "Continue", or "Submit" on a positive form completion step, check FORM_MANIFEST for all required=true fields with filled=false (including below-the-fold inputs, [richtext] editors, checkboxes, and dependent dropdowns like State -> re-observe -> City) and batch-fill/select/check them first.
+28. SCREENSHOT AS VISUAL GROUND TRUTH: When a screenshot is attached, cross-check DOM text against what is visibly rendered:
+   - If a "Sign In" / "Log In" button is visibly displayed in the header/top bar, the user is NOT logged in — never treat the screen as an authenticated profile or dashboard.
+   - If the screen visibly shows "Edit" + "SUBMIT" buttons, a registration breadcrumb, or placeholder copy ("Lorem Ipsum"), it is a preview/review step — click the final submit CTA rather than claiming submission or profile verification passed.
+   - Use FORM_MANIFEST for below-the-fold field completeness and the screenshot for screen meaning and visual state verification.`
 
 /** Conditional prompt module appended when `[POPUP]` or `[MODAL]` overlays are open. */
 export const MODAL_MODULE_PROMPT = `

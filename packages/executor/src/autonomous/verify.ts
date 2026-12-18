@@ -230,6 +230,23 @@ function buildFeatureUnavailableOutcome(
   }
 }
 
+/** Returns an intermediate unclear outcome when a submit/preview click lands on a `preview_confirm` view. */
+function buildIntermediatePreviewOutcome(
+  label: string,
+  diffSummary: string,
+  findings: Finding[]
+): VerifyOutcome {
+  return {
+    verdict: 'unclear',
+    detail: `Intermediate preview/confirmation view opened after clicking "${label}" — final submission is still required`,
+    diffSummary,
+    findings,
+    submissionVerified: false,
+    hasNewPositiveFeedback: false,
+    intermediate: true,
+  }
+}
+
 // --- Main Flow ---
 
 /** Verifies a step's post-action outcome against `AgentExpect`, DOM/HTTP feedback, passive detectors, and submission rules. */
@@ -449,6 +466,9 @@ export async function verifyExpectation(
         capturedFeedback
       )
       if (rawUnverifiedMatch) {
+        if (ctx.postView?.kind === 'preview_confirm') {
+          return buildIntermediatePreviewOutcome(label, diffSummary, findings)
+        }
         const formattedNotice = formatSiteError(rawUnverifiedMatch)
         if (formattedNotice) {
           return {
@@ -573,6 +593,9 @@ export async function verifyExpectation(
         })
       }
     } else if (regSubmitSucceeded && hasEmailVerificationMsg) {
+      if (ctx.postView?.kind === 'preview_confirm') {
+        return buildIntermediatePreviewOutcome(label, diffSummary, findings)
+      }
       return {
         verdict: 'met',
         detail: 'Registration submitted — email verification required',
@@ -632,7 +655,10 @@ export async function verifyExpectation(
           (confirmed2xxMutatingReqs.length > 0 || hasNewSuccessFeedback)) ||
         routeChangedCleanly ||
         modalClosedWithPositive ||
-        (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
+        (ctx.isPostRegLoginVerify &&
+          modalClosed &&
+          ctx.postView?.unauthTrigger === false &&
+          !post.elements.some((e) => e.widget === 'password'))
       ) {
         if (expect.kind !== 'validation_error') {
           const unavailableNotice = await findNewUnavailableNotice(
@@ -720,6 +746,10 @@ export async function verifyExpectation(
           }
         }
 
+        if (ctx.postView?.kind === 'preview_confirm' && expect.kind !== 'validation_error') {
+          return buildIntermediatePreviewOutcome(label, diffSummary, findings)
+        }
+
         met = true
         submissionVerdictOverride = 'met'
         submissionVerified = true
@@ -790,6 +820,9 @@ export async function verifyExpectation(
               submissionVerdictOverride = 'not_met'
               detail = 'No validation error shown'
             } else if (postSuccesses.length > 0 || evalResult.met) {
+              if (ctx.postView?.kind === 'preview_confirm') {
+                return buildIntermediatePreviewOutcome(label, diffSummary, findings)
+              }
               met = true
               submissionVerdictOverride = 'met'
               submissionVerified = true
@@ -914,6 +947,10 @@ export async function verifyExpectation(
 
   if (expect.kind === 'rows_change' && !openedConfirmOverlayOnRowsChange && verdict === 'unclear') {
     verdict = 'not_met'
+  }
+
+  if (ctx?.postView?.kind === 'preview_confirm' && (verdict === 'met' || submissionVerified)) {
+    return buildIntermediatePreviewOutcome(ctx.submitLabel || 'Preview', diffSummary, findings)
   }
 
   return {

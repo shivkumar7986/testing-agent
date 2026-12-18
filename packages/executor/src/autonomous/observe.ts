@@ -7,6 +7,7 @@ import type { TelemetryCollector } from './telemetry'
 import {
   EXPLICIT_MODAL_SELECTOR,
   type ElementRegion,
+  type FormFieldManifestEntry,
   type Observation,
   type ObservedElement,
 } from './observe/types'
@@ -20,6 +21,7 @@ export type {
   ElementRegion,
   ElementWidget,
   EmptySectionGap,
+  FormFieldManifestEntry,
   LayoutIssue,
   MainContentSummary,
   Observation,
@@ -33,7 +35,13 @@ export {
   isClickableObservedElement,
   serializeObservation,
 } from './observe/serialize'
-export { captureMaskedVisionJpeg, wantsVision } from './observe/vision'
+export {
+  captureMaskedVisionJpeg,
+  captureViewportVisionJpeg,
+  VISION_CAPTURE_TIMEOUT_MS,
+  VISION_JPEG_QUALITY,
+  wantsVision,
+} from './observe/vision'
 
 // --- Animation Settling ---
 
@@ -201,8 +209,83 @@ export async function observe(
     try {
       const fPath = await computeFramePath(frame)
       const sub = await observeFrameElements(frame, nextIdx, fPath, false, false)
-      allElements.push(...sub.elements.slice(0, elementCap - allElements.length))
+      const keptSub = sub.elements.slice(0, elementCap - allElements.length)
+      allElements.push(...keptSub)
       nextIdx = sub.nextIdx
+
+      // Merge same-origin WYSIWYG iframe editors into their enclosing main-frame form manifest
+      const subFormControls = keptSub.filter((e) =>
+        ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
+      )
+      if (subFormControls.length > 0 && mainRaw.forms.length > 0 && fPath[0]) {
+        const ownerFormIdx = await mainFrame
+          .evaluate((topIframeSel) => {
+            const iframeEl = document.querySelector(topIframeSel)
+            const formEl = iframeEl?.closest('form')
+            if (!formEl) return -1
+            const visForms = Array.from(document.querySelectorAll('form')).filter((f) => {
+              const s = window.getComputedStyle(f)
+              const r = f.getBoundingClientRect()
+              return (
+                s.display !== 'none' &&
+                s.visibility !== 'hidden' &&
+                parseFloat(s.opacity || '1') > 0.05 &&
+                r.width > 1 &&
+                r.height > 1
+              )
+            })
+            return visForms.indexOf(formEl)
+          }, fPath[0])
+          .catch(() => -1)
+
+        const targetForm =
+          (ownerFormIdx >= 0 && ownerFormIdx < mainRaw.forms.length
+            ? mainRaw.forms[ownerFormIdx]
+            : null) || (mainRaw.forms.length === 1 ? mainRaw.forms[0] : null)
+        if (targetForm) {
+          if (!targetForm.manifest) targetForm.manifest = []
+          for (const ctrl of subFormControls) {
+            if (targetForm.manifest.some((m) => m.agentId === ctrl.id)) continue
+            const type: FormFieldManifestEntry['type'] =
+              ctrl.widget === 'richtext'
+                ? 'richtext'
+                : ctrl.role === 'combobox'
+                  ? 'select'
+                  : ctrl.role === 'checkbox'
+                    ? 'checkbox'
+                    : ctrl.role === 'radio'
+                      ? 'radio'
+                      : ctrl.role === 'file'
+                        ? 'file'
+                        : 'text'
+            const val = (ctrl.state.value || '').trim()
+            const filled =
+              type === 'checkbox' || type === 'radio'
+                ? Boolean(ctrl.state.checked)
+                : Boolean(val) && !/^(select|choose|--)/i.test(val)
+            const label = ctrl.name || ctrl.id
+            targetForm.fields.push(label)
+            targetForm.manifest.push({
+              agentId: ctrl.id,
+              label,
+              type,
+              required: Boolean(ctrl.required),
+              filled,
+              inViewport: Boolean(ctrl.inView),
+            })
+            if (ctrl.required) {
+              targetForm.requiredCount++
+              if (!filled && ctrl.state.enabled) {
+                targetForm.unfilledRequiredIds.push(ctrl.id)
+                targetForm.missingRequired.push({ id: ctrl.id, name: label })
+              }
+            }
+            if (!filled && ctrl.state.enabled && targetForm.emptyFields) {
+              targetForm.emptyFields.push({ id: ctrl.id, name: label })
+            }
+          }
+        }
+      }
     } catch {
       // ignore transient detached or sandboxed child frame
     }

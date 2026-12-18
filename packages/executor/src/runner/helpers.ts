@@ -12,6 +12,7 @@ import type {
 import { buildContainerSig, inferItemKind, type RunMemory } from '@testing-agent/ai'
 import type { SecretVault } from '../index'
 import { isPasswordInputElement } from '../autonomous/authController'
+import type { GhostOverlayBypassInfo } from '../autonomous/act'
 import { isClickableObservedElement, observe, type Observation } from '../autonomous/observe'
 import type { attachTelemetry } from '../autonomous/telemetry'
 import {
@@ -189,6 +190,37 @@ export function summarizePlannedActions(
         return `Finish: ${vault.scrub(action.summary)}`
     }
   })
+}
+
+/** Builds a deduplicated `ui_accessibility` QA finding when an invisible overlay blocked pointer clicks on a control. */
+export function buildGhostOverlayFinding(opts: {
+  bypass: GhostOverlayBypassInfo
+  url: string
+  fingerprint: string
+  stepId?: string
+  checklistItemId?: string
+  vault?: SecretVault
+}): Finding {
+  const { bypass, url, fingerprint, stepId, checklistItemId, vault } = opts
+  const scrub = (s: string) => (vault ? vault.scrub(s) : s)
+  const targetLabel = scrub(bypass.targetLabel).replace(/\s+/g, ' ').trim().slice(0, 70) || 'control'
+  const selector = scrub(bypass.interceptorSelector).replace(/\s+/g, ' ').trim().slice(0, 60) || 'invisible-overlay'
+  return {
+    id: crypto.randomUUID(),
+    category: 'ui_accessibility',
+    severity: 'major',
+    title: `Invisible overlay intercepts pointer clicks on "${targetLabel}" (${selector})`.slice(0, 160),
+    detail: `An invisible overlay (${selector}) intercepted pointer clicks on "${targetLabel}", so real users clicking with a mouse or touch device may be blocked. The QA agent bypassed the ghost overlay via a DOM click fallback after scroll and settle recovery to continue end-to-end testing.`.slice(
+      0,
+      1000
+    ),
+    source: 'detector',
+    ...(stepId ? { stepId } : {}),
+    ...(checklistItemId ? { checklistItemId } : {}),
+    url,
+    fingerprint,
+    evidence: {},
+  }
 }
 
 /** Converts model-reported issues (excluding console/network noise) into scrubbed `Finding` records. */

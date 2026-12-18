@@ -30,6 +30,8 @@ import type { Observation } from '../autonomous/observe'
 import type { attachTelemetry } from '../autonomous/telemetry'
 import type { UsageTracker } from '../autonomous/usageTracker'
 import type { PageFeedback, VerifyContext, VerifyOutcome } from '../autonomous/verify'
+import { EvidenceLedger } from '../autonomous/proofGate'
+import { createVisionTriggerState } from '../autonomous/visionTrigger'
 
 // --- Public Runner Types ---
 
@@ -256,6 +258,7 @@ export interface RunnerLoopState {
   lastUploadTargetKey: string
   navTransitionCounts: Map<string, number>
   zeroStandardChecksCountBySig: Map<string, number>
+  preSubmitBlockCounts: Map<string, number>
   attemptedSectionTriggers: Set<string>
   activeEmptySectionKey: string
   emptySectionFinishNudges: number
@@ -270,6 +273,12 @@ export interface RunnerLoopState {
   postRegLoginCheckTriggered: boolean
   pendingPrimaryWorkflowAfterAuth: boolean
   authPrereqFinishRejections: number
+  seenVisionHashes: Set<string>
+  lastVisionHash: string | null
+  autoVisionCount: number
+  lastTurnHadBlockedAction: boolean
+  lastTurnTransitionedView: boolean
+  ledger: EvidenceLedger
 }
 
 /** Per-turn mutable accumulator reset at the start of each planned action batch. */
@@ -442,6 +451,7 @@ export function createRunnerLoopState(): RunnerLoopState {
     lastUploadTargetKey: '',
     navTransitionCounts: new Map<string, number>(),
     zeroStandardChecksCountBySig: new Map<string, number>(),
+    preSubmitBlockCounts: new Map<string, number>(),
     attemptedSectionTriggers: new Set<string>(),
     activeEmptySectionKey: '',
     emptySectionFinishNudges: 0,
@@ -456,6 +466,10 @@ export function createRunnerLoopState(): RunnerLoopState {
     postRegLoginCheckTriggered: false,
     pendingPrimaryWorkflowAfterAuth: false,
     authPrereqFinishRejections: 0,
+    ...createVisionTriggerState(),
+    lastTurnHadBlockedAction: false,
+    lastTurnTransitionedView: false,
+    ledger: new EvidenceLedger(),
   }
 }
 

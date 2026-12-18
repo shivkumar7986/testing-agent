@@ -10,6 +10,8 @@ export {
   type AgentHint,
   type SubmissionLedgerEntry,
   type TransitionOptions,
+  type PassGateDecision,
+  type PassGateFn,
 } from './memory'
 export {
   ACTION_KEY_SEP,

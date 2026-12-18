@@ -517,8 +517,70 @@ export function detectRequestedLoginFields(obs: Observation): Array<'email' | 'p
   return detectRequiredCredentialFields(obs).map((f) => (f === 'username' ? 'email' : 'password'))
 }
 
+/** Returns true when an open foreground dialog itself is a single-step or two-step login form (not signup/change-password). */
+export function isActiveLoginDialog(obs: Observation): boolean {
+  if (obs.dialogs.length === 0) return false
+  const dialogEls = obs.elements.filter((e) => e.inDialog)
+  if (dialogEls.length === 0) return false
+  if (isChangePasswordFormVisible(obs, dialogEls)) return false
+
+  const dialogPwdEls = dialogEls.filter(isPasswordInputElement)
+  if (dialogPwdEls.length >= 2) return false
+  if (dialogEls.some((e) => /\bconfirm\s*password\b/i.test(e.name || ''))) return false
+
+  const hasDialogSignupSubmit = dialogEls.some(
+    (e) =>
+      (e.role === 'button' || e.role === 'submit') &&
+      !/\b(already\s+have|don'?t\s+have|edit|back|cancel|close|google|facebook|apple|github|microsoft|linkedin)\b/i.test(
+        e.name || ''
+      ) &&
+      SIGNUP_HEADING_OR_CTA_RE.test(e.name || '')
+  )
+  const hasDialogLoginSubmit = dialogEls.some(
+    (e) =>
+      (e.role === 'button' || e.role === 'submit') &&
+      /\b(log\s*in|sign\s*in|login)\b/i.test(e.name || '') &&
+      !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+  )
+  if (hasDialogSignupSubmit && !hasDialogLoginSubmit) return false
+
+  const hasPureSignupDialogTitle = obs.dialogs.some((d) => {
+    const t = d.title || ''
+    return (
+      !/\b(already\s+have|don'?t\s+have)\b/i.test(t) &&
+      SIGNUP_HEADING_OR_CTA_RE.test(t) &&
+      !/\b(log\s*in|sign\s*in|login)\b/i.test(t)
+    )
+  })
+  if (hasPureSignupDialogTitle) return false
+
+  const hasLoginDialogTitle = obs.dialogs.some((d) =>
+    /\b(log\s*in|sign\s*in|login)\b/i.test(d.title || '')
+  )
+  if (dialogPwdEls.length === 1) {
+    return hasLoginDialogTitle || hasDialogLoginSubmit
+  }
+
+  const hasDialogIdentifier = dialogEls.some(
+    (e) =>
+      e.widget !== 'search' &&
+      !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
+      (e.widget === 'email' ||
+        (e.role === 'textbox' &&
+          /\b(email|e-mail|user\s*name|phone|login|account)\b/i.test(e.name || '')))
+  )
+  const hasDialogStepOneBtn = dialogEls.some(
+    (e) =>
+      ['button', 'submit', 'link', 'div', 'span'].includes(e.role) &&
+      /^\s*(continue|next|sign\s*in|log\s*in|login)\s*$/i.test(e.name || '') &&
+      !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
+  )
+  return hasLoginDialogTitle && hasDialogIdentifier && hasDialogStepOneBtn
+}
+
 /** Returns true when a Sign Up / Registration form or modal is actively displayed. */
 export function isSignupOrRegistrationFormActive(obs: Observation): boolean {
+  if (isActiveLoginDialog(obs)) return false
   if (isRegistrationPromptVisible(obs)) return true
   const pathname = obs.pathname || ''
   if (EXPLICIT_REG_ROUTE_RE.test(pathname) || /regist|sign[-_]?up|create[-_]?account/i.test(pathname)) {
@@ -572,6 +634,9 @@ export function isLoginPromptVisible(obs: Observation): boolean {
   }
   if (hasVisibleLogoutControl(obs) && !EXPLICIT_LOGIN_ROUTE_RE.test(pathname)) {
     return false
+  }
+  if (isActiveLoginDialog(obs)) {
+    return true
   }
   if (isChangePasswordFormVisible(obs, scopeEls)) {
     return false
@@ -636,6 +701,7 @@ export function isLoginPromptVisible(obs: Observation): boolean {
 
 /** Returns true if a registration or sign-up form/modal is currently displayed. */
 export function isRegistrationPromptVisible(obs: Observation): boolean {
+  if (isActiveLoginDialog(obs)) return false
   const dialogEls = obs.dialogs.length > 0 ? obs.elements.filter((e) => e.inDialog) : []
   const dialogHasInputs = dialogEls.some(
     (e) => isPasswordInputElement(e) || e.widget === 'email' || e.role === 'textbox'

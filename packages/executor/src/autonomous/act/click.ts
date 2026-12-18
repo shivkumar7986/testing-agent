@@ -18,6 +18,7 @@ import {
   findUnobstructedClickPoint,
   hasVisibleLoader,
   inspectCarouselClickTarget,
+  inspectClickHitTest,
   isEdgeStickyInterceptor,
   normActOrigin,
   readMainTextSnippet,
@@ -28,6 +29,7 @@ import {
   waitForPostSubmitSettled,
   type ActOptions,
   type ActResult,
+  type GhostOverlayBypassInfo,
 } from './dom'
 
 // --- Types & Constants ---
@@ -66,6 +68,7 @@ interface ClickNavTracker {
 interface ClickAttemptOutcome {
   clicked: boolean
   navigatedDuringClick: boolean
+  ghostOverlayBypassed?: GhostOverlayBypassInfo
   blockedResult?: ActResult
   unexpectedError?: unknown
 }
@@ -522,29 +525,201 @@ function buildBlockedClickResult(
 
 // --- Click Attempt Strategies ---
 
-/** Attempts clicking the associated `<label for="...">` when a styled checkbox/radio input is intercepted. */
+/** Attempts clicking the associated `<label>` or wrapper when a custom-styled checkbox/radio input is intercepted. */
 async function tryCheckboxLabelClick(
   page: Page,
   loc: Locator,
+  elInfo: ObservedElement | undefined,
   boundedMs: (capMs: number) => number,
   checkNav: () => Promise<boolean>
 ): Promise<boolean> {
-  const idFor = await evaluateLocatorBounded(loc, (el) => el.id || '', boundedMs(LOCATOR_PROBE_TIMEOUT_MS)).catch(
-    () => ''
-  )
+  const token = `lbl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+  const foundProxy = await loc
+    .evaluate(
+      (el, attrVal) => {
+        const idAttr = el.id || ''
+        const forLbl = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null
+        const closestLbl = el.closest('label')
+        const nextLbl = el.nextElementSibling?.tagName === 'LABEL' ? el.nextElementSibling : null
+        const prevLbl = el.previousElementSibling?.tagName === 'LABEL' ? el.previousElementSibling : null
+        const wrap =
+          el.parentElement &&
+          !['BODY', 'HTML', 'MAIN', 'FORM', 'FIELDSET'].includes(el.parentElement.tagName) &&
+          el.parentElement.querySelectorAll('input:not([type="hidden"]), select, textarea').length === 1
+            ? el.parentElement
+            : null
+        const target = forLbl || closestLbl || nextLbl || prevLbl || wrap
+        if (!target) return false
+        target.setAttribute('data-agent-label-proxy', attrVal)
+        return true
+      },
+      token,
+      { timeout: Math.max(150, boundedMs(LOCATOR_PROBE_TIMEOUT_MS)) }
+    )
+    .catch(() => false)
   if (await checkNav()) return true
-  if (!idFor) return false
+  if (!foundProxy) return false
 
-  const altLabel = page.locator(`label[for="${idFor}"]`).first()
-  if ((await altLabel.count().catch(() => 0)) === 0) return false
+  let scope: Page | FrameLocator = page
+  if (elInfo?.framePath?.length) {
+    for (const sel of elInfo.framePath) {
+      scope = scope.frameLocator(sel)
+    }
+  }
+  const proxyLoc = scope.locator(`[data-agent-label-proxy="${token}"]`).first()
   const clickTimeout = boundedMs(FALLBACK_CLICK_TIMEOUT_MS)
-  if (clickTimeout < 300) return false
-
   try {
-    await altLabel.click({ timeout: clickTimeout, noWaitAfter: true })
+    if (clickTimeout < 300 || (await proxyLoc.count().catch(() => 0)) === 0) return false
+    await proxyLoc.click({ timeout: clickTimeout, noWaitAfter: true })
     return true
   } catch {
     return await checkNav()
+  } finally {
+    await proxyLoc
+      .evaluate((el) => el.removeAttribute('data-agent-label-proxy'))
+      .catch(() => { })
+  }
+}
+
+/** Recovers from an invisible/ghost pointer interceptor via scroll/exposed-point, 250ms settle, then bounded DOM click. */
+async function recoverFromGhostOverlay(opts: {
+  page: Page
+  loc: Locator
+  elInfo?: ObservedElement
+  obs: Observation
+  label: string
+  initialSelector: string
+  remainingMs: () => number
+  boundedMs: (capMs: number) => number
+  navTracker: ClickNavTracker
+  checkNav: () => Promise<boolean>
+}): Promise<ClickAttemptOutcome> {
+  const {
+    page,
+    loc,
+    elInfo,
+    obs,
+    label,
+    initialSelector,
+    remainingMs,
+    boundedMs,
+    navTracker,
+    checkNav,
+  } = opts
+  const hasOpenDialog = obs.dialogs.length > 0 && !elInfo?.inDialog
+  let ghostSelector = initialSelector
+
+  // 1. Scroll target into an unobstructed viewport band or try an exposed sub-point inside target's rect
+  await scrollIntoUnobstructedView(page, loc, boundedMs(900)).catch(() => { })
+  if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+
+  if (remainingMs() >= 350) {
+    const afterScrollHit = await inspectClickHitTest(loc, {
+      hasOpenDialog,
+      timeoutMs: boundedMs(LOCATOR_PROBE_TIMEOUT_MS),
+    })
+    if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+    if (afterScrollHit.kind === 'genuine_overlay') {
+      const hrefPath = await resolveBlockedNavHref(loc, elInfo, boundedMs(400))
+      return {
+        clicked: false,
+        navigatedDuringClick: false,
+        blockedResult: buildBlockedClickResult(label, obs, afterScrollHit.description, hrefPath),
+      }
+    }
+    if (afterScrollHit.kind === 'clear') {
+      try {
+        await loc.click({ timeout: boundedMs(1500), noWaitAfter: true })
+        return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+      } catch {
+        if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+      }
+    } else if (afterScrollHit.kind === 'ghost_overlay') {
+      ghostSelector = afterScrollHit.selector || ghostSelector
+    }
+
+    const exposedPt = await findUnobstructedClickPoint(loc, boundedMs(500))
+    if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+    if (exposedPt && remainingMs() >= 350) {
+      try {
+        await loc.click({
+          position: exposedPt,
+          timeout: boundedMs(1500),
+          noWaitAfter: true,
+        })
+        return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+      } catch {
+        if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+      }
+    }
+  }
+
+  // 2. Brief settle wait (~250ms) in case a fade-out transition is finishing
+  if (remainingMs() >= 250) {
+    await page.waitForTimeout(Math.min(250, remainingMs())).catch(() => { })
+  }
+  if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+
+  const afterSettleHit = await inspectClickHitTest(loc, {
+    hasOpenDialog,
+    timeoutMs: boundedMs(LOCATOR_PROBE_TIMEOUT_MS),
+  })
+  if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+  if (afterSettleHit.kind === 'genuine_overlay') {
+    const hrefPath = await resolveBlockedNavHref(loc, elInfo, boundedMs(400))
+    return {
+      clicked: false,
+      navigatedDuringClick: false,
+      blockedResult: buildBlockedClickResult(label, obs, afterSettleHit.description, hrefPath),
+    }
+  }
+  if (afterSettleHit.kind === 'clear' && remainingMs() >= 350) {
+    try {
+      await loc.click({ timeout: boundedMs(1500), noWaitAfter: true })
+      return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+    } catch {
+      if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+    }
+  }
+  if (afterSettleHit.kind === 'ghost_overlay' && afterSettleHit.selector) {
+    ghostSelector = afterSettleHit.selector
+  }
+
+  // 3. Still intercepted by ghost overlay: dispatch bounded DOM click and verify via navTracker
+  const domClicked = await triggerDomClick(loc, boundedMs(LOCATOR_PROBE_TIMEOUT_MS))
+  if (domClicked) {
+    await page.waitForTimeout(Math.min(100, remainingMs())).catch(() => { })
+    await checkNav()
+    return {
+      clicked: true,
+      navigatedDuringClick: navTracker.hasTriggeredNavigation(),
+      ghostOverlayBypassed: {
+        targetLabel: label,
+        interceptorSelector: ghostSelector || 'invisible-overlay',
+      },
+    }
+  }
+  if (await checkNav()) {
+    return {
+      clicked: true,
+      navigatedDuringClick: true,
+      ghostOverlayBypassed: {
+        targetLabel: label,
+        interceptorSelector: ghostSelector || 'invisible-overlay',
+      },
+    }
+  }
+
+  const hrefPath = await resolveBlockedNavHref(loc, elInfo, boundedMs(400))
+  return {
+    clicked: false,
+    navigatedDuringClick: false,
+    blockedResult: buildBlockedClickResult(
+      label,
+      obs,
+      `<${ghostSelector || 'invisible-overlay'}>`,
+      hrefPath
+    ),
   }
 }
 
@@ -926,6 +1101,69 @@ async function attemptClickWithBudget(opts: {
     return false
   }
 
+  const hasOpenDialogBehindTarget = obs.dialogs.length > 0 && !elInfo?.inDialog
+  if (elInfo?.region !== 'header' && elInfo?.region !== 'popup') {
+    await scrollIntoUnobstructedView(page, loc, boundedMs(900)).catch(() => { })
+  } else {
+    await loc.scrollIntoViewIfNeeded({ timeout: boundedMs(600) }).catch(() => { })
+  }
+  if (await checkNav()) {
+    return { clicked: true, navigatedDuringClick: true }
+  }
+
+  // Fast pre-click elementFromPoint hit-test avoids burning 15s on genuine modals or invisible ghost drawers
+  const preHit = await inspectClickHitTest(loc, {
+    hasOpenDialog: hasOpenDialogBehindTarget,
+    timeoutMs: boundedMs(LOCATOR_PROBE_TIMEOUT_MS),
+  })
+  if (await checkNav()) {
+    return { clicked: true, navigatedDuringClick: true }
+  }
+  if (preHit.kind === 'genuine_overlay') {
+    const hrefPath = await resolveBlockedNavHref(loc, elInfo, boundedMs(500))
+    if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+    return {
+      clicked: false,
+      navigatedDuringClick: false,
+      blockedResult: buildBlockedClickResult(label, obs, preHit.description, hrefPath),
+    }
+  }
+  if (preHit.kind === 'ghost_overlay') {
+    return await recoverFromGhostOverlay({
+      page,
+      loc,
+      elInfo,
+      obs,
+      label,
+      initialSelector: preHit.selector,
+      remainingMs,
+      boundedMs,
+      navTracker,
+      checkNav,
+    })
+  }
+  if (preHit.kind === 'loader') {
+    const loaderRes = await waitForLoaderOverlayAndClick(page, loc, label, preHit.description, {
+      deadline: clickDeadline,
+      hasNavigated: () => navTracker.hasTriggeredNavigation() || Boolean(getOpenedPopup()),
+    })
+    if (loaderRes.clicked || (await checkNav())) {
+      return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+    }
+    if (loaderRes.blockedResult) {
+      return { clicked: false, navigatedDuringClick: false, blockedResult: loaderRes.blockedResult }
+    }
+  }
+  if (
+    preHit.kind === 'checkbox_label' &&
+    !hasOpenDialogBehindTarget &&
+    (elInfo?.role === 'checkbox' || elInfo?.role === 'radio' || elInfo?.role === 'label')
+  ) {
+    if (await tryCheckboxLabelClick(page, loc, elInfo, boundedMs, checkNav)) {
+      return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
+    }
+  }
+
   const primaryTimeout = boundedMs(isPostFillClick ? POST_FILL_CLICK_TIMEOUT_MS : PRIMARY_CLICK_TIMEOUT_MS)
   try {
     await loc.click({ timeout: primaryTimeout, noWaitAfter: true })
@@ -950,7 +1188,7 @@ async function attemptClickWithBudget(opts: {
       isIntercepted &&
       remainingMs() >= 400
     ) {
-      if (await tryCheckboxLabelClick(page, loc, boundedMs, checkNav)) {
+      if (await tryCheckboxLabelClick(page, loc, elInfo, boundedMs, checkNav)) {
         return { clicked: true, navigatedDuringClick: navTracker.hasTriggeredNavigation() }
       }
     }
@@ -977,6 +1215,39 @@ async function attemptClickWithBudget(opts: {
           error: `Click on "${label}" failed because the control is disabled — fill or fix required/invalid form fields first.`,
           summary: `Click "${label}" disabled`,
         },
+      }
+    }
+
+    if (isAttached && remainingMs() >= 250) {
+      const postErrHit = await inspectClickHitTest(loc, {
+        hasOpenDialog: hasOpenDialogBehindTarget,
+        timeoutMs: boundedMs(LOCATOR_PROBE_TIMEOUT_MS),
+      })
+      if (await checkNav()) {
+        return { clicked: true, navigatedDuringClick: true }
+      }
+      if (postErrHit.kind === 'genuine_overlay') {
+        const hrefPath = await resolveBlockedNavHref(loc, elInfo, boundedMs(500))
+        if (await checkNav()) return { clicked: true, navigatedDuringClick: true }
+        return {
+          clicked: false,
+          navigatedDuringClick: false,
+          blockedResult: buildBlockedClickResult(label, obs, postErrHit.description, hrefPath),
+        }
+      }
+      if (postErrHit.kind === 'ghost_overlay') {
+        return await recoverFromGhostOverlay({
+          page,
+          loc,
+          elInfo,
+          obs,
+          label,
+          initialSelector: postErrHit.selector,
+          remainingMs,
+          boundedMs,
+          navTracker,
+          checkNav,
+        })
       }
     }
 
@@ -1613,6 +1884,7 @@ export async function executeClickAction({
   const navTracker = createClickNavTracker(page, urlBeforeClick)
   const isPostFillClick = Boolean(actOpts?.afterFill || actOpts?.afterMutation)
 
+  let ghostBypassMeta: GhostOverlayBypassInfo | undefined
   try {
     const attempt = await attemptClickWithBudget({
       page,
@@ -1624,6 +1896,7 @@ export async function executeClickAction({
       navTracker,
       getOpenedPopup: () => openedPopup,
     })
+    ghostBypassMeta = attempt.ghostOverlayBypassed
 
     if (!attempt.clicked) {
       if (attempt.blockedResult) return attempt.blockedResult
@@ -1646,7 +1919,12 @@ export async function executeClickAction({
         elInfo,
         label,
       })
-      if (popupResult) return popupResult
+      if (popupResult) {
+        return {
+          ...popupResult,
+          ...(ghostBypassMeta ? { ghostOverlayBypassed: ghostBypassMeta } : {}),
+        }
+      }
     }
 
     if (isSubmission) {
@@ -1670,6 +1948,7 @@ export async function executeClickAction({
         waitedMs: settled.waitedMs,
         alreadySettled: true,
         ...(settled.confirmationSnippet ? { confirmationSnippet: settled.confirmationSnippet } : {}),
+        ...(ghostBypassMeta ? { ghostOverlayBypassed: ghostBypassMeta } : {}),
         summary: settled.stillLoading
           ? `Clicked "${label}" (loading screen still active after waiting)`
           : settled.sawLoader
@@ -1697,6 +1976,7 @@ export async function executeClickAction({
       locator: captured,
       framePath: elInfo?.framePath,
       alreadySettled: true,
+      ...(ghostBypassMeta ? { ghostOverlayBypassed: ghostBypassMeta } : {}),
       summary: `Clicked "${label}"`,
     }
   } catch (err) {
@@ -1708,6 +1988,7 @@ export async function executeClickAction({
         locator: captured,
         framePath: elInfo?.framePath,
         ...(isSubmission ? { isSubmission: true } : {}),
+        ...(ghostBypassMeta ? { ghostOverlayBypassed: ghostBypassMeta } : {}),
         alreadySettled: true,
         summary: `Clicked "${label}"`,
       }

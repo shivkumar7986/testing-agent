@@ -32,9 +32,12 @@ import { executeUploadAction } from './act/upload'
 export {
   captureRobustLocator,
   extractConfirmationSnapshot,
+  inspectClickHitTest,
   type ActOptions,
   type ActPointerPayload,
   type ActResult,
+  type GhostOverlayBypassInfo,
+  type HitTestClassification,
 } from './act/dom'
 
 // --- Helpers ---
