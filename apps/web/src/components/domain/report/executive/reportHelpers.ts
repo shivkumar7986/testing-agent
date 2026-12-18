@@ -162,6 +162,19 @@ export function formatEnvironmentLabel(env?: string | null): string | null {
   return ENV_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1)
 }
 
+// Triggers a browser file download for a binary Blob and immediately revokes the object URL.
+export function downloadBlobFile(blob: Blob, filename: string): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}
+
 // Copies text to the system clipboard with a textarea fallback for non-secure contexts.
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {

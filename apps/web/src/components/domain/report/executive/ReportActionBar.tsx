@@ -1,6 +1,6 @@
 'use client'
 
-// Top read-only action bar for the executive report with View Run, themed Share popover, and Export PDF.
+// Top read-only action bar for the executive report with View Run, themed Share popover, Export Excel, and Export PDF.
 // Main entry point: ReportActionBar.
 import React, { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
@@ -9,12 +9,16 @@ import {
   ArrowUpRight,
   Check,
   Copy,
+  FileSpreadsheet,
+  Loader2,
   Printer,
   Share2,
   X,
 } from 'lucide-react'
+import { toast } from 'sonner'
+import { apiClient } from '@/lib/apiClient'
 import type { ShareMetadata } from './reportHelpers'
-import { copyTextToClipboard, formatReportDateTime } from './reportHelpers'
+import { copyTextToClipboard, downloadBlobFile, formatReportDateTime } from './reportHelpers'
 
 // --- Types & Constants ---
 
@@ -44,6 +48,7 @@ function formatExpiryStatus(expiresAt: string | null): string {
 export function ReportActionBar({ runId, shareMeta }: ReportActionBarProps) {
   const [shareOpen, setShareOpen] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [exportingExcel, setExportingExcel] = useState(false)
   const [resolvedUrl, setResolvedUrl] = useState(shareMeta.url)
   const popoverRef = useRef<HTMLDivElement | null>(null)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -90,6 +95,20 @@ export function ReportActionBar({ runId, shareMeta }: ReportActionBarProps) {
     setCopied(true)
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     copyTimerRef.current = setTimeout(() => setCopied(false), 2000)
+  }
+
+  async function handleExportExcel() {
+    if (exportingExcel) return
+    setExportingExcel(true)
+    try {
+      const { blob, filename } = await apiClient.exportRunExcel(runId)
+      downloadBlobFile(blob, filename)
+      toast.success('Excel report downloaded')
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to export Excel report')
+    } finally {
+      setExportingExcel(false)
+    }
   }
 
   return (
@@ -182,6 +201,20 @@ export function ReportActionBar({ runId, shareMeta }: ReportActionBarProps) {
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={handleExportExcel}
+          disabled={exportingExcel}
+          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] text-[12.5px] font-medium text-[var(--text)] hover:bg-[var(--surface-elevated)] hover:border-[var(--border-hover)] disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
+        >
+          {exportingExcel ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-muted)] shrink-0" />
+          ) : (
+            <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
+          )}
+          <span>{exportingExcel ? 'Exporting...' : 'Export Excel'}</span>
+        </button>
 
         <button
           type="button"

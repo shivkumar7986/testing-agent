@@ -79,11 +79,11 @@ export function refreshSession(): Promise<boolean> {
   return refreshInFlight
 }
 
-async function requestEnvelope<T>(
+async function authorizedFetch(
   path: string,
   init?: RequestInit,
   retried = false
-): Promise<{ data: T; meta?: PaginationMeta }> {
+): Promise<Response> {
   const { accessToken, clearAuth } = useAuthStore.getState()
   const headers = new Headers(init?.headers)
   if (init?.body && !headers.has('Content-Type')) {
@@ -101,7 +101,7 @@ async function requestEnvelope<T>(
 
   if (res.status === 401 && path !== '/auth/login' && path !== '/auth/refresh') {
     if (!retried && (await refreshSession())) {
-      return requestEnvelope<T>(path, init, true)
+      return authorizedFetch(path, init, true)
     }
     clearAuth()
     if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
@@ -120,10 +120,41 @@ async function requestEnvelope<T>(
     )
   }
 
+  return res
+}
+
+async function requestEnvelope<T>(
+  path: string,
+  init?: RequestInit
+): Promise<{ data: T; meta?: PaginationMeta }> {
+  const res = await authorizedFetch(path, init)
   if (res.status === 204) return { data: undefined as T }
   const text = await res.text()
   if (!text) return { data: undefined as T }
   return JSON.parse(text) as { data: T; meta?: PaginationMeta }
+}
+
+function extractFilenameFromHeader(header: string | null, fallback: string): string {
+  if (!header) return fallback
+  const utfMatch = header.match(/filename\*=UTF-8''([^;]+)/i)
+  if (utfMatch?.[1]) return decodeURIComponent(utfMatch[1].trim())
+  const quotedMatch = header.match(/filename="([^"]+)"/i)
+  if (quotedMatch?.[1]) return quotedMatch[1].trim()
+  const plainMatch = header.match(/filename=([^;]+)/i)
+  if (plainMatch?.[1]) return plainMatch[1].trim()
+  return fallback
+}
+
+async function requestBlob(
+  path: string,
+  fallbackFilename: string
+): Promise<{ blob: Blob; filename: string }> {
+  const res = await authorizedFetch(path, { method: 'GET' })
+  const filename = extractFilenameFromHeader(
+    res.headers.get('content-disposition'),
+    fallbackFilename
+  )
+  return { blob: await res.blob(), filename }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -243,6 +274,11 @@ const realClient = {
 
   // Runs
   getRuns: () => request<any[]>('/runs'),
+  exportRunExcel: (runId: string) =>
+    requestBlob(
+      `/reports/${encodeURIComponent(runId)}/export?format=xlsx`,
+      `run-${runId}-qa-report.xlsx`
+    ),
   compareRuns: (runAId: string, runBId: string) =>
     request<{
       runA: Run
@@ -480,6 +516,9 @@ const mockFallbackClient = {
     requestId,
     action: payload.action,
   }),
+  exportRunExcel: async (_runId: string): Promise<{ blob: Blob; filename: string }> => {
+    throw new ApiError(501, 'MOCK_UNSUPPORTED', 'Excel export requires the live API server')
+  },
 }
 
 export const apiClient = (USE_MOCKS ? mockFallbackClient : realClient) as typeof mockFallbackClient

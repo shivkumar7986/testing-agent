@@ -47,6 +47,35 @@ export const reportsService = {
     }
   },
 
+  async getForExcelExport(runId: string) {
+    const run = await prisma.run.findUnique({
+      where: { id: runId },
+      include: {
+        task: { include: { website: true } },
+        triggeredBy: { select: { name: true, email: true } },
+        report: true,
+        plan: {
+          include: {
+            cases: {
+              orderBy: { position: 'asc' },
+              include: { steps: { orderBy: { position: 'asc' } } },
+            },
+          },
+        },
+        caseResults: true,
+        stepLogs: { orderBy: { startedAt: 'asc' } },
+        findings: {
+          orderBy: { createdAt: 'asc' },
+          include: {
+            trackedIssue: { select: FINDING_TRACKED_ISSUE_SELECT },
+          },
+        },
+      },
+    })
+    if (!run) throw new AppError(404, 'NOT_FOUND', 'Run not found')
+    return run
+  },
+
   async compareRuns(runAId: string, runBId: string) {
     const [runA, runB] = await Promise.all([
       prisma.run.findUnique({ where: { id: runAId }, include: { stepLogs: { orderBy: { startedAt: 'asc' } } } }),
