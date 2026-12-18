@@ -331,6 +331,20 @@ export function recordSuccessfulActionEffects(opts: {
         state.pendingSubmittedEntityValues.set(fieldKey, scrubbedOpt)
       }
     }
+    // Track non-secret filled/selected/checked field labels per route for compressed history
+    const fieldMetaForLabel = `${targetEl?.name || ''} ${targetEl?.actionHint || ''}`
+    const isSecretField =
+      ('valueRef' in action && Boolean(action.valueRef)) ||
+      (targetEl && isPasswordInputElement(targetEl)) ||
+      /\b(pass|pwd|otp|code|token|secret|cvv)\b/i.test(fieldMetaForLabel)
+    if (!isValidationStep && !isLoginPromptVisible(currentObs) && !isSearchOrFilterControl && !isSecretField) {
+      const cleanFieldLabel = (targetEl?.name || '').replace(/\s+/g, ' ').trim()
+      if (cleanFieldLabel) {
+        const pathLabels = state.filledFieldLabelsByPath.get(currentObs.pathname) ?? new Set<string>()
+        pathLabels.add(cleanFieldLabel)
+        state.filledFieldLabelsByPath.set(currentObs.pathname, pathLabels)
+      }
+    }
   }
   auth.captureRegistrationFill(currentObs, action, targetEl)
   if (action.type === 'click' || action.type === 'upload') {
@@ -563,8 +577,10 @@ export function recordSuccessfulActionEffects(opts: {
     url: currentObs.url,
     isPassword: Boolean(targetEl && isPasswordInputElement(targetEl)),
   })
-  // Allow batching consecutive `fill` actions unless a progressive fill revealed new fields
-  if (action.type !== 'fill' || res.revealedNewFields) {
+  // Allow batching consecutive fill, non-cascading select, and non-revealing check actions in one turn
+  const isBatchableInput =
+    action.type === 'fill' || action.type === 'select' || action.type === 'check'
+  if (!isBatchableInput || res.revealedNewFields) {
     if (actionIdx < decision.actions.length - 1) {
       turn.batchTruncated = true
       const deferred = decision.actions

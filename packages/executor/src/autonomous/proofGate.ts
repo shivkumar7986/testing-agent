@@ -420,14 +420,15 @@ export function classifyView(
     editableCount <= Math.max(2, Math.floor(preEditable * 0.25))
   const stayedOnPreviewNoInputs = opts?.prevViewKind === 'preview_confirm' && editableCount === 0
   // Preview requires form inputs to have genuinely disappeared, not merely a page "back top" anchor.
+  const allInputsClearedOnPreview =
+    obs.forms.length === 0 && editableCount === 0 && (hasBackCta || stayedOnPreviewNoInputs)
   const sharpEditableDrop =
     preEditable !== undefined &&
     ((preEditable >= 4 && editableCount <= Math.max(2, Math.floor(preEditable * 0.25))) ||
-      (obs.forms.length === 0 && preEditable >= 3 && editableCount <= 2))
+      (obs.forms.length === 0 && preEditable >= 3 && editableCount <= 2) ||
+      (preEditable >= 1 && allInputsClearedOnPreview))
   const formsDisappeared =
-    preEditable !== undefined
-      ? sharpEditableDrop
-      : obs.forms.length === 0 && editableCount === 0 && (hasBackCta || stayedOnPreviewNoInputs)
+    preEditable !== undefined ? sharpEditableDrop : allInputsClearedOnPreview
   const activeMultiFieldFormBlocked =
     editableCount >= 4 && !(droppedToQuarterOrCap && droppedBy60Pct)
 
@@ -800,6 +801,16 @@ export class EvidenceLedger {
   /** Returns the active failure latch for `kind`, if any. */
   openLatch(kind: LatchKind): LatchRecord | undefined {
     return this.latches.get(kind)
+  }
+
+  /** Returns all currently open failure latches across auth and form submission. */
+  getOpenLatches(): LatchRecord[] {
+    return Array.from(this.latches.values())
+  }
+
+  /** Returns step IDs of all positively confirmed non-preview form submissions. */
+  getConfirmedSubmitStepIds(): string[] {
+    return Array.from(this.confirmedSubmitStepIds)
   }
 
   /** Returns true if at least one non-preview terminal `submit_click` was executed. */

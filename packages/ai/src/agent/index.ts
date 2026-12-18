@@ -1,7 +1,13 @@
 // Barrel re-exporting all autonomous agent modules (prompts, scope, step decisions, memory, cache, and summaries).
 // Edit this file when exposing a new agent module or symbol from `@testing-agent/ai`.
 
-export { SCOPE_SYSTEM_PROMPT } from './prompts'
+export {
+  CORE_DECIDE_PROMPT,
+  SCOPE_SYSTEM_PROMPT,
+  buildDecideSystemPrefix,
+  buildDecideSystemPrompt,
+  buildDecideTurnGuidance,
+} from './prompts'
 export {
   RunMemory,
   inferItemKind,

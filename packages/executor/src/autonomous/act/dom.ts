@@ -1447,7 +1447,7 @@ export async function waitForCascadingOrProgressiveChange(
   page: Page,
   preSnapshot: { controlCount: number; selectSignature: string },
   maxMs = 1800
-): Promise<void> {
+): Promise<boolean> {
   const deadline = Date.now() + maxMs
   let detectedChange = false
   while (Date.now() < deadline) {
@@ -1476,6 +1476,7 @@ export async function waitForCascadingOrProgressiveChange(
     await page.waitForTimeout(140).catch(() => { })
   }
   await waitForActionSettled(page, detectedChange ? 1200 : 600)
+  return detectedChange
 }
 
 /** Returns true if a visible spinner, progressbar, preloader, loader image, or busy CTA is active. */

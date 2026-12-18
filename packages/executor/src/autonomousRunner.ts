@@ -38,6 +38,7 @@ import {
 } from './autonomous/authController'
 import { Budget } from './autonomous/budget'
 import { runDetectors } from './autonomous/detectors'
+import { compressTurnHistory } from './autonomous/historyCompress'
 import {
   collectFeedbackEvents,
   formatCapturedFeedbackSummary,
@@ -576,7 +577,10 @@ export async function runAutonomous(
     state.ledger.seedInitialView(obs)
     memory.setPassGate(
       makePassGate(state.ledger, () => memory.scope.items),
-      (_itemId, gateDecision) => {
+      (itemId, gateDecision) => {
+        if (gateDecision.reason) {
+          state.activePassDenials.set(itemId, gateDecision.reason)
+        }
         if (gateDecision.nudge && !pendingNotes.includes(gateDecision.nudge)) {
           pendingNotes.push(gateDecision.nudge)
         }
@@ -717,6 +721,20 @@ export async function runAutonomous(
         ? [demoHandleNote, ...pendingNotes]
         : pendingNotes
 
+      for (const deniedItemId of Array.from(state.activePassDenials.keys())) {
+        if (memory.item(deniedItemId)?.status === 'passed') {
+          state.activePassDenials.delete(deniedItemId)
+        }
+      }
+      const compressedHistory = compressTurnHistory({
+        ledger: state.ledger,
+        recentSteps: memory.recentSteps,
+        memory,
+        maxFullRecent: 5,
+        filledFieldLabels: state.filledFieldLabelsByPath.get(obs.pathname),
+        activeDenials: Array.from(state.activePassDenials.values()),
+      })
+
       let llmRes: Awaited<ReturnType<typeof decideStep>>
       try {
         llmRes = await decideStep(opts.provider, {
@@ -728,7 +746,8 @@ export async function runAutonomous(
           pageType: obs.pageType,
           hasOverlay: obs.dialogs.length > 0 || obs.hasFloatingPopup,
           hasForm: obs.forms.length > 0 || obs.pageType === 'form_progressive',
-          recentSteps: memory.recentSteps,
+          recentSteps: compressedHistory.recentSteps,
+          ledgerSummary: compressedHistory.ledgerSummary || undefined,
           findingTitles: memory.findingTitles,
           triedActionsCount: memory.triedActionKeys.size,
           stepsLeft: budget.stepsLeft(),

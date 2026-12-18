@@ -88,6 +88,139 @@ export interface LLMProvider {
 
 // --- Helpers ---
 
+const unsupportedThinkingModels = new Set<string>()
+
+/** Parses a non-negative integer thinking budget from env, falling back when unset or invalid. */
+function parseThinkingBudget(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback
+  return Math.floor(parsed)
+}
+
+/** Returns true for Gemini model families that accept `generationConfig.thinkingConfig`. */
+export function isThinkingCapableGeminiModel(model: string): boolean {
+  const norm = model.replace(/^models\//, '').trim().toLowerCase()
+  return /^gemini-(?:2\.5|3(?:\.\d+)?)|^gemini-(?:flash|pro|flash-lite)-latest$/i.test(norm)
+}
+
+/** Resolves the stage-specific Gemini `thinkingBudget` (`512` for executor, `1024` for planner/summary). */
+export function resolveGeminiThinkingBudget(
+  stage?: TokenStage,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  if (stage === 'executor') {
+    return parseThinkingBudget(env.GEMINI_DECIDE_THINKING_BUDGET, 512)
+  }
+  return parseThinkingBudget(env.GEMINI_PLANNER_THINKING_BUDGET, 1024)
+}
+
+/** Resolves the hard per-call Gemini timeout in ms (default 45_000, clamped to 10_000..120_000). */
+export function resolveGeminiCallTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.GEMINI_CALL_TIMEOUT_MS)
+  if (!Number.isFinite(raw) || raw <= 0) return 45_000
+  return Math.min(120_000, Math.max(10_000, Math.floor(raw)))
+}
+
+/** Builds Gemini `generationConfig` with stage-capped `thinkingConfig` when supported by the model. */
+export function buildGeminiGenerationConfig(opts: {
+  model: string
+  stage?: TokenStage
+  temperature?: number
+  jsonSchema?: Record<string, unknown>
+  disableThinkingConfig?: boolean
+  unsupportedModels?: Set<string>
+  env?: NodeJS.ProcessEnv
+}): Record<string, unknown> {
+  const normModel = opts.model.replace(/^models\//, '').trim()
+  const blockedModels = opts.unsupportedModels ?? unsupportedThinkingModels
+  const includeThinking =
+    !opts.disableThinkingConfig &&
+    !blockedModels.has(normModel) &&
+    isThinkingCapableGeminiModel(normModel)
+
+  return {
+    temperature: opts.temperature ?? 0.2,
+    maxOutputTokens: 16384,
+    responseMimeType: 'application/json',
+    ...(opts.jsonSchema ? { responseJsonSchema: opts.jsonSchema } : {}),
+    ...(includeThinking
+      ? { thinkingConfig: { thinkingBudget: resolveGeminiThinkingBudget(opts.stage, opts.env) } }
+      : {}),
+  }
+}
+
+/** Detects HTTP 400 errors specifically rejecting `thinkingConfig` / `thinkingBudget`. */
+function isThinkingConfigBadRequest(status: number, detailMsg: string): boolean {
+  if (status !== 400) return false
+  return /thinkingConfig|thinking_config|thinking_budget|thinkingBudget|thinking\s+(?:config|budget|mode)/i.test(
+    detailMsg
+  )
+}
+
+/** Races an async call against a hard `AbortController` deadline, rejecting with `TIMEOUT` if exceeded. */
+export async function runWithCallTimeout<T>(
+  timeoutMs: number,
+  outerSignal: AbortSignal | undefined,
+  fn: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  outerSignal?.throwIfAborted()
+  const controller = new AbortController()
+  let timedOut = false
+
+  const onOuterAbort = () => {
+    controller.abort(outerSignal?.reason)
+  }
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      const timeoutErr = Object.assign(
+        new GenerationError('TIMEOUT', `Gemini request timed out after ${timeoutMs}ms`),
+        { retryable: true }
+      )
+      controller.abort(timeoutErr)
+      reject(timeoutErr)
+    }, timeoutMs)
+  })
+
+  try {
+    return await Promise.race([fn(controller.signal), timeoutPromise])
+  } catch (err: any) {
+    if (outerSignal?.aborted) {
+      throw err?.name === 'AbortError' ? err : new DOMException('Aborted', 'AbortError')
+    }
+    if (timedOut || err?.name === 'TimeoutError' || err?.code === 'TIMEOUT') {
+      throw Object.assign(
+        new GenerationError('TIMEOUT', `Gemini request timed out after ${timeoutMs}ms`),
+        { retryable: true }
+      )
+    }
+    throw err
+  } finally {
+    if (timer) clearTimeout(timer)
+    outerSignal?.removeEventListener('abort', onOuterAbort)
+  }
+}
+
+/** Sleeps for `delayMs` while remaining abortable via `signal`. */
+async function sleepAbortable(delayMs: number, signal?: AbortSignal): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'))
+    const onAbort = () => {
+      clearTimeout(t)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, delayMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /** Extracts and parses a JSON object from raw LLM text, tolerating markdown fences or surrounding prose. */
 export function extractJson(text: string): unknown {
   const trimmed = text
@@ -386,12 +519,13 @@ export class GeminiProvider implements LLMProvider {
     return runStructuredGeneration(this, req)
   }
 
-  /** Calls Gemini `generateContent` with native JSON output, optional screenshots, key failover, and retries. */
+  /** Calls Gemini `generateContent` with native JSON output, thinking caps, hard timeout, key failover, and retries. */
   async chat(messages: ChatMsg[], optsOrModel?: ChatOptions | string): Promise<ChatResponse> {
     if (this.keys.length === 0) throw new GenerationError('PROVIDER_AUTH', 'Gemini API key not configured')
     const opts = normalizeChatOpts(optsOrModel)
     const model = (opts.model || this.defaultModel).replace(/^models\//, '')
-    const timeoutMs = Number(process.env.LLM_TIMEOUT_MS) || 90_000
+    const stage: TokenStage = opts.stage ?? 'other'
+    const timeoutMs = resolveGeminiCallTimeoutMs()
 
     const systemMsg = messages.find((m) => m.role === 'system')?.content
     const nonSystem = messages.filter((m) => m.role !== 'system')
@@ -409,48 +543,70 @@ export class GeminiProvider implements LLMProvider {
       return { role: m.role === 'assistant' ? 'model' : 'user', parts }
     })
 
-    const requestBody = JSON.stringify({
-      ...(systemMsg ? { systemInstruction: { parts: [{ text: systemMsg }] } } : {}),
-      contents,
-      generationConfig: {
-        temperature: opts.temperature ?? 0.2,
-        maxOutputTokens: 16384,
-        responseMimeType: 'application/json',
-        ...(opts.jsonSchema ? { responseJsonSchema: opts.jsonSchema } : {}),
-      },
-    })
+    const buildRequestPayload = (disableThinkingConfig = false) => {
+      const generationConfig = buildGeminiGenerationConfig({
+        model,
+        stage,
+        temperature: opts.temperature,
+        jsonSchema: opts.jsonSchema,
+        disableThinkingConfig,
+      })
+      return {
+        usedThinkingConfig: Boolean(generationConfig.thinkingConfig),
+        body: JSON.stringify({
+          ...(systemMsg ? { systemInstruction: { parts: [{ text: systemMsg }] } } : {}),
+          contents,
+          generationConfig,
+        }),
+      }
+    }
 
-    return withRetry(
-      async () => {
-        const candidates = this.getOrderedCandidateKeys()
-        if (candidates.length === 0) {
-          throw new GenerationError('PROVIDER_AUTH', 'All configured Gemini API keys failed authentication')
-        }
+    const maxRetries = 2
+    for (let retryIdx = 0; retryIdx <= maxRetries; retryIdx++) {
+      const attempt = retryIdx + 1
+      opts.signal?.throwIfAborted()
+      const candidates = this.getOrderedCandidateKeys()
+      if (candidates.length === 0) {
+        throw new GenerationError('PROVIDER_AUTH', 'All configured Gemini API keys failed authentication')
+      }
 
-        let lastErr: any = null
+      let lastErr: any = null
 
-        for (const keyEntry of candidates) {
-          opts.signal?.throwIfAborted()
-          const sig = opts.signal
-            ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
-            : AbortSignal.timeout(timeoutMs)
+      for (const keyEntry of candidates) {
+        opts.signal?.throwIfAborted()
+        let payload = buildRequestPayload(false)
+        let retriedWithoutThinking = false
 
+        while (true) {
+          const callStartedAt = Date.now()
           let res: Response
           try {
-            res = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyEntry.key },
-                body: requestBody,
-                signal: sig,
-              }
+            res = await runWithCallTimeout(timeoutMs, opts.signal, (sig) =>
+              fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyEntry.key },
+                  body: payload.body,
+                  signal: sig,
+                }
+              )
             )
           } catch (err: any) {
             if (err?.name === 'AbortError' || opts.signal?.aborted) throw err
-            lastErr = Object.assign(new Error(`Gemini connection error: ${err?.message}`), { retryable: true })
-            continue
+            const latencyMs = Date.now() - callStartedAt
+            const isTimeout = err?.code === 'TIMEOUT'
+            console.warn(
+              `[gemini] stage=${stage} model=${model} status=${isTimeout ? 'timeout' : 'error'} latencyMs=${latencyMs} attempt=${attempt}`
+            )
+            lastErr = isTimeout
+              ? err
+              : Object.assign(new Error(`Gemini connection error: ${err?.message}`), { retryable: true })
+            // Break key loop on timeout/connection error so a stalled endpoint retries at most `maxRetries` times
+            break
           }
+
+          const latencyMs = Date.now() - callStartedAt
 
           if (!res.ok) {
             const rawDetail = await res.text().catch(() => '')
@@ -461,6 +617,19 @@ export class GeminiProvider implements LLMProvider {
             } catch {
               /* keep flattened text */
             }
+
+            // Memoize models rejecting `thinkingConfig` and immediately retry once without it
+            if (
+              payload.usedThinkingConfig &&
+              !retriedWithoutThinking &&
+              isThinkingConfigBadRequest(res.status, detailMsg)
+            ) {
+              unsupportedThinkingModels.add(model)
+              retriedWithoutThinking = true
+              payload = buildRequestPayload(true)
+              continue
+            }
+
             const isInvalidKeyBadRequest =
               res.status === 400 && /api[\s_-]*key|api_key_invalid/i.test(detailMsg)
             const code: GenerationErrorCode =
@@ -474,7 +643,6 @@ export class GeminiProvider implements LLMProvider {
 
             const err = new GenerationError(code, `Gemini HTTP ${res.status}${detailMsg ? `: ${detailMsg}` : ''}`)
 
-            // Auth error: permanently disable this key slot and rotate to the next key
             if (code === 'PROVIDER_AUTH') {
               this.disabledKeys.add(keyEntry.id)
               this.emitUsage({
@@ -487,10 +655,15 @@ export class GeminiProvider implements LLMProvider {
                 errorMessage: detailMsg.slice(0, 180),
               })
               lastErr = Object.assign(err, { retryable: false })
-              continue
+              break
             }
 
-            // Rate limit / 503: cool down this key slot and try the next candidate key
+            if (code === 'PROVIDER_RATE_LIMIT' || res.status >= 500) {
+              console.warn(
+                `[gemini] stage=${stage} model=${model} status=${res.status} latencyMs=${latencyMs} attempt=${attempt}`
+              )
+            }
+
             if (code === 'PROVIDER_RATE_LIMIT') {
               this.cooldownUntil.set(keyEntry.id, Date.now() + parseRateLimitDelayMs(detailMsg))
               this.emitUsage({
@@ -503,7 +676,7 @@ export class GeminiProvider implements LLMProvider {
                 errorMessage: detailMsg.slice(0, 180),
               })
               lastErr = Object.assign(err, { retryable: true })
-              continue
+              break
             }
 
             this.emitUsage({
@@ -518,7 +691,7 @@ export class GeminiProvider implements LLMProvider {
 
             if (res.status >= 500) {
               lastErr = Object.assign(err, { retryable: true })
-              continue
+              break
             }
 
             throw Object.assign(err, { retryable: false })
@@ -532,11 +705,15 @@ export class GeminiProvider implements LLMProvider {
             Number(data?.usageMetadata?.thoughtsTokenCount || 0)
           const cachedTokens = Number(data?.usageMetadata?.cachedContentTokenCount || 0)
 
+          console.info(
+            `[gemini] stage=${stage} model=${model} in=${tokensIn} cached=${cachedTokens} out=${tokensOut} latencyMs=${latencyMs}`
+          )
+
           // Forward per-call token usage without ever blocking or failing generation
           if (data?.usageMetadata && opts.onUsage) {
             try {
               opts.onUsage({
-                stage: opts.stage ?? 'other',
+                stage,
                 model,
                 inputTokens: tokensIn,
                 outputTokens: tokensOut,
@@ -584,11 +761,19 @@ export class GeminiProvider implements LLMProvider {
           }
         }
 
+        if (lastErr?.code === 'TIMEOUT') break
+      }
+
+      const canRetry = lastErr?.retryable === true && retryIdx < maxRetries
+      if (!canRetry) {
         throw lastErr || new GenerationError('PROVIDER_ERROR', 'All Gemini API keys failed')
-      },
-      opts.signal,
-      2
-    )
+      }
+      // Short jittered backoff prevents multi-minute stalls on transient 429/503/timeouts
+      const backoffMs = Math.min(3_000, 500 * 2 ** retryIdx + Math.floor(Math.random() * 350))
+      await sleepAbortable(backoffMs, opts.signal)
+    }
+
+    throw new GenerationError('PROVIDER_ERROR', 'All Gemini API keys failed')
   }
 
   /** Checks all configured Gemini API keys in parallel via `GET /v1beta/models`. */

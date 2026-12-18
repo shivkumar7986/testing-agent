@@ -98,7 +98,7 @@ Core Rules:
 10. BLOCKED DROPDOWN LINKS: If a header/dropdown link shows [ALREADY_TRIED_SKIP] or its click is blocked and it has href="/path", do NOT click it again — use { "type": "navigate", "path": "/path" } directly. Use { "type": "navigate", "path": "..." } ONLY for top-level navigation routes (like /profile, /jobs/listing) when a header/menu link is blocked. NEVER navigate directly to action/modal URLs (like /skills_add/... or edit/add buttons inside the page) — always click the button on the page so its JavaScript opens the modal properly.
 11. FRONT-END UI & VISUAL AUDIT: Read PAGE_SECTIONS and any attached screenshot to verify both functional behavior and front-end UI quality. If you observe a clear, genuine UI/visual defect (overlapping text or buttons, broken layout/alignment, cut-off elements, broken/missing media, or unreadable contrast), report it concisely in "reportedIssues" (category="ui_accessibility" or "functional", severity="minor" or "major"). Do NOT invent issues when the UI looks clean. NEVER report passive HTML/accessibility hints (such as non-semantic <span>/<div> clickable elements) in "reportedIssues" — those are already collected automatically.
 12. VISUAL + DOM GROUNDING: Inspect the attached screenshot on EVERY turn alongside the DOM list. Use the screenshot to verify modal boundaries (never touch background or footer forms while testing a modal), read inline red validation messages above/below inputs, and confirm success popups/banners after clicking Submit.
-13. BATCH FILLING: Batch-fill ALL currently visible independent text, email, phone, and number fields in a single turn (4–8 fills together) instead of filling one input per step.
+13. BATCH FILLING: Batch ALL independent required and visible fields from FORM_MANIFEST in ONE turn (up to 8 actions: text, email, password, confirm password, company, phone, address, postal code, description, non-dependent selects, and agreement checkboxes) instead of filling one input per step. Only pause a batch right after a parent dependent <select> (such as Category or State) so its child dropdown options populate cleanly on the next observation.
 14. NO FOOTER HIJACK / NO DUPLICATE SUBMIT: NEVER test or submit unrelated footer "Get In Touch" / Contact / Newsletter forms when the goal is a modal or job-application form, and NEVER re-open or re-submit a form after submission already succeeded.
 15. NETWORK ERROR ATTRIBUTION: Only attribute an HTTP 500 or server error to a form submission/action if that 5xx network failure actually occurred during that step; never blame an earlier init/homepage background widget 500 on a later form submit.
 16. SEPARATE CONTENT VERIFICATION FROM NEXT-STEP CLICKS: Once a navigation step loads a page that satisfies a "content" checklist item (e.g., verifying a listing view), mark that content item "passed" in itemUpdates and switch checklistItemId to the NEXT item before clicking buttons like "Add List" or "Create". Use expect.kind "url_changes" or "state_toggles" rather than only "dialog_opens" when a button may open either a full page or a modal.
@@ -152,7 +152,7 @@ Overlay / Popup Guidance:
 /** Conditional prompt module appended when forms or dedicated auth/wizard flows are active. */
 export const FORM_MODULE_PROMPT = `
 Form, Progressive & Multi-Stage Guidance:
-1. SEQUENTIAL BLOCK BATCHING: Work strictly top-to-bottom (left-to-right per row). Batch 4-6 contiguous text/email/password/number/textarea fills in ONE turn, stopping only when you hit a dropdown (select), checkbox/radio, or file upload. Always fill "Password" and "Confirm Password" in the SAME turn with the EXACT same string (e.g. "QaPass123!").
+1. SEQUENTIAL BLOCK BATCHING: Work strictly top-to-bottom (left-to-right per row). Batch up to 8 independent fills, non-dependent selects, and checkboxes from FORM_MANIFEST in ONE turn (always filling "Password" and "Confirm Password" in the SAME turn with the EXACT same string, e.g. "QaPass123!"). Pause a batch only right after a parent cascading dropdown (e.g., Category, Country, State) so child options populate on the next observation, or before a file upload.
 2. RESPECT CONSTRAINTS & INLINE ERRORS: Obey minLen, maxLen, min, max, accept, and inline placeholder format hints (e.g. "e.g: abcd" -> use the unique per-run demo handle from <notes>, NOT a full URL). Fix any ERR="...", INVALID="...", or PASSWORD_MISMATCH=true immediately before moving down.
 3. PROGRESSIVE & CASCADING CONTROLS: When PROGRESSIVE_GATE or [awaiting_parent_selection] appears, never leave or goBack — select parent dropdowns one at a time using EXACT labels from opts=[...], or fill visible fields to reveal the rest of the form.
 4. DISABLED PREVIEW / SUBMIT DIAGNOSTICS: When FORM_STATUS shows next_btn is [DISABLED], resolve EVERY item in invalid_fields, PASSWORD_MISMATCH, missing_required, and empty_fields before attempting to click it. If "Preview" or "Register" is disabled, inspect unchecked checkboxes (especially terms/agreements/work/skills) and visible error/length hints on the page, toggle/fix them, and do NOT repeat standardChecks once already completed on the form.
@@ -181,7 +181,7 @@ Form, Progressive & Multi-Stage Guidance:
    - NEVER click top-navbar or header navigation links (e.g., "Jobs", "Home", "Dashboard", "Sign up", or header "Register" links) while still on an unsubmitted form or preview screen — doing so discards the filled form. Also never abandon a target modal for an unrelated footer form.
    - NEVER re-fill and re-submit a registration form after already clicking final Register/Submit; if no clear success message appeared or the page reloaded blank, open Login and test the same credentials to confirm whether the account was created (logged in or "verify/activate email" message = created; "invalid/not found" = failed).
 8. MULTI-SECTION PROFILE COMPLETION: When EMPTY_SECTIONS is listed and the goal asks to complete, improve, or make a profile better, do NOT stop after updating just one visible form (like Location Details). Work through the listed EMPTY_SECTIONS one by one while budget permits: click each "+ Add ...", "Edit ...", or "Upload" trigger on the page (never navigate directly to its href), fill the opened modal or inline fields with realistic data consistent with the user's profile, run standardChecks if a validation checklist item is open (it automatically preserves pre-filled values), and click Add/Save/Submit until the modal closes. Use the appropriate fileKind ("pdf" for resume/document vs. "image" for photos/images). If a specific section fails after trying, skip it and move to the next empty section.
-9. BATCH VISIBLE FIELDS: Batch-fill ALL currently visible independent text, email, phone, and number fields in a single turn (4–8 fills together) instead of filling one input per step.
+9. BATCH VISIBLE FIELDS: Batch ALL independent required fields from FORM_MANIFEST in ONE turn (text, email, password, phone, address, description, non-dependent selects, and checkboxes), pausing only after a parent dependent <select> (Category, State) or before file uploads.
 10. NO UNRELATED FOOTER OR RE-APPLY LOOPS: NEVER test or submit unrelated footer "Get In Touch" / Contact / Newsletter forms when the goal is a modal or job-application form, and NEVER re-open or re-submit a form after submission already succeeded.
 11. STAY & FIX ON VALIDATION FAILURE: If clicking Submit fails due to native browser validation (e.g., "Blocked by native browser validation (Field: Please fill out this field.)") or an inline validation rule (e.g., disallowed characters, min length, "must have at least 1 uppercase character", or a required field cleared after an error), STAY on the current form — do NOT mark the submit item passed, do NOT reload or navigate away to another page, and do NOT mark the checklist item "blocked" without retrying cleanly in place. Inspect the current field values, re-fill ALL required/cleared fields in full compliance with the error message (unless the goal explicitly tests invalid input), and click Submit again before verifying persistence.
 12. FEATURE-UNAVAILABLE / COMING-SOON POPUPS: If submitting a form triggers a "not available yet", "coming soon", or "under maintenance" popup/notice, do NOT mark the submit item or any dependent verification item "passed". Mark the submit item "blocked" with the exact popup message in its note, mark downstream verification items "blocked", and finish the run cleanly.
@@ -207,14 +207,25 @@ Navigation, Tables & Page Exploration Guidance:
 
 // --- Prompt Composer ---
 
-/** Combines `CORE_DECIDE_PROMPT` with only the contextual modules relevant to the current page state. */
-export function buildDecideSystemPrompt(opts: {
+/** Returns the byte-identical static system prefix for every `decideStep` turn to maximize implicit prefix caching. */
+export function buildDecideSystemPrefix(_opts?: {
+  hasOverlay?: boolean
+  hasForm?: boolean
+  pageType?: string
+  disallowFinish?: boolean
+}): string {
+  // Keep all conditional/per-turn guidance out of systemInstruction so the prefix stays byte-stable across turns
+  return CORE_DECIDE_PROMPT
+}
+
+/** Builds per-turn conditional guidance modules for the dynamic user message (outside the static system prefix). */
+export function buildDecideTurnGuidance(opts: {
   hasOverlay: boolean
   hasForm: boolean
   pageType?: string
   disallowFinish?: boolean
 }): string {
-  const parts = [CORE_DECIDE_PROMPT]
+  const parts: string[] = []
   const isDedicatedFormOrAuthPage =
     opts.pageType === 'form_progressive' ||
     opts.pageType === 'auth' ||
@@ -222,16 +233,28 @@ export function buildDecideSystemPrompt(opts: {
     opts.pageType === 'form_wizard'
 
   if (opts.hasForm || isDedicatedFormOrAuthPage) {
-    parts.push(FORM_MODULE_PROMPT)
+    parts.push(FORM_MODULE_PROMPT.trim())
   }
   if (!isDedicatedFormOrAuthPage) {
-    parts.push(LIST_NAV_MODULE_PROMPT)
+    parts.push(LIST_NAV_MODULE_PROMPT.trim())
   }
-  if (opts.hasOverlay) parts.push(MODAL_MODULE_PROMPT)
+  if (opts.hasOverlay) {
+    parts.push(MODAL_MODULE_PROMPT.trim())
+  }
   if (opts.disallowFinish) {
     parts.push(
-      '\nAction Constraint For This Turn:\n- "finish" is disabled for this turn because open checklist items still require executed browser verification actions. Choose a concrete browser action (e.g., scroll down, click, fill, select, or navigate).'
+      'Action Constraint For This Turn:\n- "finish" is disabled for this turn because open checklist items still require executed browser verification actions. Choose a concrete browser action (e.g., scroll down, click, fill, select, or navigate).'
     )
   }
-  return parts.join('\n')
+  return parts.join('\n\n')
+}
+
+/** Legacy alias returning the byte-stable static system prefix (`buildDecideSystemPrefix`). */
+export function buildDecideSystemPrompt(opts?: {
+  hasOverlay: boolean
+  hasForm: boolean
+  pageType?: string
+  disallowFinish?: boolean
+}): string {
+  return buildDecideSystemPrefix(opts)
 }

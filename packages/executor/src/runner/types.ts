@@ -278,6 +278,8 @@ export interface RunnerLoopState {
   autoVisionCount: number
   lastTurnHadBlockedAction: boolean
   lastTurnTransitionedView: boolean
+  filledFieldLabelsByPath: Map<string, Set<string>>
+  activePassDenials: Map<string, string>
   ledger: EvidenceLedger
 }
 
@@ -469,6 +471,8 @@ export function createRunnerLoopState(): RunnerLoopState {
     ...createVisionTriggerState(),
     lastTurnHadBlockedAction: false,
     lastTurnTransitionedView: false,
+    filledFieldLabelsByPath: new Map<string, Set<string>>(),
+    activePassDenials: new Map<string, string>(),
     ledger: new EvidenceLedger(),
   }
 }

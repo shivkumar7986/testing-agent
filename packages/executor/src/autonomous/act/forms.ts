@@ -142,6 +142,23 @@ function matchOptionTiered<T extends { text: string; value?: string }>(
 
 // --- Check Execution ---
 
+/** Counts visible interactive form controls on the page to detect conditional field reveals. */
+async function countVisibleFormControls(page: Page): Promise<number> {
+  return page
+    .evaluate(() =>
+      Array.from(
+        document.querySelectorAll(
+          'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]), select, textarea'
+        )
+      ).filter((el) => {
+        const s = getComputedStyle(el)
+        const r = el.getBoundingClientRect()
+        return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
+      }).length
+    )
+    .catch(() => 0)
+}
+
 /** Sets a checkbox/radio state with label-click and force/DOM fallback when custom styling hides the native input. */
 export async function executeCheckAction({
   page,
@@ -151,6 +168,7 @@ export async function executeCheckAction({
   captured,
   label,
 }: CheckActionParams): Promise<ActResult> {
+  const preVisCount = await countVisibleFormControls(page)
   const readChecked = async (): Promise<boolean | null> =>
     loc
       .evaluate((el) => {
@@ -231,11 +249,14 @@ export async function executeCheckAction({
   }
 
   await waitForActionSettled(page, 1200)
+  const postVisCount = await countVisibleFormControls(page)
+  const revealedNewFields = postVisCount > preVisCount
   return {
     stale: false,
     locator: captured,
     framePath: elInfo?.framePath,
     alreadySettled: true,
+    ...(revealedNewFields ? { revealedNewFields: true } : {}),
     summary: `${action.checked ? 'Checked' : 'Unchecked'} "${label}"`,
   }
 }
@@ -702,12 +723,13 @@ export async function executeSelectAction({
         summary: `Could not select "${opt}" in "${label}"`,
       }
     }
-    await waitForCascadingOrProgressiveChange(page, preSnap, 1800)
+    const revealedNewFields = await waitForCascadingOrProgressiveChange(page, preSnap, 1800)
     return {
       stale: false,
       locator: captured,
       framePath: elInfo?.framePath,
       alreadySettled: true,
+      ...(revealedNewFields ? { revealedNewFields: true } : {}),
       summary: `Selected "${selectedText}" in "${label}"`,
     }
   } finally {
@@ -720,6 +742,29 @@ export async function executeSelectAction({
 }
 
 // --- Fill Execution ---
+
+/** Verifies non-empty fill value stuck in DOM without leaking raw secret strings in error messages. */
+async function verifyStandardInputReadback(
+  loc: Locator,
+  label: string,
+  rawVal: string
+): Promise<ActResult | null> {
+  if (rawVal.trim().length === 0) return null
+  const readbackVal = await loc
+    .evaluate((el) => {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        return el.value || ''
+      }
+      return (el as HTMLElement).textContent || ''
+    })
+    .catch(() => '')
+  if (readbackVal.length > 0) return null
+  return {
+    stale: false,
+    error: `Fill on "${label}" did not stick (input value remained empty after fill)`,
+    summary: `Fill "${label}" failed (value remained empty)`,
+  }
+}
 
 /** Fills standard inputs, split OTP groups, rich-text editors, and readonly inputs while masking sensitive values. */
 export async function executeFillAction({
@@ -935,29 +980,15 @@ export async function executeFillAction({
       el.dispatchEvent(new Event('change', { bubbles: true }))
     }, rawVal)
     await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => { })
+    const readbackErr = await verifyStandardInputReadback(loc, label, rawVal)
+    if (readbackErr) return readbackErr
     await waitForBlurLoader()
   } else {
     const shouldCheckProgressiveReveal =
       obs.pageType === 'form_progressive' ||
       obs.forms.every((f) => !f.submitId) ||
       (obs.dialogs.length > 0 && obs.elements.filter((e) => e.role === 'textbox').length <= 3)
-    const countVisibleControls = () =>
-      page
-        .evaluate(() =>
-          Array.from(
-            document.querySelectorAll(
-              'input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]), select, textarea'
-            )
-          ).filter(
-            (el) => {
-              const s = getComputedStyle(el)
-              const r = el.getBoundingClientRect()
-              return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
-            }
-          ).length
-        )
-        .catch(() => 0)
-    const preVisCount = shouldCheckProgressiveReveal ? await countVisibleControls() : 0
+    const preVisCount = shouldCheckProgressiveReveal ? await countVisibleFormControls(page) : 0
     await loc.click({ timeout: 3000 }).catch(() => { })
     await loc.focus().catch(() => { })
     await loc.fill(rawVal, { timeout: 6000 })
@@ -973,14 +1004,18 @@ export async function executeFillAction({
     if (shouldCheckProgressiveReveal) {
       await page.waitForTimeout(180)
       await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => { })
+      const readbackErr = await verifyStandardInputReadback(loc, label, rawVal)
+      if (readbackErr) return readbackErr
       await waitForBlurLoader()
-      const postVisCount = await countVisibleControls()
+      const postVisCount = await countVisibleFormControls(page)
       if (postVisCount > preVisCount) {
         revealedNewFields = true
         await waitForAnimationsSettled(page, 600)
       }
     } else {
       await loc.evaluate((el) => (el as HTMLElement).blur()).catch(() => { })
+      const readbackErr = await verifyStandardInputReadback(loc, label, rawVal)
+      if (readbackErr) return readbackErr
       await waitForBlurLoader()
     }
   }

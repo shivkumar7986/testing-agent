@@ -13,7 +13,7 @@ import {
 } from '@testing-agent/shared'
 import type { LLMProvider } from '../index'
 import type { AgentHint, StepSummary } from './memory'
-import { buildDecideSystemPrompt } from './prompts'
+import { buildDecideSystemPrefix, buildDecideTurnGuidance } from './prompts'
 
 // --- Types ---
 
@@ -28,6 +28,7 @@ export interface DecideContext {
   hasOverlay?: boolean
   hasForm?: boolean
   recentSteps: StepSummary[]
+  ledgerSummary?: string
   findingTitles: string[]
   triedActionsCount: number
   stepsLeft: number
@@ -68,23 +69,33 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
       .join('\n')
     : '(none yet)'
 
+  const turnGuidance = buildDecideTurnGuidance({
+    hasOverlay: Boolean(ctx.hasOverlay),
+    hasForm: Boolean(ctx.hasForm),
+    pageType: ctx.pageType,
+    disallowFinish: Boolean(ctx.disallowFinish),
+  })
+
+  // Order user blocks from static-per-run to dynamic-per-turn so implicit prefix caching extends past systemInstruction
   const userContent = [
     `<goal>${ctx.goal}</goal>`,
     ctx.loginPath ? `<login_path>${ctx.loginPath}</login_path>` : '',
     `<form_validation_mode>${ctx.formValidation ?? 'auto'}</form_validation_mode>`,
-    `<budget stepsLeft="${ctx.stepsLeft}" msLeft="${ctx.msLeft}" triedActions="${ctx.triedActionsCount}"/>`,
     `<checklist>\n${checklistText}\n</checklist>`,
+    ctx.ledgerSummary ? `<ledger_summary>\n${ctx.ledgerSummary}\n</ledger_summary>` : '',
     `<recent_steps>\n${recentText}\n</recent_steps>`,
     // Cap to the latest 10 finding titles to avoid bloating step prompts
     ctx.findingTitles.length ? `<findings>\n${ctx.findingTitles.slice(-10).join('\n')}\n</findings>` : '',
     ctx.hints.length ? `<hints>${ctx.hints.join(', ')}</hints>` : '',
     ctx.notes.length ? `<notes>\n${ctx.notes.join('\n')}\n</notes>` : '',
+    turnGuidance ? `<turn_guidance>\n${turnGuidance}\n</turn_guidance>` : '',
+    `<budget stepsLeft="${ctx.stepsLeft}" msLeft="${ctx.msLeft}" triedActions="${ctx.triedActionsCount}"/>`,
     `<observation>\n${ctx.observationText}\n</observation>`,
   ]
     .filter(Boolean)
     .join('\n\n')
 
-  const systemPrompt = buildDecideSystemPrompt({
+  const systemPrompt = buildDecideSystemPrefix({
     hasOverlay: Boolean(ctx.hasOverlay),
     hasForm: Boolean(ctx.hasForm),
     pageType: ctx.pageType,
