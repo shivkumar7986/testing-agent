@@ -57,7 +57,7 @@ export async function observeFrameElements(
   framePath: string[],
   includeSummary: boolean,
   detectEmptySections = false,
-  expandRegion?: 'main' | 'sidebar'
+  expandRegion?: 'main' | 'sidebar' | 'header' | 'footer'
 ): Promise<FrameScanResult> {
   return frame.evaluate(
     ({
@@ -1713,8 +1713,8 @@ export async function observeFrameElements(
         pushBucket('tabs', 20)
         pushBucket('main', expRegion === 'main' ? 180 : 80, true)
         pushBucket('sidebar', expRegion === 'sidebar' ? 60 : 20)
-        pushBucket('header', 15)
-        pushBucket('footer', 15)
+        pushBucket('header', expRegion === 'header' ? 40 : 15)
+        pushBucket('footer', expRegion === 'footer' ? 50 : 15)
       }
 
       // --- Element Attribute Extraction & `[data-agent-id]` Stamping ---

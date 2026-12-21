@@ -26,7 +26,7 @@ export const AgentAction = z.discriminatedUnion('type', [
   z.object({ type: z.literal('navigate'), path: z.string().max(300) }),
   z.object({ type: z.literal('goBack') }),
   z.object({ type: z.literal('standardChecks'), formAgentId: AgentId }),
-  z.object({ type: z.literal('listMore'), region: z.enum(['main', 'sidebar']).optional() }),
+  z.object({ type: z.literal('listMore'), region: z.enum(['main', 'sidebar', 'header', 'footer']).optional() }),
   z.object({ type: z.literal('finish'), summary: z.string().max(500) }),
   z.object({
     type: z.literal('request_credentials'),
@@ -160,7 +160,7 @@ export const NON_FINISH_ACTION_TYPES = [
 // responseJsonSchema) that do not support discriminatedUnion natively
 export const AgentActionWire = z.object({
   type: z.enum([...NON_FINISH_ACTION_TYPES, 'finish']),
-  region: z.enum(['main', 'sidebar']).optional(),
+  region: z.enum(['main', 'sidebar', 'header', 'footer']).optional(),
   agentId: z.string().optional(),
   value: z.string().optional(),
   valueRef: z.string().optional(),

@@ -77,7 +77,7 @@ Core Rules:
    - { "type": "navigate", "path": "/path" }
    - { "type": "goBack" }
    - { "type": "standardChecks", "formAgentId": "e9" }
-   - { "type": "listMore", "region": "main" | "sidebar" }
+   - { "type": "listMore", "region": "main" | "sidebar" | "header" | "footer" }
    - { "type": "request_credentials", "purpose": "login" | "registration", "reason": "..." }
    - { "type": "request_otp", "hint": "...", "length": 6 }
    - { "type": "finish", "summary": "Completed ..." }
@@ -188,7 +188,8 @@ Navigation, Tables & Page Exploration Guidance:
 - LIST / TABLE / GALLERY ROW AUDIT: Scan rendered rows on initial list load AND after mutations for: (a) duplicate rows/URLs/titles (counting matching URLs, unique IDs, or case-insensitive title+URL), (b) persistent placeholder metadata (e.g., "--:--", "NaN", "undefined", "null", empty required cells), (c) broken or unloaded thumbnails/images, and (d) mismatched total count badges vs rendered rows or unlabeled/mislabeled filter/per-page controls — logging each distinct defect once in "reportedIssues" (consolidated per pattern, citing exact values/counts, using category "functional" | "form_validation" | "ui_accessibility" and severity "critical" | "major" | "minor" | "info").
 - When verifying or moderating a newly created record/comment in a table or list, locate and assert on the exact unique alphanumeric token submitted in this run (never pass by matching stale content from prior runs); if it does not appear immediately, check filter dropdowns (e.g. Status="All") or search before marking failed.
 - DELETE & CONFIRMATION VERIFICATION: Clicking "Delete" inside a row Action menu commonly opens a confirmation modal/popup first. Always check for and confirm any confirmation dialog ("Delete" / "Yes" / "Confirm" / "OK"), and ONLY mark a delete checklist item "passed" after observing on the updated list/table that the deleted record's title/slug is actually absent (or total count decreased with the title gone). If the record still appears in the list after confirming deletion, mark the delete item "failed" and report a "functional" (severity: "major") bug in "reportedIssues".
-- Check SCROLL ([footer_below], [footer_in_view], [at_bottom]) when testing lower page sections; use scroll or press End instead of clicking carousel arrows.`
+- Check SCROLL ([footer_below], [footer_in_view], [at_bottom]) when testing lower page sections; use scroll or press End instead of clicking carousel arrows.
+- MULTI-LINK NAVIGATION HONESTY: When a checklist item names multiple specific links (e.g., 5 header portals or 6 footer pages), click/visit ALL listed targets — call listMore with "header" or "footer" if truncated — and explicitly state in "note" which ones were missing or untested (never claim unvisited links were verified).`
 
 // --- Prompt Composer ---
 

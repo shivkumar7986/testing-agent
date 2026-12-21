@@ -264,7 +264,7 @@ export interface RunnerLoopState {
   attemptedSectionTriggers: Set<string>
   activeEmptySectionKey: string
   emptySectionFinishNudges: number
-  expandRegionForNextObs?: 'main' | 'sidebar'
+  expandRegionForNextObs?: 'main' | 'sidebar' | 'header' | 'footer'
   consecutiveChallengeTurns: number
   autoPromptedRegCreds: boolean
   dupRegEmailRetries: number

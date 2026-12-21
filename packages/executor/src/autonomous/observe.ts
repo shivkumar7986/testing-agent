@@ -139,7 +139,7 @@ export async function observe(
   page: Page,
   telemetry: TelemetryCollector,
   vault?: SecretVault,
-  opts?: { detectEmptySections?: boolean; skipSettle?: boolean; expandRegion?: 'main' | 'sidebar' }
+  opts?: { detectEmptySections?: boolean; skipSettle?: boolean; expandRegion?: 'main' | 'sidebar' | 'header' | 'footer' }
 ): Promise<Observation> {
   await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => { })
   await page.waitForSelector('body', { timeout: 5000 }).catch(() => { })

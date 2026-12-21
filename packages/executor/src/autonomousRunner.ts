@@ -1613,6 +1613,7 @@ export async function runAutonomous(
       )
       const ledgerStep = state.ledger.recordStep({
         stepId,
+        checklistItemId: decision.checklistItemId,
         pre: obs,
         post,
         preView,

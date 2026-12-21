@@ -7,6 +7,7 @@ import type { ChecklistItem, Finding, TestScope } from '@testing-agent/shared'
 import { RunMemory } from '@testing-agent/ai'
 import { deriveCompliantPassword, type AuthController } from '../authController'
 import type { CapturedFeedbackEvent } from '../feedbackCollector'
+import { runDetectors } from '../detectors'
 import { FORWARD_SUBMIT_BTN_RE, type Observation, type ObservedElement } from '../observe'
 import {
   EvidenceLedger,
@@ -17,6 +18,7 @@ import {
   isNativeSubmitOrImageHint,
   makePassGate,
   sessionFingerprint,
+  toProofActionType,
 } from '../proofGate'
 import type { TelemetryRequestEntry } from '../telemetry'
 import { ACCOUNT_UNVERIFIED_RE, verifyExpectation } from '../verify'
@@ -1629,5 +1631,186 @@ describe('proofGate Phase 1 replays', () => {
       }
     )
     assert.equal(forwardOutcome.verdict, 'not_met')
+  })
+
+  it('16. Navigation Proof Contract: blocks scroll/listMore-only pass and allows pass once click or navigate executes for the item', () => {
+    assert.equal(toProofActionType('navigate'), 'navigate')
+    assert.equal(toProofActionType('goBack'), 'goBack')
+    assert.equal(toProofActionType('listMore'), 'listMore')
+
+    const navItem = makeItem({ id: 'chk-nav', title: 'Verify Header Portals Navigation', kind: 'navigation', area: 'media_links', risk: 'safe' })
+    const otherNav = makeItem({ id: 'chk-other', title: 'Open About Page', kind: 'navigation', area: 'media_links', risk: 'safe' })
+    const scope = makeScope([otherNav, navItem])
+
+    const contract = compileContract(navItem, scope.items)
+    assert.equal(contract.category, 'navigation')
+    assert.deepEqual(contract.requires, [{ kind: 'nav_action_executed', itemId: 'chk-nav' }])
+
+    const ledger = new EvidenceLedger({ mode: 'enforce' })
+    const { memory, pendingNotes } = wireMemory(scope, ledger)
+    const homeObs = makeObs({ url: 'https://epageindia.com/', pathname: '/' })
+    const aboutObs = makeObs({ url: 'https://epageindia.com/about', pathname: '/about' })
+
+    // Scrolling, expanding lists, failing clicks, and clicks attributed to another item must NOT satisfy chk-nav
+    const scrollRec = ledger.recordStep({
+      stepId: 'step_001',
+      checklistItemId: 'chk-nav',
+      pre: homeObs,
+      post: homeObs,
+      actionType: 'scroll',
+      verdict: 'met',
+    })
+    assert.equal(scrollRec.didNavigateOrClick, false)
+
+    const listMoreRec = ledger.recordStep({
+      stepId: 'step_002',
+      checklistItemId: 'chk-nav',
+      pre: homeObs,
+      post: homeObs,
+      actionType: 'listMore',
+      verdict: 'met',
+    })
+    assert.equal(listMoreRec.didNavigateOrClick, false)
+
+    const failedClickRec = ledger.recordStep({
+      stepId: 'step_003',
+      checklistItemId: 'chk-nav',
+      pre: homeObs,
+      post: homeObs,
+      actionType: 'click',
+      label: 'Jobs',
+      verdict: 'not_met',
+    })
+    assert.equal(failedClickRec.didNavigateOrClick, false)
+
+    ledger.recordStep({
+      stepId: 'step_004',
+      checklistItemId: 'chk-other',
+      pre: homeObs,
+      post: aboutObs,
+      actionType: 'click',
+      label: 'About',
+      verdict: 'met',
+    })
+
+    assert.equal(memory.transition('chk-nav', 'passed', { stepId: 'step_002', force: true }), false)
+    assert.equal(memory.item('chk-nav')?.status, 'in_progress')
+    assert.ok(
+      pendingNotes.some((n) =>
+        n.includes('No link/navigation click was executed for this navigation item')
+      )
+    )
+
+    ledger.finishing = true
+    try {
+      assert.equal(memory.transition('chk-nav', 'passed', { force: true }), false)
+      assert.equal(memory.item('chk-nav')?.status, 'blocked')
+    } finally {
+      ledger.finishing = false
+    }
+
+    // Passing once a real click executes for chk-nav
+    const clickRec = ledger.recordStep({
+      stepId: 'step_005',
+      checklistItemId: 'chk-nav',
+      pre: aboutObs,
+      post: homeObs,
+      actionType: 'click',
+      label: 'Jobs',
+      verdict: 'met',
+    })
+    assert.equal(clickRec.didNavigateOrClick, true)
+    assert.equal(memory.transition('chk-nav', 'passed', { stepId: 'step_005', force: true }), true)
+    assert.equal(memory.item('chk-nav')?.status, 'passed')
+
+    // Separate ledger check: navigate action alone also satisfies the contract
+    const navLedger = new EvidenceLedger({ mode: 'enforce' })
+    const { memory: navMem } = wireMemory(scope, navLedger)
+    navLedger.recordStep({
+      stepId: 'step_nav_1',
+      checklistItemId: 'chk-nav',
+      pre: homeObs,
+      post: aboutObs,
+      actionType: 'navigate',
+      verdict: 'met',
+    })
+    assert.equal(navMem.transition('chk-nav', 'passed', { stepId: 'step_nav_1', force: true }), true)
+    assert.equal(navMem.item('chk-nav')?.status, 'passed')
+  })
+
+  it('17. Detector Ad/Tracker Noise: downgrades third-party ad status 0/4xx and paired ERR_NAME_NOT_RESOLVED to info while keeping non-ad hosts minor', () => {
+    const adOnlyObs = makeObs({
+      url: 'https://epageindia.com/',
+      pathname: '/',
+      telemetry: {
+        consoleErrors: ['Failed to load resource: net::ERR_NAME_NOT_RESOLVED'],
+        failedRequests: [
+          {
+            method: 'GET',
+            url: 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js',
+            resourceType: 'script',
+            sameOrigin: false,
+            status: 0,
+            startedAt: 1,
+          },
+          {
+            method: 'GET',
+            url: 'https://z-na.amazon-adsystem.com/widgets/onejs?MarketPlace=US',
+            resourceType: 'script',
+            sameOrigin: false,
+            status: 0,
+            startedAt: 2,
+          },
+        ],
+        dialogMessages: [],
+      },
+    })
+    const adFindings = runDetectors(adOnlyObs, 'init')
+    assert.equal(adFindings.length, 3)
+    for (const f of adFindings) {
+      assert.equal(f.severity, 'info', `Expected info for ${f.title}, got ${f.severity}`)
+    }
+
+    // Mixed batch: non-ad broken legacy image host stays minor and generic ERR_NAME_NOT_RESOLVED console error stays major
+    const mixedObs = makeObs({
+      url: 'https://epageindia.com/',
+      pathname: '/',
+      telemetry: {
+        consoleErrors: ['Failed to load resource: net::ERR_NAME_NOT_RESOLVED'],
+        failedRequests: [
+          {
+            method: 'GET',
+            url: 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js',
+            resourceType: 'script',
+            sameOrigin: false,
+            status: 0,
+            startedAt: 1,
+          },
+          {
+            method: 'GET',
+            url: 'https://epageindia.in/images/banner.jpg',
+            resourceType: 'image',
+            sameOrigin: false,
+            status: 0,
+            startedAt: 2,
+          },
+          {
+            method: 'GET',
+            url: 'https://epageindia.in/track?ref=googlesyndication.com',
+            resourceType: 'fetch',
+            sameOrigin: false,
+            status: 0,
+            startedAt: 3,
+          },
+        ],
+        dialogMessages: [],
+      },
+    })
+    const mixedFindings = runDetectors(mixedObs, 'init')
+    const byTitle = (sub: string) => mixedFindings.find((f) => f.title.includes(sub))
+    assert.equal(byTitle('googlesyndication.com/pagead')?.severity, 'info')
+    assert.equal(byTitle('epageindia.in/images/banner.jpg')?.severity, 'minor')
+    assert.equal(byTitle('epageindia.in/track?ref=googlesyndication.com')?.severity, 'minor')
+    assert.equal(byTitle('Console error: Failed to load resource')?.severity, 'major')
   })
 })

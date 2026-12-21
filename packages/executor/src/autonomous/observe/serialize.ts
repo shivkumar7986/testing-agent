@@ -276,7 +276,7 @@ export function serializeObservation(
   )
   if (truncEntries.length > 0) {
     lines.push(
-      `TRUNCATED: ${truncEntries.map(([r, c]) => `${r} +${c}`).join(', ')} (use { "type": "listMore", "region": "main" | "sidebar" } to view more controls)`
+      `TRUNCATED: ${truncEntries.map(([r, c]) => `${r} +${c}`).join(', ')} (use { "type": "listMore", "region": "main" | "sidebar" | "header" | "footer" } to view more controls)`
     )
   }
 

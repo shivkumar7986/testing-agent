@@ -37,6 +37,9 @@ export interface ViewSnapshot {
 
 export type ProofActionType =
   | 'click'
+  | 'navigate'
+  | 'goBack'
+  | 'listMore'
   | 'press'
   | 'fill'
   | 'select'
@@ -71,8 +74,14 @@ export type ProofPredicate =
   | { kind: 'session_established' }
   | { kind: 'unauth_trigger_absent' }
   | { kind: 'deps_passed'; itemIds: string[] }
+  | { kind: 'nav_action_executed'; itemId: string }
 
-export type ContractCategory = 'form_submit' | 'login_auth' | 'post_login_content' | 'passthrough'
+export type ContractCategory =
+  | 'form_submit'
+  | 'login_auth'
+  | 'post_login_content'
+  | 'navigation'
+  | 'passthrough'
 
 /** Deterministic proof requirements compiled for a single checklist item. */
 export interface ProofContract {
@@ -93,6 +102,7 @@ export interface ProofFeedbackSnapshot {
 /** Input payload passed to `EvidenceLedger.recordStep` after `verifyExpectation`. */
 export interface RecordStepInput {
   stepId: string
+  checklistItemId?: string
   pre: Observation
   post: Observation
   preView?: ViewSnapshot
@@ -115,6 +125,7 @@ export interface RecordStepInput {
 /** Immutable evidence record stored per executed step in `EvidenceLedger`. */
 export interface LedgerStepRecord {
   stepId: string
+  checklistItemId?: string
   actionType: ProofActionType
   role: ActionRole
   verdict: 'met' | 'not_met' | 'unclear'
@@ -124,9 +135,12 @@ export interface LedgerStepRecord {
   failedReq: boolean
   newSuccessFeedback: boolean
   pathnameChanged: boolean
+  didNavigateOrClick: boolean
   sessionChanged: boolean
   dangerCount: number
 }
+
+const NAV_OR_CLICK_ACTIONS = new Set<ProofActionType>(['click', 'navigate', 'goBack'])
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
@@ -350,6 +364,9 @@ function isLoginPrompt(obs: Observation): boolean {
 export function toProofActionType(actionType?: string): ProofActionType {
   switch (actionType) {
     case 'click':
+    case 'navigate':
+    case 'goBack':
+    case 'listMore':
     case 'press':
     case 'fill':
     case 'select':
@@ -623,6 +640,7 @@ export class EvidenceLedger {
   private readonly enteredValuesSet = new Set<string>()
   private readonly latches = new Map<LatchKind, LatchRecord>()
   private readonly confirmedSubmitStepIds = new Set<string>()
+  private readonly navActionCountByItem = new Map<string, number>()
   private authSessionEstablished = false
 
   constructor(opts?: { mode?: ProofGateMode; preAuthenticated?: boolean }) {
@@ -730,6 +748,15 @@ export class EvidenceLedger {
       )
 
     const pathnameChanged = input.post.pathname !== input.pre.pathname
+    // Only click, navigate, and goBack count as navigation evidence — never scroll or listMore alone.
+    const didNavigateOrClick =
+      NAV_OR_CLICK_ACTIONS.has(input.actionType) && (pathnameChanged || input.verdict === 'met')
+    if (didNavigateOrClick && input.checklistItemId) {
+      this.navActionCountByItem.set(
+        input.checklistItemId,
+        (this.navActionCountByItem.get(input.checklistItemId) ?? 0) + 1
+      )
+    }
     const sessionChanged =
       Boolean(input.sessionBefore) &&
       Boolean(input.sessionAfter) &&
@@ -790,6 +817,7 @@ export class EvidenceLedger {
 
     const entry: LedgerStepRecord = {
       stepId: input.stepId,
+      ...(input.checklistItemId ? { checklistItemId: input.checklistItemId } : {}),
       actionType: input.actionType,
       role,
       verdict: input.verdict,
@@ -799,6 +827,7 @@ export class EvidenceLedger {
       failedReq,
       newSuccessFeedback,
       pathnameChanged,
+      didNavigateOrClick,
       sessionChanged,
       dangerCount: danger.length,
     }
@@ -842,6 +871,12 @@ export class EvidenceLedger {
   hasSessionEstablished(): boolean {
     if (this.latches.has('auth')) return false
     return this.authSessionEstablished || Boolean(this.latestView?.logoutPresent)
+  }
+
+  /** Returns true if a click, navigate, or goBack succeeded for `itemId` (or unattributed route change). */
+  hasExecutedNavAction(itemId: string): boolean {
+    if ((this.navActionCountByItem.get(itemId) ?? 0) > 0) return true
+    return this.steps.some((s) => s.didNavigateOrClick && s.pathnameChanged && !s.checklistItemId)
   }
 }
 
@@ -894,6 +929,14 @@ export function compileContract(item: ChecklistItem, scopeItems: ChecklistItem[]
           { kind: 'not_intermediate_view', disallowAuthDialog: true },
         ],
       }
+    }
+  }
+
+  if (kind === 'navigation') {
+    return {
+      itemId: item.id,
+      category: 'navigation',
+      requires: [{ kind: 'nav_action_executed', itemId: item.id }],
     }
   }
 
@@ -978,6 +1021,14 @@ export function evaluatePass(
         if (unmetDeps.length > 0) {
           failures.push(`prerequisite item(s) not passed: ${unmetDeps.join(', ')}`)
           nudgeHint ||= `Complete and confirm prerequisite item(s) (${unmetDeps.join(', ')}) before marking "${contract.itemId}" passed.`
+        }
+        break
+      }
+      case 'nav_action_executed': {
+        if (!ledger.hasExecutedNavAction(pred.itemId)) {
+          failures.push('no link/navigation click was executed for this navigation item')
+          nudgeHint ||=
+            'No link/navigation click was executed for this navigation item — click the target link(s) or use navigate before marking it passed.'
         }
         break
       }

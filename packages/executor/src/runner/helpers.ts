@@ -29,7 +29,7 @@ export async function safeObserve(
   page: Page,
   telemetry: ReturnType<typeof attachTelemetry>,
   vault?: SecretVault,
-  opts?: { detectEmptySections?: boolean; skipSettle?: boolean; expandRegion?: 'main' | 'sidebar' }
+  opts?: { detectEmptySections?: boolean; skipSettle?: boolean; expandRegion?: 'main' | 'sidebar' | 'header' | 'footer' }
 ): Promise<Observation> {
   try {
     return await observe(page, telemetry, vault, opts)

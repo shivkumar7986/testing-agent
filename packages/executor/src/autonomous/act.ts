@@ -218,7 +218,8 @@ async function executeAction(
       }
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 })
       await waitForNavigationInteractive(page)
-      return { stale: false, alreadySettled: true, summary: `Opened ${action.path}` }
+      const displayPath = action.path.trim() || '/'
+      return { stale: false, alreadySettled: true, summary: `Opened ${displayPath}` }
     }
 
     case 'wait': {
