@@ -228,6 +228,8 @@ export class RunMemory {
   private readonly passedStepIds = new Set<string>()
   private readonly failedStepIds = new Set<string>()
   private readonly unclearStepIds = new Set<string>()
+  private readonly internalStepIds = new Set<string>()
+  private lastStepUrl?: string
   private readonly stepOutcomes = new Map<
     string,
     {
@@ -236,6 +238,8 @@ export class RunMemory {
       isNavOrAuth: boolean
       url?: string
       isPageInspection?: boolean
+      isSubmitOrNav?: boolean
+      changedUrl?: boolean
     }
   >()
   private readonly zeroChangeAttempts = new Map<string, number>()
@@ -489,6 +493,34 @@ export class RunMemory {
     }
   }
 
+  // Returns the latest passing submit/navigation step for `item` that changed the URL without an active error.
+  private findCompletedNavOrSubmitStep(item: ChecklistItem): string | null {
+    const kind = inferItemKind(item)
+    if (kind !== 'form_submit' && kind !== 'navigation') return null
+    const activeErrorRe =
+      /website error:|unexpected sign-in\/auth dialog|\b(?:http\s*[45]\d\d|request failed|failed to submit|validation error)\b/i
+    for (let i = item.evidenceStepIds.length - 1; i >= 0; i--) {
+      const id = item.evidenceStepIds[i]
+      if (this.internalStepIds.has(id)) continue
+      const outcome = this.stepOutcomes.get(id)
+      if (!outcome) continue
+      if (
+        outcome.verdict === 'not_met' &&
+        (outcome.isNavOrAuth || (outcome.isSubmitOrNav && activeErrorRe.test(outcome.detail || '')))
+      ) {
+        return null
+      }
+      if (outcome.verdict !== 'met' || activeErrorRe.test(outcome.detail || '')) continue
+      if (outcome.changedUrl && outcome.isSubmitOrNav) {
+        return id
+      }
+      if (kind === 'form_submit' && this.submissionLedger.some((e) => e.stepId === id)) {
+        return id
+      }
+    }
+    return null
+  }
+
   /** Marks `stepId` as passing and clears any failed/unclear tags on it. */
   markStepPassed(stepId: string) {
     this.passedStepIds.add(stepId)
@@ -506,6 +538,9 @@ export class RunMemory {
     if (!item) return false
     const stepIdx = stepNumericIndex(opts.stepId)
 
+    if (opts.stepId && opts.internal) {
+      this.internalStepIds.add(opts.stepId)
+    }
     if (opts.stepId && !opts.internal && !item.evidenceStepIds.includes(opts.stepId)) {
       item.evidenceStepIds.push(opts.stepId)
     }
@@ -624,7 +659,12 @@ export class RunMemory {
       pageHealthy?: boolean
     }
   ) {
+    const isGuardrailSkipped =
+      actions.length === 0 && (opts?.rejectionNotes?.length ?? 0) > 0
     const isInternal = Boolean(opts?.internal)
+    if (isInternal || isGuardrailSkipped) {
+      this.internalStepIds.add(stepId)
+    }
     this.recordedStepCounter++
     this.pruneExpiredClickLocks()
     this.maxRecordedStepIdx = Math.max(this.maxRecordedStepIdx, stepNumericIndex(stepId))
@@ -695,6 +735,19 @@ export class RunMemory {
     const isNavOrAuth = Boolean(
       opts?.isNavOrAuthStep || actions.some((a) => a.type === 'navigate' || a.type === 'goBack')
     )
+    const isSubmitOrNav = Boolean(
+      isNavOrAuth ||
+        actions.some(
+          (a) =>
+            a.type === 'click' ||
+            (a.type === 'press' && 'key' in a && /^enter$/i.test(String(a.key ?? '')))
+        )
+    )
+    const prevUrl = this.lastStepUrl
+    const changedUrl = Boolean(prevUrl && url && prevUrl.split('#')[0] !== url.split('#')[0])
+    if (!isInternal && url) {
+      this.lastStepUrl = url
+    }
     const isPageInspection = Boolean(!isInternal && verdict === 'met' && actions.length > 0)
     this.stepOutcomes.set(stepId, {
       verdict,
@@ -702,6 +755,8 @@ export class RunMemory {
       isNavOrAuth,
       url,
       isPageInspection,
+      isSubmitOrNav,
+      changedUrl,
     })
 
     if (decision.checklistItemId) {
@@ -742,16 +797,25 @@ export class RunMemory {
             : verdict === 'met' && stateChanged && this.consecutiveStalls === 0
               ? Math.max(baseLimit * 2, 16)
               : baseLimit
+        const countedSteps = item.evidenceStepIds.filter((id) => !this.internalStepIds.has(id)).length
         if (
           item.status === 'in_progress' &&
-          item.evidenceStepIds.length >= limit &&
-          (verdict !== 'met' || item.evidenceStepIds.length > limit)
+          countedSteps >= limit &&
+          (verdict !== 'met' || countedSteps > limit)
         ) {
-          this.transition(item.id, 'blocked', {
-            stepId,
-            reason: `Exceeded max ${limit} steps for this item`,
-            force: true,
-          })
+          const completedStepId = this.findCompletedNavOrSubmitStep(item)
+          if (completedStepId) {
+            this.transition(item.id, 'passed', {
+              stepId: completedStepId,
+              reason: `Completed after confirmed ${inferItemKind(item) === 'form_submit' ? 'submission' : 'navigation'} on ${completedStepId}`,
+            })
+          } else {
+            this.transition(item.id, 'blocked', {
+              stepId,
+              reason: `Exceeded max ${limit} steps for this item`,
+              force: true,
+            })
+          }
         }
       }
     }

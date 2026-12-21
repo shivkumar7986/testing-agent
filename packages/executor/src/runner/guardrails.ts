@@ -802,6 +802,61 @@ export type PreActionGuardrailResult =
     currentUploadKey: string
   }
 
+const RESULTS_COUNT_SUFFIX_RE = /\(\s*\d[\d,]*\s*\)\s*$/
+const PAGINATION_LABEL_RE =
+  /^(?:next|prev(?:ious)?|first|last|\d+|page\s+\d+|next\s+page|prev(?:ious)?\s+page|load\s+more|show\s+more|»|«|›|‹)$/i
+const RESULTS_QUERY_PARAM_RE =
+  /[?&](?:page|pg|p|sort|order|filter|cat(?:egory)?|facet|tag|type|location|industry|sector|limit|offset)=/i
+
+// Detects results facet/category count links and pagination links that are not form-abandoning reloads.
+function isResultsFilterOrPaginationLink(
+  targetEl: Observation['elements'][number],
+  rawLinkTarget: string
+): boolean {
+  const name = (targetEl.name || '').trim()
+  if (RESULTS_COUNT_SUFFIX_RE.test(name) || PAGINATION_LABEL_RE.test(name)) {
+    return true
+  }
+  if (rawLinkTarget && RESULTS_QUERY_PARAM_RE.test(rawLinkTarget)) {
+    return true
+  }
+  return (
+    targetEl.region === 'sidebar' &&
+    /\b(filter|facet|category|sort|page)\b/i.test(`${targetEl.actionHint || ''} ${rawLinkTarget}`)
+  )
+}
+
+// Returns true only when a form field was edited on the current URL since the last navigation or submit.
+function hasEditedFormOnCurrentPage(
+  currentObs: Observation,
+  mutatedInTurn: boolean,
+  filledInTurnIds: ReadonlySet<string> | undefined,
+  state: RunnerLoopState
+): boolean {
+  if (mutatedInTurn || (filledInTurnIds?.size ?? 0) > 0) return true
+  const currentRoute = currentObs.url ? currentObs.url.split('#')[0] : currentObs.pathname
+  const steps = state.ledger.steps
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]
+    if (
+      step.actionType === 'navigate' ||
+      step.actionType === 'goBack' ||
+      step.pathnameChanged ||
+      step.role === 'submit_click'
+    ) {
+      return false
+    }
+    const stepPostRoute = step.postUrl ? step.postUrl.split('#')[0] : step.postView.pathname
+    if (step.postUrl && currentObs.url ? stepPostRoute !== currentRoute : step.postView.pathname !== currentObs.pathname) {
+      return false
+    }
+    if (step.actionType === 'fill' || step.actionType === 'select' || step.actionType === 'check') {
+      return true
+    }
+  }
+  return false
+}
+
 /** Runs all pre-action safety, rewrite, reload, upload-loop, navigation-loop, and already-tried guardrails. */
 export function applyPreActionGuardrails(opts: {
   action: AgentAction
@@ -1003,32 +1058,35 @@ export function applyPreActionGuardrails(opts: {
     return { blocked: true }
   }
 
-  // Mid-form reload guardrail: compare exact normalized pathname + non-dialog link identity
+  // Mid-form reload guardrail: only protect actively edited, unsubmitted multi-field forms on the current page
   if (
     action.type === 'click' &&
     targetEl &&
     targetEl.role === 'link' &&
     !targetEl.inDialog &&
     currentObs.forms.length > 0 &&
-    filledFormCount >= 2
+    filledFormCount >= 2 &&
+    hasEditedFormOnCurrentPage(currentObs, mutatedInTurn, filledInTurnIds, state)
   ) {
     const hintUrlMatch = (targetEl.actionHint || '').match(/https?:\/\/[^\s"'<>]+/i)
     const rawLinkTarget = targetEl.hrefPath || hintUrlMatch?.[0] || ''
-    const linkNormPath = rawLinkTarget
-      ? normalizeRoutePath(rawLinkTarget, currentObs.url)
-      : ''
-    const pointsToExactCurrentRoute = Boolean(
-      linkNormPath && currentBasePath && currentBasePath !== '/' && linkNormPath === currentBasePath
-    )
-    const looksLikeSelfRegNav =
-      /regist|sign[-_]?up|join/i.test(currentBasePath) &&
-      /\b(join(?:\s+as\s+pro)?|register\s+now|sign\s*up)\b/i.test(targetEl.name)
-    if (pointsToExactCurrentRoute || looksLikeSelfRegNav) {
-      const reasonMsg = `Blocked clicking link "${targetEl.name}" because it reloads ${currentBasePath} and wipes your filled form fields. Use the form's own Preview/Submit button inside [MAIN] (and fill any missing_required / empty_fields first).`
-      blockedReasons.push(`Blocked mid-form reload link "${targetEl.name}"`)
-      pendingNotes.push(reasonMsg)
-      barrierNote(actionIdx, `reload link "${targetEl.name}" was blocked`)
-      return { blocked: true }
+    if (!isResultsFilterOrPaginationLink(targetEl, rawLinkTarget)) {
+      const linkNormPath = rawLinkTarget
+        ? normalizeRoutePath(rawLinkTarget, currentObs.url)
+        : ''
+      const pointsToExactCurrentRoute = Boolean(
+        linkNormPath && currentBasePath && currentBasePath !== '/' && linkNormPath === currentBasePath
+      )
+      const looksLikeSelfRegNav =
+        /regist|sign[-_]?up|join/i.test(currentBasePath) &&
+        /\b(join(?:\s+as\s+pro)?|register\s+now|sign\s*up)\b/i.test(targetEl.name)
+      if (pointsToExactCurrentRoute || looksLikeSelfRegNav) {
+        const reasonMsg = `Blocked clicking link "${targetEl.name}" because it reloads ${currentBasePath} and wipes your filled form fields. Use the form's own Preview/Submit button inside [MAIN] (and fill any missing_required / empty_fields first).`
+        blockedReasons.push(`Blocked mid-form reload link "${targetEl.name}"`)
+        pendingNotes.push(reasonMsg)
+        barrierNote(actionIdx, `reload link "${targetEl.name}" was blocked`)
+        return { blocked: true }
+      }
     }
   }
 

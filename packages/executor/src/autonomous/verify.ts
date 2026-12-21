@@ -1041,6 +1041,8 @@ export async function verifyExpectation(
     !forcedServerError &&
     !pageError &&
     !detail.includes('already on page') &&
+    // Unexpected auth dialog opening is the failure itself, not ambiguous positive progress.
+    !/Unexpected sign-in\/auth dialog opened/i.test(detail) &&
     post.fingerprint !== pre.fingerprint &&
     post.telemetry.consoleErrors.length === 0 &&
     sameOriginFailedReqs.length === 0

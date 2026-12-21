@@ -131,6 +131,8 @@ export interface LedgerStepRecord {
   verdict: 'met' | 'not_met' | 'unclear'
   preView: ViewSnapshot
   postView: ViewSnapshot
+  preUrl?: string
+  postUrl?: string
   mutating2xx: boolean
   failedReq: boolean
   newSuccessFeedback: boolean
@@ -167,6 +169,9 @@ const FORWARD_CTA_RE =
 
 const NON_FORWARD_CTA_RE = /\b(edit|back|modify|cancel|close|previous|log\s*out|sign\s*out)\b/i
 
+const SEARCH_SUBMIT_LABEL_RE =
+  /^(?:search|find|go|lookup|filter|apply\s+filters?)(?:\s+(?:now|results?|jobs?|listings?|items?|products?|all))?$/i
+
 const PREVIEW_CLICK_RE = /\bpreview\b/i
 
 const LOGIN_LABEL_ONLY_RE = /\b(log\s*in|sign\s*in|login)\b/i
@@ -183,6 +188,19 @@ const POST_LOGIN_CONTENT_RE =
   /\b(profile|dashboard|my\s+account|account\s+(?:page|view|details|settings|overview)|logged[\s-]*in|post[\s-]*login)\b/i
 
 // --- Helpers ---
+
+function normalizeRouteKey(rawUrl?: string, fallbackPathname?: string): string {
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl)
+      const cleanPath = parsed.pathname.replace(/\/+$/, '') || '/'
+      return `${cleanPath}${parsed.search}`
+    } catch {
+      return rawUrl.split('#')[0] || fallbackPathname || ''
+    }
+  }
+  return (fallbackPathname || '').replace(/\/+$/, '') || ''
+}
 
 function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex')
@@ -516,6 +534,7 @@ export function classifyRole(input: {
   label?: string
   pressedEnter?: boolean
   isCloseTarget?: boolean
+  hasPriorFormFill?: boolean
   pre: Observation
   post: Observation
   preEditableCount?: number
@@ -552,13 +571,19 @@ export function classifyRole(input: {
     }
   }
 
-  const hasFormContext = pre.forms.length > 0 || (preEditableCount ?? 0) > 0
+  const hasSearchInput = pre.elements.some((e) => e.widget === 'search')
+  const hasFormContext = pre.forms.length > 0 || (preEditableCount ?? 0) > 0 || hasSearchInput
+  const isSearchSubmitClick =
+    actionType === 'click' &&
+    SEARCH_SUBMIT_LABEL_RE.test(cleanLabel) &&
+    !NON_FORWARD_CTA_RE.test(cleanLabel) &&
+    (hasFormContext || Boolean(input.hasPriorFormFill))
   const isForwardCtaClick =
     actionType === 'click' &&
     FORWARD_CTA_RE.test(cleanLabel) &&
     !NON_FORWARD_CTA_RE.test(cleanLabel) &&
     !(LOGIN_LABEL_ONLY_RE.test(cleanLabel) && !/\b(register|sign\s*up|submit)\b/i.test(cleanLabel))
-  if ((pressedEnter && hasFormContext) || isForwardCtaClick) {
+  if ((pressedEnter && hasFormContext) || isForwardCtaClick || isSearchSubmitClick) {
     return 'submit_click'
   }
 
@@ -642,6 +667,8 @@ export class EvidenceLedger {
   private readonly confirmedSubmitStepIds = new Set<string>()
   private readonly navActionCountByItem = new Map<string, number>()
   private authSessionEstablished = false
+  private initialPathname?: string
+  private initialRoute?: string
 
   constructor(opts?: { mode?: ProofGateMode; preAuthenticated?: boolean }) {
     this.mode = opts?.mode ?? (process.env.PROOF_GATE_MODE === 'shadow' ? 'shadow' : 'enforce')
@@ -656,6 +683,8 @@ export class EvidenceLedger {
     this.collectEnteredValues(obs, enteredValues)
     const snap = classifyView(obs, this.enteredValues)
     this.latestView = snap
+    this.initialPathname = snap.pathname
+    this.initialRoute = normalizeRouteKey(obs.url, snap.pathname)
     if (this.preAuthenticated || (snap.logoutPresent && !snap.unauthTrigger)) {
       this.authSessionEstablished = true
     }
@@ -693,11 +722,15 @@ export class EvidenceLedger {
     this.collectEnteredValues(input.pre, input.enteredValues ?? [])
     const preView =
       input.preView ?? classifyView(input.pre, this.enteredValues)
+    const hasPriorFormFill = this.steps.some(
+      (s) => s.actionType === 'fill' || s.actionType === 'select' || s.actionType === 'check'
+    )
     const role = classifyRole({
       actionType: input.actionType,
       label: input.label,
       pressedEnter: input.pressedEnter,
       isCloseTarget: input.isCloseTarget,
+      hasPriorFormFill,
       pre: input.pre,
       post: input.post,
       preEditableCount: preView.editableCount,
@@ -747,6 +780,9 @@ export class EvidenceLedger {
         isSameOriginFailedRequest(r, baseOriginNorm)
       )
 
+    const preRoute = normalizeRouteKey(input.pre.url, input.pre.pathname)
+    const postRoute = normalizeRouteKey(input.post.url, input.post.pathname)
+    const routeChanged = Boolean(preRoute && postRoute && preRoute !== postRoute)
     const pathnameChanged = input.post.pathname !== input.pre.pathname
     // Only click, navigate, and goBack count as navigation evidence — never scroll or listMore alone.
     const didNavigateOrClick =
@@ -798,7 +834,7 @@ export class EvidenceLedger {
         danger.length === 0 &&
         !failedReq &&
         input.verdict !== 'not_met' &&
-        (mutating2xx || pathnameChanged || newSuccessFeedback)
+        (mutating2xx || pathnameChanged || routeChanged || newSuccessFeedback)
       if (confirmedNonPreviewSubmit) {
         this.latches.delete('submit')
         this.confirmedSubmitStepIds.add(input.stepId)
@@ -823,6 +859,8 @@ export class EvidenceLedger {
       verdict: input.verdict,
       preView,
       postView,
+      ...(input.pre.url ? { preUrl: input.pre.url } : {}),
+      ...(input.post.url ? { postUrl: input.post.url } : {}),
       mutating2xx,
       failedReq,
       newSuccessFeedback,
@@ -873,10 +911,41 @@ export class EvidenceLedger {
     return this.authSessionEstablished || Boolean(this.latestView?.logoutPresent)
   }
 
-  /** Returns true if a click, navigate, or goBack succeeded for `itemId` (or unattributed route change). */
+  /** Returns true if a click, navigate, or goBack succeeded for `itemId`, an unattributed route change, or a prior met nav to the same destination. */
   hasExecutedNavAction(itemId: string): boolean {
     if ((this.navActionCountByItem.get(itemId) ?? 0) > 0) return true
-    return this.steps.some((s) => s.didNavigateOrClick && s.pathnameChanged && !s.checklistItemId)
+    if (this.steps.some((s) => s.didNavigateOrClick && s.pathnameChanged && !s.checklistItemId)) {
+      return true
+    }
+    const basePathname = this.initialPathname ?? this.steps[0]?.preView.pathname ?? ''
+    const baseRoute =
+      this.initialRoute ??
+      normalizeRouteKey(this.steps[0]?.preUrl, basePathname)
+    const itemVerifiedPaths = new Set<string>()
+    const itemVerifiedRoutes = new Set<string>()
+    for (const step of this.steps) {
+      if (step.checklistItemId !== itemId || step.verdict !== 'met') continue
+      const destPath = step.postView.pathname
+      const destRoute = normalizeRouteKey(step.postUrl, destPath)
+      if (destPath && destPath !== basePathname) {
+        itemVerifiedPaths.add(destPath)
+      }
+      if (destRoute && destRoute !== baseRoute) {
+        itemVerifiedRoutes.add(destRoute)
+      }
+    }
+    if (itemVerifiedPaths.size === 0 && itemVerifiedRoutes.size === 0) return false
+    return this.steps.some((step) => {
+      if (!step.didNavigateOrClick || step.verdict !== 'met') return false
+      const stepPreRoute = normalizeRouteKey(step.preUrl, step.preView.pathname)
+      const stepPostRoute = normalizeRouteKey(step.postUrl, step.postView.pathname)
+      const movedRoute = Boolean(stepPreRoute && stepPostRoute && stepPreRoute !== stepPostRoute)
+      if (!step.pathnameChanged && !movedRoute) return false
+      return (
+        itemVerifiedRoutes.has(stepPostRoute) ||
+        (step.pathnameChanged && itemVerifiedPaths.has(step.postView.pathname))
+      )
+    })
   }
 }
 
