@@ -1,17 +1,13 @@
 'use client'
 
+// Executive verdict card with semantic left accent, optional next step, and print action.
+// Main entry point: VerdictBanner.
 import React from 'react'
-import {
-  AlertTriangle,
-  CheckCircle2,
-  PauseCircle,
-  Printer,
-  ShieldAlert,
-  XCircle,
-} from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { Printer } from 'lucide-react'
 import type { ReportVerdict } from '@/lib/reportModel'
 import { cn } from '@/lib/utils'
+
+// --- Types & Constants ---
 
 interface VerdictBannerProps {
   verdict: ReportVerdict
@@ -19,124 +15,116 @@ interface VerdictBannerProps {
   headline: string
   summary: string
   websiteName?: string
+  nextStep?: string | null
   showPrintButton?: boolean
 }
 
-const VERDICT_STYLES: Record<
+const VERDICT_ACCENTS: Record<
   ReportVerdict,
-  {
-    badgeCls: string
-    borderCls: string
-    iconCls: string
-    Icon: React.ComponentType<{ className?: string }>
-  }
+  { borderCls: string; dotCls: string; labelCls: string }
 > = {
   passed: {
-    badgeCls:
-      'border-emerald-700/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
-    borderCls: 'border-emerald-500/25',
-    iconCls: 'text-emerald-600 dark:text-emerald-400',
-    Icon: CheckCircle2,
+    borderCls: 'border-l-emerald-500',
+    dotCls: 'bg-emerald-500',
+    labelCls: 'text-emerald-700 dark:text-emerald-400',
   },
   passed_with_issues: {
-    badgeCls:
-      'border-amber-700/20 bg-amber-500/10 text-amber-800 dark:text-amber-300',
-    borderCls: 'border-amber-500/30',
-    iconCls: 'text-amber-600 dark:text-amber-400',
-    Icon: AlertTriangle,
+    borderCls: 'border-l-amber-500',
+    dotCls: 'bg-amber-500',
+    labelCls: 'text-amber-700 dark:text-amber-400',
   },
   partial: {
-    badgeCls:
-      'border-amber-700/20 bg-amber-500/10 text-amber-800 dark:text-amber-300',
-    borderCls: 'border-amber-500/30',
-    iconCls: 'text-amber-600 dark:text-amber-400',
-    Icon: PauseCircle,
+    borderCls: 'border-l-amber-500',
+    dotCls: 'bg-amber-500',
+    labelCls: 'text-amber-700 dark:text-amber-400',
   },
   blocked: {
-    badgeCls:
-      'border-amber-700/20 bg-amber-500/10 text-amber-800 dark:text-amber-300',
-    borderCls: 'border-amber-500/30',
-    iconCls: 'text-amber-600 dark:text-amber-400',
-    Icon: ShieldAlert,
+    borderCls: 'border-l-amber-500',
+    dotCls: 'bg-amber-500',
+    labelCls: 'text-amber-700 dark:text-amber-400',
   },
   failed: {
-    badgeCls: 'border-rose-700/20 bg-rose-500/10 text-rose-700 dark:text-rose-300',
-    borderCls: 'border-rose-500/30',
-    iconCls: 'text-rose-600 dark:text-rose-400',
-    Icon: XCircle,
+    borderCls: 'border-l-rose-600 dark:border-l-rose-500',
+    dotCls: 'bg-rose-600 dark:bg-rose-500',
+    labelCls: 'text-rose-700 dark:text-rose-400',
   },
   stopped: {
-    badgeCls:
-      'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)]',
-    borderCls: 'border-[var(--border)]',
-    iconCls: 'text-[var(--text-muted)]',
-    Icon: PauseCircle,
+    borderCls: 'border-l-[var(--border-hover)]',
+    dotCls: 'bg-[var(--text-muted)]',
+    labelCls: 'text-[var(--text-muted)]',
   },
   error: {
-    badgeCls: 'border-rose-700/20 bg-rose-500/10 text-rose-700 dark:text-rose-300',
-    borderCls: 'border-rose-500/30',
-    iconCls: 'text-rose-600 dark:text-rose-400',
-    Icon: XCircle,
+    borderCls: 'border-l-rose-600 dark:border-l-rose-500',
+    dotCls: 'bg-rose-600 dark:bg-rose-500',
+    labelCls: 'text-rose-700 dark:text-rose-400',
   },
 }
 
+// --- Component ---
+
+// Renders the top-of-summary executive verdict card with optional next step and print action.
 export function VerdictBanner({
   verdict,
   label,
   headline,
   summary,
   websiteName,
+  nextStep,
   showPrintButton = true,
 }: VerdictBannerProps) {
-  const cfg = VERDICT_STYLES[verdict] || VERDICT_STYLES.partial
-  const { Icon } = cfg
+  const accent = VERDICT_ACCENTS[verdict] || VERDICT_ACCENTS.partial
+  const cleanNextStep = nextStep?.trim() || ''
 
   return (
     <section
+      aria-label="Run verdict"
       className={cn(
-        'rounded-xl border bg-[var(--surface)] p-5 sm:p-6 space-y-3',
-        cfg.borderCls
+        'rounded-xl border border-[var(--border)] border-l-[3px] bg-[var(--surface)] overflow-hidden print-avoid-break',
+        accent.borderCls
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-semibold',
-              cfg.badgeCls
-            )}
-          >
-            <Icon className={cn('h-3.5 w-3.5 shrink-0', cfg.iconCls)} />
-            {label}
-          </span>
-          {websiteName && (
-            <span className="text-[12px] text-[var(--text-muted)]">
-              {websiteName}
+      <div className="p-5 sm:p-6 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-[12px]">
+            <span className="inline-flex items-center gap-2 font-medium">
+              <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', accent.dotCls)} />
+              <span className={accent.labelCls}>{label}</span>
             </span>
+            {websiteName && (
+              <>
+                <span className="text-[var(--text-muted)]/60">·</span>
+                <span className="text-[var(--text-muted)]">{websiteName}</span>
+              </>
+            )}
+          </div>
+
+          {showPrintButton && typeof window !== 'undefined' && (
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-elevated)] hover:border-[var(--border-hover)] text-[12px] font-medium text-[var(--text)] transition-colors cursor-pointer no-print"
+            >
+              <Printer className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>Save as PDF</span>
+            </button>
           )}
         </div>
 
-        {showPrintButton && typeof window !== 'undefined' && (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => window.print()}
-            className="gap-1.5 no-print"
-          >
-            <Printer className="h-3.5 w-3.5" />
-            Save as PDF
-          </Button>
+        <h2 className="text-[18px] sm:text-[19px] font-semibold tracking-tight text-[var(--text)] leading-snug">
+          {headline}
+        </h2>
+
+        <p className="max-w-3xl text-[13.5px] leading-relaxed text-[var(--text-muted)]">
+          {summary}
+        </p>
+
+        {cleanNextStep && (
+          <p className="pt-0.5 text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+            <span className="font-semibold text-[var(--text)]">Next step: </span>
+            {cleanNextStep}
+          </p>
         )}
       </div>
-
-      <h2 className="text-[19px] sm:text-[21px] font-semibold tracking-tight text-[var(--text)] leading-snug">
-        {headline}
-      </h2>
-
-      <p className="max-w-3xl text-[13.5px] sm:text-[14px] leading-6 text-[var(--text-muted)]">
-        {summary}
-      </p>
     </section>
   )
 }

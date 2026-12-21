@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import type { TaskDraftFromIssue } from '@testing-agent/shared'
 import { DEFAULT_THEME_PRESET, type ThemePresetId } from '@/lib/themes'
 
 type Theme = 'light' | 'dark'
@@ -15,6 +16,8 @@ export interface FormDrawerData {
   member?: any
   task?: any
   taskId?: string
+  initialDraft?: TaskDraftFromIssue | null
+  onSuccess?: () => void
   [key: string]: any
 }
 

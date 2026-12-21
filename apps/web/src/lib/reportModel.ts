@@ -1,7 +1,13 @@
-import type { RunOverviewSummary } from '@testing-agent/shared'
-import type { Run, StepLog } from '@/mocks/data/runs.mock'
+import type {
+  FindingLifecycleTag,
+  IssueDeltaSummary,
+  RunOverviewSummary,
+} from '@testing-agent/shared'
+import type { FindingTrackedIssueMeta, Run, StepLog } from '@/mocks/data/runs.mock'
 import { isValidationCheckLog, summarizeValidationCoverage } from '@/components/domain/ValidationCoverageCard'
 import { getApiBaseUrl } from '@/lib/apiBase'
+
+export type { FindingTrackedIssueMeta }
 
 export type ReportVerdict =
   | 'passed'
@@ -20,6 +26,9 @@ export type FindingLike = {
   title: string
   detail: string
   evidence?: string | null
+  trackedIssueId?: string | null
+  lifecycleTag?: FindingLifecycleTag | null
+  trackedIssue?: FindingTrackedIssueMeta | null
 }
 
 export interface HumanizedStep {
@@ -40,6 +49,7 @@ export interface HumanizedStep {
     expectText?: string | null
     resultDetail: string
     errorMessage?: string
+    verdict?: string
     preUrl?: string
     postUrl?: string
     blockedReasons: string[]
@@ -86,6 +96,9 @@ export interface IssueView {
   screenshotUrl: string | null
   jumpLogId?: string
   occurrenceCount: number
+  trackedIssueId?: string | null
+  lifecycleTag?: FindingLifecycleTag | null
+  trackedIssue?: FindingTrackedIssueMeta | null
   technical: {
     rawTitle: string
     rawDetail: string
@@ -137,6 +150,7 @@ export interface ReportModel {
   notTested: NotTestedItemView[]
   nextSteps: string[]
   timeline: HumanizedStep[]
+  issueDelta?: IssueDeltaSummary
 }
 
 const SENSITIVE_LABEL_RE = /pass|pwd|otp|code|token|secret|cvv|card/i
@@ -180,6 +194,48 @@ function stepNumberFromId(stepId?: string | null): number | null {
   if (!stepId) return null
   const m = stepId.match(/step_0*(\d+)/i)
   return m ? Number(m[1]) : null
+}
+
+// Cleans URL-encoded quote noise (e.g. "/%22imagess%22" -> "/imagess") for readable display text.
+function sanitizeDisplayPath(rawPath: string): string {
+  return rawPath
+    .replace(/%22|%27/gi, '')
+    .replace(/%20/gi, ' ')
+    .replace(/\/{2,}/g, '/')
+    .trim()
+}
+
+// Extracts a concise human action label when raw Playwright timeout/locator dumps leak into step titles.
+function sanitizePlaywrightActionNoise(text: string): string {
+  const withoutCallLog = text
+    .replace(/\bCall log:[\s\S]*$/i, '')
+    .replace(/={3,}\s*logs\s*={3,}[\s\S]*$/i, '')
+    .trim()
+
+  const actionCheckTimeout = withoutCallLog.match(
+    /^Action\s+check\s+failed:\s*(?:locator|page)\.([a-zA-Z]+)\s*:\s*Timeout\b/i
+  )
+  if (actionCheckTimeout) {
+    const verb = actionCheckTimeout[1].toLowerCase()
+    return `Timed out waiting to ${verb} target element`
+  }
+
+  const directLocatorTimeout = withoutCallLog.match(
+    /^(?:locator|page)\.([a-zA-Z]+)\s*:\s*Timeout\b/i
+  )
+  if (directLocatorTimeout) {
+    const verb = directLocatorTimeout[1].toLowerCase()
+    return `Timed out waiting to ${verb} target element`
+  }
+
+  // Strip trailing Playwright stack/timeout clauses while keeping any readable leading action phrase
+  const stripped = withoutCallLog
+    .replace(/^(?:Action\s+check\s+failed:\s*)/i, '')
+    .replace(/\s*[:—-]\s*(?:locator|page)\.[a-zA-Z]+:[\s\S]*$/i, '')
+    .replace(/\s*Timeout\s+\d+ms\s+exceeded[\s\S]*$/i, ' (timed out)')
+    .trim()
+
+  return stripped || 'Browser action failed'
 }
 
 function cleanStepTitle(raw?: string): string {
@@ -264,8 +320,8 @@ function humanizeSingleAction(rawAction: string): { summary: string; nonSensitiv
       .trim()
     const nonSensitiveValue =
       rawVal &&
-      !isSensitiveLabel(label) &&
-      !SENSITIVE_VALUE_PLACEHOLDER_RE.test(rawVal)
+        !isSensitiveLabel(label) &&
+        !SENSITIVE_VALUE_PLACEHOLDER_RE.test(rawVal)
         ? rawVal
         : undefined
     return {
@@ -320,10 +376,10 @@ function humanizeSingleAction(rawAction: string): { summary: string; nonSensitiv
   if (openMatch) {
     const target = openMatch[1].trim()
     if (/^upload dialog via/i.test(action)) {
-      return { summary: `Opened upload dialog via ${target}` }
+      return { summary: `Opened upload dialog via ${sanitizeDisplayPath(target)}` }
     }
-    const path = extractPathname(target, target)
-    return { summary: `Opened the ${path} page` }
+    const path = sanitizeDisplayPath(extractPathname(target, target))
+    return { summary: `Opened the ${path || '/'} page` }
   }
 
   const backMatch = action.match(/^(?:Navigated back to|goBack)\s*(.*)$/i)
@@ -385,7 +441,10 @@ function humanizeSingleAction(rawAction: string): { summary: string; nonSensitiv
     return { summary: `Scanned additional ${listMatch[1]} controls on the page` }
   }
 
-  return { summary: redactSensitiveText(action) }
+  const cleanedFallback = sanitizeDisplayPath(
+    sanitizePlaywrightActionNoise(redactSensitiveText(action))
+  )
+  return { summary: truncateWords(cleanedFallback, 120) }
 }
 
 /**
@@ -409,14 +468,14 @@ export function humanizeStep(
 
   const internal = Boolean(
     req.internal === true ||
-      (typeof log.status === 'string' &&
-        log.status === 'skipped' &&
-        rawActions.length === 0 &&
-        !isValidationCheckLog(log)) ||
-      (/\b(internal|self-correction|re-evaluating|finish review|completed test checklist)\b/i.test(
-        rawActionTitle
-      ) &&
-        rawActions.length === 0)
+    (typeof log.status === 'string' &&
+      log.status === 'skipped' &&
+      rawActions.length === 0 &&
+      !isValidationCheckLog(log)) ||
+    (/\b(internal|self-correction|re-evaluating|finish review|completed test checklist)\b/i.test(
+      rawActionTitle
+    ) &&
+      rawActions.length === 0)
   )
 
   const redactedActions = rawActions.map((a) => redactSensitiveText(a))
@@ -446,17 +505,16 @@ export function humanizeStep(
     }
   }
 
-  let summary = parts.join(' and ') || redactSensitiveText(rawActionTitle)
+  let summary = parts.join(' and ') || sanitizeDisplayPath(sanitizePlaywrightActionNoise(redactSensitiveText(rawActionTitle)))
   if (internal) {
     summary = rawActionTitle
-      ? `Self-correction: ${redactSensitiveText(rawActionTitle)}`
+      ? `Self-correction: ${truncateWords(sanitizeDisplayPath(sanitizePlaywrightActionNoise(redactSensitiveText(rawActionTitle))), 110)}`
       : 'Adjusted test plan before next action'
   }
 
-  const pagePath = extractPathname(
-    req.postUrl || req.preUrl,
-    opts?.fallbackPath || '/'
-  )
+  const pagePath = sanitizeDisplayPath(
+    extractPathname(req.postUrl || req.preUrl, opts?.fallbackPath || '/')
+  ) || '/'
 
   const rawDetail =
     resp.detail ||
@@ -466,6 +524,11 @@ export function humanizeStep(
       : '') ||
     (resp as any).verifiedSummary ||
     (log.status === 'failed' ? 'Expected outcome was not confirmed.' : 'Step completed.')
+
+  const verdictText =
+    typeof resp.verdict === 'string' && resp.verdict.trim()
+      ? redactSensitiveText(resp.verdict.trim())
+      : undefined
 
   return {
     logId: log.id,
@@ -488,6 +551,7 @@ export function humanizeStep(
         'Page updated'
       ),
       errorMessage: log.errorMessage ? redactSensitiveText(log.errorMessage) : undefined,
+      verdict: verdictText,
       preUrl: req.preUrl,
       postUrl: req.postUrl,
       blockedReasons: Array.isArray(req.blockedReasons)
@@ -522,6 +586,46 @@ function normalizeFindingGroupKey(title: string, pagePath: string): string {
   return `${normTitle}::${pagePath}`
 }
 
+// Lifecycle priority when multiple findings collapse into one grouped issue card
+const LIFECYCLE_RANK: Record<FindingLifecycleTag, number> = {
+  regressed: 0,
+  new: 1,
+  recurring: 2,
+}
+
+// Extracts cross-run tracking metadata from a finding without inventing values when absent.
+function extractFindingTrackingMeta(finding: FindingLike): {
+  trackedIssueId: string | null
+  lifecycleTag: FindingLifecycleTag | null
+  trackedIssue: FindingTrackedIssueMeta | null
+} {
+  const trackedIssue = finding.trackedIssue ?? null
+  const trackedIssueId = finding.trackedIssueId ?? trackedIssue?.id ?? null
+  const lifecycleTag = finding.lifecycleTag ?? null
+  return { trackedIssueId, lifecycleTag, trackedIssue }
+}
+
+// Preserves the highest-signal tracked issue metadata when duplicate findings are grouped.
+function mergeGroupedFindingTracking(base: FindingLike, incoming: FindingLike): FindingLike {
+  const nextTrackedIssueId = base.trackedIssueId ?? incoming.trackedIssueId ?? null
+  const nextTrackedIssue = base.trackedIssue ?? incoming.trackedIssue ?? null
+
+  let nextLifecycleTag = base.lifecycleTag ?? incoming.lifecycleTag ?? null
+  if (base.lifecycleTag && incoming.lifecycleTag) {
+    nextLifecycleTag =
+      LIFECYCLE_RANK[incoming.lifecycleTag] < LIFECYCLE_RANK[base.lifecycleTag]
+        ? incoming.lifecycleTag
+        : base.lifecycleTag
+  }
+
+  return {
+    ...base,
+    trackedIssueId: nextTrackedIssueId,
+    lifecycleTag: nextLifecycleTag,
+    trackedIssue: nextTrackedIssue,
+  }
+}
+
 function formatFindingToIssue(
   f: FindingLike,
   code: string,
@@ -540,6 +644,7 @@ function formatFindingToIssue(
         ? 'Initial load'
         : f.stepId || 'During run'
   const screenshotUrl = resolveStepScreenshotUrl(matchedLog ?? null)
+  const trackingMeta = extractFindingTrackingMeta(f)
 
   const cleanTitleRaw = redactSensitiveText(f.title)
   const cleanDetailRaw = redactSensitiveText(f.detail)
@@ -560,6 +665,7 @@ function formatFindingToIssue(
       screenshotUrl,
       jumpLogId: matchedLog?.id,
       occurrenceCount,
+      ...trackingMeta,
       technical: {
         rawTitle: cleanTitleRaw,
         rawDetail: cleanDetailRaw,
@@ -585,6 +691,7 @@ function formatFindingToIssue(
       screenshotUrl,
       jumpLogId: matchedLog?.id,
       occurrenceCount,
+      ...trackingMeta,
       technical: {
         rawTitle: cleanTitleRaw,
         rawDetail: cleanDetailRaw,
@@ -618,6 +725,7 @@ function formatFindingToIssue(
       screenshotUrl,
       jumpLogId: matchedLog?.id,
       occurrenceCount,
+      ...trackingMeta,
       technical: {
         rawTitle: cleanTitleRaw,
         rawDetail: cleanDetailRaw,
@@ -641,6 +749,7 @@ function formatFindingToIssue(
     screenshotUrl,
     jumpLogId: matchedLog?.id,
     occurrenceCount,
+    ...trackingMeta,
     technical: {
       rawTitle: cleanTitleRaw,
       rawDetail: cleanDetailRaw,
@@ -648,6 +757,31 @@ function formatFindingToIssue(
       stepId: f.stepId,
     },
   }
+}
+
+// Maps raw scripted or autonomous status strings into a normalized TestedItemView status.
+function normalizeTestedStatus(rawStatus?: string | null): TestedItemView['status'] {
+  const value = (rawStatus || '').trim().toLowerCase()
+  if (value === 'passed' || value === 'pass' || value === 'ok') return 'passed'
+  if (value === 'failed' || value === 'fail' || value === 'error') return 'failed'
+  if (value === 'blocked') return 'blocked'
+  if (value === 'skipped' || value === 'cancelled') return 'skipped'
+  if (value === 'in_progress' || value === 'running') return 'in_progress'
+  return 'pending'
+}
+
+interface RawScriptedCaseResult {
+  id?: string
+  caseId?: string
+  title?: string
+  name?: string
+  caseTitle?: string
+  area?: string
+  status?: string
+  note?: string
+  summary?: string
+  errorMessage?: string
+  durationMs?: number
 }
 
 function isOptionalSafeValidationItem(item: {
@@ -682,6 +816,7 @@ export function buildReportModel(params: {
   for (const log of stepLogs) {
     const aid = extractAutoStepId(log)
     if (aid) stepByAutoId.set(aid, log)
+    if (log.stepId && !stepByAutoId.has(log.stepId)) stepByAutoId.set(log.stepId, log)
     if (!isValidationCheckLog(log)) {
       primaryLogs.push(log)
     }
@@ -721,6 +856,7 @@ export function buildReportModel(params: {
       const existing = grouped.get(gKey)
       if (existing) {
         existing.count += 1
+        existing.first = mergeGroupedFindingTracking(existing.first, f)
       } else {
         grouped.set(gKey, { first: f, count: 1, pagePath: pPath })
       }
@@ -769,6 +905,9 @@ export function buildReportModel(params: {
   const buildItemSteps = (logsForItem: StepLog[]): HumanizedStep[] =>
     logsForItem.map((l) => humanizedByLogId.get(l.id) || humanizeStep(l, { fallbackPath }))
 
+  const runStatus = String(run.status || '').toLowerCase()
+  const isRunActive = runStatus === 'running' || runStatus === 'queued'
+
   scopeItems.forEach((item, idx) => {
     const evIds = new Set(item.evidenceStepIds || [])
     const matchedLogs = primaryLogs.filter((l) => {
@@ -790,16 +929,19 @@ export function buildReportModel(params: {
       (f) => f.severity === 'critical' || f.severity === 'major'
     ).length
 
-    const status = (
+    const rawStatus = (
       item.status === 'passed' ||
-      item.status === 'failed' ||
-      item.status === 'blocked' ||
-      item.status === 'skipped' ||
-      item.status === 'pending' ||
-      item.status === 'in_progress'
+        item.status === 'failed' ||
+        item.status === 'blocked' ||
+        item.status === 'skipped' ||
+        item.status === 'pending' ||
+        item.status === 'in_progress'
         ? item.status
         : 'pending'
     ) as TestedItemView['status']
+    // Finalize stale in_progress items for finished runs so the UI renders Blocked instead of Testing
+    const status: TestedItemView['status'] =
+      rawStatus === 'in_progress' && !isRunActive ? 'blocked' : rawStatus
 
     const cleanNote = item.note ? redactSensitiveText(item.note) : undefined
     const failedStep = steps.find((s) => s.status === 'failed')
@@ -818,7 +960,10 @@ export function buildReportModel(params: {
           ? cleanNote
           : failedStep?.technical.resultDetail || 'Failed during execution.'
     } else if (status === 'blocked') {
-      plainResult = cleanNote || 'Could not be tested because a prerequisite or prompt blocked progress.'
+      plainResult =
+        rawStatus === 'in_progress'
+          ? cleanNote || 'Run ended before this check finished.'
+          : cleanNote || 'Could not be tested because a prerequisite or prompt blocked progress.'
     } else if (status === 'skipped') {
       plainResult = cleanNote || 'Could not be tested during this run.'
     } else if (status === 'in_progress') {
@@ -857,37 +1002,160 @@ export function buildReportModel(params: {
     })
   })
 
-  if (scopeItems.length === 0 && primaryLogs.length > 0) {
-    const steps = buildItemSteps(primaryLogs)
-    const visibleSteps = steps.filter((s) => !s.internal)
-    const hasFail = steps.some((s) => s.status === 'failed')
-    tested.push({
-      id: 'tc-default',
-      code: 'C1',
-      title: run.goal || run.taskTitle || 'End-to-end test flow',
-      area: 'autonomous',
-      kind: 'other',
-      risk: 'safe',
-      status: hasFail ? 'failed' : run.status === 'cancelled' ? 'skipped' : 'passed',
-      plainResult: hasFail
-        ? steps.find((s) => s.status === 'failed')?.technical.resultDetail || 'A step failed during execution.'
-        : `Completed in ${visibleSteps.length} ${visibleSteps.length === 1 ? 'step' : 'steps'}.`,
-      durationMs: primaryLogs.reduce((sum, l) => sum + (l.durationMs || 0), 0),
-      steps,
-      visibleStepsCount: visibleSteps.length,
-      internalStepsCount: steps.length - visibleSteps.length,
-      screenshots: steps
-        .filter((s) => s.screenshotUrl)
-        .map((s) => ({
-          logId: s.logId,
-          stepNumber: s.stepNumber || 0,
-          caption: s.summary,
-          url: s.pagePath,
-          shotUrl: s.screenshotUrl!,
-        })),
-      issueCount: issues.length,
-      findings: sortedFindings,
+  // Support scripted runs carrying caseResults (or multi-case step logs) when testScope.items is absent
+  const rawCaseResults = Array.isArray((run as any).caseResults)
+    ? ((run as any).caseResults as RawScriptedCaseResult[])
+    : []
+
+  if (scopeItems.length === 0 && rawCaseResults.length > 0) {
+    rawCaseResults.forEach((caseItem, idx) => {
+      const caseKey = caseItem.caseId || caseItem.id || `case-${idx + 1}`
+      const caseTitle =
+        (caseItem.title || caseItem.caseTitle || caseItem.name || '').trim() ||
+        `Test case ${idx + 1}`
+      const matchedLogs = primaryLogs.filter(
+        (l) =>
+          (caseItem.caseId && l.caseId === caseItem.caseId) ||
+          (caseItem.id && l.caseId === caseItem.id) ||
+          (caseTitle && l.caseTitle === caseTitle)
+      )
+      const steps = buildItemSteps(matchedLogs)
+      const visibleSteps = steps.filter((s) => !s.internal)
+      const internalSteps = steps.filter((s) => s.internal)
+      const status = normalizeTestedStatus(caseItem.status)
+      const rawNote = caseItem.note || caseItem.summary || caseItem.errorMessage || ''
+      const cleanNote = rawNote ? redactSensitiveText(rawNote) : undefined
+      const failedStep = steps.find((s) => s.status === 'failed')
+
+      const plainResult =
+        cleanNote ||
+        (status === 'passed'
+          ? visibleSteps.length > 0
+            ? `Verified cleanly in ${visibleSteps.length} ${visibleSteps.length === 1 ? 'step' : 'steps'}.`
+            : 'Verified cleanly.'
+          : status === 'failed'
+            ? failedStep?.technical.resultDetail || 'Failed during execution.'
+            : status === 'blocked'
+              ? 'Could not be tested because a prerequisite blocked progress.'
+              : 'Could not be tested during this run.')
+
+      const stepAutoIds = new Set(steps.map((s) => s.autoStepId).filter(Boolean) as string[])
+      const itemFindings = sortedFindings.filter((f) => f.stepId && stepAutoIds.has(f.stepId))
+
+      tested.push({
+        id: caseKey,
+        code: `C${idx + 1}`,
+        title: caseTitle,
+        area: caseItem.area || 'scripted',
+        kind: 'scripted',
+        risk: 'safe',
+        status,
+        plainResult,
+        note: cleanNote,
+        durationMs:
+          typeof caseItem.durationMs === 'number'
+            ? caseItem.durationMs
+            : matchedLogs.reduce((sum, l) => sum + (l.durationMs || 0), 0),
+        steps,
+        visibleStepsCount: visibleSteps.length,
+        internalStepsCount: internalSteps.length,
+        screenshots: steps
+          .filter((s) => s.screenshotUrl)
+          .map((s) => ({
+            logId: s.logId,
+            stepNumber: s.stepNumber || 0,
+            caption: s.summary,
+            url: s.pagePath,
+            shotUrl: s.screenshotUrl!,
+          })),
+        issueCount: itemFindings.filter(
+          (f) => f.severity === 'critical' || f.severity === 'major'
+        ).length,
+        findings: itemFindings,
+      })
     })
+  } else if (scopeItems.length === 0 && primaryLogs.length > 0) {
+    // Group multi-case scripted logs when distinct case titles exist without a testScope
+    const caseGroups = new Map<string, { title: string; logs: StepLog[] }>()
+    for (const log of primaryLogs) {
+      const title = (log.caseTitle || '').trim()
+      const key = log.caseId && log.caseId !== '00000000-0000-4000-8000-000000000001'
+        ? log.caseId
+        : title
+      if (!key || !title) continue
+      const existing = caseGroups.get(key)
+      if (existing) existing.logs.push(log)
+      else caseGroups.set(key, { title, logs: [log] })
+    }
+
+    if (caseGroups.size > 1) {
+      let idx = 0
+      caseGroups.forEach((group, key) => {
+        idx += 1
+        const steps = buildItemSteps(group.logs)
+        const visibleSteps = steps.filter((s) => !s.internal)
+        const failedStep = steps.find((s) => s.status === 'failed')
+        const hasFail = Boolean(failedStep)
+        tested.push({
+          id: key,
+          code: `C${idx}`,
+          title: group.title,
+          area: 'scripted',
+          kind: 'scripted',
+          risk: 'safe',
+          status: hasFail ? 'failed' : run.status === 'cancelled' ? 'skipped' : 'passed',
+          plainResult: hasFail
+            ? failedStep?.technical.resultDetail || 'A step failed during execution.'
+            : `Completed in ${visibleSteps.length} ${visibleSteps.length === 1 ? 'step' : 'steps'}.`,
+          durationMs: group.logs.reduce((sum, l) => sum + (l.durationMs || 0), 0),
+          steps,
+          visibleStepsCount: visibleSteps.length,
+          internalStepsCount: steps.length - visibleSteps.length,
+          screenshots: steps
+            .filter((s) => s.screenshotUrl)
+            .map((s) => ({
+              logId: s.logId,
+              stepNumber: s.stepNumber || 0,
+              caption: s.summary,
+              url: s.pagePath,
+              shotUrl: s.screenshotUrl!,
+            })),
+          issueCount: 0,
+          findings: [],
+        })
+      })
+    } else {
+      const steps = buildItemSteps(primaryLogs)
+      const visibleSteps = steps.filter((s) => !s.internal)
+      const hasFail = steps.some((s) => s.status === 'failed')
+      tested.push({
+        id: 'tc-default',
+        code: 'C1',
+        title: run.goal || run.taskTitle || 'End-to-end test flow',
+        area: 'autonomous',
+        kind: 'other',
+        risk: 'safe',
+        status: hasFail ? 'failed' : run.status === 'cancelled' ? 'skipped' : 'passed',
+        plainResult: hasFail
+          ? steps.find((s) => s.status === 'failed')?.technical.resultDetail || 'A step failed during execution.'
+          : `Completed in ${visibleSteps.length} ${visibleSteps.length === 1 ? 'step' : 'steps'}.`,
+        durationMs: primaryLogs.reduce((sum, l) => sum + (l.durationMs || 0), 0),
+        steps,
+        visibleStepsCount: visibleSteps.length,
+        internalStepsCount: steps.length - visibleSteps.length,
+        screenshots: steps
+          .filter((s) => s.screenshotUrl)
+          .map((s) => ({
+            logId: s.logId,
+            stepNumber: s.stepNumber || 0,
+            caption: s.summary,
+            url: s.pagePath,
+            shotUrl: s.screenshotUrl!,
+          })),
+        issueCount: issues.length,
+        findings: sortedFindings,
+      })
+    }
   }
 
   // If a checklist item failed cleanly without emitting an explicit Finding record, synthesize 1 clear major issue
@@ -998,7 +1266,7 @@ export function buildReportModel(params: {
     verdict === 'passed_with_issues' && overview?.verdict === 'passed'
       ? defaultHeadlineMap.passed_with_issues
       : overview?.headline &&
-          !(verdict === 'partial' && /^goal not completed/i.test(overview.headline))
+        !(verdict === 'partial' && /^goal not completed/i.test(overview.headline))
         ? redactSensitiveText(overview.headline)
         : defaultHeadlineMap[verdict]
 
@@ -1055,6 +1323,7 @@ export function buildReportModel(params: {
 
   const executedStepsCount = timeline.filter((s) => !s.internal).length
   const internalStepsCount = timeline.filter((s) => s.internal).length
+  const issueDelta = run.issueDelta ?? run.report?.summary?.issueDelta ?? undefined
 
   return {
     verdict,
@@ -1084,5 +1353,6 @@ export function buildReportModel(params: {
     notTested,
     nextSteps: derivedNextSteps.slice(0, 4),
     timeline,
+    ...(issueDelta ? { issueDelta } : {}),
   }
 }

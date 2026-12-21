@@ -264,8 +264,6 @@ function TasksPageContent() {
                   <th className="text-left py-3.5 px-6 font-semibold w-20">ID</th>
                   <th className="text-left py-3.5 px-4 font-semibold">NAME</th>
                   <th className="text-left py-3.5 px-4 font-semibold">WEBSITE</th>
-                  <th className="text-left py-3.5 px-4 font-semibold w-32">AGENT</th>
-                  <th className="text-left py-3.5 px-4 font-semibold w-36">STATUS</th>
                   <th className="text-right py-3.5 px-6 font-semibold w-48">ACTION</th>
                 </tr>
               </thead>
@@ -300,21 +298,7 @@ function TasksPageContent() {
                         {task.websiteName}
                       </td>
 
-                      {/* Column 4: Agent */}
-                      <td className="py-3.5 px-4">
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 text-[11.5px] font-semibold text-emerald-600 dark:text-emerald-300">
-                          Autonomous
-                        </span>
-                      </td>
-
-                      {/* Column 5: STATUS */}
-                      <td className="py-3.5 px-4">
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] font-medium text-[var(--text)]">
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" /> Agent Ready
-                        </span>
-                      </td>
-
-                      {/* Column 5: ACTION */}
+                      {/* Column 4: ACTION */}
                       <td className="py-3.5 px-6 text-right">
                         <div className="flex items-center justify-end gap-2">
                           <Button variant="secondary" size="sm" asChild>

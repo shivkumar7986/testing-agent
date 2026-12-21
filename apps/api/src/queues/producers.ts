@@ -1,14 +1,16 @@
+// Background run queue, autonomous execution runner, and interactive prompt bridges.
+// Exports `runQueue`, `markRunCancelled`, `recoverStaleWork`, and prompt/context helpers.
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { prisma } from '@testing-agent/db'
 import {
   OllamaProvider,
-  GeminiProvider,
   draftTestScope,
   inferItemKind,
   summarizeRun,
   buildFallbackRunOverview,
   type LLMProvider,
+  type TargetIssueCheck,
 } from '@testing-agent/ai'
 import {
   runAutonomous,
@@ -16,16 +18,24 @@ import {
   assertSafeTarget,
   resolveTargetUrl,
   SecretVault,
+  createUsageTracker,
   type Policy,
+  type UsageTracker,
 } from '@testing-agent/executor'
 import {
   AutonomousConfig,
+  computeIssueFingerprint,
+  normalizeIssuePath,
+  normalizeIssueText,
   secretKey,
   type ApprovalPrompt,
+  type CredentialFieldKind,
   type CredentialPrompt,
   type CredentialResponse,
+  type IssueDeltaSummary,
   type OtpPrompt,
   type OtpResponse,
+  type RunUsageSummary,
   type SavedCredentialOption,
 } from '@testing-agent/shared'
 import { env } from '../config/env'
@@ -33,6 +43,9 @@ import { decryptSecret, encryptSecret } from '../utils/crypto'
 import { loadSavedSession, saveSessionState } from '../utils/sessionVault'
 import { logger } from '../utils/logger'
 import { emitRunEvent, registerRunOwner } from '../realtime/eventBridge'
+import { buildGeminiProviderFromRow, resolveEffectiveGeminiKeys } from '../modules/providers/geminiConfig'
+import { reconcileRunIssues } from '../modules/issues/issueTracker.service'
+import { FINDING_TRACKED_ISSUE_SELECT } from '../modules/issues/issues.service'
 
 function buildStdCheckResponseSummary(
   stdRes: Record<string, any>,
@@ -113,16 +126,30 @@ export function buildProvider(kind: 'ollama' | 'gemini', row: any, modelOverride
     throw Object.assign(new Error(`${kind} provider is disabled in Settings`), { code: 'PROVIDER_AUTH' })
   }
   if (kind === 'gemini') {
-    const apiKey = row?.apiKeyEncrypted ? decryptSecret(row.apiKeyEncrypted) : env.GEMINI_API_KEY || ''
-    if (!apiKey) {
+    const { keys } = resolveEffectiveGeminiKeys(row)
+    if (keys.length === 0) {
       throw Object.assign(new Error('Gemini API key is not configured'), { code: 'PROVIDER_AUTH' })
     }
-    return new GeminiProvider(apiKey, modelOverride || row?.defaultModel || env.GEMINI_DEFAULT_MODEL)
+    return buildGeminiProviderFromRow(row, modelOverride)
   }
   return new OllamaProvider(
     row?.baseUrl || env.OLLAMA_BASE_URL,
     modelOverride || row?.defaultModel || env.OLLAMA_DEFAULT_MODEL
   )
+}
+
+function formatValidationIssues(issues: unknown[]): string | null {
+  const formatted = issues
+    .slice(0, 3)
+    .map((iss: any) => {
+      if (!iss || typeof iss !== 'object') return ''
+      const field = Array.isArray(iss.path) && iss.path.length > 0 ? iss.path.join('.') : ''
+      const msg = String(iss.message || 'Invalid value').trim()
+      return field ? `${field} — ${msg}` : msg
+    })
+    .filter(Boolean)
+  if (formatted.length === 0) return null
+  return `Validation error: ${formatted.join('; ')}`.slice(0, 300)
 }
 
 export function publicErrorMessage(err: any): string {
@@ -144,8 +171,34 @@ export function publicErrorMessage(err: any): string {
       return 'The operation timed out.'
     case 'CANCELLED':
       return 'The operation was cancelled.'
-    default:
-      return String(err?.message || 'Background job failed').split('\n')[0].slice(0, 300)
+    default: {
+      if (err?.name === 'ZodError' || Array.isArray(err?.issues) || Array.isArray(err?.errors)) {
+        const rawIssues = Array.isArray(err?.issues)
+          ? err.issues
+          : Array.isArray(err?.errors)
+            ? err.errors
+            : []
+        const formatted = formatValidationIssues(rawIssues)
+        if (formatted) return formatted
+      }
+      const rawMsg = String(err?.message || '').trim()
+      if (rawMsg.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(rawMsg)
+          if (Array.isArray(parsed)) {
+            const formatted = formatValidationIssues(parsed)
+            if (formatted) return formatted
+          }
+        } catch {
+          // fall through to non-bracket line extraction
+        }
+      }
+      const firstMeaningfulLine = rawMsg
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.length > 0 && line !== '[' && line !== '{' && line !== ']' && line !== '}')
+      return (firstMeaningfulLine || 'Background job failed').slice(0, 300)
+    }
   }
 }
 
@@ -213,6 +266,244 @@ function createInProcessQueue<T>(
   }
 }
 
+// Safely finalize run token usage without ever blocking report persistence
+function safeFinalizeUsage(tracker: UsageTracker): RunUsageSummary | undefined {
+  try {
+    const summary = tracker.finalize()
+    return summary.totalCalls > 0 ? summary : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// Reconciles tracked issues after run completion without ever failing the completed run.
+async function safeReconcileRunIssues<T>(
+  runId: string,
+  fallbackFindings: T[]
+): Promise<{ issueDelta: IssueDeltaSummary | null; findings: T[] }> {
+  try {
+    const issueDelta = await reconcileRunIssues(runId)
+    const enrichedFindings = await prisma.runFinding.findMany({
+      where: { runId },
+      orderBy: { createdAt: 'asc' },
+      include: { trackedIssue: { select: FINDING_TRACKED_ISSUE_SELECT } },
+    })
+    return { issueDelta, findings: enrichedFindings as unknown as T[] }
+  } catch (err) {
+    logger.warn({ err, runId }, 'Post-run issue reconciliation failed')
+    return { issueDelta: null, findings: fallbackFindings }
+  }
+}
+
+// --- Target-Issue Verification Helpers ---
+
+// Maps autonomous step IDs and stepLog UUIDs to the page URL recorded on that step.
+function buildStepUrlLookup(
+  stepLogs: Array<{ stepId: string; requestSummary: unknown }>
+): Map<string, string> {
+  const stepUrlByStepId = new Map<string, string>()
+
+  for (const step of stepLogs) {
+    const req =
+      step.requestSummary && typeof step.requestSummary === 'object'
+        ? (step.requestSummary as Record<string, unknown>)
+        : null
+    if (!req) continue
+
+    const stepUrl =
+      typeof req.postUrl === 'string' && req.postUrl.trim()
+        ? req.postUrl.trim()
+        : typeof req.preUrl === 'string' && req.preUrl.trim()
+          ? req.preUrl.trim()
+          : ''
+    if (!stepUrl) continue
+
+    const autoStepId = typeof req.autonomousStepId === 'string' ? req.autonomousStepId.trim() : ''
+    if (autoStepId) stepUrlByStepId.set(autoStepId, stepUrl)
+    stepUrlByStepId.set(step.stepId, stepUrl)
+  }
+
+  return stepUrlByStepId
+}
+
+// Reads an optional page URL from serialized finding evidence JSON for path matching.
+function extractFindingEvidenceUrl(rawEvidence?: string | null): string | undefined {
+  if (!rawEvidence) return undefined
+  try {
+    const parsed = JSON.parse(rawEvidence)
+    if (!parsed || typeof parsed !== 'object') return undefined
+    if (typeof parsed.pageUrl === 'string' && parsed.pageUrl.trim()) return parsed.pageUrl.trim()
+    if (typeof parsed.url === 'string' && parsed.url.trim()) return parsed.url.trim()
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+// Maps persisted RunFinding rows to non-info summary items so the overview sees every detected bug.
+function mapFindingsForSummary(
+  findings: Array<{
+    stepId?: string | null
+    category: string
+    severity: string
+    title: string
+    detail: string
+  }>
+) {
+  return findings
+    .filter((finding) => (finding.severity || '').trim().toLowerCase() !== 'info')
+    .map((finding) => ({
+      stepId: finding.stepId,
+      category: finding.category,
+      severity: finding.severity,
+      title: finding.title,
+      detail: finding.detail,
+    }))
+}
+
+// Deterministically checks whether a verification task's linked TrackedIssue reproduced in this run.
+async function resolveTargetIssueCheck(params: {
+  sourceIssueId?: string | null
+  findings: Array<{
+    stepId?: string | null
+    category: string
+    severity: string
+    title: string
+    detail: string
+    evidence?: string | null
+  }>
+  stepLogs: Array<{ stepId: string; requestSummary: unknown }>
+  fallbackPath: string
+}): Promise<TargetIssueCheck | undefined> {
+  const sourceIssueId = params.sourceIssueId?.trim()
+  if (!sourceIssueId) return undefined
+
+  let sourceIssue: {
+    title: string
+    detail: string
+    category: string
+    severity: string
+    normalizedPath: string
+    fingerprint: string
+  } | null = null
+
+  try {
+    sourceIssue = await prisma.trackedIssue.findUnique({
+      where: { id: sourceIssueId },
+      select: {
+        title: true,
+        detail: true,
+        category: true,
+        severity: true,
+        normalizedPath: true,
+        fingerprint: true,
+      },
+    })
+  } catch (err) {
+    logger.warn({ err, sourceIssueId }, 'Failed to load linked source issue for summary check')
+    return undefined
+  }
+  if (!sourceIssue) return undefined
+
+  const { title: sourceTitle, detail: sourceDetail, fingerprint: sourceFingerprint } = sourceIssue
+  const stepUrlByStepId = buildStepUrlLookup(params.stepLogs)
+  const normalizedSourceTitle = normalizeIssueText(sourceTitle)
+
+  const reproduced = params.findings.some((finding) => {
+    if ((finding.severity || '').trim().toLowerCase() === 'info') return false
+
+    const stepKey = (finding.stepId || '').trim()
+    const rawPath =
+      (stepKey ? stepUrlByStepId.get(stepKey) : undefined) ||
+      extractFindingEvidenceUrl(finding.evidence) ||
+      params.fallbackPath
+    const normalizedPath = normalizeIssuePath(rawPath)
+
+    const fingerprint = computeIssueFingerprint({
+      category: finding.category,
+      normalizedPath,
+      title: finding.title,
+      detail: finding.detail,
+    })
+    if (fingerprint === sourceFingerprint) return true
+
+    // Fallback to normalized title match when path or detail wording shifts slightly on re-run
+    return Boolean(normalizedSourceTitle) && normalizeIssueText(finding.title) === normalizedSourceTitle
+  })
+
+  return {
+    title: sourceTitle,
+    detail: sourceDetail,
+    reproduced,
+  }
+}
+
+// Normalizes prompt.requiredFields with backward compatibility for legacy requestedFields metadata.
+function resolvePromptRequiredFields(prompt: CredentialPrompt): CredentialFieldKind[] {
+  if (Array.isArray(prompt.requiredFields) && prompt.requiredFields.length > 0) {
+    return prompt.requiredFields
+  }
+  const legacy = (prompt as CredentialPrompt & { requestedFields?: string[] }).requestedFields
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    return legacy.map((f) => (f === 'password' ? 'password' : 'username'))
+  }
+  return ['username', 'password']
+}
+
+// --- Run Finalization Helpers ---
+
+interface RunFinishSnapshot {
+  status: string
+  finishedAt: Date | null
+}
+
+// Reads current run status and finishedAt so workers never mutate an already-finished row.
+async function fetchRunFinishSnapshot(runId: string): Promise<RunFinishSnapshot | null> {
+  return prisma.run.findUnique({
+    where: { id: runId },
+    select: { status: true, finishedAt: true },
+  })
+}
+
+// Atomically transitions an unfinished run row and updates task status only if this worker claimed finish.
+async function finalizeUnfinishedRunRecord(params: {
+  runId: string
+  taskId: string
+  taskStatus: 'completed' | 'failed'
+  runData: Record<string, any>
+  existingSnapshot: RunFinishSnapshot | null
+}) {
+  const { runId, taskId, taskStatus, runData, existingSnapshot } = params
+  let claimedFinish = false
+
+  if (!existingSnapshot?.finishedAt) {
+    const claimed = await prisma.run.updateMany({
+      where: { id: runId, finishedAt: null },
+      data: runData as any,
+    })
+    claimedFinish = claimed.count > 0
+  }
+
+  if (claimedFinish) {
+    await prisma.task.update({
+      where: { id: taskId },
+      data: { status: taskStatus },
+    })
+  }
+
+  const runWithDetails = await prisma.run.findUnique({
+    where: { id: runId },
+    include: {
+      stepLogs: { orderBy: { startedAt: 'asc' } },
+      findings: { orderBy: { createdAt: 'asc' } },
+    },
+  })
+
+  return { claimedFinish, runWithDetails }
+}
+
+// --- Autonomous Run Execution ---
+
 async function executeAutonomousRun(params: {
   run: any
   startedAt: Date
@@ -224,6 +515,7 @@ async function executeAutonomousRun(params: {
   primaryCredId?: string
   runRoleSlug: string
   availableCredentials: SavedCredentialOption[]
+  usageTracker: UsageTracker
 }) {
   const {
     run,
@@ -236,6 +528,7 @@ async function executeAutonomousRun(params: {
     primaryCredId,
     runRoleSlug,
     availableCredentials,
+    usageTracker,
   } = params
   const runId: string = run.id
   const ownerUserId: string | undefined = run.triggeredById || undefined
@@ -296,7 +589,7 @@ async function executeAutonomousRun(params: {
   const goalTarget = !config.startPath
     ? extractSameOriginGoalTarget(config.goal, policy.baseUrl)
     : undefined
-  const initialTarget = config.startPath || goalTarget || (authGoal && loginPath ? loginPath : '/')
+  const initialTarget = config.startPath || goalTarget || (authGoal && loginPath ? loginPath : policy.baseUrl)
   const startUrl = resolveTargetUrl(initialTarget, policy.baseUrl)
   const startUrlParts = new URL(startUrl)
   const startPath = `${startUrlParts.pathname}${startUrlParts.search}`
@@ -311,8 +604,42 @@ async function executeAutonomousRun(params: {
     shotDir,
     recordVideo: config.recordVideo !== false,
     viewport: config.viewport,
+    vision: config.vision,
+    providerHasVision: provider.capabilities.vision,
     onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
   })
+
+  let landedPath = '/'
+  try {
+    landedPath =
+      new URL(prepared.observation.url, policy.baseUrl).pathname
+        .replace(/\/{2,}/g, '/')
+        .replace(/\/+$/, '') || '/'
+  } catch {
+    landedPath =
+      (prepared.observation.pathname || '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+  }
+  const normalizedRequestedPath =
+    startUrlParts.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+  const normalizedLandedPath = landedPath.toLowerCase()
+  const redirectedToPublicOrLogin =
+    normalizedRequestedPath !== '/' &&
+    normalizedLandedPath !== normalizedRequestedPath &&
+    (normalizedLandedPath === '/' ||
+      /\/(?:log[-_]?in|sign[-_]?in)(?:\/|$)/i.test(normalizedLandedPath))
+  const hasLoginVisible = prepared.observation.elements.some((e) =>
+    /\b(log[\s-]*in|sign[\s-]*in)\b/i.test((e.name || '').trim())
+  )
+  const hasLogoutVisible = prepared.observation.elements.some((e) =>
+    /\b(log[\s-]*out|sign[\s-]*out)\b/i.test((e.name || '').trim())
+  )
+  const authRedirectNote =
+    redirectedToPublicOrLogin && hasLoginVisible && !hasLogoutVisible
+      ? `Requested startPath "${startPath}" redirected to "${landedPath}" because the browser is not logged in. Log in FIRST before navigating to any target section (do NOT click public header links while logged out), then return to "${startPath}" or navigate from the authenticated dashboard sidebar.`
+      : undefined
+  const scopeObservationText = authRedirectNote
+    ? `IMPORTANT: ${authRedirectNote}\n\n${prepared.observationText}`
+    : prepared.observationText
 
   let scope
   try {
@@ -321,10 +648,13 @@ async function executeAutonomousRun(params: {
       startPath,
       loginPath,
       formValidation: config.formValidation,
-      observationText: prepared.observationText,
+      observationText: scopeObservationText,
+      screenshotBase64: prepared.initialScreenshotBase64,
       model: run.task.model || undefined,
       routing: config.routing,
       signal,
+      // Capture planner-stage Gemini tokens into the shared per-run tracker
+      onUsage: usageTracker.record,
     })
 
     scope = {
@@ -338,10 +668,15 @@ async function executeAutonomousRun(params: {
       })),
     }
 
-    await prisma.run.update({ where: { id: runId }, data: { testScope: scope as any } })
-    emitRunEvent(runId, 'run.scope', scope)
+    if (!signal.aborted) {
+      await prisma.run.updateMany({
+        where: { id: runId, finishedAt: null },
+        data: { testScope: scope as any },
+      })
+      emitRunEvent(runId, 'run.scope', scope)
+    }
   } catch (err) {
-    await prepared.session.close({ saveStorageState: false }).catch(() => {})
+    await prepared.session.close({ saveStorageState: false }).catch(() => { })
     throw err
   }
 
@@ -361,6 +696,7 @@ async function executeAutonomousRun(params: {
       taskTitle: run.task.title,
       websiteId: run.task.websiteId,
       websiteName: run.task.website.name,
+      websiteEnvironment: run.task.website.environment,
       availableCredentials,
       config,
       scope,
@@ -375,14 +711,17 @@ async function executeAutonomousRun(params: {
       stepTimeoutMs: env.STEP_TIMEOUT_MS,
       shotDir,
       signal,
+      usageTracker,
+      initialNotes: authRedirectNote ? [authRedirectNote] : undefined,
       preparedSession: {
         session: prepared.session,
         telemetry: prepared.telemetry,
         initialObservation: prepared.observation,
       },
       onSaveStorageState: (st) => {
-        if (ephemeralCustomSession || (!activeCredentialId && !activeRoleSlug)) return
-        saveSessionState(run.task.websiteId, activeCredentialId || activeRoleSlug, st)
+        if (ephemeralCustomSession) return
+        const key = activeCredentialId || primaryCredId || activeRoleSlug
+        if (key) saveSessionState(run.task.websiteId, key, st)
       },
       onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
     },
@@ -394,6 +733,12 @@ async function executeAutonomousRun(params: {
         if (!pendingCustomLoginCred) return
         const credToSave = pendingCustomLoginCred
         pendingCustomLoginCred = null
+        if (ephemeralCustomSession) return
+        if (!regGoal && /^qa\.reg\./i.test(credToSave.username)) {
+          ephemeralCustomSession = true
+          return
+        }
+        if (!credToSave.username || !credToSave.password) return
         try {
           const saved = await upsertWebsiteCredential(run.task.websiteId, {
             roleName: credToSave.roleName,
@@ -416,6 +761,11 @@ async function executeAutonomousRun(params: {
         }
       },
       onRegistrationCredentialsCaptured: async (cred) => {
+        if (!regGoal && /^qa\.reg\./i.test(cred.username)) {
+          pendingCustomLoginCred = null
+          ephemeralCustomSession = true
+          return
+        }
         try {
           const saved = await upsertWebsiteCredential(run.task.websiteId, {
             roleName: cred.roleName,
@@ -441,12 +791,16 @@ async function executeAutonomousRun(params: {
         if (signal.aborted) return { ok: false, cancelled: true }
 
         if (prompt.purpose === 'registration') {
+          const reqFields = resolvePromptRequiredFields(prompt)
+          const needsUsername = reqFields.includes('username')
+          const needsPassword = reqFields.includes('password')
           const livePrompt: CredentialPrompt = {
             ...prompt,
             purpose: 'registration',
             mode: 'input',
             allowSkipToDummy: true,
             savedCredentials: [],
+            requiredFields: reqFields,
             runNumber: run.runNumber,
             taskTitle: run.task.title,
           }
@@ -473,11 +827,18 @@ async function executeAutonomousRun(params: {
             })
           })
 
-          if (response?.action === 'use_custom' && response.username?.trim() && response.password) {
-            const u = response.username.trim()
-            const p = response.password
-            vault.set('reg.username', u)
-            vault.set('reg.password', p)
+          const hasValidUsername = !needsUsername || Boolean(response?.username?.trim())
+          const hasValidPassword = !needsPassword || Boolean(response?.password)
+          if (response?.action === 'use_custom' && hasValidUsername && hasValidPassword) {
+            const u = (response.username || prompt.prefillEmail || '').trim()
+            const p = response.password || ''
+            if (u) {
+              vault.set('reg.username', u)
+              vault.set('active.username', u)
+            }
+            if (p) {
+              vault.set('reg.password', p)
+            }
             emitRunEvent(
               runId,
               'run.credential_resolved',
@@ -486,13 +847,19 @@ async function executeAutonomousRun(params: {
                 runId,
                 status: 'provided',
                 purpose: 'registration',
-                username: u,
+                ...(u ? { username: u } : {}),
               },
               ownerUserId
             )
-            return { ok: true, username: u, password: p }
+            return {
+              ok: true,
+              ...(u ? { username: u } : {}),
+              ...(p ? { password: p } : {}),
+            }
           }
 
+          pendingCustomLoginCred = null
+          ephemeralCustomSession = true
           emitRunEvent(
             runId,
             'run.credential_resolved',
@@ -522,6 +889,10 @@ async function executeAutonomousRun(params: {
           // Fall back to preloaded credentials
         }
 
+        const reqFields = resolvePromptRequiredFields(prompt)
+        const isSplitPwdPrompt =
+          prompt.mode === 'input' && reqFields.length === 1 && reqFields[0] === 'password'
+        const isUsernameOnlyPrompt = reqFields.length === 1 && reqFields[0] === 'username'
         const hasFailureReason = Boolean(prompt.reason && /previous login failed|failed/i.test(prompt.reason))
         const livePrompt: CredentialPrompt = {
           ...prompt,
@@ -529,13 +900,18 @@ async function executeAutonomousRun(params: {
           allowSkipToDummy: false,
           runNumber: run.runNumber,
           taskTitle: run.task.title,
-          savedCredentials: liveSavedCredentials,
-          mode: liveSavedCredentials.length > 0 ? 'select' : 'input',
+          savedCredentials: isSplitPwdPrompt ? [] : liveSavedCredentials,
+          mode: isSplitPwdPrompt ? 'input' : liveSavedCredentials.length > 0 ? 'select' : 'input',
+          requiredFields: reqFields,
           reason: hasFailureReason
             ? prompt.reason
-            : liveSavedCredentials.length > 0
-              ? 'Select or confirm which saved credentials to use for login.'
-              : 'No saved credentials found for this website. Enter login credentials to continue.',
+            : isSplitPwdPrompt
+              ? prompt.reason || 'Enter your password to sign in.'
+              : liveSavedCredentials.length > 0
+                ? 'Select or confirm which saved credentials to use for login.'
+                : isUsernameOnlyPrompt
+                  ? prompt.reason || 'No saved credentials found for this website. Enter your email or username to continue.'
+                  : 'No saved credentials found for this website. Enter login credentials to continue.',
         }
 
         emitRunEvent(runId, 'run.credential_required', livePrompt, ownerUserId)
@@ -564,6 +940,9 @@ async function executeAutonomousRun(params: {
         let ok = false
         let chosenUsername: string | undefined
 
+        const needsEmail = reqFields.includes('username')
+        const needsPassword = reqFields.includes('password')
+
         if (response?.action === 'use_saved' && response.credentialId) {
           const row = await prisma.credential.findFirst({
             where: { id: response.credentialId, websiteId: run.task.websiteId },
@@ -585,26 +964,70 @@ async function executeAutonomousRun(params: {
           }
         } else if (
           response?.action === 'use_custom' &&
-          response.username?.trim() &&
-          response.password
+          (!needsEmail || Boolean(response.username?.trim())) &&
+          (!needsPassword || Boolean(response.password))
         ) {
-          const u = response.username.trim()
-          const p = response.password
-          vault.set('active.username', u)
-          vault.set('active.password', p)
-          vault.set('user.username', u)
-          vault.set('user.password', p)
-          activeRoleSlug = secretKey(response.roleName || 'user')
-          activeCredentialId = undefined
-          ephemeralCustomSession = response.saveToWebsite === false
-          chosenUsername = u
-          ok = true
+          if (needsEmail && !needsPassword) {
+            const u = response.username!.trim()
+            vault.set('active.username', u)
+            vault.set('user.username', u)
+            activeRoleSlug = secretKey(response.roleName || 'user')
+            activeCredentialId = undefined
+            const isDummyLike = !regGoal && /^qa\.reg\./i.test(u)
+            ephemeralCustomSession = isDummyLike || response.saveToWebsite === false
+            chosenUsername = u
+            ok = true
+            pendingCustomLoginCred =
+              !ephemeralCustomSession && response.saveToWebsite !== false
+                ? { roleName: response.roleName || 'User', username: u, password: '' }
+                : null
+          } else if (!needsEmail && needsPassword) {
+            const p = response.password!
+            const prevUsername =
+              pendingCustomLoginCred?.username ||
+              (vault.has('active.username') ? vault.resolve('{{secret:active.username}}') : '') ||
+              response.username?.trim() ||
+              ''
+            vault.set('active.password', p)
+            vault.set('user.password', p)
+            if (prevUsername) chosenUsername = prevUsername
+            const isDummyLike = !regGoal && /^qa\.reg\./i.test(prevUsername)
+            ephemeralCustomSession = isDummyLike || ephemeralCustomSession || response.saveToWebsite === false
+            ok = true
+            if (isDummyLike || ephemeralCustomSession) {
+              pendingCustomLoginCred = null
+            } else if (pendingCustomLoginCred || (response.saveToWebsite !== false && prevUsername)) {
+              pendingCustomLoginCred = {
+                roleName: pendingCustomLoginCred?.roleName || response.roleName || 'User',
+                username: prevUsername,
+                password: p,
+              }
+            }
+          } else {
+            const u = response.username!.trim()
+            const p = response.password!
+            vault.set('active.username', u)
+            vault.set('active.password', p)
+            vault.set('user.username', u)
+            vault.set('user.password', p)
+            activeRoleSlug = secretKey(response.roleName || 'user')
+            activeCredentialId = undefined
+            const isDummyLike = !regGoal && /^qa\.reg\./i.test(u)
+            ephemeralCustomSession = isDummyLike || response.saveToWebsite === false
+            chosenUsername = u
+            ok = true
 
-          // Defer persistence until AuthController verifies post-login authentication
-          pendingCustomLoginCred =
-            response.saveToWebsite !== false
-              ? { roleName: response.roleName || 'User', username: u, password: p }
-              : null
+            // Defer persistence until AuthController verifies post-login authentication
+            pendingCustomLoginCred =
+              !ephemeralCustomSession && response.saveToWebsite !== false
+                ? { roleName: response.roleName || 'User', username: u, password: p }
+                : null
+          }
+        }
+
+        if (!ok) {
+          pendingCustomLoginCred = null
+          ephemeralCustomSession = true
         }
 
         emitRunEvent(
@@ -724,11 +1147,21 @@ async function executeAutonomousRun(params: {
         return approved
       },
       onChecklist: async (updatedScope) => {
-        await prisma.run.update({ where: { id: runId }, data: { testScope: updatedScope as any } }).catch(() => {})
+        await prisma.run
+          .updateMany({
+            where: { id: runId, finishedAt: null },
+            data: { testScope: updatedScope as any },
+          })
+          .catch(() => { })
         emitRunEvent(runId, 'run.checklist', updatedScope)
       },
       onBudget: async (snap) => {
-        await prisma.run.update({ where: { id: runId }, data: { budgetState: snap as any } }).catch(() => {})
+        await prisma.run
+          .updateMany({
+            where: { id: runId, finishedAt: null },
+            data: { budgetState: snap as any },
+          })
+          .catch(() => { })
         emitRunEvent(runId, 'run.budget', snap)
       },
       onFinding: async (f) => {
@@ -791,6 +1224,16 @@ async function executeAutonomousRun(params: {
         const cleanActions = ev.actionSummaries.map((s) => vault.scrub(s))
         const cleanBlockedReasons = ev.blockedReasons.map((s) => vault.scrub(s))
         const cleanVerifyDetail = vault.scrub(ev.verify.detail)
+        const cleanCapturedFeedback =
+          ev.capturedFeedback && ev.capturedFeedback.length > 0
+            ? ev.capturedFeedback
+              .slice(0, 4)
+              .map(
+                (fb) =>
+                  `[${fb.tone}/${fb.kind}${fb.persisted ? '' : '/transient'}] "${vault.scrub(fb.text)}"`
+              )
+              .join('; ')
+            : undefined
         const cleanPreUrl = vault.scrub(ev.preUrl)
         const cleanPostUrl = vault.scrub(ev.postUrl)
         let cleanExpect = ev.decision.expect
@@ -830,6 +1273,7 @@ async function executeAutonomousRun(params: {
               verdict: ev.verify.verdict,
               detail: cleanVerifyDetail,
               ...(ev.screenshotPath ? { screenshot: ev.screenshotPath } : {}),
+              ...(cleanCapturedFeedback ? { capturedFeedback: cleanCapturedFeedback } : {}),
             } as any,
             errorCategory: status === 'failed' ? 'assertion_failed' : undefined,
             errorMessage: status === 'failed' ? cleanVerifyDetail.slice(0, 140) : undefined,
@@ -853,10 +1297,7 @@ async function executeAutonomousRun(params: {
       ? 100
       : 0
 
-  const currentDbRun = await prisma.run.findUnique({
-    where: { id: runId },
-    select: { status: true },
-  })
+  const currentDbRun = await fetchRunFinishSnapshot(runId)
   const wasCancelled =
     signal.aborted || result.reason === 'cancelled' || currentDbRun?.status === 'cancelled'
 
@@ -899,6 +1340,12 @@ async function executeAutonomousRun(params: {
     Boolean(step.requestSummary && (step.requestSummary as any).autonomousStepId)
   )
   const overviewStepLogs = autonomousStepLogs.length > 0 ? autonomousStepLogs : stepLogs
+  const targetIssueCheck = await resolveTargetIssueCheck({
+    sourceIssueId: run.task.sourceIssueId,
+    findings,
+    stepLogs,
+    fallbackPath: startPath || startUrl || '/',
+  })
 
   const overviewInput = {
     goal: config.goal,
@@ -919,17 +1366,18 @@ async function executeAutonomousRun(params: {
       detail: step.responseSummary?.detail,
       preUrl: step.requestSummary?.preUrl,
       postUrl: step.requestSummary?.postUrl,
+      ...(typeof step.responseSummary?.capturedFeedback === 'string' &&
+        step.responseSummary.capturedFeedback.trim()
+        ? { capturedFeedback: step.responseSummary.capturedFeedback.trim() }
+        : {}),
       errorMessage: step.errorMessage,
     })),
-    findings: findings.map((finding: any) => ({
-      stepId: finding.stepId,
-      category: finding.category,
-      severity: finding.severity,
-      title: finding.title,
-      detail: finding.detail,
-    })),
+    findings: mapFindingsForSummary(findings),
+    ...(targetIssueCheck ? { targetIssueCheck } : {}),
     model: run.task.model || undefined,
     routing: config.routing,
+    // Capture post-run summary Gemini tokens into the same run usage bucket
+    onUsage: usageTracker.record,
   }
   let overview
   try {
@@ -941,9 +1389,31 @@ async function executeAutonomousRun(params: {
     overview = buildFallbackRunOverview(overviewInput)
   }
 
+  // Finalize combined planner + executor + summary token usage for DB persistence and socket emit
+  const runUsage = safeFinalizeUsage(usageTracker) ?? result.usage
+
+  // Re-check DB right before persisting so concurrent cancelRun is never overwritten or triggered after finish
+  const latestDbRun = await fetchRunFinishSnapshot(runId)
+  if (!latestDbRun) {
+    return { ok: false, mode: 'autonomous', reason: 'deleted' }
+  }
+  const isCancelled = wasCancelled || signal.aborted || latestDbRun.status === 'cancelled'
+  const effectiveFinalStatus = isCancelled ? 'cancelled' : finalStatus
+  const effectiveTerminationReason = isCancelled ? 'cancelled' : result.reason
+  const effectiveOverview =
+    isCancelled && !wasCancelled
+      ? buildFallbackRunOverview({
+        ...overviewInput,
+        finalStatus: 'cancelled',
+        terminationReason: 'cancelled',
+      })
+      : overview
+  const effectivePassRate = isCancelled && totalItems === 0 ? 0 : passRate
+
   const reportSummary = {
     mode: 'autonomous',
-    terminationReason: wasCancelled ? 'cancelled' : result.reason,
+    ...(isCancelled ? { stoppedByUser: true } : {}),
+    terminationReason: effectiveTerminationReason,
     ...(result.error ? { terminationDetail: result.error } : {}),
     totalItems,
     passedItems,
@@ -956,58 +1426,97 @@ async function executeAutonomousRun(params: {
     internalSteps,
     findingsCount: findings.length,
     ...(videoUrl ? { videoUrl } : {}),
-    overview,
+    overview: effectiveOverview,
+    ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
+    ...(runUsage ? { usage: runUsage } : {}),
   }
   const createdReport = await prisma.report.upsert({
     where: { runId },
-    update: { summary: reportSummary, passRate },
+    update: { summary: reportSummary, passRate: effectivePassRate },
     create: {
       runId,
       summary: reportSummary,
-      passRate,
+      passRate: effectivePassRate,
       shareToken: crypto.randomBytes(16).toString('hex'),
     },
   })
 
-  const finishedRun = await prisma.run.update({
-    where: { id: runId },
-    data: {
-      status: finalStatus,
-      terminationReason: wasCancelled ? 'cancelled' : result.reason,
+  const { claimedFinish, runWithDetails: finishedRun } = await finalizeUnfinishedRunRecord({
+    runId,
+    taskId: run.taskId,
+    taskStatus: effectiveFinalStatus === 'passed' ? 'completed' : 'failed',
+    existingSnapshot: latestDbRun,
+    runData: {
+      status: effectiveFinalStatus,
+      terminationReason: effectiveTerminationReason,
       budgetState: result.budget as any,
       testScope: result.scope as any,
       recordedSteps: result.recordedSteps as any,
       finishedAt,
       durationMs: finishedAt.getTime() - startedAt.getTime(),
     },
-    include: {
-      stepLogs: { orderBy: { startedAt: 'asc' } },
-      findings: { orderBy: { createdAt: 'asc' } },
-    },
   })
+  if (!finishedRun) {
+    return { ok: false, mode: 'autonomous', reason: 'deleted' }
+  }
 
-  await prisma.task.update({
-    where: { id: run.taskId },
-    data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
-  })
+  let persistedOverview = effectiveOverview
+  let persistedReportSummary = reportSummary
+  const racedCancelled = !claimedFinish && finishedRun.status === 'cancelled'
+  if (racedCancelled && !isCancelled) {
+    persistedOverview = buildFallbackRunOverview({
+      ...overviewInput,
+      finalStatus: 'cancelled',
+      terminationReason: 'cancelled',
+    })
+    persistedReportSummary = {
+      ...reportSummary,
+      stoppedByUser: true,
+      terminationReason: 'cancelled',
+      overview: persistedOverview,
+    }
+    await prisma.report.update({
+      where: { id: createdReport.id },
+      data: {
+        passRate: totalItems === 0 ? 0 : effectivePassRate,
+        summary: persistedReportSummary,
+      },
+    })
+  }
+
+  const { issueDelta, findings: reconciledFindings } = await safeReconcileRunIssues(
+    runId,
+    finishedRun.findings
+  )
+  const finalReportSummary = issueDelta
+    ? { ...persistedReportSummary, issueDelta }
+    : persistedReportSummary
 
   emitRunEvent(
     runId,
     'run.finished',
     {
       ...finishedRun,
+      findings: reconciledFindings,
       taskTitle: run.task.title,
       websiteName: run.task.website.name,
       environment: run.task.website.environment,
-      passRate,
-      overview,
-      report: { id: createdReport.id },
+      passRate: isCancelled || racedCancelled ? (totalItems === 0 ? 0 : effectivePassRate) : passRate,
+      overview: persistedOverview,
+      ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
+      ...(runUsage ? { usage: runUsage } : {}),
+      ...(issueDelta ? { issueDelta } : {}),
+      report: { id: createdReport.id, summary: finalReportSummary },
       ...(videoUrl ? { videoUrl } : {}),
     },
     ownerUserId
   )
 
-  return { ok: true, mode: 'autonomous', reason: wasCancelled ? 'cancelled' : result.reason }
+  return {
+    ok: true,
+    mode: 'autonomous',
+    reason: isCancelled || racedCancelled ? 'cancelled' : result.reason,
+  }
 }
 
 export async function buildWebsiteExecutionContext(
@@ -1070,15 +1579,15 @@ export async function buildWebsiteExecutionContext(
   const savedStorageState =
     !options.skipSavedSession && !options.skipPreloadedLoginSecrets && creds.length > 0
       ? (primaryCredId ? loadSavedSession(website.id, primaryCredId) : undefined) ||
-        loadSavedSession(website.id, runRoleSlug)
+      loadSavedSession(website.id, runRoleSlug)
       : undefined
   const primaryCred =
     !options.skipPreloadedLoginSecrets && roleId && creds[0]
       ? {
-          loginUrl: website.loginUrl || '/',
-          username: decryptSecret(creds[0].usernameEncrypted),
-          password: decryptSecret(creds[0].passwordEncrypted),
-        }
+        loginUrl: website.loginUrl || '/',
+        username: decryptSecret(creds[0].usernameEncrypted),
+        password: decryptSecret(creds[0].passwordEncrypted),
+      }
       : undefined
 
   const policy: Policy = {
@@ -1228,12 +1737,15 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   if (!run) throw new Error('Run not found')
 
   if (signal.aborted) {
-    await prisma.run.update({ where: { id: runId }, data: { status: 'cancelled', finishedAt: new Date() } })
+    await prisma.run.updateMany({
+      where: { id: runId, finishedAt: null },
+      data: { status: 'cancelled', terminationReason: 'cancelled', finishedAt: new Date() },
+    })
     return { cancelled: true }
   }
   if (run.mode !== 'autonomous') {
-    await prisma.run.update({
-      where: { id: runId },
+    await prisma.run.updateMany({
+      where: { id: runId, finishedAt: null },
       data: { status: 'error', terminationReason: 'unsupported_mode', finishedAt: new Date() },
     })
     throw new Error('Only autonomous runs are supported')
@@ -1242,10 +1754,18 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   const startedAt = new Date()
   const ownerUserId: string | undefined = run.triggeredById || undefined
   registerRunOwner(runId, ownerUserId)
-  await prisma.run.update({ where: { id: runId }, data: { status: 'running', executor: 'playwright', startedAt } })
+  const startedClaim = await prisma.run.updateMany({
+    where: { id: runId, finishedAt: null },
+    data: { status: 'running', executor: 'playwright', startedAt },
+  })
+  if (startedClaim.count === 0) {
+    return { cancelled: true }
+  }
   emitRunEvent(runId, 'run.started', { runId }, ownerUserId)
 
   let activeVault: SecretVault | undefined
+  // Track all Gemini tokens spent across this run (including failed runs that crash mid-flight)
+  const usageTracker = createUsageTracker()
   try {
     const authGoal = isAuthTaskGoal(run.task.title, run.goal || run.task.prompt)
     const regGoal = isRegistrationTaskGoal(run.task.title, run.goal || run.task.prompt)
@@ -1274,24 +1794,30 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       primaryCredId: !(authGoal || regGoal) ? primaryCredId : undefined,
       runRoleSlug,
       availableCredentials,
+      usageTracker,
     })
   } catch (err: any) {
-    const existing = await prisma.run
-      .findUnique({ where: { id: runId }, select: { status: true } })
-      .catch(() => null)
+    const existing = await fetchRunFinishSnapshot(runId).catch(() => null)
     if (signal.aborted || existing?.status === 'cancelled') {
-      if (existing && existing.status !== 'cancelled') {
+      if (existing && !existing.finishedAt) {
         await prisma.run
-          .update({ where: { id: runId }, data: { status: 'cancelled', finishedAt: new Date() } })
-          .catch(() => {})
+          .updateMany({
+            where: { id: runId, finishedAt: null },
+            data: { status: 'cancelled', terminationReason: 'cancelled', finishedAt: new Date() },
+          })
+          .catch(() => { })
       }
       return { cancelled: true }
     }
     const finishedAt = new Date()
     const rawErrMsg = publicErrorMessage(err)
     const errMsg = activeVault ? activeVault.scrub(rawErrMsg) : rawErrMsg
+    const isZodLikeErr =
+      err?.name === 'ZodError' ||
+      Array.isArray(err?.issues) ||
+      String(err?.message || '').trim().startsWith('[')
     const rawExtraMsg =
-      err?.message && err.message !== rawErrMsg ? String(err.message).slice(0, 300) : ''
+      !isZodLikeErr && err?.message && err.message !== rawErrMsg ? String(err.message).slice(0, 300) : ''
     const cleanExtraMsg = rawExtraMsg ? (activeVault ? activeVault.scrub(rawExtraMsg) : rawExtraMsg) : ''
     await prisma.runFinding.create({
       data: {
@@ -1301,7 +1827,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         title: 'Autonomous Run Error',
         detail: `${errMsg}${cleanExtraMsg ? ` (${cleanExtraMsg})` : ''}`,
       },
-    }).catch(() => {})
+    }).catch(() => { })
     const [stepLogs, findings] = await Promise.all([
       prisma.stepLog.findMany({ where: { runId }, orderBy: { startedAt: 'asc' } }),
       prisma.runFinding.findMany({ where: { runId }, orderBy: { createdAt: 'asc' } }),
@@ -1310,6 +1836,12 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       Boolean(step.requestSummary && (step.requestSummary as any).autonomousStepId)
     )
     const errOverviewSteps = autonomousErrStepLogs.length > 0 ? autonomousErrStepLogs : stepLogs
+    const errTargetIssueCheck = await resolveTargetIssueCheck({
+      sourceIssueId: run.task.sourceIssueId,
+      findings,
+      stepLogs,
+      fallbackPath: (run.testScope as any)?.startPath || '/',
+    })
     const overviewInput = {
       goal: run.goal || run.task.prompt || run.task.title,
       websiteName: run.task.website.name,
@@ -1329,57 +1861,105 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         detail: step.responseSummary?.detail,
         preUrl: step.requestSummary?.preUrl,
         postUrl: step.requestSummary?.postUrl,
+        ...(typeof step.responseSummary?.capturedFeedback === 'string' &&
+          step.responseSummary.capturedFeedback.trim()
+          ? { capturedFeedback: step.responseSummary.capturedFeedback.trim() }
+          : {}),
         errorMessage: step.errorMessage,
       })),
-      findings: findings.map((finding: any) => ({
-        category: finding.category,
-        severity: finding.severity,
-        title: finding.title,
-        detail: finding.detail,
-      })),
+      findings: mapFindingsForSummary(findings),
+      ...(errTargetIssueCheck ? { targetIssueCheck: errTargetIssueCheck } : {}),
     }
     const overview = buildFallbackRunOverview(overviewInput)
+    // Persist any tokens already spent before the run errored out
+    const errorUsage = safeFinalizeUsage(usageTracker)
+    const latestDbRun = await fetchRunFinishSnapshot(runId)
+    if (!latestDbRun) {
+      return { cancelled: true }
+    }
+    const wasCancelled = signal.aborted || latestDbRun.status === 'cancelled'
+    const effectiveTerminationReason = wasCancelled
+      ? 'cancelled'
+      : String(err?.code || 'fatal_error').slice(0, 60)
+    const effectiveOverview = wasCancelled
+      ? buildFallbackRunOverview({
+        ...overviewInput,
+        finalStatus: 'cancelled',
+        terminationReason: 'cancelled',
+        terminationDetail: undefined,
+      })
+      : overview
     const reportSummary = {
       mode: 'autonomous',
-      terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
-      terminationDetail: errMsg,
+      ...(wasCancelled ? { stoppedByUser: true } : {}),
+      terminationReason: effectiveTerminationReason,
+      ...(wasCancelled ? {} : { terminationDetail: errMsg }),
       totalSteps: stepLogs.length,
       findingsCount: findings.length,
-      overview,
+      overview: effectiveOverview,
+      ...(errorUsage ? { usage: errorUsage } : {}),
     }
     const report = await prisma.report.upsert({
       where: { runId },
-      update: { summary: reportSummary },
+      update: { summary: reportSummary, ...(wasCancelled ? { passRate: 0 } : {}) },
       create: {
         runId,
         summary: reportSummary,
         passRate: 0,
       },
     })
-    const erroredRun = await prisma.run.update({
-      where: { id: runId },
-      data: {
-        status: 'error',
-        terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
+    const { claimedFinish, runWithDetails: erroredRun } = await finalizeUnfinishedRunRecord({
+      runId,
+      taskId: run.taskId,
+      taskStatus: 'failed',
+      existingSnapshot: latestDbRun,
+      runData: {
+        status: wasCancelled ? 'cancelled' : 'error',
+        terminationReason: effectiveTerminationReason,
         finishedAt,
         durationMs: finishedAt.getTime() - startedAt.getTime(),
       },
-      include: {
-        stepLogs: { orderBy: { startedAt: 'asc' } },
-        findings: { orderBy: { createdAt: 'asc' } },
-      },
     })
-    await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
+    if (!erroredRun || wasCancelled || (!claimedFinish && erroredRun.status === 'cancelled')) {
+      if (erroredRun?.status === 'cancelled' && !wasCancelled) {
+        const cancelledSummary = {
+          ...reportSummary,
+          stoppedByUser: true,
+          terminationReason: 'cancelled',
+          overview: buildFallbackRunOverview({
+            ...overviewInput,
+            finalStatus: 'cancelled',
+            terminationReason: 'cancelled',
+            terminationDetail: undefined,
+          }),
+        }
+        await prisma.report
+          .update({
+            where: { id: report.id },
+            data: { passRate: 0, summary: cancelledSummary },
+          })
+          .catch(() => { })
+      }
+      return { cancelled: true }
+    }
+    const { issueDelta, findings: reconciledFindings } = await safeReconcileRunIssues(
+      runId,
+      erroredRun.findings
+    )
+    const finalReportSummary = issueDelta ? { ...reportSummary, issueDelta } : reportSummary
     emitRunEvent(
       runId,
       'run.finished',
       {
         ...erroredRun,
+        findings: reconciledFindings,
         taskTitle: run.task.title,
         websiteName: run.task.website.name,
         environment: run.task.website.environment,
-        overview,
-        report: { id: report.id },
+        overview: effectiveOverview,
+        ...(errorUsage ? { usage: errorUsage } : {}),
+        ...(issueDelta ? { issueDelta } : {}),
+        report: { id: report.id, summary: finalReportSummary },
       },
       ownerUserId
     )
@@ -1393,7 +1973,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
 export async function recoverStaleWork() {
   try {
     const result = await prisma.run.updateMany({
-      where: { status: { in: ['queued', 'running'] } },
+      where: { status: { in: ['queued', 'running'] }, finishedAt: null },
       data: { status: 'error', finishedAt: new Date() },
     })
     if (result.count > 0) {

@@ -1,493 +1,62 @@
+// Post-step expectation verification entry point, feedback diffing, and form-submission outcome evaluator.
+// Edit this file when adjusting submission verification flow, server-error guards, or final verdict classification.
 import crypto from 'node:crypto'
 import type { Page } from 'playwright'
 import type { AgentExpect, Finding } from '@testing-agent/shared'
-import { formatSiteError } from './authController'
+import {
+  formatSiteError,
+  isStaticAuthSwitchPrompt,
+  looksLikeFormDump,
+} from './authController'
 import { runDetectors } from './detectors'
+import { isTransientProgressText, type CapturedFeedbackEvent } from './feedbackCollector'
 import type { Observation } from './observe'
-import { normalizeOrigin, type TelemetryRequestEntry } from './telemetry'
+import { normalizeOrigin } from './telemetry'
+import { evaluateExpectation } from './verify/expectations'
+import {
+  checkNativeBrowserValidation,
+  collectFeedback,
+  evaluatePostSubmitNativeValidityGuard,
+  extractFailedReqRejection,
+  findConfirmed2xxMutatingReqs,
+  findHttp200SubmissionRejection,
+  findNewUnavailableNotice,
+  formatSiteErrors,
+  isResetEmptyFieldConstraint,
+  matchesNativeValidationExpectation,
+  normFeedbackMsg,
+} from './verify/feedback'
+import {
+  ACCOUNT_UNVERIFIED_RE,
+  ERROR_FEEDBACK_RE,
+  FEATURE_UNAVAILABLE_RE,
+  HTTP200_SUBMISSION_REJECTION_RE,
+  POSITIVE_FEEDBACK_RE,
+  REG_EMAIL_VERIFICATION_RE,
+  type PageFeedback,
+  type VerifyContext,
+  type VerifyOutcome,
+} from './verify/types'
 
-export interface PageFeedback {
-  errors: string[]
-  successes: string[]
-  statuses: string[]
+export {
+  ACCOUNT_UNVERIFIED_RE,
+  FEATURE_UNAVAILABLE_RE,
+  HTTP200_SUBMISSION_REJECTION_RE,
+  collectFeedback,
+}
+export type { PageFeedback, VerifyContext, VerifyOutcome }
+
+// --- Helpers ---
+
+/** Returns true when a raw error candidate looks like concatenated form labels/required `*` markers rather than an error message. */
+function isFormLabelErrorNoise(msg: string): boolean {
+  const trimmed = msg.replace(/\s+/g, ' ').trim()
+  if (trimmed.length > 220) return true
+  if ((trimmed.match(/\*/g) || []).length >= 2) return true
+  return isStaticAuthSwitchPrompt(trimmed) || looksLikeFormDump(trimmed)
 }
 
-export interface VerifyOutcome {
-  verdict: 'met' | 'not_met' | 'unclear'
-  detail: string
-  diffSummary?: string
-  findings: Finding[]
-  submissionVerified?: boolean
-  hasNewPositiveFeedback?: boolean
-}
-
-export interface VerifyContext {
-  isSubmission?: boolean
-  isPostRegLoginVerify?: boolean
-  isRegistrationGoal?: boolean
-  sawLoader?: boolean
-  stillLoading?: boolean
-  waitedMs?: number
-  submitLabel?: string
-  baseOrigin?: string
-  windowRequests?: TelemetryRequestEntry[]
-  preFeedback?: PageFeedback
-  postFeedback?: PageFeedback
-  submitFormAgentId?: string
-  executedActionsCount?: number
-  actionSummaries?: string[]
-  blockedReasons?: string[]
-  promptResult?: { summary: string; ok: boolean }
-  standardChecks?: {
-    total: number
-    nonSkipped?: number
-    failedTitles: string[]
-  }
-}
-
-const POSITIVE_FEEDBACK_RE =
-  /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
-
-const ERROR_FEEDBACK_RE =
-  /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
-
-const REG_EMAIL_VERIFICATION_RE =
-  /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
-
-export const ACCOUNT_UNVERIFIED_RE =
-  /(?:verify|confirm|activate)\s+(?:your\s+)?(?:email|account)|account\s+(?:is\s+)?(?:not\s+(?:yet\s+)?(?:verified|activated|active)|pending\s+(?:verification|activation|approval))|check\s+your\s+(?:email|inbox)|activation\s+(?:link|email)|verification\s+(?:link|email)/i
-
-export const HTTP200_SUBMISSION_REJECTION_RE =
-  /(?:email|e-mail|account|user|candidate|phone|mobile|record)\s+(?:id\s+|address\s+)?(?:is\s+)?already\s+(?:exist|exists|registered|applied|in\s+use|taken)|already\s+(?:applied|submitted|registered|exists?)|duplicate\s+(?:email|entry|application)|invalid\s+(?:security\s+code|captcha|verification\s+code|email|phone)|(?:wrong|incorrect)\s+(?:security\s+code|captcha|code)|security\s+code\s+(?:does\s+not\s+match|mismatch|invalid)/i
-
-const BENIGN_ALREADY_PROMPT_RE =
-  /^\s*already\s+registered\s*\?|\balready\s+registered\s*\?\s*(?:log\s*in|sign\s*in)|\bif\s+you(?:'ve|\s+have)?\s+already\s+(?:applied|registered|submitted)/i
-
-function isHttp200RejectionText(raw: string, maxLen = 600): boolean {
-  const txt = raw.replace(/\s+/g, ' ').trim()
-  if (txt.length < 4 || txt.length > maxLen) return false
-  if (ACCOUNT_UNVERIFIED_RE.test(txt)) return false
-  if (BENIGN_ALREADY_PROMPT_RE.test(txt)) return false
-  return HTTP200_SUBMISSION_REJECTION_RE.test(txt)
-}
-
-function cleanHttp200RejectionMessage(raw: string): string {
-  const cleaned = formatSiteError(raw)
-  if (cleaned) return cleaned
-  return raw.replace(/\s+/g, ' ').trim().slice(0, 220)
-}
-
-async function findHttp200SubmissionRejection(
-  page: Page,
-  pre: Observation,
-  post: Observation,
-  postFeedback: PageFeedback
-): Promise<string | null> {
-  const rawToasts = (post as Observation & { toasts?: unknown }).toasts
-  const postToasts = Array.isArray(rawToasts)
-    ? rawToasts.filter((t): t is string => typeof t === 'string')
-    : []
-  const postInlineErrors = post.elements
-    .map((e) => e.inlineError || '')
-    .filter((s) => s.trim().length > 0)
-
-  const directCandidates = [
-    ...postFeedback.errors,
-    ...post.alerts,
-    ...postToasts,
-    ...postFeedback.statuses,
-    ...postFeedback.successes,
-    ...post.telemetry.dialogMessages,
-    ...(post.visibleValidationHints ?? []),
-    ...postInlineErrors,
-  ]
-  for (const candidate of directCandidates) {
-    if (isHttp200RejectionText(candidate)) {
-      return cleanHttp200RejectionMessage(candidate)
-    }
-  }
-
-  const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
-  const postSegments = (post.bodyTextSample || '')
-    .split(/[\r\n]+|(?<=[.!?])\s+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
-  for (const seg of postSegments) {
-    if (isHttp200RejectionText(seg, 260)) {
-      return cleanHttp200RejectionMessage(seg)
-    }
-  }
-
-  const preKnownLower = [
-    pre.bodyTextSample || '',
-    ...pre.alerts,
-    ...pre.telemetry.dialogMessages,
-    ...(pre.visibleValidationHints ?? []),
-  ]
-    .join('\n')
-    .toLowerCase()
-
-  const domScan = await page
-    .evaluate(
-      ({ reSource, reFlags, unverifiedSource, unverifiedFlags, benignSource, benignFlags }) => {
-        const rejectRe = new RegExp(reSource, reFlags)
-        const unverifiedRe = new RegExp(unverifiedSource, unverifiedFlags)
-        const benignRe = new RegExp(benignSource, benignFlags)
-
-        const isMatch = (raw: string): boolean => {
-          const txt = raw.replace(/\s+/g, ' ').trim()
-          if (txt.length < 4 || txt.length > 260) return false
-          if (unverifiedRe.test(txt)) return false
-          if (benignRe.test(txt)) return false
-          return rejectRe.test(txt)
-        }
-        const isVis = (el: Element): boolean => {
-          const s = window.getComputedStyle(el)
-          if (
-            s.display === 'none' ||
-            s.visibility === 'hidden' ||
-            parseFloat(s.opacity || '1') <= 0.05
-          ) {
-            return false
-          }
-          const r = el.getBoundingClientRect()
-          return r.width > 1 && r.height > 1
-        }
-        const cleanText = (el: Element): string => {
-          const clone = el.cloneNode(true) as HTMLElement
-          clone
-            .querySelectorAll('button, a, script, style, noscript, svg, input, textarea, select, option')
-            .forEach((n) => n.remove())
-          return (clone.textContent || '').replace(/\s+/g, ' ').trim()
-        }
-        const isRedErrorColor = (el: Element): boolean => {
-          const color = window.getComputedStyle(el).color || ''
-          const m = color.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
-          if (!m) return false
-          return Number(m[1]) >= 160 && Number(m[2]) <= 95 && Number(m[3]) <= 95
-        }
-
-        const explicitSel = [
-          '[role="alert"]',
-          '[role="status"]',
-          '[data-sonner-toast]',
-          '.Toastify__toast',
-          '.swal2-html-container',
-          '.swal2-title',
-          '.swal-text',
-          '.swal-title',
-          '.ant-message-notice',
-          '.el-message__content',
-          '.jq-toast-single',
-          '.iziToast-message',
-          '.noty_text',
-          '.alert',
-          '[class*="alert"]',
-          '[class*="toast"]',
-          '[class*="error"]',
-          '[class*="danger"]',
-          '[class*="warning"]',
-          '[class*="invalid"]',
-          '[id*="error"]',
-        ].join(', ')
-
-        const explicitMatches: string[] = []
-        const modalMatches: string[] = []
-        const seenExplicit = new Set<string>()
-        const seenModal = new Set<string>()
-
-        const addIfMatches = (arr: string[], seen: Set<string>, txt: string) => {
-          if (!isMatch(txt) || seen.has(txt)) return
-          seen.add(txt)
-          arr.push(txt)
-        }
-
-        for (const el of Array.from(document.querySelectorAll(explicitSel))) {
-          if (el.closest('button, a, script, style, noscript, svg')) continue
-          if (!isVis(el)) continue
-          const txt = cleanText(el)
-          if (txt.length <= 260) {
-            addIfMatches(explicitMatches, seenExplicit, txt)
-          } else {
-            for (const child of Array.from(
-              el.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
-            )) {
-              if (child.closest('button, a') || !isVis(child)) continue
-              addIfMatches(explicitMatches, seenExplicit, cleanText(child))
-            }
-          }
-        }
-
-        const modalContainers = new Set<Element>()
-        for (const el of Array.from(
-          document.querySelectorAll(
-            'dialog[open], [role="dialog"], [aria-modal="true"], .modal.show, .modal.in, .modal[style*="block"], .swal2-popup, .swal-modal, .bootbox'
-          )
-        )) {
-          if (isVis(el)) modalContainers.add(el)
-        }
-        for (const el of Array.from(
-          document.querySelectorAll(
-            'body > *, [class*="popup"], [class*="toast"], [class*="modal"], [class*="overlay"]'
-          )
-        )) {
-          if (el.matches('header, nav, footer, [role="navigation"], [role="banner"]')) continue
-          if (!isVis(el)) continue
-          const pos = window.getComputedStyle(el).position
-          if (pos === 'fixed' || pos === 'sticky') {
-            modalContainers.add(el)
-          }
-        }
-
-        for (const container of modalContainers) {
-          const containerTxt = cleanText(container)
-          if (containerTxt.length <= 260 && isMatch(containerTxt)) {
-            const red = isRedErrorColor(container)
-            addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, containerTxt)
-          }
-          for (const child of Array.from(
-            container.querySelectorAll('p, span, div, li, label, h1, h2, h3, h4, h5')
-          )) {
-            if (child.closest('button, a') || !isVis(child)) continue
-            const childTxt = cleanText(child)
-            if (childTxt.length > 260 || !isMatch(childTxt)) continue
-            const red = isRedErrorColor(child)
-            addIfMatches(red ? explicitMatches : modalMatches, red ? seenExplicit : seenModal, childTxt)
-          }
-          const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
-          let tn: Node | null
-          while ((tn = walker.nextNode())) {
-            const parentEl = tn.parentElement
-            if (
-              !parentEl ||
-              parentEl.closest('button, a, script, style, noscript, svg, input, textarea, select, option')
-            ) {
-              continue
-            }
-            if (!isVis(parentEl)) continue
-            const txt = (tn.textContent || '').replace(/\s+/g, ' ').trim()
-            if (!isMatch(txt)) continue
-            const red = isRedErrorColor(parentEl)
-            const target = red ? explicitMatches : modalMatches
-            if (target.some((existing) => existing.length <= 160 && existing.includes(txt))) continue
-            addIfMatches(target, red ? seenExplicit : seenModal, txt)
-          }
-        }
-
-        explicitMatches.sort((a, b) => a.length - b.length)
-        modalMatches.sort((a, b) => a.length - b.length)
-        return { explicitMatches, modalMatches }
-      },
-      {
-        reSource: HTTP200_SUBMISSION_REJECTION_RE.source,
-        reFlags: HTTP200_SUBMISSION_REJECTION_RE.flags,
-        unverifiedSource: ACCOUNT_UNVERIFIED_RE.source,
-        unverifiedFlags: ACCOUNT_UNVERIFIED_RE.flags,
-        benignSource: BENIGN_ALREADY_PROMPT_RE.source,
-        benignFlags: BENIGN_ALREADY_PROMPT_RE.flags,
-      }
-    )
-    .catch(() => ({ explicitMatches: [] as string[], modalMatches: [] as string[] }))
-
-  if (domScan.explicitMatches.length > 0) {
-    return cleanHttp200RejectionMessage(domScan.explicitMatches[0])
-  }
-  const openedNewModal = post.dialogs.length > pre.dialogs.length
-  const newModalMatch = domScan.modalMatches.find(
-    (m) => openedNewModal || !preKnownLower.includes(m.toLowerCase())
-  )
-  if (newModalMatch) {
-    return cleanHttp200RejectionMessage(newModalMatch)
-  }
-
-  return null
-}
-
-function normFeedbackMsg(s: string): string {
-  return s.replace(/\s+/g, ' ').trim().toLowerCase()
-}
-
-function formatSiteErrors(errors: string[], maxItems = 2): string {
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const raw of errors) {
-    const cleaned = formatSiteError(raw)
-    if (!cleaned) continue
-    const key = cleaned.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push(cleaned)
-    if (out.length >= maxItems) break
-  }
-  const joined = out.join('; ')
-  if (joined.length <= 220) return joined
-  return formatSiteError(out[0])
-}
-
-export async function collectFeedback(page: Page): Promise<PageFeedback> {
-  return page
-    .evaluate(() => {
-      const explicitErrorSelectors = [
-        '.alert-danger',
-        '.alert-error',
-        '.invalid-feedback',
-        '.error-message',
-        '.form-error',
-        'label.error',
-        'span.error',
-        'p.error',
-        'div.error',
-        'small.text-danger',
-        'p.text-danger',
-        'span.text-danger',
-        'div.text-danger',
-        '[class*="text-red-"]',
-        '[class*="error-text"]',
-        '[id$="-error"]',
-        '.Toastify__toast--error',
-        '[data-sonner-toast][data-type="error"]',
-        '.ant-message-error',
-        '.el-message--error',
-        '.swal2-icon-error',
-      ]
-      const explicitSuccessSelectors = [
-        '.alert-success',
-        '.text-success',
-        '.Toastify__toast--success',
-        '[data-sonner-toast][data-type="success"]',
-        '.ant-message-success',
-        '.el-message--success',
-        '.swal2-icon-success',
-      ]
-      const neutralSemanticSelectors = [
-        '[role="alert"]',
-        '[role="status"]',
-        '[data-sonner-toast]',
-        '.Toastify__toast',
-        '.swal2-html-container',
-        '.swal2-title',
-        '.ant-message-notice',
-        '.el-message__content',
-        '.alert',
-        '[class*="toast"]',
-      ]
-      const semanticAlertSel =
-        '[role="alert"], [role="status"], [data-sonner-toast], .Toastify__toast, .swal2-html-container, .swal2-title, .ant-message-notice, .el-message__content, .alert-danger, .alert-error, .alert-success, .alert, [class*="toast"]'
-
-      const positiveRe =
-        /\b(success(?:fully)?|registered|saved|created|thank(?:s|\s+you)?|welcome|submitted|verified|completed|updated|added|sent|confirmed|done|logged\s*in|signed\s*in)\b/i
-      const errorHintRe =
-        /\b(error|fail(?:ed|ure)?|invalid|required|missing|incorrect|wrong|denied|unauthorized|unable|must\s+(?:be|contain|have|include|match)|should\s+(?:be|contain|have|include)|cannot|can'?t|not\s+(?:valid|allowed|found|match|registered)|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|too\s+(?:short|long)|at\s+least|at\s+most|please\s+(?:enter|provide|select|fill|check|fix|correct)|does\s+not\s+match|didn'?t\s+match|expired|weak|blocked)\b/i
-      const regEmailVerifyRe =
-        /verification\s+(?:email|link)|activation\s+(?:email|link)|check\s+your\s+email|confirm\s+your\s+email|verify\s+your\s+email|account\s+created/i
-
-      const errors: string[] = []
-      const successes: string[] = []
-      const statuses: string[] = []
-      const seenErrors = new Set<string>()
-      const seenSuccesses = new Set<string>()
-      const seenStatuses = new Set<string>()
-      const processedNodes = new Set<Element>()
-
-      const inspectGroup = (
-        selectors: string[],
-        bucketHint: 'error' | 'success' | 'neutral'
-      ) => {
-        for (const sel of selectors) {
-          const nodes = Array.from(document.querySelectorAll(sel))
-          for (const node of nodes) {
-            if (processedNodes.has(node)) continue
-            const el = node as HTMLElement
-            if (el.closest('button, a')) continue
-            const isSemanticAlert = el.matches(semanticAlertSel)
-            if (!isSemanticAlert && el.children.length > 2) continue
-            const rect = el.getBoundingClientRect()
-            const style = window.getComputedStyle(el)
-            if (style.display === 'none' || style.visibility === 'hidden' || rect.height === 0) {
-              continue
-            }
-            processedNodes.add(node)
-
-            let txt: string
-            if (isSemanticAlert) {
-              const clone = el.cloneNode(true) as HTMLElement
-              clone.querySelectorAll('button, a, svg, script, style').forEach((n) => n.remove())
-              txt = (clone.textContent || '').replace(/\s+/g, ' ').trim()
-            } else {
-              txt = (el.textContent || '').replace(/\s+/g, ' ').trim()
-            }
-            if (/^[*\s]+$/.test(txt)) continue
-            if (txt.length < 4 || txt.length > 240) continue
-
-            const cls = `${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('data-type') || ''}`
-            const swalPopup = el.closest('.swal2-popup')
-            const isSuccessStyled =
-              bucketHint === 'success' ||
-              /\b(alert-success|text-success|toast--success|message-success|message--success)\b|\bsuccess\b/i.test(
-                el.getAttribute('data-type') || ''
-              ) ||
-              el.classList.contains('alert-success') ||
-              el.classList.contains('text-success') ||
-              Boolean(swalPopup?.querySelector('.swal2-success, .swal2-icon-success'))
-            const isErrorStyled =
-              bucketHint === 'error' ||
-              /\b(alert-danger|alert-error|text-danger|invalid-feedback|error-message|form-error|toast--error|message-error|message--error)\b/i.test(
-                cls
-              ) ||
-              (el.getAttribute('data-type') || '').toLowerCase() === 'error' ||
-              el.getAttribute('aria-invalid') === 'true' ||
-              Boolean(swalPopup?.querySelector('.swal2-error, .swal2-icon-error'))
-
-            const hasPositiveText = positiveRe.test(txt)
-            const hasErrorHint = errorHintRe.test(txt)
-            const isRegEmailVerify =
-              regEmailVerifyRe.test(txt) &&
-              !isErrorStyled &&
-              !/\b(error|fail(?:ed|ure)?|invalid|already\s+(?:exists?|taken|registered|in\s+use|applied|submitted)|duplicate\s+(?:email|entry|application)|denied|unauthorized)\b/i.test(
-                txt
-              )
-            const roleAttr = (el.getAttribute('role') || '').toLowerCase()
-
-            let target: 'error' | 'success' | 'status'
-            if (isRegEmailVerify) {
-              target = 'success'
-            } else if (isSuccessStyled && !hasErrorHint) {
-              target = 'success'
-            } else if (isErrorStyled && !(hasPositiveText && !hasErrorHint)) {
-              target = 'error'
-            } else if (hasPositiveText && !hasErrorHint) {
-              target = 'success'
-            } else if (roleAttr === 'status' && !hasErrorHint) {
-              target = 'status'
-            } else if (hasErrorHint || roleAttr === 'alert') {
-              target = 'error'
-            } else {
-              target = 'status'
-            }
-
-            if (target === 'error' && !seenErrors.has(txt) && errors.length < 12) {
-              seenErrors.add(txt)
-              errors.push(txt)
-            } else if (target === 'success' && !seenSuccesses.has(txt) && successes.length < 12) {
-              seenSuccesses.add(txt)
-              successes.push(txt)
-            } else if (target === 'status' && !seenStatuses.has(txt) && statuses.length < 12) {
-              seenStatuses.add(txt)
-              statuses.push(txt)
-            }
-          }
-        }
-      }
-
-      inspectGroup(explicitErrorSelectors, 'error')
-      inspectGroup(explicitSuccessSelectors, 'success')
-      inspectGroup(neutralSemanticSelectors, 'neutral')
-
-      return { errors, successes, statuses }
-    })
-    .catch(() => ({ errors: [], successes: [], statuses: [] }))
-}
-
+/** Returns true if a failed request (`status === 0` or `>= 400`) is a non-static same-origin request. */
 function isSameOriginFailedReq(
   req: { url: string; status: number; sameOrigin?: boolean },
   baseOriginNorm: string
@@ -500,10 +69,12 @@ function isSameOriginFailedReq(
   return !reqOrigin || reqOrigin === baseOriginNorm
 }
 
+/** Computes a deterministic 16-char SHA-1 fingerprint for verifier-emitted findings. */
 function makeFindingFp(tag: string, pathname: string, msg: string): string {
   return crypto.createHash('sha1').update(`${tag}|${pathname}|${msg.slice(0, 80)}`).digest('hex').slice(0, 16)
 }
 
+/** Summarizes observable route, dialog, alert, table, and fingerprint diffs between `pre` and `post`. */
 function buildSemanticDiff(pre: Observation, post: Observation): string {
   const parts: string[] = []
   if (post.pathname !== pre.pathname) parts.push(`URL ${pre.pathname} -> ${post.pathname}`)
@@ -523,121 +94,352 @@ function buildSemanticDiff(pre: Observation, post: Observation): string {
   return parts.join('; ')
 }
 
-interface NativeValidityCheck {
-  hasForm: boolean
-  valid: boolean
-  message: string
-  label: string
-  validationMessage: string
+/** Returns the first newly captured danger-toned feedback event, ignoring vanished async-progress flashes and optional predicates. */
+function findNewDangerFeedback(
+  ctx?: VerifyContext,
+  shouldIgnore?: (ev: CapturedFeedbackEvent) => boolean
+): CapturedFeedbackEvent | undefined {
+  // Defense-in-depth: never reject a step on transient loading/checking flashes that vanished before settle
+  const events = (ctx?.capturedFeedback ?? []).filter(
+    (ev) => (ev.persisted || !isTransientProgressText(ev.text)) && !shouldIgnore?.(ev)
+  )
+  return (
+    events.find(
+      (ev) =>
+        ev.tone === 'danger' &&
+        (ev.kind === 'floating' || ev.kind === 'alert' || ev.kind === 'dialog')
+    ) || events.find((ev) => ev.tone === 'danger' && ev.kind === 'banner')
+  )
 }
 
-const NATIVE_VALIDATION_KEYWORD_RE = /required|fill out|please|invalid|error|validation/i
+const CONFIRMATION_TEXT_RE =
+  /\b(thanks?\s+for|thank\s+you|has\s+been\s+sent|submitted\s+successfully|successfully\s+submitted|message\s+(?:has\s+been\s+)?sent|request\s+received|we(?:'ve|\s+have)\s+received)\b/i
+const INLINE_FIELD_HINT_RE =
+  /\b(only\s+(?:numeric|digits?|numbers?)|(?:numeric|digits?|numbers?)\s+only|invalid\s+(?:e-?mail|phone|mobile|url|format|number)|(?:please\s+)?enter\s+(?:a\s+)?valid|must\s+be\s+(?:numeric|\d+\s+digits?|at\s+least)|required\s+field|field\s+is\s+required)\b/i
+const NUMERIC_HINT_RE =
+  /\b(only\s+(?:numeric|digits?|numbers?)|(?:numeric|digits?|numbers?)\s+only|must\s+be\s+(?:numeric|\d+\s+digits?)|valid\s+(?:phone|mobile|number))\b/i
+const EMAIL_HINT_RE = /\b(invalid\s+e-?mail|valid\s+e-?mail)\b/i
+const URL_HINT_RE = /\b(invalid\s+url|valid\s+url)\b/i
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const SERVER_OR_AUTH_DANGER_RE =
+  /\b(something\s+went\s+wrong|internal\s+server|server\s+error|failed\s+to|could\s+not|unable\s+to|denied|forbidden|unauthoriz|already\s+(?:exists|registered|taken)|incorrect|wrong\s+password|invalid\s+credentials?|account\s+not\s+verified|blocked|suspended|expired|error\s+occurred)\b/i
 
-function matchesNativeValidationExpectation(
-  expect: AgentExpect,
-  nativeValidity: NativeValidityCheck
-): boolean {
-  if (expect.kind !== 'validation_error') return false
-  const expectedText = (expect.text || '').trim()
-  if (!expectedText) return true
-  if (NATIVE_VALIDATION_KEYWORD_RE.test(expectedText)) return true
-  const expectedLower = expectedText.toLowerCase()
-  const msgLower = nativeValidity.message.toLowerCase()
-  const labelLower = nativeValidity.label.toLowerCase()
-  const valMsgLower = nativeValidity.validationMessage.toLowerCase()
-  if (msgLower && (msgLower.includes(expectedLower) || expectedLower.includes(msgLower))) {
-    return true
+/** Returns true when captured feedback contains a success-toned or explicit confirmation/thank-you event. */
+function hasPositiveConfirmationEvent(capturedFeedback: CapturedFeedbackEvent[]): boolean {
+  return capturedFeedback.some((ev) => {
+    if (ev.tone === 'danger' || ev.tone === 'warning') return false
+    if (ev.tone === 'success' || ev.kind === 'confirmation') return true
+    return CONFIRMATION_TEXT_RE.test(ev.text) && !ERROR_FEEDBACK_RE.test(ev.text)
+  })
+}
+
+/** Returns true when any filled value in the step already satisfies the format constraint described by `text`. */
+function filledValueSatisfiesFormatHint(text: string, filledValues: string[]): boolean {
+  if (NUMERIC_HINT_RE.test(text)) {
+    const digitLenMatch = text.match(/\b(\d+)\s+digits?\b/i)
+    const requiredLen = digitLenMatch ? Number(digitLenMatch[1]) : 0
+    return filledValues.some((v) => {
+      const cleaned = v.replace(/[\s\-()+]/g, '')
+      return /^\d+$/.test(cleaned) && (requiredLen === 0 || cleaned.length === requiredLen)
+    })
   }
-  if (valMsgLower && (valMsgLower.includes(expectedLower) || expectedLower.includes(valMsgLower))) {
-    return true
+  if (EMAIL_HINT_RE.test(text)) {
+    return filledValues.some((v) => SIMPLE_EMAIL_RE.test(v))
   }
-  if (
-    labelLower &&
-    (labelLower.includes(expectedLower) ||
-      (labelLower.length >= 2 && expectedLower.includes(labelLower)))
-  ) {
-    return true
+  if (URL_HINT_RE.test(text)) {
+    return filledValues.some((v) => /^https?:\/\/\S+\.\S+/i.test(v))
   }
   return false
 }
 
-async function checkNativeBrowserValidation(
-  page: Page,
-  formElAgentId?: string
-): Promise<NativeValidityCheck> {
-  return page
-    .evaluate((agentId): NativeValidityCheck => {
-      const isVis = (el: Element | null): el is HTMLElement => {
-        if (!el) return false
-        const s = window.getComputedStyle(el)
-        const r = el.getBoundingClientRect()
-        return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 1 && r.height > 1
-      }
-      let targetForm: HTMLFormElement | null = null
-      if (agentId) {
-        const btn = document.querySelector(`[data-agent-id="${CSS.escape(agentId)}"]`)
-        targetForm = btn?.closest('form') || null
-      }
-      if (!targetForm) {
-        const forms = Array.from(document.querySelectorAll('form')).filter((f) => isVis(f))
-        targetForm =
-          forms.find((f) => f.closest('[role="dialog"], .modal.show, dialog[open]')) ||
-          forms.find((f) =>
-            Array.from(f.querySelectorAll('input:not([type="hidden"]), select, textarea')).some(
-              isVis
-            )
-          ) ||
-          null
-      }
-      if (!targetForm) {
-        return { hasForm: false, valid: true, message: '', label: '', validationMessage: '' }
-      }
-      const valid = targetForm.checkValidity()
-      if (valid) {
-        return { hasForm: true, valid: true, message: '', label: '', validationMessage: '' }
-      }
-      const invalidControls = Array.from(
-        targetForm.querySelectorAll('input, select, textarea')
-      ).filter((el) => !(el as HTMLInputElement).validity?.valid) as HTMLInputElement[]
-      const firstInvalid = invalidControls.find((el) => isVis(el)) || invalidControls[0]
-      let labelTxt =
-        firstInvalid?.getAttribute('aria-label') ||
-        firstInvalid?.getAttribute('name') ||
-        firstInvalid?.getAttribute('placeholder') ||
-        ''
-      if (!labelTxt && firstInvalid?.id) {
-        const lbl =
-          targetForm.querySelector(`label[for="${CSS.escape(firstInvalid.id)}"]`) ||
-          document.querySelector(`label[for="${CSS.escape(firstInvalid.id)}"]`)
-        labelTxt = (lbl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
-      }
-      if (!labelTxt) {
-        const wrapLbl = firstInvalid?.closest('label')
-        if (wrapLbl) {
-          labelTxt = (wrapLbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
-        }
-      }
-      if (!labelTxt && firstInvalid?.parentElement) {
-        const siblings = firstInvalid.parentElement.querySelectorAll('input, select, textarea')
-        if (siblings.length === 1) {
-          const sibLbl = firstInvalid.parentElement.querySelector('label')
-          if (sibLbl) {
-            labelTxt = (sibLbl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
-          }
-        }
-      }
-      const msg = firstInvalid?.validationMessage || ''
-      return {
-        hasForm: true,
-        valid: false,
-        label: labelTxt,
-        validationMessage: msg,
-        message: [labelTxt, msg].filter(Boolean).join(': ').slice(0, 120),
-      }
-    }, formElAgentId || '')
-    .catch(() => ({ hasForm: false, valid: true, message: '', label: '', validationMessage: '' }))
+/** Returns true when a transient danger event in a fill+submit batch is overridden by confirmation or a satisfied format fill. */
+function isBenignTransientDangerOnSubmit(
+  ev: CapturedFeedbackEvent,
+  ctx: VerifyContext | undefined,
+  hasConfirmedSubmitWithPositive: boolean
+): boolean {
+  if (ev.persisted) return false
+  if (hasConfirmedSubmitWithPositive) return true
+  if (SERVER_OR_AUTH_DANGER_RE.test(ev.text) || !INLINE_FIELD_HINT_RE.test(ev.text)) {
+    return false
+  }
+  const filledValues = extractFilledValuesFromSummaries(ctx)
+  return filledValues.length > 0 && filledValueSatisfiesFormatHint(ev.text, filledValues)
 }
 
+// Extracts filled input values recorded in step action summaries.
+function extractFilledValuesFromSummaries(ctx?: VerifyContext): string[] {
+  const values: string[] = []
+  for (const s of ctx?.actionSummaries ?? []) {
+    const withMatch = s.match(/(?:with|to|=)\s+"([^"]+)"/i)
+    if (withMatch?.[1]) values.push(withMatch[1].trim())
+    const typedMatch = s.match(/\b(?:Typed|Entered)\s+"([^"]+)"/i)
+    if (typedMatch?.[1]) values.push(typedMatch[1].trim())
+  }
+  return values
+}
+
+/** Returns true when a non-submit fill step surfaced a field-format hint that is transient, pre-existing, or already satisfied. */
+function isBenignFillFieldHint(
+  ev: CapturedFeedbackEvent,
+  pre: Observation,
+  post: Observation,
+  ctx?: VerifyContext
+): boolean {
+  if (SERVER_OR_AUTH_DANGER_RE.test(ev.text)) return false
+  if (!INLINE_FIELD_HINT_RE.test(ev.text)) return false
+  if (isStaleOrPreNavDangerFeedback(ev, pre, post, false)) return true
+
+  const normEv = normFeedbackMsg(ev.text)
+  const postTextNorm = normFeedbackMsg(
+    [
+      ...(post.errors ?? []),
+      ...(post.visibleValidationHints ?? []),
+      ...post.alerts,
+      ...post.elements.map((e) => e.inlineError || ''),
+      post.bodyTextSample || '',
+    ].join(' ')
+  )
+  // Ignore transient floating format tooltips that vanished before settle
+  if (!ev.persisted && (!normEv || !postTextNorm.includes(normEv))) return true
+
+  return filledValueSatisfiesFormatHint(ev.text, extractFilledValuesFromSummaries(ctx))
+}
+
+/** Returns true when danger feedback matches pre-action static text/hints or a stale pre-redirect hint after a 2xx submit. */
+function isStaleOrPreNavDangerFeedback(
+  ev: CapturedFeedbackEvent,
+  pre: Observation,
+  post: Observation,
+  hasConfirmed2xx: boolean
+): boolean {
+  const normEv = normFeedbackMsg(ev.text)
+  if (!normEv) return true
+
+  const preNormItems = [
+    ...(pre.errors ?? []),
+    ...(pre.visibleValidationHints ?? []),
+    ...pre.alerts,
+    ...pre.elements.map((e) => e.inlineError || ''),
+    ...pre.elements.map((e) => e.name || ''),
+    ...pre.elements.map((e) => e.constraints?.validationMessage || ''),
+    ...pre.telemetry.dialogMessages,
+  ]
+    .map(normFeedbackMsg)
+    .filter(Boolean)
+  const preBodyNorm = normFeedbackMsg(pre.bodyTextSample || '')
+  const existedInPre =
+    preNormItems.some((t) => t === normEv) ||
+    (normEv.length >= 6 && preBodyNorm.includes(normEv))
+  if (existedInPre) return true
+
+  const urlChanged =
+    pre.url.split('#')[0] !== post.url.split('#')[0] ||
+    pre.pathname !== post.pathname
+  if (!hasConfirmed2xx || !urlChanged || SERVER_OR_AUTH_DANGER_RE.test(ev.text)) {
+    return false
+  }
+  const postBodyNorm = normFeedbackMsg(
+    [
+      ...(post.errors ?? []),
+      ...(post.visibleValidationHints ?? []),
+      ...post.alerts,
+      post.bodyTextSample || '',
+    ].join(' ')
+  )
+  const existsInPost = normEv.length >= 4 && postBodyNorm.includes(normEv)
+  // Do not let a pre-navigation inline field hint override a successful 2xx redirect
+  return INLINE_FIELD_HINT_RE.test(ev.text) || (!ev.persisted && !existsInPost)
+}
+
+/** Returns true only when the submitted control and pre-action page are both a registration/sign-up form. */
+function isRegistrationSignupSubmit(pre: Observation, submitLabel: string): boolean {
+  const cleanLabel = submitLabel.trim()
+  if (!cleanLabel) return false
+  if (/\b(already\s+have|log\s*in|sign\s*in|edit|back|cancel|close)\b/i.test(cleanLabel)) {
+    return false
+  }
+  const isRegSubmitBtn =
+    /\b(register|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|complete\s+registration)\b/i.test(
+      cleanLabel
+    )
+  if (!isRegSubmitBtn) return false
+
+  const isRegRoute = /regist|sign[-_]?up|create[-_]?account/i.test(pre.pathname || '')
+  const hasRegDialog = pre.dialogs.some(
+    (d) =>
+      /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account)\b/i.test(d.title || '') &&
+      !/\b(log\s*in|sign\s*in)\b/i.test(d.title || '')
+  )
+  const hasRegHeading = pre.headings.some(
+    (h) =>
+      /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account)\b/i.test(h) &&
+      !/\b(log\s*in|sign\s*in)\b/i.test(h)
+  )
+  const hasFormInputs =
+    pre.forms.length > 0 ||
+    pre.elements.some((e) => e.widget === 'email' || e.widget === 'password')
+  return (isRegRoute || hasRegDialog || hasRegHeading) && (hasFormInputs || isRegRoute)
+}
+
+/** Finds a newly surfaced account-verification/activation notice after a registration submission. */
+async function findNewAccountUnverifiedNotice(
+  page: Page,
+  pre: Observation,
+  post: Observation,
+  postFeedback: PageFeedback,
+  newErrors: string[],
+  capturedFeedback: CapturedFeedbackEvent[]
+): Promise<string | null> {
+  const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
+  const candidates = [
+    ...newErrors,
+    ...capturedFeedback.map((ev) => ev.text),
+    ...postFeedback.statuses,
+    ...postFeedback.successes,
+    ...post.alerts,
+    ...post.telemetry.dialogMessages,
+    ...(post.visibleValidationHints ?? []),
+  ]
+  const directMatch = candidates.find(
+    (c) => ACCOUNT_UNVERIFIED_RE.test(c) && !preBodyLower.includes(c.trim().toLowerCase())
+  )
+  if (directMatch) return directMatch
+
+  const postSegments = (post.bodyTextSample || '')
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+  const sampleMatch = postSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
+  if (sampleMatch) return sampleMatch
+
+  const liveBody = await page
+    .evaluate(() => (document.body?.innerText || '').slice(0, 4000))
+    .catch(() => '')
+  const liveSegments = liveBody
+    .split(/[\r\n]+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
+  return liveSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s)) ?? null
+}
+
+/** Builds a failing `VerifyOutcome` when a mutating/submit action triggers danger-toned UI feedback. */
+function buildDangerFeedbackOutcome(
+  dangerEvent: CapturedFeedbackEvent,
+  diffSummary: string,
+  findings: Finding[],
+  hasNewPositiveFeedback: boolean
+): VerifyOutcome {
+  return {
+    verdict: 'not_met',
+    detail: `Website feedback (danger): "${dangerEvent.text}"`,
+    diffSummary,
+    findings,
+    submissionVerified: false,
+    hasNewPositiveFeedback,
+  }
+}
+
+/** Builds a failing `VerifyOutcome` and attaches a major functional finding for feature-unavailable notices. */
+function buildFeatureUnavailableOutcome(
+  label: string,
+  noticeText: string,
+  postUrl: string,
+  postPathname: string,
+  stepId: string,
+  diffSummary: string,
+  findings: Finding[]
+): VerifyOutcome {
+  const detail = `Feature unavailable after clicking "${label}": "${noticeText}"`
+  findings.push({
+    id: crypto.randomUUID(),
+    category: 'functional',
+    severity: 'major',
+    title: `Feature unavailable after clicking "${label}"`.slice(0, 160),
+    detail,
+    source: 'verifier',
+    stepId,
+    url: postUrl,
+    fingerprint: makeFindingFp('feature-unavailable', postPathname, noticeText),
+    evidence: {},
+  })
+  return {
+    verdict: 'not_met',
+    detail,
+    diffSummary,
+    findings,
+    submissionVerified: false,
+    hasNewPositiveFeedback: false,
+  }
+}
+
+/** Returns an intermediate unclear outcome when a submit/preview click lands on a `preview_confirm` view. */
+function buildIntermediatePreviewOutcome(
+  label: string,
+  diffSummary: string,
+  findings: Finding[]
+): VerifyOutcome {
+  return {
+    verdict: 'unclear',
+    detail: `Intermediate preview/confirmation view opened after clicking "${label}" — final submission is still required`,
+    diffSummary,
+    findings,
+    submissionVerified: false,
+    hasNewPositiveFeedback: false,
+    intermediate: true,
+  }
+}
+
+const PREVIEW_OR_SUBMIT_CLICK_RE =
+  /\b(preview|submit|register|sign[\s-]*up|create\s+(?:an?\s+|your\s+)?account|complete(?:\s+registration)?|confirm|finish|next|continue|proceed|save|apply|send)\b/i
+
+const BACK_EDIT_OR_NAV_CTRL_RE =
+  /^\s*(?:edit(?:\s+(?:details|profile|info|information))?|go\s+back|back|previous|cancel|close|revise|modify)\s*$/i
+
+/** Returns true when a click targets an Edit, Back, Cancel, or Close navigation control rather than a submit CTA. */
+function isBackEditOrNavControl(ctx?: VerifyContext): boolean {
+  if (!ctx || ctx.actionType !== 'click') return false
+  const summaryLabel = (ctx.actionSummaries ?? [])
+    .map((s) => s.match(/^(?:Clicked|Click)\s+"([^"]+)"/i)?.[1] || '')
+    .find(Boolean)
+  const label = (ctx.submitLabel || summaryLabel || '').trim()
+  return Boolean(label && BACK_EDIT_OR_NAV_CTRL_RE.test(label))
+}
+
+/** Counts visible editable form controls in an observation. */
+function countEditableControls(obs: Observation): number {
+  return obs.elements.filter((e) =>
+    ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
+  ).length
+}
+
+/** Only allow preview_confirm outcomes after an actual click/press submit or preview action. */
+function isPreviewSubmitClickOrPress(ctx?: VerifyContext): boolean {
+  if (!ctx) return false
+  if (ctx.actionType !== undefined) {
+    if (ctx.actionType !== 'click' && ctx.actionType !== 'press') return false
+    if (ctx.isSubmission || ctx.actionType === 'press') return true
+    const summaryHit = (ctx.actionSummaries ?? []).some(
+      (s) =>
+        /\b(?:Clicked|Pressed\s+"Enter"|Submitted)\b/i.test(s) &&
+        PREVIEW_OR_SUBMIT_CLICK_RE.test(s)
+    )
+    return PREVIEW_OR_SUBMIT_CLICK_RE.test(ctx.submitLabel || '') || summaryHit
+  }
+  if (ctx.actionSummaries && ctx.actionSummaries.length > 0) {
+    return ctx.actionSummaries.some(
+      (s) =>
+        /\b(?:Clicked|Pressed\s+"Enter"|Submitted)\b/i.test(s) &&
+        (ctx.isSubmission || PREVIEW_OR_SUBMIT_CLICK_RE.test(s))
+    )
+  }
+  return Boolean(ctx.isSubmission)
+}
+
+// --- Main Flow ---
+
+
+/** Verifies a step's post-action outcome against `AgentExpect`, DOM/HTTP feedback, passive detectors, and submission rules. */
 export async function verifyExpectation(
   page: Page,
   expect: AgentExpect,
@@ -666,7 +468,7 @@ export async function verifyExpectation(
         verdict: 'not_met',
         detail: `Form standard validation checks failed (${failed.length}/${ctx.standardChecks.total} failed): ${failed
           .slice(0, 2)
-          .join('; ')}`,
+          .join('; ')} (defects recorded as findings — mark this form_validation item "failed" [NOT "passed"] citing these defects, then proceed directly to valid form submission; do NOT re-run validation)`,
         diffSummary,
         findings,
       }
@@ -696,9 +498,12 @@ export async function verifyExpectation(
     }
   }
 
+  // --- Feedback & Network Diff ---
+
   const baseOriginNorm = normalizeOrigin(ctx?.baseOrigin || post.url || pre.url)
   const postFeedback = ctx?.postFeedback ?? (await collectFeedback(page))
 
+  const preObsErrors = pre.errors ?? []
   const preInlineErrors = pre.elements
     .map((e) => e.inlineError || '')
     .filter((s) => s.trim().length > 0)
@@ -707,10 +512,20 @@ export async function verifyExpectation(
       !(POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)) &&
       !REG_EMAIL_VERIFICATION_RE.test(a)
   )
+  const stripFieldPrefix = (s: string) => s.replace(/^[^:]{2,60}:\s*/, '')
   const preErrorSet = new Set(
-    [...(ctx?.preFeedback?.errors ?? []), ...preAlertErrors, ...preInlineErrors].map(normFeedbackMsg)
+    [
+      ...(ctx?.preFeedback?.errors ?? []),
+      ...preObsErrors,
+      ...preAlertErrors,
+      ...preInlineErrors,
+    ].map(normFeedbackMsg)
+  )
+  const preErrorBareSet = new Set(
+    Array.from(preErrorSet).map((s) => normFeedbackMsg(stripFieldPrefix(s))).filter(Boolean)
   )
 
+  const postObsErrors = post.errors ?? []
   const postInlineErrors = post.elements
     .map((e) => e.inlineError || '')
     .filter((s) => s.trim().length > 0)
@@ -722,14 +537,45 @@ export async function verifyExpectation(
   )
   const postErrors: string[] = []
   const seenPostErrNorm = new Set<string>()
-  for (const e of [...postFeedback.errors, ...postInlineErrors, ...postAlertErrors]) {
+  const seenPostErrBare = new Set<string>()
+  for (const e of [
+    ...postObsErrors,
+    ...postFeedback.errors,
+    ...postInlineErrors,
+    ...postAlertErrors,
+  ]) {
+    if (isFormLabelErrorNoise(e)) continue
     const n = normFeedbackMsg(e)
     if (!n || seenPostErrNorm.has(n)) continue
+    const bare = normFeedbackMsg(stripFieldPrefix(e))
+    // Skip bare duplicate when a field-labeled error with the identical message was already added
+    if (bare && bare === n && seenPostErrBare.has(bare)) continue
     seenPostErrNorm.add(n)
+    if (bare) seenPostErrBare.add(bare)
     postErrors.push(e)
   }
-  const newErrors = postErrors.filter((e) => !preErrorSet.has(normFeedbackMsg(e)))
-  const formattedNewError = newErrors.length > 0 ? formatSiteErrors(newErrors) : ''
+  const isNewErrCandidate = (e: string): boolean => {
+    const n = normFeedbackMsg(e)
+    if (!n || preErrorSet.has(n)) return false
+    const bare = normFeedbackMsg(stripFieldPrefix(e))
+    return !(bare && bare !== n && preErrorSet.has(bare)) && !(bare && bare === n && preErrorBareSet.has(bare))
+  }
+  const newErrors = postErrors.filter(isNewErrCandidate)
+  const newObsErrors = postObsErrors.filter(isNewErrCandidate)
+  const useFullErrorBudget = newObsErrors.length > 0 || newErrors.length > 1
+  const formattedNewError =
+    newErrors.length > 0
+      ? formatSiteErrors(newErrors, useFullErrorBudget ? 6 : 2, useFullErrorBudget ? 520 : 220)
+      : ''
+
+  const capturedFeedback = ctx?.capturedFeedback ?? []
+  const dangerFeedback = findNewDangerFeedback(ctx)
+  const capturedSuccesses = capturedFeedback
+    .filter((ev) => ev.tone === 'success')
+    .map((ev) => ev.text)
+  const capturedConfirmations = capturedFeedback
+    .filter((ev) => ev.kind === 'confirmation' && ev.text.trim().length > 0)
+    .map((ev) => ev.text)
 
   const preAlertSuccesses = pre.alerts.filter(
     (a) => POSITIVE_FEEDBACK_RE.test(a) && !ERROR_FEEDBACK_RE.test(a)
@@ -742,7 +588,7 @@ export async function verifyExpectation(
   )
   const postSuccesses: string[] = []
   const seenPostSuccNorm = new Set<string>()
-  for (const s of [...postFeedback.successes, ...postDialogSuccesses]) {
+  for (const s of [...postFeedback.successes, ...postDialogSuccesses, ...capturedSuccesses]) {
     const n = normFeedbackMsg(s)
     if (!n || seenPostSuccNorm.has(n)) continue
     seenPostSuccNorm.add(n)
@@ -751,10 +597,9 @@ export async function verifyExpectation(
   const newSuccesses = postSuccesses.filter((s) => !preSuccessSet.has(normFeedbackMsg(s)))
 
   const pageError = newErrors[0] || postErrors[0] || null
-
-  let met = false
-  let detail = ''
-  let nativeValidityCache: NativeValidityCheck | undefined
+  const sameOriginFailedReqs = post.telemetry.failedRequests.filter((r) =>
+    isSameOriginFailedReq(r, baseOriginNorm)
+  )
 
   const isRegRoutePre = /regist|sign[-_]?up|create[-_]?account/i.test(pre.pathname || '')
   const isAuthViewPre =
@@ -763,405 +608,25 @@ export async function verifyExpectation(
       /(login|sign[-_]?in|auth)/i.test(pre.pathname || '') ||
       pre.dialogs.some((d) => /\b(log\s*in|sign\s*in|login|auth)\b/i.test(d.title || '')) ||
       pre.headings.some((h) => /\b(log\s*in|sign\s*in|login)\b/i.test(h)))
-  const isPasswordOrOtpEl = (e: Observation['elements'][number]) =>
-    e.widget === 'password' ||
-    e.widget === 'otp_group' ||
-    (e.role === 'textbox' &&
-      /\b(password|passcode|otp|one[- ]time|verification\s*code)\b/i.test(e.name || ''))
-  const newlyRevealedPasswordOrOtp =
-    !pre.elements.some(isPasswordOrOtpEl) && post.elements.some(isPasswordOrOtpEl)
-  const clickedTwoStepProgression =
-    isAuthViewPre &&
-    Boolean(ctx?.actionSummaries?.some((s) => /\bClicked\s+"(?:continue|next|proceed)"/i.test(s)))
 
-  const evaluateExpect = async () => {
-    switch (expect.kind) {
-      case 'url_changes': {
-        met = post.pathname !== pre.pathname || post.url !== pre.url
-        if (met) {
-          detail = `Navigated to ${post.pathname}`
-        } else {
-          const clickedWizardProgression = Boolean(
-            ctx?.actionSummaries?.some((s) =>
-              /Clicked\s+"[^"]*(?:preview|review|next|continue)[^"]*"/i.test(s)
-            )
-          )
-          const openedNewOverlay =
-            post.dialogs.length > pre.dialogs.length || (post.hasFloatingPopup && !pre.hasFloatingPopup)
-          const isFinalSubmitBtn = (e: Observation['elements'][number]) =>
-            ['button', 'submit'].includes(e.role) &&
-            /\b(submit|register|confirm|complete|finish|create\s+account)\b/i.test(e.name || '')
-          const preFinalBtnKeys = new Set(
-            pre.elements
-              .filter(isFinalSubmitBtn)
-              .map((e) => `${e.region}|${e.role}|${(e.name || '').trim().toLowerCase()}`)
-          )
-          const revealedFinalSubmitBtn = post.elements.some(
-            (e) =>
-              isFinalSubmitBtn(e) &&
-              !preFinalBtnKeys.has(`${e.region}|${e.role}|${(e.name || '').trim().toLowerCase()}`)
-          )
-          if (
-            post.url === pre.url &&
-            newErrors.length === 0 &&
-            !ctx?.stillLoading &&
-            clickedWizardProgression &&
-            (openedNewOverlay || post.structuralFp !== pre.structuralFp || revealedFinalSubmitBtn)
-          ) {
-            met = true
-            detail = 'Advanced in-place (Preview / next step opened)'
-          } else {
-            detail = `URL stayed at ${post.pathname}`
-          }
-        }
-        break
-      }
-      case 'dialog_opens': {
-        const openedNewOverlay =
-          post.dialogs.length > pre.dialogs.length || (post.hasFloatingPopup && !pre.hasFloatingPopup)
-        const dialogInputsSig = (o: Observation) =>
-          o.elements
-            .filter((e) => e.inDialog && ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role))
-            .map((e) => `${e.role}:${e.widget || ''}:${(e.name || '').trim().toLowerCase()}`)
-            .join('|')
-        const modalViewSwitched =
-          !openedNewOverlay &&
-          pre.dialogs.length > 0 &&
-          post.dialogs.length >= pre.dialogs.length &&
-          (pre.dialogs.map((d) => d.title).join('|') !== post.dialogs.map((d) => d.title).join('|') ||
-            pre.headings.join('|') !== post.headings.join('|') ||
-            dialogInputsSig(pre) !== dialogInputsSig(post))
+  const evalResult = await evaluateExpectation({
+    page,
+    expect,
+    pre,
+    post,
+    ctx,
+    diffSummary,
+    newErrors,
+    formattedNewError,
+    sameOriginFailedReqs,
+    isAuthViewPre,
+    postFeedback,
+    newSuccesses,
+  })
+  let { met, detail } = evalResult
+  const { nativeValidityCache, openedConfirmOverlayOnRowsChange, routeChangedCleanly } = evalResult
 
-        const hasAuthIdInput = (o: Observation) =>
-          o.elements.some(
-            (e) =>
-              e.region !== 'footer' &&
-              e.widget !== 'search' &&
-              !/\b(search|find|query|city|location|keyword|newsletter|subscribe)\b/i.test(e.name || '') &&
-              (e.widget === 'email' ||
-                (e.role === 'textbox' &&
-                  /\b(email|e-mail|user\s*name|login|phone|account)\b/i.test(e.name || '')))
-          )
-        const hasAuthCtaBtn = (o: Observation) =>
-          o.elements.some(
-            (e) =>
-              e.region !== 'header' &&
-              e.region !== 'footer' &&
-              ['button', 'submit', 'link', 'div', 'span'].includes(e.role) &&
-              /\b(continue|next|sign\s*in|log\s*in|login|sign\s*up|join(?:\s+\w+)?)\b/i.test(
-                e.name || ''
-              ) &&
-              !/\b(google|facebook|apple|github|microsoft|linkedin)\b/i.test(e.name || '')
-          )
-        const authHeadingRe = /\b(sign\s*in|log\s*in|sign\s*up|register|password|otp|verify)\b/i
-        const preHeadingSet = new Set(pre.headings.map((h) => h.trim().toLowerCase()))
-        const newPasswordAppeared =
-          !pre.elements.some((e) => e.widget === 'password') &&
-          post.elements.some((e) => e.widget === 'password')
-        const newAuthPairAppeared =
-          (!hasAuthIdInput(pre) || !hasAuthCtaBtn(pre)) && hasAuthIdInput(post) && hasAuthCtaBtn(post)
-        const newAuthHeadingAppeared = post.headings.some(
-          (h) => authHeadingRe.test(h) && !preHeadingSet.has(h.trim().toLowerCase())
-        )
-        const authFormOpened =
-          !openedNewOverlay &&
-          !modalViewSwitched &&
-          (newPasswordAppeared || newAuthPairAppeared || newAuthHeadingAppeared)
-
-        met = openedNewOverlay || modalViewSwitched || authFormOpened
-        detail = openedNewOverlay
-          ? `Overlay opened (${post.dialogs[0]?.title || 'Popup'})`
-          : modalViewSwitched
-            ? `Modal view switched (${post.dialogs[0]?.title || 'updated'})`
-            : authFormOpened
-              ? 'Auth/form view opened'
-              : 'No dialog or popup opened'
-        break
-      }
-      case 'dialog_closes':
-        met =
-          post.dialogs.length < pre.dialogs.length ||
-          (pre.hasFloatingPopup && !post.hasFloatingPopup) ||
-          (pre.dialogs.length === 0 && post.dialogs.length === 0 && post.fingerprint !== pre.fingerprint)
-        detail = met ? 'Overlay closed' : 'Overlay remained open'
-        break
-      case 'text_appears': {
-        const needle = (expect.text || '').toLowerCase()
-        if (newlyRevealedPasswordOrOtp && newErrors.length === 0 && clickedTwoStepProgression) {
-          met = true
-          detail = 'Password/OTP step appeared'
-          break
-        }
-        const bodyText = await page.evaluate(() => (document.body?.innerText || '').slice(0, 6000)).catch(() => '')
-        const haystack = [
-          post.title,
-          ...post.headings,
-          ...post.alerts,
-          ...post.elements.map((e) => e.name),
-          ...post.elements.map((e) => e.state.value || ''),
-          ...post.tables.flatMap((t) => t.sampleRows.flat()),
-          bodyText,
-        ]
-          .join(' ')
-          .toLowerCase()
-
-        const preHaystack = [
-          pre.title,
-          ...pre.headings,
-          ...pre.alerts,
-          ...pre.elements.map((e) => e.name),
-          pre.bodyTextSample || '',
-        ]
-          .join(' ')
-          .toLowerCase()
-
-        const rawAlreadyInPre = Boolean(needle && preHaystack.includes(needle))
-        const preHasForgotPwdOnly =
-          needle.trim() === 'password' &&
-          !pre.elements.some((e) => e.widget === 'password') &&
-          pre.elements.some((e) => /\bforgot\s+password\b/i.test(e.name || ''))
-        const postHasPwdInput = post.elements.some((e) => e.widget === 'password')
-        const foundNow =
-          (needle ? haystack.includes(needle) : post.fingerprint !== pre.fingerprint) ||
-          (preHasForgotPwdOnly && postHasPwdInput)
-        const alreadyInPre = rawAlreadyInPre && !(preHasForgotPwdOnly && postHasPwdInput)
-
-        if (foundNow && alreadyInPre) {
-          const preFieldKeys = pre.formState.map((s) => s.split(':')[0]).join(',')
-          const postFieldKeys = post.formState.map((s) => s.split(':')[0]).join(',')
-          const preElKeys = new Set(pre.elements.map((e) => `${e.region}|${e.role}|${e.name}`))
-          const revealedNewControls = post.elements.some(
-            (e) =>
-              (e.region === 'main' || e.region === 'modal' || e.region === 'popup') &&
-              !preElKeys.has(`${e.region}|${e.role}|${e.name}`)
-          )
-          const progressed =
-            post.pathname !== pre.pathname ||
-            post.wizardStep !== pre.wizardStep ||
-            preFieldKeys !== postFieldKeys ||
-            pre.headings.join('|') !== post.headings.join('|') ||
-            post.dialogs.length !== pre.dialogs.length ||
-            revealedNewControls ||
-            newlyRevealedPasswordOrOtp
-          const newErr = formattedNewError || newErrors[0] || null
-
-          if (progressed && !newErr) {
-            met = true
-            detail = `Progressed and confirmed "${expect.text}"`
-          } else {
-            met = false
-            detail = newErr
-              ? `Website error: "${newErr}"`
-              : `Text "${expect.text}" was already on page and step did not advance`
-          }
-        } else {
-          met = foundNow
-          detail = met ? `Visible text "${expect.text || 'update'}" confirmed` : `Expected "${expect.text}" not visible`
-        }
-        break
-      }
-      case 'text_disappears': {
-        const needle = (expect.text || '').toLowerCase()
-        const haystack = [
-          post.title,
-          ...post.headings,
-          ...post.alerts,
-          ...post.elements.map((e) => e.name),
-          ...post.tables.flatMap((t) => t.sampleRows.flat()),
-          post.bodyTextSample || '',
-        ]
-          .join(' ')
-          .toLowerCase()
-        met = needle ? !haystack.includes(needle) : post.fingerprint !== pre.fingerprint
-        detail = met ? `Text "${expect.text || ''}" disappeared` : `Text "${expect.text}" still visible`
-        break
-      }
-      case 'rows_change': {
-        const preRows = pre.tables.map((t) => t.rowCount).join(',')
-        const postRows = post.tables.map((t) => t.rowCount).join(',')
-        met = preRows !== postRows || post.fingerprint !== pre.fingerprint
-        detail = met ? `Table rows updated (${preRows} -> ${postRows})` : 'Table rows unchanged'
-        break
-      }
-      case 'state_toggles':
-        if (newlyRevealedPasswordOrOtp && newErrors.length === 0 && clickedTwoStepProgression) {
-          met = true
-          detail = 'Password/OTP step appeared'
-        } else {
-          met = post.fingerprint !== pre.fingerprint
-          detail = met ? `UI state updated (${diffSummary})` : 'UI state did not change'
-        }
-        break
-      case 'validation_error':
-        if (newErrors.length > 0) {
-          met = true
-          detail = `Validation feedback shown: "${formattedNewError || formatSiteErrors(newErrors)}"`
-        } else {
-          nativeValidityCache = await checkNativeBrowserValidation(page, ctx?.submitFormAgentId)
-          if (
-            nativeValidityCache.hasForm &&
-            !nativeValidityCache.valid &&
-            matchesNativeValidationExpectation(expect, nativeValidityCache)
-          ) {
-            met = true
-            detail = `Native browser validation triggered${nativeValidityCache.message ? ` (${nativeValidityCache.message})` : ''}`
-          } else {
-            met = false
-            detail =
-              nativeValidityCache.hasForm && !nativeValidityCache.valid
-                ? `Blocked by native browser validation${nativeValidityCache.message ? ` (${nativeValidityCache.message})` : ''}`
-                : 'No validation error shown'
-          }
-        }
-        break
-      case 'no_change':
-        met = post.pathname === pre.pathname
-        detail = met ? 'Page stayed on expected route' : `Unexpected redirect to ${post.pathname}`
-        break
-    }
-  }
-
-  await evaluateExpect()
-
-  if (!met && !ctx?.isSubmission && (expect.kind === 'text_appears' || expect.kind === 'url_changes')) {
-    await page.waitForTimeout(450).catch(() => {})
-    const liveUrl = new URL(page.url())
-    const livePath = `${liveUrl.pathname}${liveUrl.search}`
-    if (expect.kind === 'url_changes' && livePath !== pre.pathname) {
-      met = true
-      detail = `Navigated to ${livePath}`
-    } else if (expect.kind === 'text_appears' && expect.text && !detail.includes('already on page')) {
-      const needle = expect.text.toLowerCase()
-      const preTextHaystack = [
-        pre.title,
-        ...pre.headings,
-        ...pre.alerts,
-        ...pre.elements.map((e) => e.name),
-        pre.bodyTextSample || '',
-      ]
-        .join(' ')
-        .toLowerCase()
-      const preHasForgotPwdOnly =
-        needle.trim() === 'password' &&
-        !pre.elements.some((e) => e.widget === 'password') &&
-        pre.elements.some((e) => /\bforgot\s+password\b/i.test(e.name || ''))
-      const postHasPwdInput = post.elements.some((e) => e.widget === 'password')
-      const wasAlreadyInPre =
-        Boolean(needle && preTextHaystack.includes(needle)) && !(preHasForgotPwdOnly && postHasPwdInput)
-      const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
-      if (bodyText.includes(needle) || (preHasForgotPwdOnly && postHasPwdInput)) {
-        const sameRoute = post.pathname === pre.pathname
-        const noNewDialog = post.dialogs.length === pre.dialogs.length
-        const noNewHeading = pre.headings.join('|') === post.headings.join('|')
-        const noProgression = post.fingerprint === pre.fingerprint || wasAlreadyInPre
-        if (sameRoute && noNewDialog && noNewHeading && noProgression) {
-          met = false
-          detail = `Text "${expect.text}" was already on page and step did not advance`
-        } else {
-          met = true
-          detail = `Visible text "${expect.text}" confirmed after render`
-        }
-      }
-    }
-  }
-
-  const sameOriginFailedReqs = post.telemetry.failedRequests.filter((r) =>
-    isSameOriginFailedReq(r, baseOriginNorm)
-  )
-
-  // Recognize clean in-page AJAX login / overlay completion when URL stays on the same route
-  if (!met && !ctx?.isSubmission && expect.kind === 'url_changes') {
-    const nonDialogSig = (o: Observation) =>
-      o.elements
-        .filter((e) => !e.inDialog && (e.region === 'header' || e.region === 'main'))
-        .map((e) => `${e.region}|${e.role}|${e.name}`)
-        .join(';')
-    const hadLoginPasswordInDialog = pre.elements.some((e) => e.inDialog && e.widget === 'password')
-    const hasPasswordAfterClose = post.elements.some((e) => e.widget === 'password')
-    const pageChromeChanged = nonDialogSig(pre) !== nonDialogSig(post)
-    if (
-      pre.dialogs.length > post.dialogs.length &&
-      hadLoginPasswordInDialog &&
-      !hasPasswordAfterClose &&
-      pageChromeChanged &&
-      newErrors.length === 0 &&
-      sameOriginFailedReqs.length === 0
-    ) {
-      met = true
-      detail = `Overlay closed cleanly after action (in-page login/update on ${post.pathname})`
-    }
-  }
-
-  // Tightened in-place fallback: ONLY pass when structural auth/form/dialog/heading controls newly appeared
-  if (
-    !met &&
-    !ctx?.isSubmission &&
-    (expect.kind === 'url_changes' || expect.kind === 'dialog_opens') &&
-    newErrors.length === 0 &&
-    sameOriginFailedReqs.length === 0 &&
-    post.telemetry.consoleErrors.length === 0
-  ) {
-    const preFormCtrlKeys = new Set(
-      pre.elements
-        .filter((e) =>
-          ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) ||
-          e.widget === 'password' ||
-          e.widget === 'otp_group' ||
-          e.inDialog
-        )
-        .map((e) => `${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
-    )
-    const revealedStructuralControls = post.elements.some(
-      (e) =>
-        (e.region === 'main' || e.region === 'modal' || e.region === 'popup') &&
-        (['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) ||
-          e.widget === 'password' ||
-          e.widget === 'otp_group' ||
-          e.inDialog) &&
-        !preFormCtrlKeys.has(`${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
-    )
-    const preHeadSet = new Set(pre.headings.map((h) => h.trim().toLowerCase()))
-    const revealedNewHeading = post.headings.some((h) => {
-      const clean = h.trim()
-      return (
-        clean.length >= 3 &&
-        !/^\d+$/.test(clean) &&
-        !preHeadSet.has(clean.toLowerCase())
-      )
-    })
-    const openedStructOverlay =
-      post.dialogs.length > pre.dialogs.length || post.forms.length > pre.forms.length
-
-    if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
-      met = true
-      detail = `UI updated in-place (${diffSummary})`
-    }
-  }
-
-  const urlChanged = post.pathname !== pre.pathname || post.url !== pre.url
-  const isErrorPage =
-    /\b(404|403|500|502|503|not\s+found|server\s+error|something\s+went\s+wrong|access\s+denied)\b/i.test(
-      `${post.title} ${post.headings.slice(0, 2).join(' ')}`
-    )
-  const routeChangedCleanly = urlChanged && !isErrorPage
-
-  // Do not false-fail text_appears when a clean route navigation succeeded with zero errors
-  if (!met && !ctx?.isSubmission && expect.kind === 'text_appears') {
-    const preBase = pre.pathname.split('?')[0]
-    const postBase = post.pathname.split('?')[0]
-    const hasMutatingOrServerFailure = sameOriginFailedReqs.some(
-      (r) => r.status >= 500 || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method.toUpperCase())
-    )
-    if (
-      postBase !== preBase &&
-      !isErrorPage &&
-      newErrors.length === 0 &&
-      !hasMutatingOrServerFailure
-    ) {
-      met = true
-      detail = `Navigated to ${post.pathname}`
-    }
-  }
+  // --- Form Submission Verification ---
 
   let emittedSubmissionFinding = false
   let submissionVerified = false
@@ -1177,81 +642,71 @@ export async function verifyExpectation(
     const sameOriginMutatingSuccess = sameOriginMutatingReqs.filter(
       (r) => r.status !== null && r.status >= 200 && r.status < 400
     )
+    const confirmed2xxMutatingReqs = findConfirmed2xxMutatingReqs(ctx)
+    const hasNewSuccessFeedback =
+      capturedSuccesses.length > 0 || newSuccesses.length > 0 || capturedConfirmations.length > 0
     const failedSubmissionReqs = ctx.windowRequests
       ? windowReqs
-          .filter(
-            (r) =>
-              r.sameOrigin &&
-              (MUTATING_METHODS.has(r.method.toUpperCase()) ||
-                r.resourceType === 'xhr' ||
-                r.resourceType === 'fetch') &&
-              r.status !== null &&
-              (r.status === 0 || r.status >= 400) &&
-              !(routeChangedCleanly && r.status === 0 && !MUTATING_METHODS.has(r.method.toUpperCase()))
-          )
-          .map((r) => ({ method: r.method, url: r.url, status: r.status ?? 0 }))
+        .filter(
+          (r) =>
+            r.sameOrigin &&
+            (MUTATING_METHODS.has(r.method.toUpperCase()) ||
+              r.resourceType === 'xhr' ||
+              r.resourceType === 'fetch') &&
+            r.status !== null &&
+            (r.status === 0 || r.status >= 400) &&
+            !(routeChangedCleanly && r.status === 0 && !MUTATING_METHODS.has(r.method.toUpperCase()))
+        )
+        .map((r) => ({ method: r.method, url: r.url, status: r.status ?? 0 }))
       : sameOriginFailedReqs
 
     const modalClosed = post.dialogs.length < pre.dialogs.length
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
-    const hasLoginDialogPre = pre.dialogs.some(
-      (d) =>
-        /\b(log\s*in|sign\s*in|login|auth)\b/i.test(d.title || '') &&
-        !/\b(regist\w*|sign[\s-]*up|create\s+account)\b/i.test(d.title || '')
+    const isRegSignupSubmit = isRegistrationSignupSubmit(pre, label)
+    const hasConfirmed2xx =
+      sameOriginMutatingSuccess.length > 0 || confirmed2xxMutatingReqs.length > 0
+    const formHiddenOrNavigated = post.forms.length < pre.forms.length || routeChangedCleanly
+    const hasConfirmedSubmitWithPositive =
+      (hasPositiveConfirmationEvent(capturedFeedback) || newSuccesses.length > 0) &&
+      (hasConfirmed2xx || formHiddenOrNavigated)
+    // Filter out exempt reg-unverified, stale pre-nav, and transient fill-time hints while preserving persistent danger errors
+    const blockingDangerFeedback = findNewDangerFeedback(
+      ctx,
+      (ev) =>
+        (isRegSignupSubmit && ACCOUNT_UNVERIFIED_RE.test(ev.text)) ||
+        isStaleOrPreNavDangerFeedback(ev, pre, post, hasConfirmed2xx) ||
+        isBenignTransientDangerOnSubmit(ev, ctx, hasConfirmedSubmitWithPositive)
     )
-    const isLoginFormPre =
-      Boolean(ctx.isPostRegLoginVerify) ||
-      hasLoginDialogPre ||
-      isAuthViewPre ||
-      /\b(log\s*in|sign\s*in)\b/i.test(label)
+    const hasNonUnverifiedNewError = newErrors.some((err) => !ACCOUNT_UNVERIFIED_RE.test(err))
 
-    if (ctx.isPostRegLoginVerify || (ctx.isRegistrationGoal && isLoginFormPre)) {
-      const has5xxServerError =
-        failedSubmissionReqs.some((r) => r.status >= 500) ||
-        sameOriginFailedReqs.some((r) => r.status >= 500)
-      if (!has5xxServerError) {
-        const unverifiedCandidates = [
-          ...newErrors,
-          ...postErrors,
-          ...postFeedback.statuses,
-          ...postFeedback.successes,
-          ...post.alerts,
-          ...post.telemetry.dialogMessages,
-          ...(post.visibleValidationHints ?? []),
-          ...postInlineErrors,
-        ]
-        let rawUnverifiedMatch = unverifiedCandidates.find((c) => ACCOUNT_UNVERIFIED_RE.test(c))
-        if (!rawUnverifiedMatch) {
-          const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
-          const postSegments = (post.bodyTextSample || '')
-            .split(/[\r\n]+|(?<=[.!?])\s+/)
-            .map((s) => s.trim())
-            .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
-          rawUnverifiedMatch = postSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
+    if (
+      isRegSignupSubmit &&
+      !blockingDangerFeedback &&
+      failedSubmissionReqs.length === 0 &&
+      !hasNonUnverifiedNewError
+    ) {
+      const rawUnverifiedMatch = await findNewAccountUnverifiedNotice(
+        page,
+        pre,
+        post,
+        postFeedback,
+        newErrors,
+        capturedFeedback
+      )
+      if (rawUnverifiedMatch) {
+        if (ctx.postView?.kind === 'preview_confirm' && isPreviewSubmitClickOrPress(ctx)) {
+          return buildIntermediatePreviewOutcome(label, diffSummary, findings)
         }
-        if (!rawUnverifiedMatch) {
-          const liveBody = await page
-            .evaluate(() => (document.body?.innerText || '').slice(0, 4000))
-            .catch(() => '')
-          const preBodyLower = (pre.bodyTextSample || '').toLowerCase()
-          const liveSegments = liveBody
-            .split(/[\r\n]+|(?<=[.!?])\s+/)
-            .map((s) => s.trim())
-            .filter((s) => s.length >= 4 && !preBodyLower.includes(s.toLowerCase()))
-          rawUnverifiedMatch = liveSegments.find((s) => ACCOUNT_UNVERIFIED_RE.test(s))
-        }
-        if (rawUnverifiedMatch) {
-          const formattedError = formatSiteError(rawUnverifiedMatch)
-          if (formattedError) {
-            return {
-              verdict: 'met',
-              detail: `Account creation confirmed via login check — Website error: "${formattedError}"`,
-              diffSummary,
-              findings,
-              submissionVerified: true,
-              hasNewPositiveFeedback: true,
-            }
+        const formattedNotice = formatSiteError(rawUnverifiedMatch)
+        if (formattedNotice) {
+          return {
+            verdict: 'met',
+            detail: `Registration submitted — account verification required: "${formattedNotice}"`,
+            diffSummary,
+            findings,
+            submissionVerified: true,
+            hasNewPositiveFeedback: true,
           }
         }
       }
@@ -1311,32 +766,67 @@ export async function verifyExpectation(
         fingerprint: makeFindingFp('stuck-loader', post.pathname, label),
         evidence: {},
       })
+    } else if (
+      blockingDangerFeedback &&
+      expect.kind !== 'validation_error' &&
+      failedSubmissionReqs.length === 0 &&
+      (newErrors.length === 0 ||
+        (ACCOUNT_UNVERIFIED_RE.test(blockingDangerFeedback.text) && !hasNonUnverifiedNewError))
+    ) {
+      // Block optimistic POST 200 / dialog_closes / route-change passes whenever danger feedback appeared
+      return buildDangerFeedbackOutcome(
+        blockingDangerFeedback,
+        diffSummary,
+        findings,
+        newSuccesses.length > 0
+      )
     } else if (failedSubmissionReqs.length > 0 || newErrors.length > 0) {
-      const errReason = formattedNewError
-        ? `Website error: "${formattedNewError}"`
-        : `${failedSubmissionReqs[0].method} ${failedSubmissionReqs[0].url} returned HTTP ${failedSubmissionReqs[0].status || 'network failure'}`
-      met = false
-      submissionVerdictOverride = 'not_met'
-      detail = formattedNewError
-        ? `Website error: "${formattedNewError}" (after clicking "${label}")`
-        : `Submission failed after clicking "${label}": ${errReason}`
-      emittedSubmissionFinding = true
-      findings.push({
-        id: crypto.randomUUID(),
-        category: 'functional',
-        severity: 'major',
-        title: (formattedNewError
-          ? `Website error on "${label}": "${formattedNewError}"`
+      const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+      const serverFailedReq =
+        failedSubmissionReqs.find((r) => r.status === 0 || r.status >= 500) ||
+        sameOriginFailedReqs.find((r) => r.status === 0 || r.status >= 500)
+      const validationMsg =
+        formattedNewError ||
+        (newErrors.length > 0 ? formatSiteErrors(newErrors, 6, 520) : '')
+      if (
+        expect.kind === 'validation_error' &&
+        !serverFailedReq &&
+        validationMsg &&
+        !serverErrRe.test(validationMsg)
+      ) {
+        met = true
+        submissionVerdictOverride = 'met'
+        detail = `Validation feedback shown: "${validationMsg}"`
+      } else {
+        const errReason = formattedNewError
+          ? `Website error: "${formattedNewError}"`
+          : `${failedSubmissionReqs[0].method} ${failedSubmissionReqs[0].url} returned HTTP ${failedSubmissionReqs[0].status || 'network failure'}`
+        met = false
+        submissionVerdictOverride = 'not_met'
+        detail = formattedNewError
+          ? `Website error: "${formattedNewError}" (after clicking "${label}")`
           : `Submission failed after clicking "${label}": ${errReason}`
-        ).slice(0, 160),
-        detail: errReason,
-        source: 'verifier',
-        stepId,
-        url: post.url,
-        fingerprint: makeFindingFp('submit-err', post.pathname, formattedNewError || errReason),
-        evidence: {},
-      })
+        emittedSubmissionFinding = true
+        findings.push({
+          id: crypto.randomUUID(),
+          category: 'functional',
+          severity: 'major',
+          title: (formattedNewError
+            ? `Website error on "${label}": "${formattedNewError}"`
+            : `Submission failed after clicking "${label}": ${errReason}`
+          ).slice(0, 160),
+          detail: errReason,
+          source: 'verifier',
+          stepId,
+          url: post.url,
+          fingerprint: makeFindingFp('submit-err', post.pathname, formattedNewError || errReason),
+          evidence: {},
+        })
+      }
     } else if (regSubmitSucceeded && hasEmailVerificationMsg) {
+      if (ctx.postView?.kind === 'preview_confirm' && isPreviewSubmitClickOrPress(ctx)) {
+        return buildIntermediatePreviewOutcome(label, diffSummary, findings)
+      }
       return {
         verdict: 'met',
         detail: 'Registration submitted — email verification required',
@@ -1345,40 +835,211 @@ export async function verifyExpectation(
         submissionVerified: true,
         hasNewPositiveFeedback: true,
       }
+    } else if (dangerFeedback && expect.kind === 'validation_error') {
+      const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+      const serverFailedReq =
+        failedSubmissionReqs.find((r) => r.status === 0 || r.status >= 500) ||
+        sameOriginFailedReqs.find((r) => r.status === 0 || r.status >= 500)
+      if (!serverFailedReq && !serverErrRe.test(dangerFeedback.text)) {
+        met = true
+        submissionVerdictOverride = 'met'
+        detail = `Validation feedback shown (danger): "${dangerFeedback.text}"`
+      } else {
+        return buildDangerFeedbackOutcome(
+          dangerFeedback,
+          diffSummary,
+          findings,
+          newSuccesses.length > 0
+        )
+      }
     } else {
+      // Catch HTTP-200 backend rejections (e.g., duplicate email / bad captcha) before accepting a 2xx submit
       const http200Rejection = await findHttp200SubmissionRejection(
         page,
         pre,
         post,
-        postFeedback
+        postFeedback,
+        { allowAccountUnverified: isRegSignupSubmit }
       )
       if (http200Rejection) {
-        met = false
-        submissionVerdictOverride = 'not_met'
-        submissionVerified = false
-        detail = `Website error: "${http200Rejection}"`
+        const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
+        const serverFailedReq =
+          failedSubmissionReqs.find((r) => r.status === 0 || r.status >= 500) ||
+          sameOriginFailedReqs.find((r) => r.status === 0 || r.status >= 500)
+        if (
+          expect.kind === 'validation_error' &&
+          !serverFailedReq &&
+          !serverErrRe.test(http200Rejection)
+        ) {
+          met = true
+          submissionVerdictOverride = 'met'
+          detail = `Validation feedback shown: "${http200Rejection}"`
+        } else {
+          met = false
+          submissionVerdictOverride = 'not_met'
+          submissionVerified = false
+          detail = `Website error: "${http200Rejection}"`
+        }
       } else if (
         sameOriginMutatingSuccess.length > 0 ||
+        (expect.kind !== 'validation_error' &&
+          (confirmed2xxMutatingReqs.length > 0 || hasNewSuccessFeedback)) ||
         routeChangedCleanly ||
         modalClosedWithPositive ||
-        (ctx.isPostRegLoginVerify && modalClosed && !post.elements.some((e) => e.widget === 'password'))
+        (ctx.isPostRegLoginVerify &&
+          modalClosed &&
+          ctx.postView?.unauthTrigger === false &&
+          !post.elements.some((e) => e.widget === 'password'))
       ) {
+        if (expect.kind === 'validation_error') {
+          const confirmedReq = sameOriginMutatingSuccess[0] ?? confirmed2xxMutatingReqs[0]
+          const reqLabel = confirmedReq
+            ? `${confirmedReq.method} HTTP ${confirmedReq.status}`
+            : routeChangedCleanly
+              ? `navigated to ${post.pathname}`
+              : 'POST HTTP 200'
+          return {
+            verdict: 'not_met',
+            detail: `Form accepted invalid/empty input without validation error (${reqLabel})`,
+            diffSummary,
+            findings,
+            submissionVerified: false,
+            hasNewPositiveFeedback: newSuccesses.length > 0,
+          }
+        }
+        const unavailableNotice = await findNewUnavailableNotice(
+          page,
+          pre,
+          post,
+          ctx.preFeedback,
+          postFeedback
+        )
+        if (unavailableNotice) {
+          return buildFeatureUnavailableOutcome(
+            label,
+            unavailableNotice,
+            post.url,
+            post.pathname,
+            stepId,
+            diffSummary,
+            findings
+          )
+        }
+
+        const submitValidationRe =
+          /must\s+(?:have|contain|be)|at\s+least|uppercase|lowercase|invalid|cannot\s+be|required|failed|error/i
+        const readObsToasts = (obs: Observation): string[] => {
+          const raw = (obs as Observation & { toasts?: unknown }).toasts
+          return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : []
+        }
+        const preValidationSet = new Set(
+          [
+            ...pre.alerts,
+            ...pre.elements.map((e) => e.inlineError || ''),
+            ...pre.elements.map((e) => e.constraints?.validationMessage || ''),
+            ...(pre.visibleValidationHints ?? []),
+            ...pre.telemetry.dialogMessages,
+            ...(ctx.preFeedback?.errors ?? []),
+            ...(ctx.preFeedback?.statuses ?? []),
+            ...readObsToasts(pre),
+          ]
+            .map(normFeedbackMsg)
+            .filter(Boolean)
+        )
+        const hasConfirmedSubmitSignal =
+          hasNewSuccessFeedback ||
+          sameOriginMutatingSuccess.length > 0 ||
+          confirmed2xxMutatingReqs.length > 0
+        const postValidationCandidates = [
+          ...post.alerts,
+          ...post.elements.map((e) => e.inlineError || ''),
+          // Ignore empty required-field constraint messages caused by post-submit form resets
+          ...post.elements.map((e) =>
+            isResetEmptyFieldConstraint(e, pre, ctx, hasConfirmedSubmitSignal)
+              ? ''
+              : e.constraints?.validationMessage || ''
+          ),
+          ...(post.visibleValidationHints ?? []),
+          ...post.telemetry.dialogMessages,
+          ...postFeedback.errors,
+          ...postFeedback.statuses,
+          ...readObsToasts(post),
+        ]
+        const newValidationErr = postValidationCandidates.find((msg) => {
+          const normMsg = normFeedbackMsg(msg)
+          if (!normMsg || preValidationSet.has(normMsg)) return false
+          if (/\b(?:without\s+error|no\s+errors?)\b/i.test(msg)) return false
+          return submitValidationRe.test(msg)
+        })
+        const confirmedReqsForRejection =
+          sameOriginMutatingSuccess.length > 0
+            ? sameOriginMutatingSuccess
+            : confirmed2xxMutatingReqs
+        const reqRejection =
+          confirmedReqsForRejection.map(extractFailedReqRejection).find(Boolean) || null
+        const rawRejectionText = newValidationErr || reqRejection
+        if (rawRejectionText) {
+          const newErrorText =
+            formatSiteError(rawRejectionText) || rawRejectionText.replace(/\s+/g, ' ').trim().slice(0, 220)
+          return {
+            verdict: 'not_met',
+            detail: `Submit rejected by validation error: "${newErrorText}"`,
+            diffSummary,
+            findings,
+            submissionVerified: false,
+            hasNewPositiveFeedback: newSuccesses.length > 0,
+          }
+        }
+
+        if (
+          ctx.postView?.kind === 'preview_confirm' &&
+          isPreviewSubmitClickOrPress(ctx)
+        ) {
+          return buildIntermediatePreviewOutcome(label, diffSummary, findings)
+        }
+
         met = true
         submissionVerdictOverride = 'met'
         submissionVerified = true
         const evParts: string[] = []
-        if (sameOriginMutatingSuccess.length > 0) {
-          const req = sameOriginMutatingSuccess[0]
-          evParts.push(`${req.method} HTTP ${req.status}`)
+        const confirmedReq = sameOriginMutatingSuccess[0] ?? confirmed2xxMutatingReqs[0]
+        if (confirmedReq) {
+          evParts.push(`${confirmedReq.method} HTTP ${confirmedReq.status}`)
         }
         if (routeChangedCleanly) evParts.push(`navigated to ${post.pathname}`)
-        if (modalClosedWithPositive) evParts.push(`modal closed: "${newSuccesses[0]}"`)
+        if (modalClosedWithPositive) {
+          evParts.push(`modal closed: "${newSuccesses[0]}"`)
+        } else if (capturedConfirmations[0]) {
+          const confMsg = capturedConfirmations[0].replace(/\s+/g, ' ').trim().slice(0, 180)
+          evParts.push(`confirmation: "${confMsg}"`)
+        } else if (capturedSuccesses[0] || newSuccesses[0]) {
+          const successMsg = (capturedSuccesses[0] || newSuccesses[0])
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 180)
+          evParts.push(`success: "${successMsg}"`)
+        } else if (confirmedReq && post.forms.length < pre.forms.length) {
+          // Support image-only thank-you states where AJAX 2xx hides the form without confirmation text
+          evParts.push('form hidden after submit')
+        }
         detail = `Submitted "${label}" (${evParts.join('; ')})`
       } else if (sameOriginMutatingReqs.length === 0) {
         const nativeValidity =
           nativeValidityCache ?? (await checkNativeBrowserValidation(page, ctx.submitFormAgentId))
+        const nativeGuard = evaluatePostSubmitNativeValidityGuard({
+          nativeValidity,
+          pre,
+          post,
+          ctx,
+          postFeedback,
+          newSuccesses,
+          hasDangerOrError:
+            Boolean(blockingDangerFeedback) ||
+            newErrors.length > 0 ||
+            failedSubmissionReqs.length > 0,
+        })
 
-        if (nativeValidity.hasForm && !nativeValidity.valid) {
+        if (nativeValidity.hasForm && !nativeValidity.valid && !nativeGuard.suppress) {
           if (matchesNativeValidationExpectation(expect, nativeValidity)) {
             met = true
             submissionVerdictOverride = 'met'
@@ -1389,9 +1050,47 @@ export async function verifyExpectation(
             detail = `Blocked by native browser validation${nativeValidity.message ? ` (${nativeValidity.message})` : ''}`
           }
         } else {
-          met = false
-          submissionVerdictOverride = 'unclear'
-          detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`
+          const unavailableNotice =
+            expect.kind !== 'validation_error'
+              ? await findNewUnavailableNotice(page, pre, post, ctx.preFeedback, postFeedback)
+              : null
+          if (unavailableNotice) {
+            return buildFeatureUnavailableOutcome(
+              label,
+              unavailableNotice,
+              post.url,
+              post.pathname,
+              stepId,
+              diffSummary,
+              findings
+            )
+          }
+          if (nativeGuard.suppress) {
+            if (expect.kind === 'validation_error') {
+              met = false
+              submissionVerdictOverride = 'not_met'
+              detail = 'No validation error shown'
+            } else if (postSuccesses.length > 0 || evalResult.met) {
+              if (ctx.postView?.kind === 'preview_confirm' && isPreviewSubmitClickOrPress(ctx)) {
+                return buildIntermediatePreviewOutcome(label, diffSummary, findings)
+              }
+              met = true
+              submissionVerdictOverride = 'met'
+              submissionVerified = true
+              const resetMsg = postSuccesses[0]
+                ? `form reset; success: "${postSuccesses[0].replace(/\s+/g, ' ').trim().slice(0, 180)}"`
+                : 'form reset after submit'
+              detail = `Submitted "${label}" (${resetMsg})`
+            } else {
+              met = false
+              submissionVerdictOverride = 'unclear'
+              detail = `Clicked "${label}" — form reset after submit, but no confirmed submission response or success banner (${diffSummary})`
+            }
+          } else {
+            met = false
+            submissionVerdictOverride = 'unclear'
+            detail = `Clicked "${label}" — no confirmed submission response, navigation, or error (${diffSummary})`
+          }
         }
       } else {
         met = false
@@ -1401,6 +1100,63 @@ export async function verifyExpectation(
     }
   }
 
+  // --- Post-Verification Guards & Verdict ---
+
+  const backEditNavClick = isBackEditOrNavControl(ctx)
+
+  const isFillOnlyStep =
+    !ctx?.isSubmission &&
+    ctx?.actionType !== 'click' &&
+    ctx?.actionType !== 'press' &&
+    !ctx?.actionSummaries?.some((s) =>
+      /\b(?:Clicked|Click|Pressed\s+"Enter"|Submitted)\b/i.test(s)
+    )
+
+  // Block optimistic non-submission passes (POST 200, url_changes, dialog_closes, state_toggles) on danger feedback
+  if (!ctx?.isSubmission && dangerFeedback && expect.kind !== 'validation_error') {
+    const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+    const hasMutatingReq = (ctx?.windowRequests ?? []).some(
+      (r) => r.sameOrigin && mutatingMethods.has(r.method.toUpperCase())
+    )
+    const hasConfirmed2xxReq = (ctx?.windowRequests ?? []).some(
+      (r) =>
+        r.sameOrigin &&
+        mutatingMethods.has(r.method.toUpperCase()) &&
+        r.status !== null &&
+        r.status >= 200 &&
+        r.status < 400
+    )
+    const hasConfirmedPositive =
+      (hasPositiveConfirmationEvent(capturedFeedback) || newSuccesses.length > 0) &&
+      (hasConfirmed2xxReq || post.forms.length < pre.forms.length || routeChangedCleanly)
+    const nonSubBlockingDanger = findNewDangerFeedback(
+      ctx,
+      (ev) =>
+        (isFillOnlyStep && isBenignFillFieldHint(ev, pre, post, ctx)) ||
+        isBenignTransientDangerOnSubmit(ev, ctx, hasConfirmedPositive)
+    )
+    const triggeredInteractiveAction = Boolean(
+      ctx?.actionSummaries?.some((s) =>
+        /\b(?:Clicked|Pressed\s+"Enter"|Submitted|Uploaded|Selected|Checked|Unchecked)\b/i.test(s)
+      )
+    )
+    if (
+      nonSubBlockingDanger &&
+      !backEditNavClick &&
+      (hasMutatingReq ||
+        (triggeredInteractiveAction && !routeChangedCleanly) ||
+        (expect.kind === 'url_changes' && !routeChangedCleanly))
+    ) {
+      return buildDangerFeedbackOutcome(
+        nonSubBlockingDanger,
+        diffSummary,
+        findings,
+        newSuccesses.length > 0
+      )
+    }
+  }
+
+  // Guard against false passes on state_toggles when the backend returned a 5xx or server-error banner
   let forcedServerError = false
   if (met && !ctx?.isSubmission && expect.kind === 'state_toggles') {
     const serverErrRe = /\b(something\s+went\s+wrong|internal\s+server\s+error|server\s+error|500)\b/i
@@ -1422,11 +1178,38 @@ export async function verifyExpectation(
     }
   }
 
+  // Guard against silent passes when a click/Enter produced new inline obs.errors or a website error
   if (!ctx?.isSubmission && expect.kind !== 'validation_error') {
     const triggeredSubmitOrClick = Boolean(
-      ctx?.actionSummaries?.some((s) => /\b(?:Clicked|Pressed\s+"Enter")\b/i.test(s))
+      ctx === undefined ||
+        ctx.actionType === 'click' ||
+        ctx.actionType === 'press' ||
+        isPreviewSubmitClickOrPress(ctx) ||
+        ctx.actionSummaries?.some((s) => /\b(?:Clicked|Click|Pressed\s+"Enter")\b/i.test(s))
     )
-    if (formattedNewError && triggeredSubmitOrClick && !routeChangedCleanly) {
+    if (backEditNavClick) {
+      // Returning via Edit/Back/Cancel from preview may re-expose stale inline errors; never fail the navigation click
+      const reopenedEditableForm =
+        sameOriginFailedReqs.length === 0 &&
+        (post.forms.length > pre.forms.length ||
+          countEditableControls(post) > countEditableControls(pre))
+      if (!met && reopenedEditableForm) {
+        met = true
+        detail = `Opened editable form (${diffSummary})`
+      }
+      const staleErrSummary =
+        (newObsErrors.length > 0 ? formatSiteErrors(newObsErrors, 6, 520) : '') ||
+        formattedNewError
+      if (met && staleErrSummary) {
+        detail = `${detail} (existing form errors visible: "${staleErrSummary}")`
+      }
+    } else if (newObsErrors.length > 0 && triggeredSubmitOrClick) {
+      const fullObsErr = formatSiteErrors(newObsErrors, 6, 520) || formattedNewError
+      met = false
+      submissionVerdictOverride = 'not_met'
+      submissionVerified = false
+      detail = `Website error: "${fullObsErr}"`
+    } else if (formattedNewError && triggeredSubmitOrClick && !routeChangedCleanly) {
       met = false
       detail = `Website error: "${formattedNewError}"`
     } else if (!met && formattedNewError && !/^Website error:/i.test(detail)) {
@@ -1435,7 +1218,7 @@ export async function verifyExpectation(
           ? `Website error: "${formattedNewError}"`
           : `Website error: "${formattedNewError}" (${detail})`
     } else if (!met && !formattedNewError && postErrors.length > 0 && /^UI state did not change$/i.test(detail)) {
-      const formattedActiveErr = formatSiteErrors(postErrors)
+      const formattedActiveErr = formatSiteErrors(postErrors, 6, 520)
       if (formattedActiveErr) {
         detail = `Website error: "${formattedActiveErr}" (UI state did not change)`
       }
@@ -1451,6 +1234,9 @@ export async function verifyExpectation(
     !forcedServerError &&
     !pageError &&
     !detail.includes('already on page') &&
+    // Unexpected auth dialog opening or homepage-alias redirect is the failure itself, not ambiguous progress.
+    !/Unexpected sign-in\/auth dialog opened/i.test(detail) &&
+    !/Redirected to homepage/i.test(detail) &&
     post.fingerprint !== pre.fingerprint &&
     post.telemetry.consoleErrors.length === 0 &&
     sameOriginFailedReqs.length === 0
@@ -1459,6 +1245,7 @@ export async function verifyExpectation(
     detail = `${detail} — however UI updated (${diffSummary})`
   }
 
+  // Never soften explicit success-text or unconfirmed rows_change failures into 'unclear'
   if (
     expect.kind === 'text_appears' &&
     /\b(success|thank|submitted|confirmed|registered)\b/i.test(expect.text || '') &&
@@ -1467,12 +1254,28 @@ export async function verifyExpectation(
     verdict = 'not_met'
   }
 
+  if (expect.kind === 'rows_change' && !openedConfirmOverlayOnRowsChange && verdict === 'unclear') {
+    verdict = 'not_met'
+  }
+
+  if (
+    ctx?.postView?.kind === 'preview_confirm' &&
+    expect.kind !== 'validation_error' &&
+    isPreviewSubmitClickOrPress(ctx) &&
+    submissionVerdictOverride !== 'not_met' &&
+    !dangerFeedback &&
+    newErrors.length === 0 &&
+    sameOriginFailedReqs.length === 0
+  ) {
+    return buildIntermediatePreviewOutcome(ctx.submitLabel || 'Preview', diffSummary, findings)
+  }
+
   return {
     verdict,
     detail,
     diffSummary,
     findings,
     submissionVerified,
-    hasNewPositiveFeedback: newSuccesses.length > 0,
+    hasNewPositiveFeedback: newSuccesses.length > 0 || capturedConfirmations.length > 0,
   }
 }

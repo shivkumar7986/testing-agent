@@ -168,8 +168,9 @@ model Website {
   updatedAt   DateTime        @updatedAt
   createdBy   User            @relation(fields: [createdById], references: [id])
   configs     WebsiteConfig[]
-  credentials Credential[]
-  tasks       Task[]
+  credentials   Credential[]
+  tasks         Task[]
+  trackedIssues TrackedIssue[]
 
   @@unique([baseUrl, environment])
   @@index([environment, status])
@@ -254,16 +255,21 @@ model Task {
   status           TaskStatus     @default(draft)
   mode             RunMode        @default(planned)
   autonomousConfig Json?
+  sourceIssueId    String?        @db.Char(36)
   createdById      String         @db.Char(36)
-  createdAt     DateTime       @default(now())
-  updatedAt     DateTime       @updatedAt
-  website       Website        @relation(fields: [websiteId], references: [id])
-  createdBy     User           @relation(fields: [createdById], references: [id])
-  plans         TestPlan[]
-  generations   AiGeneration[]
-  runs          Run[]
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+  website          Website        @relation(fields: [websiteId], references: [id])
+  createdBy        User           @relation(fields: [createdById], references: [id])
+  sourceIssue      TrackedIssue?  @relation("TaskSourceIssue", fields: [sourceIssueId], references: [id], onDelete: SetNull)
+  originatedIssues TrackedIssue[] @relation("TrackedIssueOriginTask")
+  lastSeenIssues   TrackedIssue[] @relation("TrackedIssueLastTask")
+  plans            TestPlan[]
+  generations      AiGeneration[]
+  runs             Run[]
 
   @@index([websiteId, status])
+  @@index([sourceIssueId])
 }
 
 model AiGeneration {
@@ -366,18 +372,58 @@ model Run {
 }
 
 model RunFinding {
-  id        String   @id @default(uuid()) @db.Char(36)
-  runId     String   @db.Char(36)
-  stepId    String?  @db.VarChar(64)
-  category  String   @db.VarChar(40)
-  severity  String   @db.VarChar(20)
-  title     String   @db.VarChar(200)
-  detail    String   @db.Text
-  evidence  String?  @db.Text
-  createdAt DateTime @default(now())
-  run       Run      @relation(fields: [runId], references: [id], onDelete: Cascade)
+  id             String        @id @default(uuid()) @db.Char(36)
+  runId          String        @db.Char(36)
+  stepId         String?       @db.VarChar(64)
+  category       String        @db.VarChar(40)
+  severity       String        @db.VarChar(20)
+  title          String        @db.VarChar(200)
+  detail         String        @db.Text
+  evidence       String?       @db.Text
+  trackedIssueId String?       @db.Char(36)
+  lifecycleTag   String?       @db.VarChar(20)
+  createdAt      DateTime      @default(now())
+  run            Run           @relation(fields: [runId], references: [id], onDelete: Cascade)
+  trackedIssue   TrackedIssue? @relation(fields: [trackedIssueId], references: [id], onDelete: SetNull)
 
   @@index([runId])
+  @@index([trackedIssueId])
+}
+
+model TrackedIssue {
+  id                 String       @id @default(uuid()) @db.Char(36)
+  websiteId          String       @db.Char(36)
+  originTaskId       String?      @db.Char(36)
+  lastTaskId         String?      @db.Char(36)
+  fingerprint        String       @db.VarChar(64)
+  category           String       @db.VarChar(40)
+  severity           String       @db.VarChar(20)
+  title              String       @db.VarChar(200)
+  detail             String       @db.Text
+  normalizedPath     String       @default("/") @db.VarChar(255)
+  status             String       @default("open") @db.VarChar(20)
+  occurrenceCount    Int          @default(1)
+  reopenedCount      Int          @default(0)
+  firstSeenRunId     String?      @db.Char(36)
+  firstSeenRunNumber Int?
+  firstSeenAt        DateTime     @default(now())
+  lastSeenRunId      String?      @db.Char(36)
+  lastSeenRunNumber  Int?
+  lastSeenAt         DateTime     @default(now())
+  fixedInRunId       String?      @db.Char(36)
+  fixedInRunNumber   Int?
+  fixedAt            DateTime?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+  website            Website      @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  originTask         Task?        @relation("TrackedIssueOriginTask", fields: [originTaskId], references: [id], onDelete: SetNull)
+  lastTask           Task?        @relation("TrackedIssueLastTask", fields: [lastTaskId], references: [id], onDelete: SetNull)
+  findings           RunFinding[]
+  linkedTasks        Task[]       @relation("TaskSourceIssue")
+
+  @@unique([websiteId, fingerprint])
+  @@index([websiteId, status])
+  @@index([lastTaskId, status])
 }
 
 model RunCaseResult {

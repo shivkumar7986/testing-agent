@@ -1,13 +1,39 @@
 import { prisma } from '@testing-agent/db'
-import { OllamaProvider, GeminiProvider } from '@testing-agent/ai'
+import { OllamaProvider } from '@testing-agent/ai'
 import { env } from '../../config/env'
 import { markRunCancelled } from '../../queues/producers'
-import { decryptSecret } from '../../utils/crypto'
 import { AppError } from '../../utils/errors'
 import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
+import { buildGeminiProviderFromRow, resolveEffectiveGeminiKeys } from '../providers/geminiConfig'
 
 const goalSuggestCache = new Map<string, { suggestion: string; source: 'ai' | 'fallback'; ts: number }>()
 const GOAL_SUGGEST_TTL_MS = 5 * 60_000
+
+// Verifies an optional sourceIssueId exists and belongs to the target website.
+async function resolveValidatedSourceIssueId(
+  rawSourceIssueId: unknown,
+  websiteId: string
+): Promise<string | null> {
+  if (typeof rawSourceIssueId !== 'string') return null
+  const sourceIssueId = rawSourceIssueId.trim()
+  if (!sourceIssueId) return null
+
+  const issue = await prisma.trackedIssue.findUnique({
+    where: { id: sourceIssueId },
+    select: { id: true, websiteId: true },
+  })
+  if (!issue) {
+    throw new AppError(404, 'ISSUE_NOT_FOUND', 'Source tracked issue not found')
+  }
+  if (issue.websiteId !== websiteId) {
+    throw new AppError(
+      400,
+      'ISSUE_WEBSITE_MISMATCH',
+      'Source tracked issue does not belong to the selected website'
+    )
+  }
+  return issue.id
+}
 
 export const tasksService = {
   async list(filters: {
@@ -56,6 +82,7 @@ export const tasksService = {
 
     const items = tasks.map((t) => ({
       ...t,
+      sourceIssueId: t.sourceIssueId ?? null,
       websiteName: t.website.name,
       lastRunId: t.runs[0]?.id ?? null,
       lastRunPassRate: t.runs[0]?.report?.passRate ?? null,
@@ -73,7 +100,7 @@ export const tasksService = {
       },
     })
     if (!task) throw new AppError(404, 'NOT_FOUND', 'Task not found')
-    return { ...task, websiteName: task.website.name }
+    return { ...task, sourceIssueId: task.sourceIssueId ?? null, websiteName: task.website.name }
   },
 
   async create(input: any, actor: { sub: string; name: string; role: string }) {
@@ -85,6 +112,8 @@ export const tasksService = {
     if (config.website.status === 'archived') {
       throw new AppError(400, 'WEBSITE_ARCHIVED', 'Cannot create tasks for an archived website')
     }
+
+    const sourceIssueId = await resolveValidatedSourceIssueId(input.sourceIssueId, input.websiteId)
 
     let mappedProvider: 'ollama' | 'gemini' | undefined =
       input.providerKind || (input.engine === 'gemini' ? 'gemini' : input.engine === 'ollama' ? 'ollama' : undefined)
@@ -129,6 +158,7 @@ export const tasksService = {
         priority: mappedPriority,
         tags: input.tags ?? [],
         mode: 'autonomous',
+        sourceIssueId,
         ...(input.autonomousConfig
           ? { autonomousConfig: { ...input.autonomousConfig, goal: effectivePrompt } }
           : {}),
@@ -148,7 +178,7 @@ export const tasksService = {
       },
     })
 
-    return { ...task, websiteName: task.website.name }
+    return { ...task, sourceIssueId: task.sourceIssueId ?? null, websiteName: task.website.name }
   },
 
   async update(
@@ -181,7 +211,7 @@ export const tasksService = {
       },
     })
 
-    return { ...updated, websiteName: updated.website.name }
+    return { ...updated, sourceIssueId: updated.sourceIssueId ?? null, websiteName: updated.website.name }
   },
 
   async clone(id: string, actor: { sub: string; name: string; role: string }) {
@@ -282,26 +312,34 @@ export const tasksService = {
     },
     clientSignal?: AbortSignal
   ): Promise<{ suggestion: string; source: 'ai' | 'fallback' }> {
-    const title = input.title.trim()
-    const startPath = input.startPath?.trim() || ''
-    const currentGoal = input.currentGoal?.trim() || ''
-    const cacheKey = `${input.websiteId || ''}::${title}::${startPath}::${currentGoal}`
+    const websiteId = (input.websiteId || '').trim()
+    const title = input.title.trim().replace(/\s+/g, ' ')
+    const startPath = (input.startPath || '').trim()
+    const currentGoal = (input.currentGoal || '').trim().replace(/\s+/g, ' ')
+    const cacheKey = `v2:${websiteId}::${title}::${startPath}::${currentGoal}`
     const cached = goalSuggestCache.get(cacheKey)
     if (cached && Date.now() - cached.ts < GOAL_SUGGEST_TTL_MS) {
       return { suggestion: cached.suggestion, source: cached.source }
     }
 
-    const website = input.websiteId
+    const website = websiteId
       ? await prisma.website.findUnique({
-          where: { id: input.websiteId },
+          where: { id: websiteId },
           select: { name: true, baseUrl: true },
         })
       : null
 
-    const siteLabel = website ? `${website.name} (${website.baseUrl})` : 'the target website'
-    const fallbackSuggestion = currentGoal
-      ? `${currentGoal.replace(/[.]+$/, '')}. Verify happy-path submission, required field and format validations (empty, invalid, boundary inputs), error messages, and resulting UI/API state${startPath ? ` starting from ${startPath}` : ''}.`
-      : `Open ${siteLabel}${startPath ? ` at ${startPath}` : ''} and thoroughly test "${title}". Verify the primary user flow end-to-end, test empty/invalid/boundary form inputs and error feedback, and confirm the expected page state and console/network health.`
+    const effectiveTitle =
+      title && title !== currentGoal && title !== startPath ? title : ''
+    const cleanDraft = currentGoal.replace(/[.!?]+$/, '')
+    const fallbackTarget = effectiveTitle || website?.name || 'this flow'
+    const fallbackSuggestion = cleanDraft
+      ? /\b(verify|check|confirm|ensure|save)\b/i.test(cleanDraft)
+        ? `${cleanDraft}.`
+        : `${cleanDraft}, and verify the expected result.`
+      : startPath
+        ? `Open ${startPath} to test ${fallbackTarget} and verify the expected result.`
+        : `Test ${fallbackTarget} end-to-end and verify the expected result.`
 
     try {
       const aiRow =
@@ -314,11 +352,9 @@ export const tasksService = {
       const provider =
         aiRow.kind === 'gemini'
           ? (() => {
-              const apiKey = aiRow.apiKeyEncrypted
-                ? decryptSecret(aiRow.apiKeyEncrypted)
-                : env.GEMINI_API_KEY || ''
-              if (!apiKey) return null
-              return new GeminiProvider(apiKey, aiRow.defaultModel || env.GEMINI_DEFAULT_MODEL)
+              const { keys } = resolveEffectiveGeminiKeys(aiRow)
+              if (keys.length === 0) return null
+              return buildGeminiProviderFromRow(aiRow)
             })()
           : new OllamaProvider(
               aiRow.baseUrl || env.OLLAMA_BASE_URL,
@@ -330,12 +366,12 @@ export const tasksService = {
       }
 
       const userPrompt = [
-        `Task Title: ${title}`,
+        effectiveTitle ? `Task Title: ${effectiveTitle}` : null,
         website ? `Website: ${website.name} (${website.baseUrl})` : null,
         startPath ? `Start Path: ${startPath}` : null,
         currentGoal
-          ? `User's partial/current goal draft:\n"""${currentGoal}"""\nImprove and complete this draft into a clear, thorough QA test goal while preserving the user's intent.`
-          : `Write a clear, actionable QA test goal for this task.`,
+          ? `Current goal draft: ${currentGoal}\nRefine or complete what the user is typing into 1 short, natural goal sentence without adding extra sub-steps.`
+          : `Write 1 short, natural goal sentence using the task context above.`,
       ]
         .filter(Boolean)
         .join('\n')
@@ -348,12 +384,23 @@ export const tasksService = {
         [
           {
             role: 'system',
-            content:
-              'You are an expert QA engineer helping a user write a precise autonomous web-testing goal. Return ONLY 1 concise, plain-text paragraph (2 to 4 sentences, max 420 chars). Do NOT return JSON, curly braces, keys, markdown bullets, quotes, headings, or preamble. Mention specific user actions, input/validation edge cases if relevant, and expected outcome verification.',
+            content: [
+              'You help write concise QA goals for an autonomous web-testing agent.',
+              'Output ONLY 1 concise, natural sentence (max ~20-30 words; NEVER a multi-sentence paragraph).',
+              'Tone & style:',
+              '- Direct, plain, action-oriented English.',
+              '- Example 1: Open Video Gallery, test the platform filter and pagination, add a new video, and verify it appears in the list.',
+              '- Example 2: Create a new album, open Manage Images, add an image from the library, and save changes.',
+              'Strict rules:',
+              '- NO verbose filler or robotic QA boilerplate (never use phrases like "via the management section", "to ensure correct data rendering", "by filling out all required details and submitting the form", "matches the entered details", or "Next, ... Finally, ...").',
+              '- Do NOT invent unnecessary extra sub-steps or micro-manage individual fields, validations, or toast messages.',
+              '- Refine ONLY what the user is typing, using the task title or start path only as context if the draft is short or empty.',
+              '- Return plain text only: no quotes, markdown, bullets, JSON, headings, or prefixes.',
+            ].join('\n'),
           },
           { role: 'user', content: userPrompt },
         ],
-        { temperature: 0.35, signal: sig }
+        { temperature: 0.3, signal: sig }
       )
 
       let rawText = (res.text || '')
@@ -385,9 +432,11 @@ export const tasksService = {
 
       const cleaned = rawText
         .trim()
+        .replace(/^[-*•]\s+/, '')
+        .replace(/^(?:goal|suggestion|output)\s*:\s*/i, '')
         .replace(/^["'`]+|["'`]+$/g, '')
         .replace(/\s+/g, ' ')
-      if (cleaned.length >= 15) {
+      if (cleaned.length >= 10) {
         if (goalSuggestCache.size > 100) goalSuggestCache.clear()
         goalSuggestCache.set(cacheKey, { suggestion: cleaned, source: 'ai', ts: Date.now() })
         return { suggestion: cleaned, source: 'ai' }

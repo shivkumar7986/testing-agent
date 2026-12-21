@@ -1,5 +1,10 @@
+// Zod schemas and TypeScript contracts for autonomous browser runs, LLM decisions, findings, and prompts.
+// Edit this file when adding browser actions, changing test scope/decision fields, or updating run config and HITL prompts.
 import { z } from 'zod'
 
+// --- Actions & Expectations ---
+
+// Synthetic DOM element ID assigned during page observation (e.g. e1, e42)
 export const AgentId = z.string().regex(/^e\d{1,5}$/)
 
 export const AgentAction = z.discriminatedUnion('type', [
@@ -7,7 +12,8 @@ export const AgentAction = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('fill'),
     agentId: AgentId,
-    value: z.string().max(500).optional(),
+    value: z.string().max(2500).optional(),
+    // Secret reference resolved at execution time so raw credentials never enter LLM prompts
     valueRef: z.string().regex(/^secret:[a-zA-Z0-9_.-]+$/).optional(),
   }),
   z.object({ type: z.literal('select'), agentId: AgentId, option: z.string().max(200) }),
@@ -16,10 +22,11 @@ export const AgentAction = z.discriminatedUnion('type', [
   z.object({ type: z.literal('hover'), agentId: AgentId }),
   z.object({ type: z.literal('press'), key: z.string().max(30), agentId: AgentId.optional() }),
   z.object({ type: z.literal('scroll'), direction: z.enum(['up', 'down']), agentId: AgentId.optional() }),
+  z.object({ type: z.literal('wait'), ms: z.number().int().min(200).max(5000).optional() }),
   z.object({ type: z.literal('navigate'), path: z.string().max(300) }),
   z.object({ type: z.literal('goBack') }),
   z.object({ type: z.literal('standardChecks'), formAgentId: AgentId }),
-  z.object({ type: z.literal('listMore'), region: z.enum(['main', 'sidebar']).optional() }),
+  z.object({ type: z.literal('listMore'), region: z.enum(['main', 'sidebar', 'header', 'footer']).optional() }),
   z.object({ type: z.literal('finish'), summary: z.string().max(500) }),
   z.object({
     type: z.literal('request_credentials'),
@@ -50,6 +57,8 @@ export const AgentExpect = z.object({
   text: z.string().max(200).optional(),
 })
 export type AgentExpect = z.infer<typeof AgentExpect>
+
+// --- Test Scope & Checklist ---
 
 export const ChecklistItemKind = z.enum([
   'navigation',
@@ -94,6 +103,8 @@ export const TestScope = z.object({
 })
 export type TestScope = z.infer<typeof TestScope>
 
+// --- Findings & Decisions ---
+
 export const FindingCategory = z.enum(['functional', 'form_validation', 'console_network', 'ui_accessibility'])
 export type FindingCategory = z.infer<typeof FindingCategory>
 
@@ -126,25 +137,30 @@ export const AgentDecision = z.object({
 })
 export type AgentDecision = z.infer<typeof AgentDecision>
 
+// Browser-only action types excluding `finish`, used when a retry turn must execute a concrete action
+export const NON_FINISH_ACTION_TYPES = [
+  'click',
+  'fill',
+  'select',
+  'check',
+  'upload',
+  'hover',
+  'press',
+  'scroll',
+  'wait',
+  'navigate',
+  'goBack',
+  'standardChecks',
+  'listMore',
+  'request_credentials',
+  'request_otp',
+] as const
+
+// Flat wire representation of AgentAction for structured LLM JSON schemas (e.g. Gemini
+// responseJsonSchema) that do not support discriminatedUnion natively
 export const AgentActionWire = z.object({
-  type: z.enum([
-    'click',
-    'fill',
-    'select',
-    'check',
-    'upload',
-    'hover',
-    'press',
-    'scroll',
-    'navigate',
-    'goBack',
-    'standardChecks',
-    'listMore',
-    'finish',
-    'request_credentials',
-    'request_otp',
-  ]),
-  region: z.enum(['main', 'sidebar']).optional(),
+  type: z.enum([...NON_FINISH_ACTION_TYPES, 'finish']),
+  region: z.enum(['main', 'sidebar', 'header', 'footer']).optional(),
   agentId: z.string().optional(),
   value: z.string().optional(),
   valueRef: z.string().optional(),
@@ -153,6 +169,7 @@ export const AgentActionWire = z.object({
   fileKind: z.enum(['image', 'pdf']).optional(),
   key: z.string().optional(),
   direction: z.enum(['up', 'down']).optional(),
+  ms: z.number().int().optional(),
   path: z.string().optional(),
   formAgentId: z.string().optional(),
   summary: z.string().optional(),
@@ -162,8 +179,23 @@ export const AgentActionWire = z.object({
   length: z.number().int().optional(),
 })
 
+export const AgentActionNoFinishWire = AgentActionWire.extend({
+  type: z.enum(NON_FINISH_ACTION_TYPES),
+})
+
+// Wire-format decision schema parsed into strict AgentDecision after LLM generation
 export const AgentDecisionWire = AgentDecision.extend({
   actions: z.array(AgentActionWire).min(1).max(8),
+})
+
+// Strict and wire schemas disallowing `finish` immediately after a premature-finish rejection
+export const AgentDecisionNoFinish = AgentDecision.refine(
+  (decision) => !decision.actions.some((action) => action.type === 'finish'),
+  { message: 'finish is disallowed on this turn; execute a concrete browser action instead' }
+)
+
+export const AgentDecisionNoFinishWire = AgentDecision.extend({
+  actions: z.array(AgentActionNoFinishWire).min(1).max(8),
 })
 
 export const Finding = z.object({
@@ -186,6 +218,8 @@ export const Finding = z.object({
     .default({}),
 })
 export type Finding = z.infer<typeof Finding>
+
+// --- Run Configuration ---
 
 export const AutonomousBudget = z.object({
   maxSteps: z.number().int().default(60),
@@ -212,7 +246,7 @@ export const ModelRoutingConfig = z.object({
 export type ModelRoutingConfig = z.infer<typeof ModelRoutingConfig>
 
 export const AutonomousConfig = z.object({
-  goal: z.string().min(3).max(500),
+  goal: z.string().min(3).max(2000),
   startPath: z.string().optional(),
   budget: AutonomousBudget.default({}),
   safety: SafetyConfig.default({}),
@@ -223,6 +257,8 @@ export const AutonomousConfig = z.object({
   formValidation: z.enum(['auto', 'always', 'off']).default('auto'),
 })
 export type AutonomousConfig = z.infer<typeof AutonomousConfig>
+
+// --- Recorded Steps & Locators ---
 
 export const RecordedLocator = z.discriminatedUnion('strategy', [
   z.object({
@@ -250,6 +286,8 @@ export const RecordedStep = z.object({
 })
 export type RecordedStep = z.infer<typeof RecordedStep>
 
+// --- Interactive Prompts (Approval, Credentials, OTP) ---
+
 export const ApprovalPrompt = z.object({
   approvalId: z.string(),
   runId: z.string(),
@@ -271,6 +309,9 @@ export const SavedCredentialOption = z.object({
 })
 export type SavedCredentialOption = z.infer<typeof SavedCredentialOption>
 
+export const CredentialFieldKind = z.enum(['username', 'password'])
+export type CredentialFieldKind = z.infer<typeof CredentialFieldKind>
+
 export const CredentialPrompt = z.object({
   requestId: z.string(),
   runId: z.string(),
@@ -282,6 +323,8 @@ export const CredentialPrompt = z.object({
   allowSkipToDummy: z.boolean().default(false),
   mode: z.enum(['select', 'input']),
   savedCredentials: z.array(SavedCredentialOption).default([]),
+  // Subset of credential inputs visible on the active form; defaults to both when omitted
+  requiredFields: z.array(CredentialFieldKind).min(1).max(2).optional(),
   reason: z.string(),
   siteError: z.string().optional(),
   rejectedEmail: z.string().optional(),
@@ -295,7 +338,9 @@ export type CredentialPrompt = z.infer<typeof CredentialPrompt>
 export const CredentialResponse = z.object({
   action: z.enum(['use_saved', 'use_custom', 'use_dummy', 'cancel']),
   credentialId: z.string().optional(),
+  // Optional when requiredFields only requests 'password'; validated against pending prompt
   username: z.string().max(200).optional(),
+  // Optional when requiredFields only requests 'username' (e.g. email-only signup/magic-link)
   password: z.string().max(200).optional(),
   roleName: z.string().max(80).optional(),
   saveToWebsite: z.boolean().default(true),
@@ -322,6 +367,8 @@ export const OtpResponse = z.object({
   code: z.string().trim().min(1).max(16).optional(),
 })
 export type OtpResponse = z.infer<typeof OtpResponse>
+
+// --- Lifecycle & Auxiliary Types ---
 
 export interface CapturedRegistrationCredential {
   username: string

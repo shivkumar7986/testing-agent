@@ -1,3 +1,5 @@
+// Main autonomous QA run loop (Observe -> Decide -> Act -> Verify) and pre-scope browser session opener.
+// Edit this file when changing top-level run lifecycle orchestration, session setup, or teardown/usage wiring.
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -5,17 +7,11 @@ import type { Page } from 'playwright'
 import type {
   AgentAction,
   AgentDecision,
-  ApprovalPrompt,
-  AutonomousConfig,
-  CapturedRegistrationCredential,
-  CredentialPrompt,
   Finding,
-  OtpPrompt,
-  RecordedLocator,
   RecordedStep,
-  SavedCredentialOption,
+  RunUsageSummary,
+  SiteInfoSummary,
   TerminationReason,
-  TestScope,
 } from '@testing-agent/shared'
 import {
   buildContainerSig,
@@ -24,7 +20,6 @@ import {
   inferItemKind,
   RunMemory,
   type AgentHint,
-  type LLMProvider,
 } from '@testing-agent/ai'
 import {
   launchSession,
@@ -33,318 +28,241 @@ import {
   type RunOptions,
   type SecretVault,
 } from './index'
-import type { StandardCheckResult } from './standardsRunner'
-import { act } from './autonomous/act'
+import { act, extractConfirmationSnapshot } from './autonomous/act'
 import {
   AuthController,
   attemptAutoLoginOnce,
   isLoginPromptVisible,
   isOtpPromptVisible,
-  isPasswordInputElement,
   isRegistrationPromptVisible,
 } from './autonomous/authController'
-import { Budget, type BudgetSnapshot } from './autonomous/budget'
+import { Budget } from './autonomous/budget'
 import { runDetectors } from './autonomous/detectors'
+import { compressTurnHistory } from './autonomous/historyCompress'
+import {
+  collectFeedbackEvents,
+  formatCapturedFeedbackSummary,
+  startFeedbackCollector,
+  type CapturedFeedbackEvent,
+} from './autonomous/feedbackCollector'
 import {
   captureMaskedVisionJpeg,
-  EDIT_PROFILE_BTN_RE,
-  FORWARD_SUBMIT_BTN_RE,
-  isClickableObservedElement,
+  captureViewportVisionJpeg,
   observe,
   serializeObservation,
-  wantsVision,
   type Observation,
 } from './autonomous/observe'
 import { ActionPolicy } from './autonomous/policy'
-import { attachTelemetry } from './autonomous/telemetry'
 import {
-  ACCOUNT_UNVERIFIED_RE,
+  classifyRole,
+  classifyView,
+  getViewHash,
+  makePassGate,
+  sessionFingerprint,
+  toProofActionType,
+} from './autonomous/proofGate'
+import {
+  didTurnTransitionView,
+  recordVisionAttached,
+  shouldAttachPlannerVision,
+  shouldAttachVision,
+  type VisionMode,
+} from './autonomous/visionTrigger'
+import { attachTelemetry, type TelemetryCollector } from './autonomous/telemetry'
+import {
+  buildSiteInfoSummary,
+  capturePageSiteSignals,
+  captureSafeCookieFlags,
+  mergeSiteTelemetry,
+  type PageSiteSignals,
+} from './autonomous/siteInfo'
+import { createUsageTracker } from './autonomous/usageTracker'
+import {
   collectFeedback,
   verifyExpectation,
   type PageFeedback,
   type VerifyContext,
   type VerifyOutcome,
 } from './autonomous/verify'
+import {
+  createRunnerLoopState,
+  createTurnActionState,
+  type AutonomousHooks,
+  type AutonomousRunOptions,
+  type AutonomousRunResult,
+  type LaunchedSession,
+} from './runner/types'
+import {
+  buildGhostOverlayFinding,
+  buildModelFindings,
+  buildRecordedStep,
+  clearUploadTriedKeys,
+  filterPrematureRegistrationFindings,
+  gotoWithFallback,
+  normalizeRoutePath,
+  normOrigin,
+  PREMATURE_REG_SUBMIT_NUDGE,
+  resolveNavigationPath,
+  safeObserve,
+  summarizePlannedActions,
+  unlockCredentialRetryKeys,
+} from './runner/helpers'
+import {
+  applyAuthPrerequisitePostRecord,
+  planAuthPrerequisiteGuard,
+  syncPendingPrimaryWorkflowAfterAuth,
+} from './runner/authPrerequisiteGuard'
+import {
+  applyPreActionGuardrails,
+  buildMinWordCountHint,
+  checkAntiBotChallenge,
+  checkPreSubmitRequiredInvariant,
+  ensurePreviewScreenPinnedNote,
+  handleStallBreaker,
+  hasRemainingEmptySections,
+  maybePushFinalSubmitNote,
+  maybePushValidationReminder,
+  retargetPostLoginAuthItem,
+  stripOrRedirectRedundantEmailRefill,
+  syncPreviewScreenState,
+} from './runner/guardrails'
+import {
+  canTriggerZeroStepScrollFallback,
+  findOpenContentOrLayoutItem,
+  hasPageBlockingOutageOrChallenge,
+  hasServerErrorFailedItem,
+  reconcileFinishRequest,
+  reconcileHonestItemStatuses,
+  reconcilePostRegLoginConfirmation,
+} from './runner/reconcile'
+import {
+  evaluateRegSubmitNeedsLoginVerify,
+  handleActionFailure,
+  handleDuplicatePublicEmailRetry,
+  handlePostUploadState,
+  handleRegistrationCredentialErrorRecovery,
+  recordStandardChecksOutcome,
+  recordSuccessfulActionEffects,
+  recoverBlockedNavigationItems,
+} from './runner/stepRecovery'
 
-export interface AutonomousStepEvent {
-  stepId: string
-  index: number
-  decision: AgentDecision
-  actionSummaries: string[]
-  blockedReasons: string[]
-  verify: VerifyOutcome
-  preUrl: string
-  postUrl: string
-  screenshotPath?: string
-  durationMs: number
-  internal?: boolean
-  executedActionsCount?: number
+// --- Public Re-Exports ---
+
+export type {
+  AutonomousHooks,
+  AutonomousPointerEvent,
+  AutonomousRunOptions,
+  AutonomousRunResult,
+  AutonomousStepEvent,
+  AutonomousThoughtEvent,
+  LaunchedSession,
+} from './runner/types'
+export { hasNonAuthPrimaryGoal, isAuthPrerequisiteSubmitStep } from './runner/authPrerequisiteGuard'
+export {
+  buildGhostOverlayFinding,
+  filterPrematureRegistrationFindings,
+  PREMATURE_REG_SUBMIT_NUDGE,
+  resolveNavigationPath,
+} from './runner/helpers'
+export {
+  buildMinWordCountHint,
+  checkPreSubmitRequiredInvariant,
+  checkPreviewPrematureAuthGuard,
+  didClickPreviewExitControl,
+  ensurePreviewScreenPinnedNote,
+  findPreviewFinalSubmitCta,
+  PRE_SUBMIT_BLOCK_CAP_PER_FORM,
+  PREVIEW_AUTH_BLOCK_CAP,
+  syncPreviewScreenState,
+  type PreSubmitInvariantResult,
+  type PreviewPrematureAuthResult,
+} from './runner/guardrails'
+
+// --- Runner Scroll & Error Helpers ---
+
+/** Records or clears main-document HTTP 5xx outage state from drained page telemetry. */
+function syncDocumentServerError(
+  obs: Observation,
+  prevPath: string | undefined,
+  state: ReturnType<typeof createRunnerLoopState>
+): void {
+  const docErr = obs.telemetry.failedRequests.find(
+    (r) => r.resourceType === 'document' && r.sameOrigin !== false && r.status >= 500
+  )
+  const currentPath = normalizeRoutePath(obs.url, obs.url)
+  if (docErr) {
+    state.documentServerError = {
+      method: docErr.method,
+      url: docErr.url,
+      path: currentPath,
+      status: docErr.status,
+    }
+    return
+  }
+  if (prevPath !== undefined && currentPath !== prevPath) {
+    state.documentServerError = undefined
+  }
 }
 
-export interface AutonomousThoughtEvent {
-  stepId: string
-  thought: string
-  actions: string[]
-  checklistItemId?: string
-  ts: number
-}
-
-export interface AutonomousPointerEvent {
-  xPct: number
-  yPct: number
-  kind: 'click' | 'fill' | 'select'
-  label?: string
-  ts: number
-}
-
-export interface AutonomousHooks {
-  onStep?: (ev: AutonomousStepEvent) => Promise<void> | void
-  onThought?: (payload: AutonomousThoughtEvent) => void
-  onPointer?: (payload: AutonomousPointerEvent) => void
-  onChecklist?: (scope: TestScope) => Promise<void> | void
-  onFinding?: (finding: Finding) => Promise<void> | void
-  onBudget?: (snapshot: BudgetSnapshot) => Promise<void> | void
-  onStandardCheck?: (
-    res: StandardCheckResult,
-    ctx?: { autonomousStepId?: string; checklistItemId?: string }
-  ) => Promise<void> | void
-  onApprovalNeeded?: (prompt: ApprovalPrompt) => Promise<boolean>
-  onCredentialNeeded?: (prompt: CredentialPrompt) => Promise<{
-    ok: boolean
-    username?: string
-    password?: string
-    useDummy?: boolean
-    cancelled?: boolean
-  }>
-  onOtpNeeded?: (prompt: OtpPrompt) => Promise<{
-    ok: boolean
-    code?: string
-    cancelled?: boolean
-  }>
-  onRegistrationCredentialsCaptured?: (cred: CapturedRegistrationCredential) => Promise<void> | void
-  onLoginVerified?: () => Promise<void> | void
-  shouldCancel?: () => Promise<boolean> | boolean
-}
-
-export type LaunchedSession = Awaited<ReturnType<typeof launchSession>>
-
-export interface AutonomousRunOptions {
-  runId: string
-  runNumber?: number
-  taskTitle?: string
-  websiteId?: string
-  websiteName?: string
-  availableCredentials?: SavedCredentialOption[]
-  config: AutonomousConfig
-  scope: TestScope
-  policy: Policy
+/** Executes one bounded `scroll` down inspection step into `turn` when 0 steps ran on a healthy page. */
+async function performScrollFallbackIntoTurn(opts: {
+  page: Page
+  telemetry: TelemetryCollector
+  obs: Observation
+  baseUrl: string
   vault: SecretVault
-  provider: LLMProvider
-  model?: string
-  startUrl: string
-  loginPath?: string
-  storageState?: RunOptions['storageState']
-  autoAuth?: RunOptions['autoAuth']
+  memory: RunMemory
+  state: ReturnType<typeof createRunnerLoopState>
+  turn: ReturnType<typeof createTurnActionState>
+  pendingNotes: string[]
+  onPointer?: AutonomousHooks['onPointer']
   onFrame?: RunOptions['onFrame']
-  onSaveStorageState?: RunOptions['onSaveStorageState']
-  stepTimeoutMs?: number
-  shotDir?: string
-  signal?: AbortSignal
-  preparedSession?: {
-    session: LaunchedSession
-    telemetry: ReturnType<typeof attachTelemetry>
-    initialObservation: Observation
-    autoLoggedIn?: boolean
+}): Promise<AgentDecision | null> {
+  const { page, telemetry, obs, baseUrl, vault, memory, state, turn, pendingNotes, onPointer, onFrame } = opts
+  const targetItem = findOpenContentOrLayoutItem(memory.scope)
+  if (!targetItem) return null
+
+  state.autoScrollFallbackUsed = true
+  const scrollAction: AgentAction = { type: 'scroll', direction: 'down' }
+  if (!turn.preActionDrained) {
+    telemetry.drain()
+    turn.preActionDrained = true
   }
-}
-
-export interface AutonomousRunResult {
-  scope: TestScope
-  budget: BudgetSnapshot
-  reason: TerminationReason
-  recordedSteps: RecordedStep[]
-  error?: string
-  videoPath?: string
-}
-
-async function safeObserve(
-  page: Page,
-  telemetry: ReturnType<typeof attachTelemetry>,
-  vault?: SecretVault,
-  opts?: { detectEmptySections?: boolean; skipSettle?: boolean; expandRegion?: 'main' | 'sidebar' }
-): Promise<Observation> {
-  try {
-    return await observe(page, telemetry, vault, opts)
-  } catch (err: any) {
-    const msg = String(err?.message || '')
-    if (/execution context was destroyed|cannot find context/i.test(msg)) {
-      await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {})
-      await page.waitForTimeout(300)
-      return await observe(page, telemetry, vault, opts)
-    }
-    throw err
-  }
-}
-
-async function gotoWithFallback(page: Page, target: string, timeoutMs = 30_000): Promise<void> {
-  try {
-    await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
-  } catch (err: any) {
-    if (!/timeout/i.test(String(err?.message || err))) throw err
-    await page.goto(target, { waitUntil: 'commit', timeout: 15_000 })
-    await page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => {})
-  }
-}
-
-function normalizeRoutePath(rawHref: string, currentUrl: string): string {
-  try {
-    const u = new URL(rawHref, currentUrl)
-    return u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
-  } catch {
-    return rawHref.split('?')[0].split('#')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
-  }
-}
-
-function normOrigin(raw: string): string {
-  const u = new URL(raw)
-  return `${u.protocol}//${u.host.replace(/^www\./i, '').replace(/^127\.0\.0\.1/, 'localhost').toLowerCase()}`
-}
-
-function summarizePlannedActions(
-  actions: AgentAction[],
-  obs: Observation,
-  vault: SecretVault
-): string[] {
-  const labelFor = (agentId?: string) => {
-    if (!agentId) return 'element'
-    const el = obs.elements.find((e) => e.id === agentId)
-    return vault.scrub(el?.name?.trim() || el?.actionHint?.trim() || agentId)
+  if (!turn.feedbackPreSnapshot) {
+    turn.feedbackPreSnapshot = await startFeedbackCollector(page, { reset: true })
+    turn.feedbackCollectorPage = page
   }
 
-  return actions.map((action) => {
-    switch (action.type) {
-      case 'click':
-        return `Click "${labelFor(action.agentId)}"`
-      case 'fill': {
-        const el = obs.elements.find((e) => e.id === action.agentId)
-        const label = labelFor(action.agentId)
-        const isSensitive =
-          Boolean(action.valueRef) ||
-          Boolean(el && isPasswordInputElement(el)) ||
-          /pass|pwd|otp|code|token|secret|cvv/i.test(label)
-        if (isSensitive) return `Fill "${label}" ([secret])`
-        if (typeof action.value === 'string' && action.value.length > 0) {
-          const cleanVal = vault.scrub(action.value)
-          const preview = cleanVal.length > 40 ? `${cleanVal.slice(0, 40)}…` : cleanVal
-          return `Fill "${label}" ("${preview}")`
-        }
-        return `Fill "${label}"`
-      }
-      case 'select':
-        return `Select "${vault.scrub(action.option)}" in "${labelFor(action.agentId)}"`
-      case 'check':
-        return `${action.checked ? 'Check' : 'Uncheck'} "${labelFor(action.agentId)}"`
-      case 'upload':
-        return `Upload ${action.fileKind === 'pdf' ? 'PDF' : 'file'} to "${labelFor(action.agentId)}"`
-      case 'hover':
-        return `Hover "${labelFor(action.agentId)}"`
-      case 'press':
-        return action.agentId
-          ? `Press ${action.key} on "${labelFor(action.agentId)}"`
-          : `Press ${action.key}`
-      case 'scroll':
-        return `Scroll ${action.direction}`
-      case 'navigate':
-        return `Open ${vault.scrub(action.path)}`
-      case 'goBack':
-        return 'Go back'
-      case 'standardChecks':
-        return 'Run form validation checks'
-      case 'listMore':
-        return `Expand ${action.region || 'main'} controls`
-      case 'request_credentials':
-        return `Request ${action.purpose} credentials`
-      case 'request_otp':
-        return 'Request OTP verification code'
-      case 'finish':
-        return `Finish: ${vault.scrub(action.summary)}`
-    }
+  const startedAt = Date.now()
+  const res = await act(page, scrollAction, obs, baseUrl, vault, undefined, {
+    onPointer,
+    onFrame,
   })
+  const endedAt = Date.now()
+  if (res.error || res.stale) return null
+
+  turn.executedActions.push(scrollAction)
+  turn.stepCaptures.push({ action: scrollAction, url: obs.url })
+  turn.actionSummaries.push(res.summary)
+  turn.lastActionStartedAt = startedAt
+  turn.lastActionEndedAt = endedAt
+  turn.lastActionSettled = Boolean(res.alreadySettled)
+  pendingNotes.push(
+    'Executed bounded scroll down inspection and captured below-the-fold DOM/screenshot. Review the updated observation, mark verified read-only content/layout items "passed", test any remaining interactive controls (search/filter/navigation/forms), and then call "finish".'
+  )
+  return {
+    thought: 'Scroll down to inspect below-the-fold content and capture screenshot.',
+    checklistItemId: targetItem.id,
+    actions: [scrollAction],
+    expect: { kind: 'state_toggles' },
+    itemUpdates: [],
+    reportedIssues: [],
+  }
 }
 
-const CONTACT_NEWSLETTER_GOAL_RE =
-  /\b(contact(?:\s+us)?|get\s+in\s+touch|inquir(?:y|ies)|newsletter|subscribe|subscription)\b/i
-const CONTACT_NEWSLETTER_FORM_RE =
-  /\b(get\s+in\s+touch|contact(?:\s+us|\s+form)?|newsletter|subscribe)\b/i
+// --- Main Flow ---
 
-async function isUtilityOrFooterForm(
-  page: Page,
-  obs: Observation,
-  form: Observation['forms'][number],
-  goalAndTitle: string
-): Promise<boolean> {
-  if (!form.submitId) return true
-  const submitEl = obs.elements.find((e) => e.id === form.submitId)
-  if (obs.dialogs.length > 0 && submitEl && !submitEl.inDialog && submitEl.region !== 'modal') {
-    return true
-  }
-  if (CONTACT_NEWSLETTER_GOAL_RE.test(goalAndTitle)) {
-    return false
-  }
-  if (submitEl?.region === 'footer') {
-    return true
-  }
-  const obsMeta = [
-    form.id || '',
-    form.nextBtn?.name || '',
-    submitEl?.name || '',
-    submitEl?.actionHint || '',
-    submitEl?.sig || '',
-  ].join(' ')
-  if (CONTACT_NEWSLETTER_FORM_RE.test(obsMeta)) {
-    return true
-  }
-  return page
-    .evaluate((submitId) => {
-      const btn = document.querySelector(`[data-agent-id="${CSS.escape(submitId)}"]`)
-      if (!btn) return false
-      if (btn.closest('footer, [role="contentinfo"], #footer, .site-footer, .page-footer, .main-footer')) {
-        return true
-      }
-
-      const contactRe =
-        /\b(get\s+in\s+touch|contact(?:\s+us|\s+form)?|newsletter|subscribe)\b/i
-      const formEl = btn.closest('form')
-      const inspectNode = (node: Element | null): boolean => {
-        if (!node) return false
-        const meta = [
-          node.id || '',
-          node.getAttribute('name') || '',
-          node.getAttribute('aria-label') || '',
-          typeof node.className === 'string' ? node.className : '',
-        ].join(' ')
-        if (contactRe.test(meta)) return true
-        for (const h of Array.from(
-          node.querySelectorAll('h1, h2, h3, h4, h5, h6, legend, [class*="title" i], [class*="heading" i]')
-        )) {
-          const txt = (h.textContent || '').replace(/\s+/g, ' ').trim()
-          if (txt.length <= 80 && contactRe.test(txt)) return true
-        }
-        return false
-      }
-      if (inspectNode(formEl)) return true
-      let cur: Element | null = formEl ? formEl.parentElement : btn.parentElement
-      for (let depth = 0; cur && depth < 3; depth++) {
-        if (cur.matches('main, [role="main"], body, html')) break
-        if (cur.querySelectorAll('form').length > 1) break
-        if (inspectNode(cur)) return true
-        cur = cur.parentElement
-      }
-      return false
-    }, form.submitId)
-    .catch(() => false)
-}
-
+/** Launches a guarded session, navigates to `startUrl`, runs optional auto-login, and captures the initial `Observation` for scope drafting. */
 export async function openSessionForScope(
   policy: Policy,
   startUrl: string,
@@ -358,6 +276,8 @@ export async function openSessionForScope(
     recordVideo?: boolean
     viewport?: 'desktop' | 'tablet' | 'mobile'
     onFrame?: RunOptions['onFrame']
+    vision?: VisionMode
+    providerHasVision?: boolean
   } = {}
 ): Promise<{
   session: LaunchedSession
@@ -366,6 +286,7 @@ export async function openSessionForScope(
   observationText: string
   observation: Observation
   autoLoggedIn?: boolean
+  initialScreenshotBase64?: string
 }> {
   const session = await launchSession(policy, {
     runId: opts.runId,
@@ -384,10 +305,17 @@ export async function openSessionForScope(
     const autoRes = await attemptAutoLoginOnce(session.page, opts.autoAuth)
     const autoLoggedIn = autoRes.loggedIn
     if (autoLoggedIn) {
+      telemetry.requestMainDocRefresh()
       await gotoWithFallback(session.page, target, 30_000).catch(() => {})
       await session.page.waitForTimeout(400)
     }
     const observation = await observe(session.page, telemetry, opts.vault)
+    const initialScreenshotBase64 = shouldAttachPlannerVision(
+      opts.vision ?? 'on_demand',
+      opts.providerHasVision ?? true
+    )
+      ? (await captureViewportVisionJpeg(session.page, { annotateSom: false })) ?? undefined
+      : undefined
     return {
       session,
       telemetry,
@@ -395,6 +323,7 @@ export async function openSessionForScope(
       observationText: serializeObservation(observation),
       observation,
       autoLoggedIn,
+      ...(initialScreenshotBase64 ? { initialScreenshotBase64 } : {}),
     }
   } catch (err) {
     await session.close({ saveStorageState: false }).catch(() => {})
@@ -402,10 +331,12 @@ export async function openSessionForScope(
   }
 }
 
+/** Executes the full autonomous QA loop from initial browser observation through verification and teardown. */
 export async function runAutonomous(
   opts: AutonomousRunOptions,
   hooks: AutonomousHooks = {}
 ): Promise<AutonomousRunResult> {
+  // 1. Session & state setup (policy, budget, memory, auth, telemetry, popup listener)
   const session = opts.preparedSession
     ? opts.preparedSession.session
     : await launchSession(opts.policy, {
@@ -419,12 +350,19 @@ export async function runAutonomous(
       })
 
   const origin = new URL(opts.policy.baseUrl).origin
+  const state = createRunnerLoopState()
   const actionPolicy = new ActionPolicy(
     opts.config.safety,
     opts.scope,
     origin,
     opts.loginPath,
-    opts.config.formValidation
+    opts.config.formValidation,
+    {
+      websiteEnvironment: opts.websiteEnvironment,
+      getCreatedRecordHints: () => Array.from(state.createdRecordHints),
+      hasCreatedRecordInRun: () => state.hasCreatedRecordInRun,
+      didLastDeleteTargetCreatedRecord: () => state.lastDeleteTargetedCreatedRecord,
+    }
   )
   const budget = new Budget(opts.config.budget)
   const memory = new RunMemory(opts.scope)
@@ -435,8 +373,39 @@ export async function runAutonomous(
   let reason: TerminationReason = 'budget_steps'
   let llmError: string | undefined
   let videoPath: string | undefined
+  let siteInfo: SiteInfoSummary | undefined
+  // Collect per-run AI token usage across every step (reuses caller tracker if provided)
+  const usageTracker = opts.usageTracker ?? createUsageTracker()
+  let usage: RunUsageSummary | undefined
   let activePage: Page = session.page
   let activeTelemetry: ReturnType<typeof attachTelemetry>
+  const allTelemetries: TelemetryCollector[] = []
+  const siteSignalsList: PageSiteSignals[] = []
+  const runBrokenImages = new Set<string>()
+  let capturedPostAuthSiteSignals = false
+
+  const registerTelemetry = (t: TelemetryCollector) => {
+    if (!allTelemetries.includes(t)) allTelemetries.push(t)
+  }
+  const recordBrokenImages = (observation?: Observation | null) => {
+    try {
+      for (const img of observation?.brokenImages ?? []) {
+        if (img?.src) runBrokenImages.add(img.src)
+      }
+    } catch {
+      // non-blocking
+    }
+  }
+  const recordSiteSignals = async (page: Page) => {
+    try {
+      if (siteSignalsList.length >= 6) return
+      const snap = await capturePageSiteSignals(page)
+      if (snap) siteSignalsList.push(snap)
+    } catch {
+      // non-blocking
+    }
+  }
+
   const normBaseOrigin = normOrigin(origin)
   const allowedOriginHosts = new Set(
     opts.policy.allowedHosts.map((h) =>
@@ -468,6 +437,7 @@ export async function runAutonomous(
         newPage.setDefaultTimeout(session.stepTimeout)
         activePage = newPage
         activeTelemetry = attachTelemetry(newPage, origin)
+        registerTelemetry(activeTelemetry)
       } else {
         await newPage.close().catch(() => {})
       }
@@ -484,6 +454,41 @@ export async function runAutonomous(
   const isRegistrationGoal = /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+)?account|join)\b/i.test(
     opts.config.goal
   )
+  const effectiveStartPath =
+    opts.scope.startPath && opts.scope.startPath.includes('?')
+      ? opts.scope.startPath
+      : opts.startUrl
+
+  let latestObs: Observation | undefined
+  const saveStorageStateNow = async () => {
+    if (!opts.onSaveStorageState) return
+    const st = await activePage.context().storageState().catch(() => undefined)
+    if (st) await opts.onSaveStorageState(st)
+  }
+  const syncVerifiedStorageState = async () => {
+    if (auth.isVerifiedAuthenticated) {
+      if (!state.lastSavedVerifiedAuth) {
+        state.lastSavedVerifiedAuth = true
+        await saveStorageStateNow()
+      }
+    } else {
+      state.lastSavedVerifiedAuth = false
+    }
+  }
+
+  const authHooks: AutonomousHooks = {
+    ...hooks,
+    onLoginVerified: async () => {
+      try {
+        for (const t of allTelemetries) t.requestMainDocRefresh()
+      } catch {
+        // non-blocking
+      }
+      await hooks.onLoginVerified?.()
+      state.lastSavedVerifiedAuth = true
+      await saveStorageStateNow()
+    },
+  }
 
   const auth = new AuthController({
     runId: opts.runId,
@@ -496,30 +501,34 @@ export async function runAutonomous(
     autoAuth: opts.autoAuth,
     vault: opts.vault,
     budget,
-    hooks,
+    hooks: authHooks,
     onFrame: opts.onFrame,
   })
 
-  let latestObs: Observation | undefined
-
   try {
+    // 2. Initial navigation, auto-login, baseline observation & passive detectors
     let obs: Observation
 
     if (opts.preparedSession) {
       activeTelemetry = opts.preparedSession.telemetry
+      registerTelemetry(activeTelemetry)
       obs = opts.preparedSession.initialObservation
       auth.syncPreparedAutoLogin(Boolean(opts.preparedSession.autoLoggedIn), Boolean(opts.autoAuth))
       if (opts.preparedSession.autoLoggedIn) {
         memory.hasCompletedLogin = true
       }
+      await syncVerifiedStorageState()
     } else {
       activeTelemetry = attachTelemetry(activePage, origin)
+      registerTelemetry(activeTelemetry)
       const target = resolveTargetUrl(opts.startUrl, opts.policy.baseUrl)
       await gotoWithFallback(activePage, target, 30_000)
       await activePage.waitForTimeout(400)
 
       if (await auth.runInitialAutoLogin(activePage)) {
         memory.hasCompletedLogin = true
+        activeTelemetry.requestMainDocRefresh()
+        await syncVerifiedStorageState()
         await gotoWithFallback(activePage, target, 30_000).catch(() => {})
         await activePage.waitForTimeout(400)
       }
@@ -528,6 +537,10 @@ export async function runAutonomous(
       })
     }
 
+    syncDocumentServerError(obs, undefined, state)
+    recordBrokenImages(obs)
+    await recordSiteSignals(activePage)
+
     await hooks.onChecklist?.(memory.scope)
     await hooks.onBudget?.(budget.snapshot())
 
@@ -535,23 +548,13 @@ export async function runAutonomous(
       const buf = await activePage.screenshot({ type: 'jpeg', quality: 55 }).catch(() => null)
       if (buf) opts.onFrame(`data:image/jpeg;base64,${buf.toString('base64')}`)
     }
+
     const seenFindingKeys = new Set<string>()
-    const findingsByStepId = new Map<
-      string,
-      Array<{
-        title: string
-        detail: string
-        category: string
-        severity: string
-        request?: { method: string; url: string; status: number }
-      }>
-    >()
-    const stepOutcomeById = new Map<string, { verdict: string; detail: string; url: string }>()
     const emitUniqueFindings = async (list: Finding[]) => {
       const fresh: Finding[] = []
       for (const f of list) {
         if (f.stepId) {
-          const arr = findingsByStepId.get(f.stepId) ?? []
+          const arr = state.findingsByStepId.get(f.stepId) ?? []
           arr.push({
             title: f.title,
             detail: f.detail,
@@ -559,7 +562,7 @@ export async function runAutonomous(
             severity: f.severity,
             ...(f.evidence?.request ? { request: f.evidence.request } : {}),
           })
-          findingsByStepId.set(f.stepId, arr)
+          state.findingsByStepId.set(f.stepId, arr)
         }
         const key = `${f.category}|${f.title}`
         if (seenFindingKeys.has(key)) continue
@@ -574,84 +577,39 @@ export async function runAutonomous(
 
     await emitUniqueFindings(runDetectors(obs, 'init'))
 
-    const runDemoHandle = `qa${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}`
-    let runDemoEmail = `${runDemoHandle}@example.com`
     let pendingHints: AgentHint[] = []
-    let pendingNotes: string[] = []
+    let pendingNotes: string[] = [...(opts.initialNotes ?? [])]
+
+    state.ledger.preAuthenticated = Boolean(
+      opts.preparedSession?.autoLoggedIn || auth.isVerifiedAuthenticated || memory.hasCompletedLogin
+    )
+    state.ledger.seedInitialView(obs)
+    memory.setPassGate(
+      makePassGate(state.ledger, () => memory.scope.items),
+      (itemId, gateDecision) => {
+        if (gateDecision.reason) {
+          state.activePassDenials.set(itemId, gateDecision.reason)
+        }
+        if (gateDecision.nudge && !pendingNotes.includes(gateDecision.nudge)) {
+          pendingNotes.push(gateDecision.nudge)
+        }
+      }
+    )
+
     let stepIndex = 0
     let llmFailures = 0
-    let finishRejections = 0
-    let prematureSubmitNudges = 0
-    let prematureRegFinishRejections = 0
     let prevObs: Observation | null = null
+    let prevTurnEndedWithFill = false
     let lastVerdict: 'met' | 'not_met' | 'unclear' | undefined
-    let nudgedValidationFormKey = ''
-    let attemptedSubmitClick = false
-    let clickedPreviewInRun = false
-    let clickedFinalSubmitInRun = false
-    let filledFieldInDialog = false
-    const confirmedUploadKeys = new Set<string>()
-    let lastUploadTargetKey = ''
-    const navTransitionCounts = new Map<string, number>()
-    const zeroStandardChecksCountBySig = new Map<string, number>()
-    const normalizeSectionKey = (s: string) =>
-      s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
-    const makeUploadKey = (pathname: string, sig?: string, label?: string) =>
-      `${pathname}|${(sig || label || 'upload').toLowerCase()}`
-    const attemptedSectionTriggers = new Set<string>()
-    let activeEmptySectionKey = ''
-    let emptySectionFinishNudges = 0
-    let expandRegionForNextObs: 'main' | 'sidebar' | undefined
-    let consecutiveChallengeTurns = 0
-    let autoPromptedRegCreds = false
-    let dupRegEmailRetries = 0
-    let regPasswordRetries = 0
-    let awaitingDuplicateEmailRefill = false
-    let refilledEmailValue: string | null = null
-    let registrationSubmitted = false
-    let postRegLoginCheckTriggered = false
+    let lastVerifyDetail = ''
+    const goalRequiresAuthOrAccount =
+      /\b(log\s*in|login|sign\s*in|sign[\s-]*up|regist\w*|create\s+(?:an?\s+)?account|auth\w*|otp|2fa|checkout|check\s*out|place\s+(?:an?\s+)?order|apply|post\s+(?:an?\s+)?ad|my\s+account|profile|dashboard|settings)\b/i.test(
+        opts.config.goal
+      )
 
-    const hasRemainingEmptySections = (o: Observation): boolean => {
-      if (!isCompleteProfileGoal || o.dialogs.length > 0) return false
-      const remaining = (o.emptySections || []).filter(
-        (g) => !attemptedSectionTriggers.has(normalizeSectionKey(g.section))
-      ).length
-      return remaining >= 2
-    }
-    const isRegFormSubmitItem = (item: (typeof memory.scope.items)[number]) =>
-      /\b(regist\w*|sign[\s-]*up|create\s+(?:an?\s+)?account|join)\b/i.test(
-        `${item.title} ${item.scenarios.join(' ')}`
-      )
-    const hasOpenFormSubmitItem = () =>
-      memory.scope.items.some(
-        (i) =>
-          (i.status === 'pending' || i.status === 'in_progress') &&
-          inferItemKind(i) === 'form_submit'
-      )
-    const findPassedNonRegSubmitItem = (o: Observation) => {
-      if (isRegistrationGoal || hasRemainingEmptySections(o) || hasOpenFormSubmitItem()) {
-        return undefined
-      }
-      return memory.scope.items.find(
-        (i) =>
-          i.status === 'passed' &&
-          inferItemKind(i) === 'form_submit' &&
-          !isRegFormSubmitItem(i)
-      )
-    }
-    const maybePushFinalSubmitNote = (o: Observation) => {
-      const passedItem = findPassedNonRegSubmitItem(o)
-      if (
-        passedItem &&
-        !pendingNotes.some((n) => n.includes('Final form submission already succeeded'))
-      ) {
-        pendingNotes.push(
-          `Final form submission already succeeded (${passedItem.id} passed). Do NOT re-open the modal or submit any other form — finish the run now.`
-        )
-      }
-    }
-
+    // 3. Main step loop: Observe -> Decide -> Act -> Verify
     while (true) {
+      // 3a. Loop guards: cancellation, budget, active tab recovery, anti-bot challenge, passive auth
       latestObs = obs
       if (await hooks.shouldCancel?.()) {
         reason = 'cancelled'
@@ -672,42 +630,52 @@ export async function runAutonomous(
         }
       }
 
-      if (obs.challenge?.detected) {
-        consecutiveChallengeTurns++
-        const isInterstitial =
-          obs.challenge.kind === 'cloudflare' || obs.challenge.kind === 'bot_challenge'
-        const hasInteractiveMainCtrls = obs.elements.some(
-          (e) =>
-            (e.region === 'main' || e.region === 'modal') &&
-            ['textbox', 'combobox', 'checkbox', 'radio', 'button', 'submit'].includes(e.role) &&
-            e.state.enabled
-        )
-        if (isInterstitial || consecutiveChallengeTurns >= 2 || !hasInteractiveMainCtrls) {
-          reason = 'blocked_by_challenge'
-          llmError = `Blocked by ${obs.challenge.kind} challenge: ${obs.challenge.detail}`
-          for (const item of memory.scope.items) {
-            if (item.status === 'pending' || item.status === 'in_progress') {
-              memory.transition(item.id, 'blocked', { reason: llmError, force: true })
-            }
-          }
-          await hooks.onChecklist?.(memory.scope)
-          await hooks.onBudget?.(budget.snapshot())
-          break
+      const challengeCheck = checkAntiBotChallenge(obs, memory, state)
+      if (challengeCheck.blocked) {
+        reason = 'blocked_by_challenge'
+        llmError = challengeCheck.error
+        await hooks.onChecklist?.(memory.scope)
+        await hooks.onBudget?.(budget.snapshot())
+        break
+      }
+
+      const hasAuthRequirement = Boolean(
+        opts.autoAuth ||
+          (opts.availableCredentials && opts.availableCredentials.length > 0) ||
+          memory.scope.items.some((i) => inferItemKind(i) === 'auth') ||
+          goalRequiresAuthOrAccount
+      )
+      const isUnexpectedAuthDialogDetail =
+        /Unexpected sign-in\/auth dialog opened/i.test(lastVerifyDetail) &&
+        (obs.dialogs.length > 0 || isLoginPromptVisible(obs))
+      const isMidRunNonNavLoginOverlay = Boolean(
+        stepIndex > 0 &&
+          prevObs &&
+          obs.pathname === prevObs.pathname &&
+          obs.dialogs.length > prevObs.dialogs.length &&
+          isLoginPromptVisible(obs) &&
+          !hasAuthRequirement
+      )
+      if (isUnexpectedAuthDialogDetail || isMidRunNonNavLoginOverlay) {
+        const dismissNote =
+          'Unexpected sign-in/auth dialog opened mid-run on a non-auth step. Do NOT sign in or request credentials — dismiss the dialog (Escape or its close button) and retry with the actual search/navigation control.'
+        if (!pendingNotes.includes(dismissNote)) {
+          pendingNotes.push(dismissNote)
         }
       } else {
-        consecutiveChallengeTurns = 0
+        const passiveAuth = await auth.handlePassiveObservation(activePage, obs, pendingNotes)
+        if (passiveAuth === 'cancelled') {
+          reason = 'cancelled'
+          break
+        }
+        if (passiveAuth === 'auth_lost') {
+          reason = 'auth_lost'
+          break
+        }
+        await syncVerifiedStorageState()
       }
 
-      const passiveAuth = await auth.handlePassiveObservation(activePage, obs, pendingNotes)
-      if (passiveAuth === 'cancelled') {
-        reason = 'cancelled'
-        break
-      }
-      if (passiveAuth === 'auth_lost') {
-        reason = 'auth_lost'
-        break
-      }
-
+      // 3b. Prepare observation & vision screenshot, then call LLM (decideStep)
       const stepStart = Date.now()
       const stepId = `step_${String(stepIndex + 1).padStart(3, '0')}`
       const currentFormContainerSig =
@@ -722,36 +690,20 @@ export async function runAutonomous(
       }
 
       // Auto-nudge when a form's Submit button becomes visible while a validation checklist item is still open
-      const hasPassedFormSubmitForReminder = memory.scope.items.some(
-        (i) => i.status === 'passed' && inferItemKind(i) === 'form_submit'
-      )
-      const skipValidationReminderAfterSubmit =
-        hasPassedFormSubmitForReminder && !hasOpenFormSubmitItem()
-      maybePushFinalSubmitNote(obs)
-      if (opts.config.formValidation !== 'off' && !skipValidationReminderAfterSubmit) {
-        const goalAndTitle = `${opts.config.goal} ${opts.taskTitle || ''}`
-        let readyForm: Observation['forms'][number] | undefined
-        for (const f of obs.forms) {
-          if (!f.submitId) continue
-          if (await isUtilityOrFooterForm(activePage, obs, f, goalAndTitle)) continue
-          readyForm = f
-          break
-        }
-        if (readyForm?.submitId) {
-          const formSig = buildContainerSig(obs.pathname, obs.dialogs[0]?.title, readyForm.id)
-          const openValItem = memory.getOpenValidationItem(formSig)
-          if (openValItem) {
-            const formKey = `${formSig}|${readyForm.id}`
-            if (nudgedValidationFormKey !== formKey) {
-              nudgedValidationFormKey = formKey
-              const btnLabel = readyForm.nextBtn?.name ? ` "${readyForm.nextBtn.name}"` : ''
-              pendingNotes.push(
-                `VALIDATION REMINDER: Submit button ${readyForm.submitId}${btnLabel} is now visible and ${openValItem.id} ("${openValItem.title}") has not been validated yet. Run { "type": "standardChecks", "formAgentId": "${readyForm.submitId}" } BEFORE clicking Submit.`
-              )
-            }
-          }
-        }
-      }
+      maybePushFinalSubmitNote(obs, memory, pendingNotes, {
+        isRegistrationGoal,
+        isCompleteProfileGoal,
+        attemptedSectionTriggers: state.attemptedSectionTriggers,
+      })
+      await maybePushValidationReminder({
+        page: activePage,
+        obs,
+        memory,
+        state,
+        config: opts.config,
+        taskTitle: opts.taskTitle,
+        pendingNotes,
+      })
 
       const lockedClickIds = new Set<string>()
       for (const el of obs.elements) {
@@ -768,28 +720,34 @@ export async function runAutonomous(
       }
       const uploadPathPrefix = `${obs.pathname}|`
       const confirmedUploadSigs = new Set<string>()
-      for (const key of confirmedUploadKeys) {
+      for (const key of state.confirmedUploadKeys) {
         if (key.startsWith(uploadPathPrefix)) {
           confirmedUploadSigs.add(key.slice(uploadPathPrefix.length))
         }
       }
       const observationText = serializeObservation(obs, { confirmedUploadSigs, lockedClickIds })
 
-      const useVision = wantsVision(
-        opts.config.vision,
-        opts.provider.capabilities.vision,
-        obs,
+      const currentViewHash = getViewHash(obs)
+      const visionDecision = shouldAttachVision({
+        visionMode: opts.config.vision,
+        providerHasVision: opts.provider.capabilities.vision,
+        currentViewHash,
+        state,
         lastVerdict,
-        { stepIndex, prevObs }
-      )
-      const screenshotBase64 = useVision ? await captureMaskedVisionJpeg(activePage) : undefined
+        hadBlockedAction: state.lastTurnHadBlockedAction,
+        prevActionTransitionedView: state.lastTurnTransitionedView,
+      })
+      const capturedVisionShot = visionDecision.attach
+        ? await captureMaskedVisionJpeg(activePage)
+        : null
+      const screenshotBase64 = capturedVisionShot ?? undefined
 
       const isRegFlow = /regist|sign[-_]?up|join|create[-_]?account/i.test(
         `${opts.config.goal} ${obs.url} ${obs.pathname}`
       )
-      const demoHandleNote = `Unique demo identity for this run: handle "${runDemoHandle}", email "${runDemoEmail}". Use "${runDemoHandle}" for Username / Profile URL fields, and use "${runDemoEmail}" for Email fields on public/non-auth forms (Job Application, Contact, Inquiry) — NEVER hardcode john.doe@example.com or test@example.com. (For Login / Sign Up registration forms with vault credentials, continue using secret:reg.username / secret:login.username.)`
+      const demoHandleNote = `Unique demo identity for this run: handle "${state.runDemoHandle}", email "${state.runDemoEmail}". Use "${state.runDemoHandle}" for Username / Profile URL fields, and use "${state.runDemoEmail}" for Email fields on public/non-auth forms (Job Application, Contact, Inquiry) — NEVER hardcode john.doe@example.com or test@example.com. Also include "${state.runDemoHandle}" as a short unique alphanumeric token inside newly created user-generated content (comments, posts, notes, reviews, records) and assert on "${state.runDemoHandle}" during verification so stale data from prior runs can never false-pass. (For Login / Sign Up registration forms with vault credentials, continue using secret:reg.username / secret:login.username.)`
       if (
-        postRegLoginCheckTriggered &&
+        state.postRegLoginCheckTriggered &&
         auth.isPostRegLoginVerify &&
         isRegistrationPromptVisible(obs) &&
         !pendingNotes.some((n) => n.includes('Registration was ALREADY submitted'))
@@ -802,6 +760,20 @@ export async function runAutonomous(
         ? [demoHandleNote, ...pendingNotes]
         : pendingNotes
 
+      for (const deniedItemId of Array.from(state.activePassDenials.keys())) {
+        if (memory.item(deniedItemId)?.status === 'passed') {
+          state.activePassDenials.delete(deniedItemId)
+        }
+      }
+      const compressedHistory = compressTurnHistory({
+        ledger: state.ledger,
+        recentSteps: memory.recentSteps,
+        memory,
+        maxFullRecent: 5,
+        filledFieldLabels: state.filledFieldLabelsByPath.get(obs.pathname),
+        activeDenials: Array.from(state.activePassDenials.values()),
+      })
+
       let llmRes: Awaited<ReturnType<typeof decideStep>>
       try {
         llmRes = await decideStep(opts.provider, {
@@ -813,17 +785,21 @@ export async function runAutonomous(
           pageType: obs.pageType,
           hasOverlay: obs.dialogs.length > 0 || obs.hasFloatingPopup,
           hasForm: obs.forms.length > 0 || obs.pageType === 'form_progressive',
-          recentSteps: memory.recentSteps,
+          recentSteps: compressedHistory.recentSteps,
+          ledgerSummary: compressedHistory.ledgerSummary || undefined,
           findingTitles: memory.findingTitles,
           triedActionsCount: memory.triedActionKeys.size,
           stepsLeft: budget.stepsLeft(),
           msLeft: budget.msLeft(),
           hints: pendingHints,
           notes: stepNotes,
+          disallowFinish: state.disallowFinishNextTurn,
           screenshotBase64,
           model: opts.model,
           routing: opts.config.routing,
           signal: opts.signal,
+          // Record raw Gemini tokens for this executor decision turn
+          onUsage: usageTracker.record,
         })
       } catch (err: any) {
         if (opts.signal?.aborted || err?.name === 'AbortError') {
@@ -843,6 +819,10 @@ export async function runAutonomous(
         continue
       }
       llmFailures = 0
+      if (capturedVisionShot) {
+        recordVisionAttached(state, currentViewHash, opts.config.vision)
+      }
+      state.disallowFinishNextTurn = false
       pendingHints = []
       pendingNotes = []
 
@@ -852,11 +832,15 @@ export async function runAutonomous(
       budget.addStep()
       stepIndex++
 
-      const decision: AgentDecision = {
+      let decision: AgentDecision = {
         ...llmRes.data,
         itemUpdates: llmRes.data.itemUpdates ?? [],
         reportedIssues: llmRes.data.reportedIssues ?? [],
       }
+      const turn = createTurnActionState()
+      let skipActionBatch = false
+
+      retargetPostLoginAuthItem(decision, obs, memory, auth)
 
       const emitStepThought = () => {
         if (!hooks.onThought) return
@@ -869,279 +853,62 @@ export async function runAutonomous(
         })
       }
 
+      // 3c. Handle finish request (guard premature reg/submit/profile finishes & reconcile open items)
       const finishAction = decision.actions.find((a) => a.type === 'finish')
       if (finishAction) {
-        const finishSummaryRaw = finishAction.type === 'finish' ? finishAction.summary || '' : ''
-        const claimsRegSuccess =
-          (/\b(regist(?:er(?:ed)?|ration)|account\s+created|sign(?:ed)?\s*up|submitted|completed|success(?:fully)?)\b/i.test(
-            finishSummaryRaw
-          ) &&
-            !/\b(fail(?:ed|ure)?|unable|cannot|could\s+not|blocked|error|incomplete|not\s+submitted)\b/i.test(
-              finishSummaryRaw
-            )) ||
-          decision.itemUpdates.some((u) => u.status === 'passed') ||
-          memory.scope.items.some(
-            (i) =>
-              i.status === 'passed' &&
-              /\b(regist|sign[\s-]*up|create\s+account|submit)\b/i.test(i.title)
-          )
-        const hasPreviewOrRegisterAvailable = obs.elements.some((e) => {
-          if (
-            e.region === 'header' ||
-            e.region === 'footer' ||
-            e.region === 'sidebar' ||
-            e.rowContext ||
-            !e.state.enabled ||
-            e.widget
-          ) {
-            return false
-          }
-          const trimmedName = (e.name || '').trim()
-          return (
-            (isClickableObservedElement(e) ||
-              /^(?:preview|register|submit|confirm)$/i.test(trimmedName)) &&
-            (/^(?:preview)$/i.test(trimmedName) || FORWARD_SUBMIT_BTN_RE.test(trimmedName))
-          )
+        const finishReconcile = reconcileFinishRequest({
+          finishAction,
+          decision,
+          obs,
+          stepId,
+          recordedStepsCount: recordedSteps.length,
+          currentFormContainerSig,
+          lockedClickIds,
+          isRegistrationGoal,
+          isCompleteProfileGoal,
+          goal: opts.config.goal,
+          memory,
+          budget,
+          auth,
+          vault: opts.vault,
+          state,
+          pendingNotes,
         })
-        if (
-          isRegistrationGoal &&
-          !registrationSubmitted &&
-          prematureRegFinishRejections < 1 &&
-          budget.stepsLeft() > 0 &&
-          claimsRegSuccess &&
-          hasPreviewOrRegisterAvailable
-        ) {
-          prematureRegFinishRejections++
-          pendingNotes.push(
-            'Registration has NOT been submitted yet ("Register" was never clicked). Do NOT finish yet — click "Preview" (if on edit form) and then click "Register" to actually submit.'
-          )
-          await hooks.onChecklist?.(memory.scope)
-          await hooks.onBudget?.(budget.snapshot())
-          stepIndex--
-          continue
-        }
-
-        const openSubmitItem = memory.scope.items.find(
-          (i) =>
-            (i.status === 'pending' || i.status === 'in_progress') &&
-            (inferItemKind(i) === 'form_submit' ||
-              (inferItemKind(i) === 'auth' && i.risk === 'mutating'))
-        )
-        const hasVisibleFinalSubmit = obs.elements.some(
-          (e) =>
-            isClickableObservedElement(e) &&
-            /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
-        )
-        const previewClickedWithoutFinalSubmit = clickedPreviewInRun && !clickedFinalSubmitInRun
-        if (
-          prematureSubmitNudges < 2 &&
-          openSubmitItem &&
-          !memory.hasSubmittedForm &&
-          (hasVisibleFinalSubmit || previewClickedWithoutFinalSubmit)
-        ) {
-          prematureSubmitNudges++
-          pendingNotes.push(
-            `Cannot finish yet: "${openSubmitItem.title}" has not been submitted. A Preview screen showing entered details is NOT a confirmation. Scroll down if needed and click the final "Register" / "Submit" button.`
-          )
-          await hooks.onChecklist?.(memory.scope)
-          await hooks.onBudget?.(budget.snapshot())
-          stepIndex--
-          continue
-        }
-
-        if (
-          isCompleteProfileGoal &&
-          obs.dialogs.length === 0 &&
-          budget.stepsLeft() >= 6 &&
-          emptySectionFinishNudges < 3
-        ) {
-          const remainingGaps = (obs.emptySections || []).filter(
-            (g) =>
-              !attemptedSectionTriggers.has(normalizeSectionKey(g.section)) &&
-              (!g.triggerId || !lockedClickIds.has(g.triggerId))
-          )
-          if (remainingGaps.length >= 2) {
-            emptySectionFinishNudges++
-            const gapList = remainingGaps
-              .slice(0, 6)
-              .map(
-                (g) =>
-                  `${g.section}${g.triggerId ? ` (${g.triggerId} "${(g.triggerLabel || '').replace(/"/g, '')}")` : ''}`
-              )
-              .join(', ')
-            pendingNotes.push(
-              `Profile is still incomplete — ${remainingGaps.length} empty section(s) remain untouched: [${gapList}]. Open and fill/upload them one by one (click the trigger, complete the modal/inline fields, and click Add/Save) before calling finish.`
-            )
+        if (finishReconcile.rejected) {
+          if (finishReconcile.triggerScrollFallback) {
+            const fallbackDecision = await performScrollFallbackIntoTurn({
+              page: activePage,
+              telemetry: activeTelemetry,
+              obs,
+              baseUrl: opts.policy.baseUrl,
+              vault: opts.vault,
+              memory,
+              state,
+              turn,
+              pendingNotes,
+              onPointer: hooks.onPointer,
+              onFrame: opts.onFrame,
+            })
+            if (fallbackDecision) {
+              decision = fallbackDecision
+              skipActionBatch = true
+            } else {
+              await hooks.onChecklist?.(memory.scope)
+              await hooks.onBudget?.(budget.snapshot())
+              stepIndex--
+              continue
+            }
+          } else {
+            state.disallowFinishNextTurn = Boolean(finishReconcile.disallowFinishNextTurn)
+            // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
             await hooks.onChecklist?.(memory.scope)
             await hooks.onBudget?.(budget.snapshot())
             stepIndex--
             continue
           }
-        }
+        } else {
+          const { hasSiteServerError, hadForceBlockedItems } = finishReconcile
 
-        const alreadyAppliedVisible =
-          !attemptedSubmitClick &&
-          !memory.hasSubmittedForm &&
-          (obs.elements.some((e) => /^(already\s+applied|applied)$/i.test((e.name || '').trim())) ||
-            obs.alerts.some((a) => /\balready\s+applied\b/i.test(a)))
-
-        const updateRejections: string[] = []
-        memory.applyItemUpdates(decision.itemUpdates, updateRejections, currentFormContainerSig)
-        if (updateRejections.length) pendingNotes.push(...updateRejections)
-
-        const open = memory.scope.items.filter(
-          (i) => i.status === 'pending' || i.status === 'in_progress'
-        )
-        if (open.length && finishRejections < 2 && budget.stepsLeft() > 1) {
-          finishRejections++
-          const extra = updateRejections.length ? ` Reason: ${updateRejections.join(' ')}` : ''
-          const msg = `finish rejected: ${open.length} item(s) unresolved (${open.map((i) => i.id).join(', ')}). Test them now, or mark each failed/blocked with a specific reason why it could not be tested.${extra}`
-          pendingNotes.push(msg)
-          // Do not emit an orphan StepLog for internal finish retries (avoids phantom Test Case cards in UI)
-          await hooks.onChecklist?.(memory.scope)
-          await hooks.onBudget?.(budget.snapshot())
-          stepIndex--
-          continue
-        }
-        const finishVisibleErr = auth.extractVisibleFieldValidationError(obs)
-        const SERVER_ERROR_RE = /something went wrong|server error|internal error|\b500\b|\b502\b|\b503\b/i
-        const serverErrorByItemId = new Map<string, { stepId: string; url: string; note: string }>()
-
-        for (const item of open) {
-          const evidenceIds = item.evidenceStepIds ?? []
-          for (let idx = evidenceIds.length - 1; idx >= 0; idx--) {
-            const sid = evidenceIds[idx]
-            const outcome = stepOutcomeById.get(sid)
-            if (!outcome || outcome.verdict === 'met') continue
-            const stepFindings = findingsByStepId.get(sid) ?? []
-
-            let matchedNote: string | undefined
-            for (const f of stepFindings) {
-              if (f.request && f.request.status >= 500 && f.request.status <= 599) {
-                const reqPath = normalizeRoutePath(f.request.url, outcome.url || obs.url)
-                matchedNote = `Server error: ${f.request.method.toUpperCase()} ${reqPath} returned ${f.request.status} at ${sid}`
-                break
-              }
-              if (f.category === 'console_network' || /\bHTTP\s+5\d{2}\b/i.test(f.title)) {
-                const blob = `${f.title} ${f.detail}`
-                const statusMatch = blob.match(/\b(5\d{2})\b/)
-                if (statusMatch) {
-                  const reqMatch = blob.match(/\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)/i)
-                  if (reqMatch) {
-                    const reqPath = normalizeRoutePath(reqMatch[2], outcome.url || obs.url)
-                    matchedNote = `Server error: ${reqMatch[1].toUpperCase()} ${reqPath} returned ${statusMatch[1]} at ${sid}`
-                  } else {
-                    matchedNote = `Server error: ${f.title} at ${sid}`
-                  }
-                  break
-                }
-              }
-            }
-
-            if (!matchedNote) {
-              const alertHit =
-                (outcome.detail && SERVER_ERROR_RE.test(outcome.detail) ? outcome.detail : undefined) ||
-                stepFindings.find((f) => SERVER_ERROR_RE.test(`${f.title} ${f.detail}`))?.detail ||
-                (idx === evidenceIds.length - 1
-                  ? (finishVisibleErr && SERVER_ERROR_RE.test(finishVisibleErr)
-                      ? finishVisibleErr
-                      : obs.alerts.find((a) => SERVER_ERROR_RE.test(a)))
-                  : undefined)
-              if (alertHit) {
-                const cleanAlert = alertHit.replace(/^Server error:\s*/i, '').trim()
-                matchedNote = `Server error: "${cleanAlert}" at ${sid}`
-              }
-            }
-
-            if (matchedNote) {
-              serverErrorByItemId.set(item.id, {
-                stepId: sid,
-                url: outcome.url || obs.url,
-                note: matchedNote,
-              })
-              break
-            }
-          }
-        }
-
-        let hasSiteServerError = false
-        let hadForceBlockedItems = false
-
-        for (const i of open) {
-          const isMutatingSubmission = inferItemKind(i) === 'form_submit'
-          if (alreadyAppliedVisible && isMutatingSubmission) {
-            hadForceBlockedItems = true
-            memory.transition(i.id, 'blocked', {
-              reason:
-                'Already applied/completed for this account before submission (status already showed "Applied" after login), so the application form did not open in this run.',
-              force: true,
-            })
-            continue
-          }
-
-          const serverErr = serverErrorByItemId.get(i.id)
-          if (serverErr) {
-            hasSiteServerError = true
-            memory.transition(i.id, 'failed', {
-              stepId: serverErr.stepId,
-              reason: serverErr.note,
-              force: true,
-            })
-            continue
-          }
-
-          const currentIdx = memory.scope.items.findIndex((item) => item.id === i.id)
-          const evidenceIds = i.evidenceStepIds ?? []
-
-          if (evidenceIds.length === 0) {
-            hadForceBlockedItems = true
-            const earlierFailed = memory.scope.items.find(
-              (item, idx) => idx < currentIdx && serverErrorByItemId.has(item.id)
-            )
-            memory.transition(i.id, 'blocked', {
-              reason: earlierFailed
-                ? `Not reached because "${earlierFailed.title}" failed`
-                : 'Not attempted before finish',
-              force: true,
-            })
-            continue
-          }
-
-          const allOwnStepsMet = evidenceIds.every(
-            (sid) => stepOutcomeById.get(sid)?.verdict === 'met'
-          )
-          if (i.risk === 'mutating' && allOwnStepsMet) {
-            const ownLastUrl = stepOutcomeById.get(evidenceIds[evidenceIds.length - 1])?.url || obs.url
-            const ownPath = normalizeRoutePath(ownLastUrl, obs.url)
-            const laterServerFailed = memory.scope.items.find((laterItem, idx) => {
-              if (idx <= currentIdx || laterItem.risk !== 'mutating') return false
-              const laterErr = serverErrorByItemId.get(laterItem.id)
-              if (!laterErr) return false
-              return normalizeRoutePath(laterErr.url, obs.url) === ownPath
-            })
-            if (laterServerFailed) {
-              memory.transition(i.id, 'passed', {
-                reason: `Completed; flow progressed to "${laterServerFailed.title}"`,
-                force: true,
-              })
-              continue
-            }
-          }
-
-          hadForceBlockedItems = true
-          const lastSid = evidenceIds[evidenceIds.length - 1]
-          const lastOutcome = lastSid ? stepOutcomeById.get(lastSid) : undefined
-          const ownDetail =
-            (lastOutcome && lastOutcome.verdict !== 'met' ? lastOutcome.detail : undefined) ||
-            memory.getLastNonMetDetailForItem(i)
-          const isGenericNonMet =
-            !ownDetail || /UI state did not change|skipped\s*[—-]\s*already tried/i.test(ownDetail)
-          const blockNote =
-            finishVisibleErr && isGenericNonMet
-              ? `Website error: "${finishVisibleErr}"`
-              : ownDetail || 'Not confirmed passed before finish'
-          memory.transition(i.id, 'blocked', { reason: blockNote, force: true })
-        }
         emitStepThought()
         const post = await safeObserve(activePage, activeTelemetry, opts.vault, {
           detectEmptySections: isCompleteProfileGoal,
@@ -1149,41 +916,43 @@ export async function runAutonomous(
         const finishSummary = opts.vault.scrub(
           finishAction.type === 'finish' ? finishAction.summary : 'Finished'
         )
+        const finishTargetItem = decision.checklistItemId
+          ? memory.item(decision.checklistItemId)
+          : undefined
+        const finishItemNotPassed = Boolean(finishTargetItem && finishTargetItem.status !== 'passed')
+        const finishDecision: AgentDecision = finishItemNotPassed
+          ? { ...decision, checklistItemId: undefined }
+          : decision
+        const finishHasIncompleteItems =
+          hasSiteServerError ||
+          hadForceBlockedItems ||
+          memory.scope.items.some((i) => i.status === 'blocked' || i.status === 'failed')
+        const finishStepInternal = finishItemNotPassed || finishHasIncompleteItems
         const verify: VerifyOutcome = {
-          verdict: 'met',
+          verdict: finishStepInternal ? 'unclear' : 'met',
           detail: opts.vault.scrub(
             finishAction.type === 'finish' ? finishAction.summary : 'Completed'
           ),
           findings: [],
         }
-        const finishModelFindings: Finding[] = (decision.reportedIssues || [])
-          .filter((iss) => iss.category !== 'console_network')
-          .map((iss) => ({
-            id: crypto.randomUUID(),
-            category: iss.category,
-            severity: iss.severity,
-            title: opts.vault.scrub(iss.title).slice(0, 160),
-            detail: opts.vault.scrub(iss.detail).slice(0, 1000),
-            source: 'model',
-            stepId,
-            checklistItemId: decision.checklistItemId,
-            url: post.url,
-            fingerprint: post.fingerprint,
-            evidence: {},
-          }))
+        const rawFinishModelFindings = buildModelFindings(finishDecision, post, stepId, opts.vault)
+        const { kept: finishModelFindings } = filterPrematureRegistrationFindings(
+          rawFinishModelFindings,
+          state.ledger.hasConfirmedSubmit()
+        )
         await emitUniqueFindings(finishModelFindings)
-        stepOutcomeById.set(stepId, {
-        verdict: verify.verdict,
-        detail: verify.detail,
-        url: post.url,
-      })
+        state.stepOutcomeById.set(stepId, {
+          verdict: verify.verdict,
+          detail: verify.detail,
+          url: post.url,
+        })
 
-      memory.record(
+        memory.record(
           obs.fingerprint,
           [finishAction],
           post.fingerprint,
           verify.verdict,
-          decision,
+          finishDecision,
           stepId,
           post.url,
           opts.config.budget.maxStepsPerItem,
@@ -1191,29 +960,31 @@ export async function runAutonomous(
             skipItemUpdates: true,
             actionSummaries: [finishSummary],
             detail: verify.detail,
+            internal: finishStepInternal,
           }
         )
         await hooks.onStep?.({
           stepId,
           index: stepIndex,
-          decision,
+          decision: finishDecision,
           actionSummaries: [finishSummary],
           blockedReasons: [],
           verify,
           preUrl: obs.url,
           postUrl: post.url,
           durationMs: Date.now() - stepStart,
-          internal: false,
-          executedActionsCount: 1,
+          internal: finishStepInternal,
+          executedActionsCount: finishStepInternal ? 0 : 1,
         })
         await hooks.onChecklist?.(memory.scope)
         await hooks.onBudget?.(budget.snapshot())
-        reason = hasSiteServerError
-          ? 'blocked_by_site_error'
-          : hadForceBlockedItems
-            ? 'finished_with_open_items'
-            : 'goal_complete'
-        break
+          reason = hasSiteServerError
+            ? 'blocked_by_site_error'
+            : hadForceBlockedItems
+              ? 'finished_with_open_items'
+              : 'goal_complete'
+          break
+        }
       }
 
       const selectedItem = memory.item(decision.checklistItemId)
@@ -1228,121 +999,25 @@ export async function runAutonomous(
         )
       }
 
-      const executedActions: AgentAction[] = []
-      const stepCaptures: Array<{
-        action: AgentAction
-        locator?: RecordedLocator
-        framePath?: string[]
-        url: string
-        isPassword?: boolean
-      }> = []
-      const actionSummaries: string[] = []
-      const blockedReasons: string[] = []
-      const skippedLabels: string[] = []
-      const stdFindings: Finding[] = []
-      let attemptedStandardChecksInTurn = false
-      let shouldSkipLockZeroStandardChecks = false
-      let ranStandardChecksCount = 0
-      let ranNonSkippedStandardChecks = 0
-      let standardChecksContainerSig = ''
-      let submissionCtx: VerifyContext | undefined
       const currentObs = obs
-      let mutatedInTurn = false
-      let actedInsideDialog = false
-      let batchTruncated = false
-      let lastFailedAction: AgentAction | undefined
-      let uploadedDirectlyInTurn = false
-      let uploadedTargetKeyInTurn = ''
-      let clickedCropConfirmInTurn = false
-      let clickedPreviewInTurn = false
-      let attemptedLoginClickInTurn = false
-      let attemptedOtpSubmitInTurn = false
-      let clickedFinalRegSubmitInTurn = false
-      let attemptedPostRegLoginSubmitInTurn = false
-      let lastActionSettled = false
-      let requestedPromptResult: { summary: string; ok: boolean } | null = null
-      let turnPreFeedback: PageFeedback | undefined
-      let submissionPreFeedback: PageFeedback | undefined
-      let lastActionStartedAt = 0
-      let lastActionEndedAt = 0
-      let submissionActionStartedAt = 0
-      let submissionActionEndedAt = 0
-      let submissionAgentId: string | undefined
-      let preActionDrained = false
-
       const filledFormCount = currentObs.formState.filter((s) => /:1($|:|!)/.test(s)).length
       const currentBasePath =
         currentObs.pathname.split('?')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
-      if (refilledEmailValue !== null && decision.actions.length > 0) {
-        const refilledNorm = refilledEmailValue.trim().toLowerCase()
-        const redundantEmailIndices = new Set<number>()
-        for (let idx = 0; idx < decision.actions.length; idx++) {
-          const actItem = decision.actions[idx]
-          if (actItem.type !== 'fill') continue
-          const el = currentObs.elements.find((e) => e.id === actItem.agentId)
-          if (!el) continue
-          const isEmailEl =
-            el.widget === 'email' ||
-            /e-?mail|already\s*registered/i.test(`${el.name || ''} ${el.actionHint || ''} ${el.sig || ''}`) ||
-            actItem.valueRef === 'secret:reg.username'
-          if (!isEmailEl) continue
-          const domEmailVal = await activePage
-            .evaluate((id) => {
-              const node = document.querySelector(`[data-agent-id="${CSS.escape(id)}"]`) as HTMLInputElement | null
-              if (node && 'value' in node) return node.value
-              const emailInp = document.querySelector('input[type="email"]') as HTMLInputElement | null
-              return emailInp ? emailInp.value : ''
-            }, actItem.agentId)
-            .catch(() => '')
-          if (domEmailVal.trim().toLowerCase() === refilledNorm) {
-            redundantEmailIndices.add(idx)
-          }
-        }
-        if (redundantEmailIndices.size > 0) {
-          const remainingActions = decision.actions.filter((_, idx) => !redundantEmailIndices.has(idx))
-          if (remainingActions.length > 0) {
-            decision.actions = remainingActions
-          } else {
-            const regProgressBtn =
-              currentObs.elements.find(
-                (e) =>
-                  isClickableObservedElement(e) &&
-                  e.region !== 'header' &&
-                  e.region !== 'footer' &&
-                  e.state.enabled &&
-                  /^(?:preview|register)$/i.test((e.name || '').trim())
-              ) ||
-              currentObs.elements.find(
-                (e) =>
-                  isClickableObservedElement(e) &&
-                  e.region !== 'header' &&
-                  e.region !== 'footer' &&
-                  e.state.enabled &&
-                  /\b(preview|register)\b/i.test(e.name || '') &&
-                  !/\b(already\s+have|edit|back|cancel|close)\b/i.test(e.name || '')
-              )
-            if (regProgressBtn) {
-              for (const key of Array.from(memory.triedActionKeys)) {
-                if (
-                  /\bclick\b/i.test(key) &&
-                  ((regProgressBtn.id && key.includes(regProgressBtn.id)) ||
-                    (regProgressBtn.sig && key.includes(regProgressBtn.sig)))
-                ) {
-                  memory.triedActionKeys.delete(key)
-                }
-              }
-              decision.actions = [{ type: 'click', agentId: regProgressBtn.id }]
-              refilledEmailValue = null
-              pendingNotes.push(
-                `Skipped redundant email re-fill ([secret] is already entered) and clicked "${regProgressBtn.name.trim()}" instead.`
-              )
-            }
-          }
-        }
+
+      if (!skipActionBatch) {
+        await stripOrRedirectRedundantEmailRefill({
+          page: activePage,
+          currentObs,
+          decision,
+          memory,
+          state,
+          pendingNotes,
+        })
       }
+
       const barrierNote = (idx: number, why: string) => {
         if (idx < decision.actions.length - 1) {
-          batchTruncated = true
+          turn.batchTruncated = true
           const deferred = decision.actions
             .slice(idx + 1)
             .map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`)
@@ -1353,30 +1028,44 @@ export async function runAutonomous(
         }
       }
 
+      // 3d. Execute planned action batch (guardrails, policy/approval gates, secrets, act())
       emitStepThought()
 
-      for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
-        let action = decision.actions[actionIdx]
+      const shouldCaptureSession =
+        !skipActionBatch &&
+        (isLoginPromptVisible(currentObs) ||
+          auth.isPostRegLoginVerify ||
+          memory.scope.items.some(
+            (i) =>
+              (i.status === 'pending' || i.status === 'in_progress') &&
+              inferItemKind(i) === 'auth'
+          ))
+      const sessionBefore = shouldCaptureSession ? await sessionFingerprint(activePage) : ''
+
+      if (!skipActionBatch) {
+        for (let actionIdx = 0; actionIdx < decision.actions.length; actionIdx++) {
+        let action: AgentAction = decision.actions[actionIdx]
         if (action.type === 'request_credentials') {
           if (action.purpose === 'registration') {
-            autoPromptedRegCreds = true
+            state.autoPromptedRegCreds = true
           }
           const toolRes = await auth.handleToolRequestCredentials(
             activePage,
             action.purpose,
             action.reason,
-            pendingNotes
+            pendingNotes,
+            currentObs
           )
           if (toolRes.cancelledRun) {
             reason = 'cancelled'
-            batchTruncated = true
+            turn.batchTruncated = true
             break
           }
-          actionSummaries.push(toolRes.summary)
-          if (toolRes.blockedReason) blockedReasons.push(toolRes.blockedReason)
-          executedActions.push(action)
-          requestedPromptResult = { summary: toolRes.summary, ok: toolRes.ok }
-          if (actionIdx < decision.actions.length - 1) batchTruncated = true
+          turn.actionSummaries.push(toolRes.summary)
+          if (toolRes.blockedReason) turn.blockedReasons.push(toolRes.blockedReason)
+          turn.executedActions.push(action)
+          turn.requestedPromptResult = { summary: toolRes.summary, ok: toolRes.ok }
+          if (actionIdx < decision.actions.length - 1) turn.batchTruncated = true
           break
         }
         if (action.type === 'request_otp') {
@@ -1388,283 +1077,108 @@ export async function runAutonomous(
           )
           if (toolRes.cancelledRun) {
             reason = 'cancelled'
-            batchTruncated = true
+            turn.batchTruncated = true
             break
           }
-          actionSummaries.push(toolRes.summary)
-          if (toolRes.blockedReason) blockedReasons.push(toolRes.blockedReason)
-          executedActions.push(action)
-          requestedPromptResult = { summary: toolRes.summary, ok: toolRes.ok }
-          if (actionIdx < decision.actions.length - 1) batchTruncated = true
+          turn.actionSummaries.push(toolRes.summary)
+          if (toolRes.blockedReason) turn.blockedReasons.push(toolRes.blockedReason)
+          turn.executedActions.push(action)
+          turn.requestedPromptResult = { summary: toolRes.summary, ok: toolRes.ok }
+          if (actionIdx < decision.actions.length - 1) turn.batchTruncated = true
           break
         }
-        let targetId = 'agentId' in action && action.agentId ? action.agentId : ''
-        let targetEl = targetId ? currentObs.elements.find((e) => e.id === targetId) : undefined
-        let targetSig = targetEl?.sig
 
-        // Preview-screen guard: redirect accidental "Edit Profile" click to enabled "Register"/"Submit"/"Confirm"
-        const isRegRouteForPreview = /\/(?:register|registration)(?:\/|$|\?)/i.test(
-          currentObs.pathname || ''
+        const filledInTurnIds = new Set<string>()
+        for (const prevAct of turn.executedActions) {
+          if (
+            prevAct.type === 'fill' &&
+            Boolean((prevAct.value && prevAct.value.trim()) || prevAct.valueRef)
+          ) {
+            filledInTurnIds.add(prevAct.agentId)
+          } else if (prevAct.type === 'select' && Boolean(prevAct.option && prevAct.option.trim())) {
+            filledInTurnIds.add(prevAct.agentId)
+          } else if (prevAct.type === 'check' && prevAct.checked) {
+            filledInTurnIds.add(prevAct.agentId)
+          }
+        }
+        const isRunningStandardChecks =
+          turn.attemptedStandardChecksInTurn ||
+          decision.actions.some((a) => a.type === 'standardChecks')
+
+        const guardRes = applyPreActionGuardrails({
+          action,
+          actionIdx,
+          currentObs,
+          currentFormContainerSig,
+          filledFormCount,
+          currentBasePath,
+          mutatedInTurn: turn.mutatedInTurn,
+          cachedFrontier,
+          isRegistrationGoal,
+          activeItem: selectedItem,
+          isRunningStandardChecks,
+          filledInTurnIds,
+          memory,
+          auth,
+          state,
+          blockedReasons: turn.blockedReasons,
+          skippedLabels: turn.skippedLabels,
+          pendingNotes,
+          barrierNote,
+        })
+        if (guardRes.blocked) break
+
+        action = guardRes.action
+        if (action.type === 'navigate') {
+          const resolvedNavPath = resolveNavigationPath(action.path, effectiveStartPath)
+          if (resolvedNavPath !== action.path) {
+            pendingNotes.push(
+              `Preserved startPath query token on navigate: "${action.path}" -> "${resolvedNavPath}".`
+            )
+            action = { ...action, path: resolvedNavPath }
+          }
+        }
+        const {
+          targetId,
+          targetEl,
+          targetSig,
+          actionContainerSig,
+          isFileTriggerClick,
+          currentUploadKey,
+        } = guardRes
+
+        const secretCheck = await auth.ensureActiveSecretReady(
+          activePage,
+          action,
+          pendingNotes,
+          currentObs
         )
-        if (
-          isRegRouteForPreview &&
-          action.type === 'click' &&
-          targetEl &&
-          targetEl.region !== 'header' &&
-          targetEl.region !== 'footer' &&
-          targetEl.region !== 'sidebar' &&
-          !targetEl.rowContext &&
-          isClickableObservedElement(targetEl) &&
-          EDIT_PROFILE_BTN_RE.test((targetEl.name || '').trim())
-        ) {
-          const hasInlineOrDupErrors =
-            Boolean(auth.detectDuplicateRegistrationEmail(currentObs)) ||
-            currentObs.elements.some((e) =>
-              Boolean(e.inlineError || e.constraints?.validationMessage)
-            ) ||
-            currentObs.forms.some(
-              (f) => (f.invalidFields?.length ?? 0) > 0 || Boolean(f.passwordMismatch)
-            )
-          const isPreviewForwardCandidate = (e: Observation['elements'][number]) =>
-            e.region !== 'header' &&
-            e.region !== 'footer' &&
-            e.region !== 'sidebar' &&
-            !e.rowContext &&
-            e.state.enabled &&
-            !e.widget
-          const forwardSubmitBtn =
-            currentObs.elements.find(
-              (e) =>
-                isPreviewForwardCandidate(e) &&
-                isClickableObservedElement(e) &&
-                FORWARD_SUBMIT_BTN_RE.test((e.name || '').trim())
-            ) ||
-            currentObs.elements.find(
-              (e) =>
-                isPreviewForwardCandidate(e) &&
-                /^register$|^submit$|^confirm$/i.test((e.name || '').trim())
-            )
-          if (!hasInlineOrDupErrors && forwardSubmitBtn) {
-            const origEditLabel = (targetEl.name || 'Edit Profile').trim()
-            const targetForwardLabel = (forwardSubmitBtn.name || 'Register').trim()
-            pendingNotes.push(
-              `Redirected "${origEditLabel}" click to enabled "${targetForwardLabel}" (${forwardSubmitBtn.id}) to submit registration.`
-            )
-            action = { type: 'click', agentId: forwardSubmitBtn.id }
-            targetId = forwardSubmitBtn.id
-            targetEl = forwardSubmitBtn
-            targetSig = forwardSubmitBtn.sig
-          }
-        }
-
-        // Premature Login guard: block clicking Login/Sign In while registration has not been submitted yet
-        if (
-          isRegistrationGoal &&
-          !registrationSubmitted &&
-          action.type === 'click' &&
-          targetEl &&
-          (targetEl.role === 'link' ||
-            targetEl.role === 'button' ||
-            targetEl.role === 'submit' ||
-            /\bbtn\b/i.test(targetEl.actionHint || '')) &&
-          /\b(log\s*in|sign\s*in)\b/i.test((targetEl.name || '').trim()) &&
-          !/\b(already\s+have.*register|forgot)\b/i.test((targetEl.name || '').trim())
-        ) {
-          const inRegContextPre =
-            isRegistrationPromptVisible(currentObs) ||
-            /\/[^/]*(?:register|registration|sign[-_]?up|join|create[-_]?account)[^/]*(?:\/|$|\?)/i.test(
-              currentObs.pathname || ''
-            ) ||
-            currentObs.dialogs.some((d) =>
-              /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|join)\b/i.test(
-                d.title || ''
-              )
-            )
-          const hasRegFormInputsOnScreen =
-            inRegContextPre &&
-            !isLoginPromptVisible(currentObs) &&
-            currentObs.elements.some(
-              (e) =>
-                (e.region === 'main' || e.region === 'modal') &&
-                ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) &&
-                e.widget !== 'search' &&
-                !/\b(search|filter|query|find)\b/i.test(e.name || '')
-            )
-          const hasPreviewOrRegisterBtnOnScreen = currentObs.elements.some(
-            (e) =>
-              (e.region === 'main' || e.region === 'modal') &&
-              (e.role === 'button' ||
-                e.role === 'submit' ||
-                (e.role === 'link' && /\bbtn\b/i.test(e.actionHint || '')) ||
-                /\bpreview\b/i.test((e.name || '').trim())) &&
-              /\b(preview|register|complete\s+registration|create\s+account)\b/i.test(
-                (e.name || '').trim()
-              ) &&
-              !/\b(already\s+have|edit|back|cancel|close)\b/i.test(e.name || '')
-          )
-          if (hasRegFormInputsOnScreen || hasPreviewOrRegisterBtnOnScreen) {
-            blockedReasons.push(
-              `Blocked premature Login click "${targetEl.name.trim()}" before registration submission`
-            )
-            pendingNotes.push(
-              'Do NOT click Login yet — you have not clicked "Register" to submit the registration form. Click "Preview" / "Register" first.'
-            )
-            barrierNote(actionIdx, `premature Login click "${targetEl.name.trim()}" was blocked`)
-            break
-          }
-        }
-
-        action = auth.rewriteFillAction(currentObs, action, targetEl)
-
-        // Mid-form reload guardrail: compare exact normalized pathname + non-dialog link identity
-        if (
-          action.type === 'click' &&
-          targetEl &&
-          targetEl.role === 'link' &&
-          !targetEl.inDialog &&
-          currentObs.forms.length > 0 &&
-          filledFormCount >= 2
-        ) {
-          const hintUrlMatch = (targetEl.actionHint || '').match(/https?:\/\/[^\s"'<>]+/i)
-          const rawLinkTarget = targetEl.hrefPath || hintUrlMatch?.[0] || ''
-          const linkNormPath = rawLinkTarget
-            ? normalizeRoutePath(rawLinkTarget, currentObs.url)
-            : ''
-          const pointsToExactCurrentRoute = Boolean(
-            linkNormPath && currentBasePath && currentBasePath !== '/' && linkNormPath === currentBasePath
-          )
-          const looksLikeSelfRegNav =
-            /regist|sign[-_]?up|join/i.test(currentBasePath) &&
-            /\b(join(?:\s+as\s+pro)?|register\s+now|sign\s*up)\b/i.test(targetEl.name)
-          if (pointsToExactCurrentRoute || looksLikeSelfRegNav) {
-            const reasonMsg = `Blocked clicking link "${targetEl.name}" because it reloads ${currentBasePath} and wipes your filled form fields. Use the form's own Preview/Submit button inside [MAIN] (and fill any missing_required / empty_fields first).`
-            blockedReasons.push(`Blocked mid-form reload link "${targetEl.name}"`)
-            pendingNotes.push(reasonMsg)
-            barrierNote(actionIdx, `reload link "${targetEl.name}" was blocked`)
-            break
-          }
-        }
-
-        // Prevent infinite re-upload loops for a specific control once that control's upload is confirmed on this route
-        const isFileTriggerClick =
-          action.type === 'click' &&
-          currentObs.dialogs.length === 0 &&
-          Boolean(
-            targetEl &&
-              (targetEl.role === 'file' ||
-                targetEl.widget === 'file_trigger' ||
-                /\b(images?|icon:upload|upload\s*(?:photo|image|avatar|pic)|profile\s*(?:photo|image|pic))\b/i.test(
-                  targetEl.name || ''
-                ))
-          )
-        const currentUploadKey = makeUploadKey(currentObs.pathname, targetSig, targetEl?.name)
-        const uploadErrRe = /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required/i
-        if (
-          (action.type === 'upload' || isFileTriggerClick) &&
-          confirmedUploadKeys.has(currentUploadKey)
-        ) {
-          const hasUploadError =
-            currentObs.alerts.some((a) => uploadErrRe.test(a)) ||
-            currentObs.elements.some((e) => Boolean(e.inlineError && uploadErrRe.test(e.inlineError)))
-          if (!hasUploadError) {
-            const targetLabel = targetEl?.name?.trim() || targetId || 'upload'
-            skippedLabels.push(`${targetId || action.type} "${targetLabel}"`)
-            blockedReasons.push(`Skipped duplicate upload on "${targetLabel}" — already confirmed`)
-            pendingNotes.push(
-              `Upload on "${targetLabel}" is ALREADY confirmed on this page — do NOT re-upload the same control again. Move on to other fields or upload controls.`
-            )
-            barrierNote(actionIdx, `duplicate upload "${targetLabel}" was skipped`)
-            break
-          }
-        }
-
-        if (action.type === 'click') {
-          const navPrefix = `${currentObs.pathname}|${targetSig || action.agentId}|`
-          let prevDest = ''
-          for (const [k, cnt] of navTransitionCounts.entries()) {
-            if (k.startsWith(navPrefix) && cnt >= 2) {
-              prevDest = k.slice(navPrefix.length)
-              break
-            }
-          }
-          if (prevDest) {
-            const btnLabel = targetEl?.name?.trim() || targetEl?.actionHint?.trim() || action.agentId
-            skippedLabels.push(`${action.agentId} "${btnLabel}"`)
-            blockedReasons.push(`Click "${btnLabel}" skipped — already navigated to ${prevDest} twice`)
-            pendingNotes.push(
-              `Skipped "${btnLabel}" — clicking it already navigated to ${prevDest} twice. Pick a DIFFERENT control on ${currentObs.pathname} (such as "Apply Now" or a specific link).`
-            )
-            barrierNote(actionIdx, `repeated navigation "${btnLabel}" was skipped`)
-            break
-          }
-        }
-
-        const actionContainerSig =
-          action.type === 'standardChecks'
-            ? buildContainerSig(
-                currentObs.pathname,
-                currentObs.dialogs[0]?.title,
-                (currentObs.forms.find((f) => f.submitId === action.formAgentId) || currentObs.forms[0])?.id
-              )
-            : currentFormContainerSig
-
-        if (!mutatedInTurn && memory.alreadyTried(currentObs.structuralFp, action, targetSig, actionContainerSig)) {
-          const humanTarget =
-            targetEl?.name?.trim() ||
-            targetEl?.actionHint?.trim() ||
-            (action.type === 'navigate' ? action.path : '') ||
-            action.type
-          skippedLabels.push(`${targetId || action.type} "${humanTarget}"`)
-          blockedReasons.push(`${action.type} "${humanTarget}" skipped — already tried`)
-          if (action.type === 'standardChecks') {
-            pendingNotes.push(
-              'standardChecks already ran on this form and recorded its findings. Do NOT call standardChecks again and do NOT close/reopen the modal to retry it.'
-            )
-          } else {
-            const altIds = cachedFrontier.untriedElementIds.filter((id) => id !== targetId).slice(0, 6)
-            pendingNotes.push(
-              `Skipped duplicate ${action.type} on "${humanTarget}". Pick a DIFFERENT element${altIds.length ? ` (untried: ${altIds.join(', ')})` : ''} or move to the next checklist item.`
-            )
-          }
-          barrierNote(actionIdx, `already-tried ${action.type} on "${humanTarget}" was skipped`)
-          break
-        }
-
-        if (
-          !mutatedInTurn &&
-          !memory.alreadyTried(currentObs.structuralFp, action, targetSig, actionContainerSig) &&
-          memory.getZeroChangeAttempts(currentObs.structuralFp, action, targetSig, actionContainerSig) === 1
-        ) {
-          const label =
-            targetEl?.name?.trim() ||
-            targetEl?.actionHint?.trim() ||
-            (action.type === 'navigate' ? action.path : '') ||
-            action.type
-          pendingNotes.push(
-            `Warning: repeating ${action.type} on "${label}" which produced no UI change previously — if it fails again, switch controls.`
-          )
-        }
-
-        const secretCheck = await auth.ensureActiveSecretReady(activePage, action, pendingNotes)
         if (secretCheck.cancelledRun) {
           reason = 'cancelled'
-          batchTruncated = true
+          turn.batchTruncated = true
           break
         }
         if (!secretCheck.ok) {
-          if (secretCheck.blockedReason) blockedReasons.push(secretCheck.blockedReason)
-          batchTruncated = true
+          if (secretCheck.blockedReason) turn.blockedReasons.push(secretCheck.blockedReason)
+          turn.batchTruncated = true
           break
         }
 
         let approvedDestructiveForAction = false
         const verdict = actionPolicy.check(action, currentObs, memory.item(decision.checklistItemId))
         if (verdict.kind === 'block') {
-          blockedReasons.push(verdict.reason)
+          turn.blockedReasons.push(verdict.reason)
           pendingHints.push('policy_block')
           pendingNotes.push(`Policy blocked ${action.type}: ${verdict.reason}`)
           barrierNote(actionIdx, `policy blocked ${action.type}`)
           break
+        }
+        if (verdict.kind === 'allow' && verdict.autoApprovedReason) {
+          approvedDestructiveForAction = true
+          turn.actionSummaries.push(`[Policy] ${verdict.autoApprovedReason}`)
+          if (state.hasCreatedRecordInRun || /created in this run/i.test(verdict.autoApprovedReason)) {
+            state.lastDeleteTargetedCreatedRecord = true
+          }
         }
         if (verdict.kind === 'needs_approval') {
           let approved = false
@@ -1685,7 +1199,7 @@ export async function runAutonomous(
             }
           }
           if (!approved) {
-            blockedReasons.push(`Approval denied/timed out: ${verdict.reason}`)
+            turn.blockedReasons.push(`Approval denied/timed out: ${verdict.reason}`)
             pendingHints.push('policy_block')
             pendingNotes.push(`Skipped destructive ${action.type}: approval denied or timed out.`)
             barrierNote(actionIdx, `destructive approval for ${action.type} was denied`)
@@ -1697,23 +1211,28 @@ export async function runAutonomous(
         if (action.type === 'fill' && action.valueRef) {
           const key = action.valueRef.replace(/^secret:/i, '')
           if (!opts.vault.has(key)) {
-            if (key.toLowerCase().startsWith('reg.') && !autoPromptedRegCreds) {
-              autoPromptedRegCreds = true
+            if (
+              key.toLowerCase().startsWith('reg.') &&
+              !state.autoPromptedRegCreds &&
+              (!auth.isVerifiedAuthenticated || isRegistrationPromptVisible(currentObs))
+            ) {
+              state.autoPromptedRegCreds = true
               const toolRes = await auth.handleToolRequestCredentials(
                 activePage,
                 'registration',
                 `Registration credentials needed to fill ${action.valueRef}`,
-                pendingNotes
+                pendingNotes,
+                currentObs
               )
               if (toolRes.cancelledRun) {
                 reason = 'cancelled'
-                batchTruncated = true
+                turn.batchTruncated = true
                 break
               }
-              if (toolRes.blockedReason) blockedReasons.push(toolRes.blockedReason)
+              if (toolRes.blockedReason) turn.blockedReasons.push(toolRes.blockedReason)
             }
             if (!opts.vault.has(key)) {
-              blockedReasons.push(`Secret "${action.valueRef}" is not configured in vault`)
+              turn.blockedReasons.push(`Secret "${action.valueRef}" is not configured in vault`)
               pendingNotes.push(
                 `Secret "${action.valueRef}" is not configured in vault. Do NOT use valueRef "${action.valueRef}". Either call { "type": "request_credentials" } first, OR fill a realistic demo value directly using plaintext "value" (e.g. "QaPass123!") without "valueRef".`
               )
@@ -1723,27 +1242,36 @@ export async function runAutonomous(
         }
 
         if (
-          !preActionDrained ||
+          !turn.preActionDrained ||
           action.type === 'click' ||
           action.type === 'press' ||
           action.type === 'navigate' ||
           action.type === 'goBack'
         ) {
           activeTelemetry.drain()
-          preActionDrained = true
+          turn.preActionDrained = true
         }
         let preActionFeedback: PageFeedback | undefined
         if (
-          !turnPreFeedback ||
+          !turn.turnPreFeedback ||
           action.type === 'click' ||
           action.type === 'press' ||
           action.type === 'navigate' ||
           action.type === 'goBack'
         ) {
           preActionFeedback = await collectFeedback(activePage)
-          if (!turnPreFeedback) turnPreFeedback = preActionFeedback
+          if (!turn.turnPreFeedback) turn.turnPreFeedback = preActionFeedback
         }
         const actionStartedAt = Date.now()
+        if (action.type !== 'standardChecks') {
+          const feedbackPreSnap = await startFeedbackCollector(activePage, {
+            reset: !turn.feedbackPreSnapshot,
+          })
+          if (!turn.feedbackPreSnapshot) {
+            turn.feedbackPreSnapshot = feedbackPreSnap
+            turn.feedbackCollectorPage = activePage
+          }
+        }
         if (approvedDestructiveForAction) {
           activeTelemetry.setApprovedDestructiveWindow(true)
         }
@@ -1762,7 +1290,15 @@ export async function runAutonomous(
                     checklistItemId: decision.checklistItemId,
                   })
               : undefined,
-            { afterMutation: mutatedInTurn, onPointer: hooks.onPointer, onFrame: opts.onFrame }
+            {
+              afterMutation: turn.mutatedInTurn,
+              afterFill:
+                turn.executedActions.some((a) => a.type === 'fill') ||
+                (actionIdx === 0 && prevTurnEndedWithFill),
+              isSyntheticRegPassword: auth.isSyntheticRegPassword,
+              onPointer: hooks.onPointer,
+              onFrame: opts.onFrame,
+            }
           )
         } finally {
           if (approvedDestructiveForAction) {
@@ -1770,423 +1306,311 @@ export async function runAutonomous(
           }
         }
         const actionEndedAt = Date.now()
-        lastActionStartedAt = actionStartedAt
-        lastActionEndedAt = actionEndedAt
-        lastActionSettled = Boolean(res.alreadySettled)
-
-        actionSummaries.push(res.summary)
-
-        if (action.type === 'standardChecks') {
-          attemptedStandardChecksInTurn = true
-          const stdForm =
-            currentObs.forms.find((f) => f.submitId === action.formAgentId) || currentObs.forms[0]
-          const stdSig =
-            buildContainerSig(
-              currentObs.pathname,
-              currentObs.dialogs[0]?.title,
-              stdForm?.id
-            ) || currentObs.pathname
-          if (res.standardChecks?.length) {
-            standardChecksContainerSig = stdSig
-            zeroStandardChecksCountBySig.delete(stdSig)
-          } else {
-            const nextZeroCount = (zeroStandardChecksCountBySig.get(stdSig) ?? 0) + 1
-            zeroStandardChecksCountBySig.set(stdSig, nextZeroCount)
-            if (nextZeroCount === 1) {
-              shouldSkipLockZeroStandardChecks = true
-              pendingNotes.push(
-                'standardChecks ran 0 checks because the active form/modal does not have a visible Submit button yet. Do NOT leave the modal or touch footer Contact/Get-In-Touch forms — fill the currently visible field(s) inside the modal first to reveal the remaining fields and Submit button.'
-              )
-            } else {
-              shouldSkipLockZeroStandardChecks = false
-              pendingNotes.push(
-                'standardChecks found no runnable checks in this form — do not retry standardChecks or touch footer forms; proceed directly to filling and submitting the active form.'
-              )
-            }
-          }
+        turn.lastActionStartedAt = actionStartedAt
+        turn.lastActionEndedAt = actionEndedAt
+        turn.lastActionSettled = Boolean(res.alreadySettled)
+        if (res.confirmationSnippet) {
+          turn.confirmationSnippet = res.confirmationSnippet
         }
-
-        if (action.type === 'listMore') {
-          expandRegionForNextObs = action.region || 'main'
+        if (res.ghostOverlayBypassed) {
+          await emitUniqueFindings([
+            buildGhostOverlayFinding({
+              bypass: res.ghostOverlayBypassed,
+              url: currentObs.url,
+              fingerprint: currentObs.fingerprint,
+              stepId,
+              checklistItemId: decision.checklistItemId,
+              vault: opts.vault,
+            }),
+          ])
         }
+        turn.actionSummaries.push(res.summary)
 
-        if (res.standardChecks?.length) {
-          ranStandardChecksCount = res.standardChecks.length
-          ranNonSkippedStandardChecks = res.standardChecks.filter((c) => c.status !== 'skipped').length
-          for (const chk of res.standardChecks) {
-            if (chk.status === 'failed') {
-              stdFindings.push({
-                id: crypto.randomUUID(),
-                category: 'form_validation',
-                severity: 'major',
-                title: `Form validation failed: ${chk.ruleName}`.slice(0, 160),
-                detail: chk.error || `${chk.ruleName} validation did not behave as expected`,
-                source: 'detector',
-                stepId,
-                checklistItemId: decision.checklistItemId,
-                url: currentObs.url,
-                fingerprint: currentObs.fingerprint,
-                evidence: {},
-              })
-            }
-          }
-        }
+        recordStandardChecksOutcome({
+          action,
+          res,
+          currentObs,
+          stepId,
+          checklistItemId: decision.checklistItemId,
+          state,
+          turn,
+          pendingNotes,
+        })
 
-        if (res.stale) {
-          lastFailedAction = action
-          pendingHints.push('stale_handle')
-          pendingNotes.push(`Handle for ${action.type} became stale; re-observe and pick the fresh element ID.`)
-          if (actionIdx < decision.actions.length - 1) batchTruncated = true
-          break
-        }
-
-        const isProgressionSubmitClick =
-          action.type === 'click' &&
-          /^(?:preview|register|submit|confirm|next|continue)$/i.test((targetEl?.name || '').trim())
-        const isSkippedDisabledSummary = /skipped\s*\(disabled\)/i.test(res.summary || '')
-
-        if (res.error || (isProgressionSubmitClick && isSkippedDisabledSummary)) {
-          lastFailedAction = action
-          const scrubbedErr = opts.vault.scrub(res.error || res.summary || 'skipped (disabled)')
-          const isDisabledProgressionBtn =
-            isProgressionSubmitClick && /disabled/i.test(`${scrubbedErr} ${res.summary || ''}`)
-          const isStalePostMutationDisable = mutatedInTurn && /\bDISABLED\b/.test(scrubbedErr)
-          if (
-            !isDisabledProgressionBtn &&
-            !isStalePostMutationDisable &&
-            !/Secret placeholder not configured/i.test(res.error || '') &&
-            /DISABLED|blocked|intercepted|no file input|not a file input|not found in/i.test(scrubbedErr)
-          ) {
-            memory.markHardBlocked(currentObs.structuralFp, action, targetSig, actionContainerSig)
-          }
-          if (isDisabledProgressionBtn) {
-            const btnName = (targetEl?.name || 'Submit').trim()
-            const checkboxHints = (currentObs.uncheckedCandidateCheckboxes || []).slice(0, 5)
-            const errorHints = (currentObs.visibleValidationHints || []).slice(0, 3)
-            const detailParts: string[] = []
-            if (checkboxHints.length > 0) {
-              detailParts.push(`Unchecked candidate checkboxes: [${checkboxHints.map((c) => `"${c}"`).join(', ')}].`)
-            }
-            if (errorHints.length > 0) {
-              detailParts.push(`Visible error/helper hints: [${errorHints.map((h) => `"${h}"`).join(', ')}].`)
-            }
-            pendingNotes.push(
-              `"${btnName}" is currently disabled. ${detailParts.join(' ')} Check any required/agreement checkbox or fix any visible error/length/format rule, then click "${btnName}" once enabled.`
-            )
-          } else {
-            pendingNotes.push(`Action error: ${scrubbedErr}. Try another element, value, or mark item blocked/failed.`)
-          }
-          if (actionIdx < decision.actions.length - 1) {
-            batchTruncated = true
-            const skipped = decision.actions
-              .slice(actionIdx + 1)
-              .map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`)
-              .join(', ')
-            pendingNotes.push(
-              `Stopped batch after error on ${action.type}; skipped remaining action(s): ${skipped}.`
-            )
-          }
-          break
-        } else {
-          if (targetEl?.inDialog) actedInsideDialog = true
-          if (action.type === 'fill' || action.type === 'select' || action.type === 'check' || action.type === 'upload') {
-            mutatedInTurn = true
-            const isSearchOrFilterControl =
-              targetEl?.widget === 'search' ||
-              /\b(search|filter|query|find)\b/i.test(targetEl?.name || '')
-            if (!isLoginPromptVisible(currentObs)) {
-              memory.hasMutatedNonAuthForm = true
-              if (
-                !isSearchOrFilterControl &&
-                (currentObs.forms.length > 0 || currentObs.dialogs.length > 0)
-              ) {
-                memory.invalidateFormSubmission(
-                  buildContainerSig(
-                    currentObs.pathname,
-                    currentObs.dialogs[0]?.title,
-                    currentObs.forms[0]?.id
-                  )
-                )
-                attemptedSubmitClick = false
-              }
-            }
-            if (targetEl?.inDialog || currentObs.dialogs.length > 0) {
-              filledFieldInDialog = true
-            }
-          }
-          auth.captureRegistrationFill(currentObs, action, targetEl)
-          if (action.type === 'click' || action.type === 'upload') {
-            const matchedGap = (currentObs.emptySections || []).find(
-              (g) =>
-                (g.triggerId && g.triggerId === targetId) ||
-                (g.triggerLabel &&
-                  targetEl?.name &&
-                  g.triggerLabel.toLowerCase() === targetEl.name.toLowerCase())
-            )
-            if (matchedGap) {
-              const secKey = normalizeSectionKey(matchedGap.section)
-              attemptedSectionTriggers.add(secKey)
-              activeEmptySectionKey = secKey
-            }
-          }
-          if (action.type === 'upload' || isFileTriggerClick) {
-            lastUploadTargetKey = currentUploadKey
-          }
-          if (action.type === 'upload') {
-            memory.hasUploadedImage = true
-            if (!/^Opened upload dialog/i.test(res.summary || '')) {
-              uploadedDirectlyInTurn = true
-              uploadedTargetKeyInTurn = currentUploadKey
-            }
-          }
-          if (
-            action.type === 'click' &&
-            (currentObs.dialogs.length > 0 || Boolean(targetEl?.inDialog)) &&
-            /\b(add\s*image|crop|save\s*image|apply\s*crop)\b/i.test(targetEl?.name || '')
-          ) {
-            clickedCropConfirmInTurn = true
-          }
-          const clickedLabel = targetEl?.name || ''
-          if (action.type === 'click' && /\b(preview|register|submit)\b/i.test(clickedLabel)) {
-            refilledEmailValue = null
-          }
-          if (action.type === 'click' && /\bpreview\b/i.test(clickedLabel)) {
-            clickedPreviewInTurn = true
-            clickedPreviewInRun = true
-          }
-          if (
-            (action.type === 'click' || (action.type === 'press' && action.key.toLowerCase() === 'enter')) &&
-            /\b(log\s*out|sign\s*out)\b/i.test(clickedLabel)
-          ) {
-            auth.markLoggedOut()
-          }
-          const isLoginActionClick =
-            isLoginPromptVisible(currentObs) || /\b(log\s*in|sign\s*in)\b/i.test(clickedLabel)
-          if (action.type === 'click' && isLoginActionClick) {
-            attemptedLoginClickInTurn = true
-          }
-          if (
-            action.type === 'click' &&
-            auth.otpState === 'ready' &&
-            isOtpPromptVisible(currentObs).visible &&
-            /\b(verify|submit|confirm|continue|next|validate)\b/i.test(clickedLabel)
-          ) {
-            attemptedOtpSubmitInTurn = true
-          }
-          const isNonSubmitDialogBtn =
-            /\b(close|cancel|dismiss|back|previous|reset|clear|add\s*image|crop|upload|apply\s*(?:now|filter|crop))\b|×|✕/i.test(
-              clickedLabel
-            )
-          const isNamedSubmitClick =
-            action.type === 'click' &&
-            !isLoginActionClick &&
-            !isNonSubmitDialogBtn &&
-            (currentObs.forms.length > 0 || currentObs.dialogs.length > 0 || Boolean(targetEl?.inDialog)) &&
-            /\b(submit|register|join(?:\s+\w+)?|create\s*account|sign\s*up|processing|apply\s+(?:temporary|details|for\s+this\s+job)|confirm\s+application)\b/i.test(
-              clickedLabel
-            )
-          const isDialogFormActionClick =
-            action.type === 'click' &&
-            !isLoginActionClick &&
-            !isNonSubmitDialogBtn &&
-            currentObs.dialogs.length > 0 &&
-            currentObs.forms.length > 0 &&
-            (filledFieldInDialog || filledFormCount >= 1) &&
-            (targetEl?.role === 'button' || targetEl?.role === 'submit')
-          if (!isLoginActionClick && (res.isSubmission || isNamedSubmitClick || isDialogFormActionClick)) {
-            attemptedSubmitClick = true
-          }
-          const isFinalSubmitClick =
-            action.type === 'click' &&
-            !isLoginActionClick &&
-            !isNonSubmitDialogBtn &&
-            targetEl?.region !== 'header' &&
-            targetEl?.region !== 'footer' &&
-            targetEl?.region !== 'sidebar' &&
-            !targetEl?.rowContext &&
-            Boolean(targetEl && isClickableObservedElement(targetEl)) &&
-            FORWARD_SUBMIT_BTN_RE.test(clickedLabel.trim())
-          if (isFinalSubmitClick) {
-            clickedFinalSubmitInRun = true
-          }
-          const isRegPageCtx =
-            isRegistrationPromptVisible(currentObs) ||
-            /\/[^/]*(?:register|registration|sign[-_]?up|join|create[-_]?account)[^/]*(?:\/|$|\?)/i.test(
-              currentObs.pathname || ''
-            ) ||
-            currentObs.dialogs.some((d) =>
-              /\b(regist\w*|sign[\s-]*up|create\s+(?:your\s+|an?\s+)?account|join)\b/i.test(
-                d.title || ''
-              )
-            ) ||
-            (isRegistrationGoal && clickedPreviewInRun)
-          const isExplicitRegSubmitName =
-            /\b(register|sign\s*up|create\s+account|complete\s+registration)\b/i.test(
-              clickedLabel
-            ) && !/\b(already\s+have|edit|back|cancel|close)\b/i.test(clickedLabel)
-          const isFinalRegSubmitBtn =
-            action.type === 'click' &&
-            !isLoginActionClick &&
-            !isNonSubmitDialogBtn &&
-            targetEl?.region !== 'header' &&
-            targetEl?.region !== 'footer' &&
-            targetEl?.region !== 'sidebar' &&
-            !targetEl?.rowContext &&
-            (isExplicitRegSubmitName ||
-              (isFinalSubmitClick && (clickedPreviewInRun || isRegPageCtx)))
-          const hadFilledRegInputs =
-            filledFormCount >= 1 ||
-            memory.hasMutatedNonAuthForm ||
-            clickedPreviewInRun ||
-            Boolean(auth.regCapture.email || auth.regCapture.password)
-          if (
-            isRegPageCtx &&
-            isFinalRegSubmitBtn &&
-            (hadFilledRegInputs ||
-              /\b(register|complete\s+registration|create\s+account)\b/i.test(clickedLabel))
-          ) {
-            registrationSubmitted = true
-            clickedFinalRegSubmitInTurn = true
-          }
-          const isTwoStepLoginStepOne =
-            isLoginActionClick && currentObs.elements.filter(isPasswordInputElement).length === 0
-          const isPostRegLoginSubmit =
-            (auth.isPostRegLoginVerify || isRegistrationGoal) &&
-            isLoginPromptVisible(currentObs) &&
-            !isTwoStepLoginStepOne &&
-            !isNonSubmitDialogBtn &&
-            ((action.type === 'click' &&
-              (targetEl?.role === 'button' ||
-                targetEl?.role === 'submit' ||
-                /\b(log\s*in|sign\s*in|submit)\b/i.test(clickedLabel)) &&
-              !/\b(forgot|reset|register|sign\s*up|create\s*account|join|google|facebook|apple|show|hide|toggle|remember)\b/i.test(
-                clickedLabel
-              )) ||
-              (action.type === 'press' && action.key.toLowerCase() === 'enter'))
-          if (isPostRegLoginSubmit) {
-            attemptedPostRegLoginSubmitInTurn = true
-            attemptedLoginClickInTurn = true
-          }
-          if ((res.isSubmission && !isTwoStepLoginStepOne) || isPostRegLoginSubmit) {
-            submissionActionStartedAt = actionStartedAt
-            submissionActionEndedAt = actionEndedAt
-            submissionPreFeedback = preActionFeedback || turnPreFeedback
-            submissionAgentId = action.type === 'click' ? action.agentId : undefined
-            submissionCtx = {
-              isSubmission: true,
-              sawLoader: res.sawLoader,
-              stillLoading: res.stillLoading,
-              waitedMs: res.waitedMs,
-              submitLabel: targetEl?.name || (isPostRegLoginSubmit ? 'Log In' : 'Submit'),
-            }
-          }
-          executedActions.push(action)
-          stepCaptures.push({
+        if (
+          handleActionFailure({
             action,
-            locator: res.locator,
-            framePath: res.framePath,
-            url: currentObs.url,
-            isPassword: Boolean(targetEl && isPasswordInputElement(targetEl)),
+            actionIdx,
+            decision,
+            res,
+            currentObs,
+            targetEl,
+            targetSig,
+            actionContainerSig,
+            memory,
+            vault: opts.vault,
+            turn,
+            pendingHints,
+            pendingNotes,
           })
-          // Allow batching consecutive `fill` actions unless a progressive fill revealed new fields
-          if (action.type !== 'fill' || res.revealedNewFields) {
-            if (actionIdx < decision.actions.length - 1) {
-              batchTruncated = true
-              const deferred = decision.actions
-                .slice(actionIdx + 1)
-                .map((a) => `${a.type}${'agentId' in a && a.agentId ? `(${a.agentId})` : ''}`)
-                .join(', ')
-              pendingNotes.push(
-                `Paused batch after ${action.type} so you can inspect the updated DOM before running remaining action(s): ${deferred}.`
-              )
-            }
-            break
-          }
+        ) {
+          break
+        }
+
+        const shouldPauseBatch = recordSuccessfulActionEffects({
+          action,
+          actionIdx,
+          decision,
+          res,
+          currentObs,
+          targetId,
+          targetEl,
+          targetSig,
+          isFileTriggerClick,
+          currentUploadKey,
+          filledFormCount,
+          isRegistrationGoal,
+          selectedItem,
+          actionStartedAt,
+          actionEndedAt,
+          preActionFeedback,
+          memory,
+          auth,
+          vault: opts.vault,
+          state,
+          turn,
+          pendingNotes,
+        })
+        if (shouldPauseBatch) break
         }
       }
 
-      if (executedActions.length === 0 && skippedLabels.length > 0) {
-        pendingNotes.push(`DO NOT pick any of these already-skipped controls again: [${skippedLabels.join(', ')}].`)
+      // Belt-and-suspenders: if a post-rejection retry still yielded 0 executed actions on a healthy page, run one bounded scroll
+      if (
+        turn.executedActions.length === 0 &&
+        state.finishRejections >= 1 &&
+        canTriggerZeroStepScrollFallback(currentObs, memory, state, recordedSteps.length)
+      ) {
+        const fallbackDecision = await performScrollFallbackIntoTurn({
+          page: activePage,
+          telemetry: activeTelemetry,
+          obs: currentObs,
+          baseUrl: opts.policy.baseUrl,
+          vault: opts.vault,
+          memory,
+          state,
+          turn,
+          pendingNotes,
+          onPointer: hooks.onPointer,
+          onFrame: opts.onFrame,
+        })
+        if (fallbackDecision) {
+          decision = fallbackDecision
+        }
       }
 
+      if (turn.executedActions.length === 0 && turn.skippedLabels.length > 0) {
+        pendingNotes.push(`DO NOT pick any of these already-skipped controls again: [${turn.skippedLabels.join(', ')}].`)
+      }
+
+      // 3e. Post-action re-observe, verifyExpectation, and auth/registration/upload reconciliation
       let post = await safeObserve(activePage, activeTelemetry, opts.vault, {
         detectEmptySections: isCompleteProfileGoal,
-        skipSettle: lastActionSettled,
-        expandRegion: expandRegionForNextObs,
+        skipSettle: turn.lastActionSettled,
+        expandRegion: state.expandRegionForNextObs,
       })
+      const sessionAfter = shouldCaptureSession ? await sessionFingerprint(activePage) : ''
+      syncDocumentServerError(post, normalizeRoutePath(obs.url, obs.url), state)
       const postFeedback = await collectFeedback(activePage)
-      expandRegionForNextObs = undefined
-      if (post.dialogs.length < obs.dialogs.length && activeEmptySectionKey) {
-        attemptedSectionTriggers.add(activeEmptySectionKey)
-        activeEmptySectionKey = ''
+      const rawCapturedFeedback: CapturedFeedbackEvent[] = turn.feedbackPreSnapshot
+        ? await collectFeedbackEvents(activePage, turn.feedbackPreSnapshot, obs.alerts)
+        : []
+      if (
+        turn.feedbackCollectorPage &&
+        turn.feedbackCollectorPage !== activePage &&
+        !turn.feedbackCollectorPage.isClosed()
+      ) {
+        // Disconnect observer on the prior tab when an action opened or switched to a new page
+        await collectFeedbackEvents(
+          turn.feedbackCollectorPage,
+          turn.feedbackPreSnapshot,
+          obs.alerts
+        ).catch(() => [])
+      }
+      if (
+        !turn.confirmationSnippet &&
+        turn.submissionCtx?.isSubmission &&
+        (post.pathname !== obs.pathname || post.dialogs.length !== obs.dialogs.length)
+      ) {
+        turn.confirmationSnippet = await extractConfirmationSnapshot(activePage, {
+          preMainText: obs.bodyTextSample || '',
+          routeChanged: post.pathname !== obs.pathname,
+        })
+      }
+      const scrubbedConfirmation = turn.confirmationSnippet
+        ? opts.vault.scrub(turn.confirmationSnippet).replace(/\s+/g, ' ').trim()
+        : ''
+      const confirmationEvent: CapturedFeedbackEvent | null = scrubbedConfirmation
+        ? { text: scrubbedConfirmation, tone: 'info', kind: 'confirmation', persisted: true }
+        : null
+      const capturedFeedback: CapturedFeedbackEvent[] = [
+        ...(confirmationEvent ? [confirmationEvent] : []),
+        ...rawCapturedFeedback
+          .map((ev) => ({
+            ...ev,
+            text: opts.vault.scrub(ev.text),
+          }))
+          .filter(
+            (ev) =>
+              !scrubbedConfirmation ||
+              ev.text.replace(/\s+/g, ' ').trim().toLowerCase() !== scrubbedConfirmation.toLowerCase()
+          ),
+      ]
+      if (capturedFeedback.length > 0) {
+        post.capturedFeedback = capturedFeedback
+        pendingNotes.push(
+          `Captured UI feedback: ${formatCapturedFeedbackSummary(capturedFeedback)}`
+        )
+      }
+      if (confirmationEvent) {
+        pendingNotes.push(
+          `Post-submit confirmation captured: "${confirmationEvent.text}". Include this outcome and any required follow-up instructions (e.g., email/SMS activation, Inbox/SPAM check, admin approval, reference/order ID) in the checklist item note; if all remaining items are satisfied, call "finish" without extra homepage scrolls.`
+        )
+      }
+      state.expandRegionForNextObs = undefined
+      if (post.dialogs.length < obs.dialogs.length && state.activeEmptySectionKey) {
+        state.attemptedSectionTriggers.add(state.activeEmptySectionKey)
+        state.activeEmptySectionKey = ''
       }
       if (post.dialogs.length === 0 || post.pathname !== obs.pathname) {
-        filledFieldInDialog = false
+        state.filledFieldInDialog = false
       }
       if (post.pathname !== obs.pathname) {
-        if (executedActions.length === 1 && executedActions[0].type === 'click') {
-          const clickAct = executedActions[0]
-          const clickedSig = obs.elements.find((e) => e.id === clickAct.agentId)?.sig
-          const navKey = `${obs.pathname}|${clickedSig || clickAct.agentId}|${post.pathname}`
-          navTransitionCounts.set(navKey, (navTransitionCounts.get(navKey) || 0) + 1)
+        const firstExecuted = turn.executedActions.length === 1 ? turn.executedActions[0] : undefined
+        if (firstExecuted?.type === 'click') {
+          const clickedSig = obs.elements.find((e) => e.id === firstExecuted.agentId)?.sig
+          const navKey = `${obs.pathname}|${clickedSig || firstExecuted.agentId}|${post.pathname}`
+          state.navTransitionCounts.set(navKey, (state.navTransitionCounts.get(navKey) || 0) + 1)
         }
         memory.hasUploadedImage = false
         const oldPathPrefix = `${obs.pathname}|`
-        for (const key of Array.from(confirmedUploadKeys)) {
-          if (key.startsWith(oldPathPrefix)) confirmedUploadKeys.delete(key)
+        for (const key of Array.from(state.confirmedUploadKeys)) {
+          if (key.startsWith(oldPathPrefix)) state.confirmedUploadKeys.delete(key)
         }
-        lastUploadTargetKey = ''
-        nudgedValidationFormKey = ''
+        state.lastUploadTargetKey = ''
+        state.nudgedValidationFormKey = ''
       }
 
       memory.invalidateClickLocks({
         preStructuralFp: obs.structuralFp,
         postStructuralFp: post.structuralFp,
         dialogChanged: obs.dialogs.length !== post.dialogs.length,
-        mutatedContainerSig: mutatedInTurn ? currentFormContainerSig : undefined,
+        mutatedContainerSig: turn.mutatedInTurn ? currentFormContainerSig : undefined,
       })
 
       // When a batch was truncated early OR a pure fill/upload/select/check step mistakenly paired a post-submit "Success" expect,
       // verify that the executed input action actually updated UI state instead of falsely failing for missing final confirmation.
       const onlyInputMutations =
-        executedActions.length > 0 &&
-        executedActions.every((a) => a.type === 'fill' || a.type === 'select' || a.type === 'check' || a.type === 'upload')
+        turn.executedActions.length > 0 &&
+        turn.executedActions.every((a) => a.type === 'fill' || a.type === 'select' || a.type === 'check' || a.type === 'upload')
       const expectsFinalSuccess =
         decision.expect.kind === 'text_appears' &&
         /\b(success|thank|submitted|confirmed|registered)\b/i.test(decision.expect.text || '')
 
       const effectiveExpect =
-        !submissionCtx?.isSubmission &&
-        executedActions.length > 0 &&
-        (batchTruncated || (onlyInputMutations && expectsFinalSuccess))
+        !turn.submissionCtx?.isSubmission &&
+        turn.executedActions.length > 0 &&
+        (turn.batchTruncated || (onlyInputMutations && expectsFinalSuccess))
           ? { kind: 'state_toggles' as const }
           : decision.expect
 
-      const windowStart = submissionActionStartedAt || lastActionStartedAt
-      const windowEnd = submissionActionEndedAt || lastActionEndedAt
+      const windowStart = turn.submissionActionStartedAt || turn.lastActionStartedAt
+      const windowEnd = turn.submissionActionEndedAt || turn.lastActionEndedAt
       const windowRequests =
         windowStart > 0 && windowEnd >= windowStart
           ? activeTelemetry.window(windowStart, windowEnd, origin)
           : []
+      const activeChecklistItem = decision.checklistItemId
+        ? memory.item(decision.checklistItemId)
+        : undefined
+      const ledgerEnteredValues = [
+        ...Array.from(state.pendingSubmittedEntityValues.values()),
+        ...Array.from(state.submittedEntityValues),
+      ]
+      state.ledger.collectEnteredValues(obs, ledgerEnteredValues)
+      const ranOnlyStandardChecks =
+        turn.ranStandardChecksCount > 0 &&
+        (turn.executedActions.length === 0 ||
+          turn.executedActions.every((a) => a.type === 'standardChecks'))
+      const lastExecutedAction =
+        turn.executedActions.length > 0
+          ? turn.executedActions[turn.executedActions.length - 1]
+          : undefined
+      const stepActionType = ranOnlyStandardChecks
+        ? 'standardChecks'
+        : lastExecutedAction
+          ? toProofActionType(lastExecutedAction.type)
+          : 'other'
+      const lastTargetId =
+        lastExecutedAction && 'agentId' in lastExecutedAction ? lastExecutedAction.agentId : undefined
+      const lastTargetEl = lastTargetId ? obs.elements.find((e) => e.id === lastTargetId) : undefined
+      const stepLabel = lastTargetEl?.name || turn.submissionCtx?.submitLabel || ''
+      const stepPressedEnter = Boolean(
+        lastExecutedAction?.type === 'press' && lastExecutedAction.key.toLowerCase() === 'enter'
+      )
+      const stepIsCloseTarget = Boolean(
+        (lastTargetId && obs.dialogs.some((d) => d.closeId === lastTargetId)) ||
+          (lastTargetEl?.iconName && /^(?:close|times|x|x-mark|xmark)$/i.test(lastTargetEl.iconName))
+      )
+      const preView = classifyView(obs, state.ledger.getEnteredValues())
+      const stepRole = classifyRole({
+        actionType: stepActionType,
+        label: stepLabel,
+        pressedEnter: stepPressedEnter,
+        isCloseTarget: stepIsCloseTarget,
+        pre: obs,
+        post,
+        preEditableCount: preView.editableCount,
+      })
+      const postView = classifyView(post, state.ledger.getEnteredValues(), {
+        preEditableCount: preView.editableCount,
+        prevViewKind: state.ledger.latestView?.kind,
+        prevPathname: state.ledger.latestView?.pathname,
+        actionType: stepActionType,
+        actionLabel: stepLabel,
+        actionRole: stepRole,
+        isCloseDialog: stepRole === 'close_dialog',
+      })
       const verifyCtx: VerifyContext = {
-        ...(submissionCtx || {}),
+        ...(turn.submissionCtx || {}),
+        actionType: stepActionType,
+        submitLabel:
+          turn.submissionCtx?.submitLabel ||
+          (stepActionType === 'click' || stepActionType === 'press' ? lastTargetEl?.name : undefined),
+        isDestructiveItem: Boolean(
+          activeChecklistItem &&
+            (activeChecklistItem.risk === 'destructive' ||
+              inferItemKind(activeChecklistItem) === 'destructive')
+        ),
         isPostRegLoginVerify: auth.isPostRegLoginVerify,
         isRegistrationGoal,
         baseOrigin: origin,
+        postView,
         windowRequests,
-        preFeedback: submissionPreFeedback || turnPreFeedback,
+        preFeedback: turn.submissionPreFeedback || turn.turnPreFeedback,
         postFeedback,
-        submitFormAgentId: submissionAgentId,
-        executedActionsCount: executedActions.length,
-        actionSummaries,
-        blockedReasons,
-        promptResult: requestedPromptResult ?? undefined,
+        capturedFeedback,
+        submitFormAgentId: turn.submissionAgentId,
+        executedActionsCount: turn.executedActions.length,
+        actionSummaries: turn.actionSummaries,
+        blockedReasons: turn.blockedReasons,
+        promptResult: turn.requestedPromptResult ?? undefined,
         standardChecks:
-          ranStandardChecksCount > 0
+          turn.ranStandardChecksCount > 0
             ? {
-                total: ranStandardChecksCount,
-                nonSkipped: ranNonSkippedStandardChecks,
-                failedTitles: stdFindings.map((f) => f.title),
+                total: turn.ranStandardChecksCount,
+                nonSkipped: turn.ranNonSkippedStandardChecks,
+                failedTitles: turn.stdFindings.map((f) => f.title),
               }
             : undefined,
       }
@@ -2198,174 +1622,146 @@ export async function runAutonomous(
         stepId,
         verifyCtx
       )
-
-      let unlockPublicEmailRetryAfterRecord = false
       if (
-        !isRegFlow &&
+        lastExecutedAction?.type === 'scroll' &&
         verify.verdict === 'not_met' &&
-        /already\s+(?:exist|exists|registered|applied|in\s+use|taken)|duplicate\s+email/i.test(
-          verify.detail
-        )
+        (/UI state did not change/i.test(verify.detail || '') ||
+          (obs.scroll && post.scroll && post.scroll.scrollY === obs.scroll.scrollY))
       ) {
-        const prevDemoEmail = runDemoEmail
-        do {
-          runDemoEmail = `qa${Date.now().toString(36).slice(-4)}${Math.floor(100 + Math.random() * 900)}@example.com`
-        } while (runDemoEmail === prevDemoEmail)
-        unlockPublicEmailRetryAfterRecord = true
-        for (const key of Array.from(memory.triedActionKeys)) {
-          if (/\bclick\b/i.test(key) && /\b(submit|apply|send|confirm)\b/i.test(key)) {
-            memory.triedActionKeys.delete(key)
-          }
-        }
-        pendingNotes.push(
-          `Website rejected the email (${opts.vault.scrub(verify.detail)}). Update the Email field to "${runDemoEmail}" (and re-enter the visible Security Code/Captcha if refreshed), then click Submit again.`
-        )
-      }
-
-      if (clickedPreviewInTurn && verify.verdict === 'met') {
-        const hasPostFinalSubmit = post.elements.some(
-          (e) =>
-            isClickableObservedElement(e) &&
-            /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
-        )
-        pendingNotes.push(
-          hasPostFinalSubmit
-            ? 'Preview screen is open — the form is NOT submitted yet. Click the final "Register" / "Submit" button now (do NOT click "Preview" again and do NOT call done yet).'
-            : 'Preview screen is open — the form is NOT submitted yet. Scroll down to find and click the final "Register" / "Submit" button (do NOT click "Preview" again and do NOT call done yet).'
-        )
-      }
-
-      // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
-      if (verify.verdict === 'met' && executedActions.some((a) => a.type === 'navigate')) {
-        const cleanPostPath = post.pathname.split('?')[0].toLowerCase()
-        const pathSegments = cleanPostPath
-          .split(/[^a-z0-9]+/)
-          .filter(
-            (seg) =>
-              seg.length >= 3 &&
-              !['api', 'app', 'user', 'view', 'page', 'index', 'home'].includes(seg)
-          )
-        for (const item of memory.scope.items) {
-          if (item.status !== 'blocked') continue
-          const itemBlob = `${item.title} ${item.scenarios.join(' ')}`.toLowerCase()
-          const isNavItem =
-            /\b(navigat|open|go\s+to|visit|access|profile|dashboard|settings|account)\b/i.test(
-              itemBlob
-            )
-          const matchesPath =
-            (cleanPostPath.length > 1 && itemBlob.includes(cleanPostPath)) ||
-            pathSegments.some((seg) => itemBlob.includes(seg))
-          if (isNavItem && matchesPath) {
-            memory.markStepPassed(stepId)
-            memory.transition(item.id, 'in_progress', { stepId })
-          }
+        const dir = lastExecutedAction.direction === 'up' ? 'up' : 'down'
+        const scrollEdgeHint = `Already at the ${dir === 'down' ? 'bottom' : 'top'} of the page — do NOT scroll ${dir} again; inspect and click the required button/control directly.`
+        if (!pendingNotes.includes(scrollEdgeHint)) {
+          pendingNotes.push(scrollEdgeHint)
         }
       }
 
-      const postUploadErrRe = /image|photo|avatar|picture|resume|cv|document|pdf|docx|file.*required/i
-      const postHasUploadError =
-        post.alerts.some((a) => postUploadErrRe.test(a)) ||
-        post.elements.some((e) =>
-          Boolean(
-            (e.inlineError && postUploadErrRe.test(e.inlineError)) ||
-              (e.constraints?.validationMessage &&
-                postUploadErrRe.test(e.constraints.validationMessage))
-          )
-        )
-      if (
-        !postHasUploadError &&
-        uploadedDirectlyInTurn &&
-        verify.verdict === 'met' &&
-        uploadedTargetKeyInTurn
-      ) {
-        confirmedUploadKeys.add(uploadedTargetKeyInTurn)
-      } else if (
-        !postHasUploadError &&
-        clickedCropConfirmInTurn &&
-        post.dialogs.length < obs.dialogs.length &&
-        lastUploadTargetKey
-      ) {
-        confirmedUploadKeys.add(lastUploadTargetKey)
-        lastUploadTargetKey = ''
-      }
-
-      const postCredErrCheck = auth.detectRegistrationCredentialError(post, postFeedback.errors)
-      const hasInlineRegValidationErr =
-        post.elements.some((e) => Boolean(e.inlineError || e.constraints?.validationMessage)) ||
-        postFeedback.errors.length > 0 ||
-        /Blocked by native browser validation|Native browser validation triggered/i.test(
-          verify.detail
-        )
-      if (clickedFinalRegSubmitInTurn && (Boolean(postCredErrCheck) || hasInlineRegValidationErr)) {
-        registrationSubmitted = false
-      }
-      const postRegPath = /\/(register|registration|sign[-_]?up|create[-_]?account)(?:\/|$|\?)/i.test(
-        post.pathname || ''
+      const preErrorSet = new Set(
+        (verifyCtx.preFeedback?.errors ?? []).map((e) => e.replace(/\s+/g, ' ').trim().toLowerCase())
       )
-      const postFilledCount = post.formState.filter((s) => /:1($|:|!)/.test(s)).length
-      const postTextForRegBanner = [
-        post.title,
-        ...post.headings,
-        ...post.alerts,
-        ...postFeedback.successes,
-        ...postFeedback.statuses,
-        ...post.telemetry.dialogMessages,
-        post.bodyTextSample || '',
-      ].join(' ')
-      const hasClearRegSuccess =
-        Boolean(verify.hasNewPositiveFeedback) ||
-        /email verification required/i.test(verify.detail) ||
-        ACCOUNT_UNVERIFIED_RE.test(postTextForRegBanner) ||
-        /verification\s+(?:email|link)|activation\s+(?:email|link)|account\s+created|successfully\s+registered/i.test(
-          postTextForRegBanner
-        ) ||
-        (verify.verdict === 'met' && post.pathname !== obs.pathname && !postRegPath)
-      const reloadedBlankRegPage =
-        postRegPath &&
-        !hasClearRegSuccess &&
-        (postFilledCount === 0 ||
-          (filledFormCount >= 2 && postFilledCount < Math.floor(filledFormCount / 2)))
-      const regSubmitNeedsLoginVerify =
-        registrationSubmitted &&
-        !postRegLoginCheckTriggered &&
-        !postCredErrCheck &&
-        !hasInlineRegValidationErr &&
-        !hasClearRegSuccess &&
-        (verify.verdict !== 'met' || reloadedBlankRegPage)
-      if (regSubmitNeedsLoginVerify) {
-        postRegLoginCheckTriggered = true
-        auth.enablePostRegLoginVerification()
-        verify.findings = verify.findings.filter(
-          (f) => !/Submission stayed stuck on loading screen/i.test(f.title)
-        )
-        if (/Loading screen stayed active|Submission stayed stuck on loading screen/i.test(verify.detail)) {
-          verify.verdict = 'unclear'
-        }
-        pendingNotes.push(
-          'Registration was ALREADY submitted (no clear confirmation toast appeared or the page reset). Do NOT re-fill or re-submit the registration form. Instead, open the Login modal/page and attempt to log in using the exact same credentials (secret:login.username / secret:login.password) to verify whether the account was created. If login succeeds OR the website says the account needs email verification/activation, account creation is CONFIRMED (mark registration passed). If login says invalid/not found, report that registration failed.'
-        )
-      }
-
-      const postAuthRes = await auth.evaluatePostAction(
+      const ledgerNewErrors = postFeedback.errors.filter(
+        (e) => !preErrorSet.has(e.replace(/\s+/g, ' ').trim().toLowerCase())
+      )
+      const ledgerStep = state.ledger.recordStep({
+        stepId,
+        checklistItemId: decision.checklistItemId,
+        pre: obs,
+        post,
+        preView,
+        postView,
+        actionType: stepActionType,
+        label: stepLabel,
+        pressedEnter: stepPressedEnter,
+        isCloseTarget: stepIsCloseTarget,
+        verdict: verify.verdict,
+        requests: windowRequests,
+        feedback: capturedFeedback,
+        preFeedback: verifyCtx.preFeedback,
+        postFeedback,
+        newErrors: ledgerNewErrors,
+        enteredValues: ledgerEnteredValues,
+        sessionBefore,
+        sessionAfter,
+      })
+      syncPreviewScreenState({
         obs,
         post,
-        stepId,
+        postViewKind: postView.kind,
+        postViewHash: postView.viewHash,
+        executedActions: turn.executedActions,
+        state,
+      })
+
+      if (
+        verify.verdict === 'not_met' &&
+        effectiveExpect.kind !== 'validation_error' &&
+        /Blocked by native browser validation/i.test(verify.detail)
+      ) {
+        pendingNotes.push(
+          `Form submission failed (${opts.vault.scrub(verify.detail)}). STAY on the current form, inspect and re-fill ALL required or cleared fields to satisfy the validation rule, and click Submit again — do NOT navigate away or mark the checklist item blocked without retrying cleanly in place.`
+        )
+      }
+
+      const unlockPublicEmailRetryAfterRecord = handleDuplicatePublicEmailRetry({
+        isRegFlow,
         verify,
-        { attemptedLoginClickInTurn, attemptedOtpSubmitInTurn },
         memory,
+        vault: opts.vault,
+        state,
         pendingNotes,
-        postFeedback.errors
+      })
+
+      ensurePreviewScreenPinnedNote({
+        post,
+        postViewKind: postView.kind,
+        verifyIntermediate: verify.intermediate,
+        clickedPreviewInTurn: turn.clickedPreviewInTurn,
+        verifyVerdict: verify.verdict,
+        state,
+        pendingNotes,
+      })
+
+      // Allow a previously auto-blocked navigation item to recover if navigation later succeeds
+      recoverBlockedNavigationItems({
+        verify,
+        executedActions: turn.executedActions,
+        post,
+        stepId,
+        memory,
+      })
+
+      const unlockUploadRetryAfterRecord = handlePostUploadState({
+        obs,
+        post,
+        verify,
+        currentFormContainerSig,
+        memory,
+        vault: opts.vault,
+        state,
+        turn,
+        pendingNotes,
+      })
+
+      const regSubmitNeedsLoginVerify = evaluateRegSubmitNeedsLoginVerify({
+        obs,
+        post,
+        postFeedback,
+        verify,
+        filledFormCount,
+        auth,
+        state,
+        turn,
+        pendingNotes,
+      })
+
+      const unexpectedAuthOverlayThisStep = /Unexpected sign-in\/auth dialog opened/i.test(
+        verify.detail || ''
       )
-      if (postAuthRes === 'auth_lost') {
-        reason = 'auth_lost'
-        break
+      if (!unexpectedAuthOverlayThisStep) {
+        const postAuthRes = await auth.evaluatePostAction(
+          obs,
+          post,
+          stepId,
+          verify,
+          {
+            attemptedLoginClickInTurn: turn.attemptedLoginClickInTurn,
+            attemptedOtpSubmitInTurn: turn.attemptedOtpSubmitInTurn,
+          },
+          memory,
+          pendingNotes,
+          postFeedback.errors
+        )
+        if (postAuthRes === 'auth_lost') {
+          reason = 'auth_lost'
+          break
+        }
+        await syncVerifiedStorageState()
       }
 
       const confirmedPostRegLoginInTurn =
         (auth.isPostRegLoginVerify ||
           /^Account creation confirmed via login check/i.test(verify.detail)) &&
-        (attemptedPostRegLoginSubmitInTurn ||
-          (attemptedLoginClickInTurn && Boolean(submissionCtx?.isSubmission))) &&
+        (turn.attemptedPostRegLoginSubmitInTurn ||
+          (turn.attemptedLoginClickInTurn && Boolean(turn.submissionCtx?.isSubmission))) &&
         verify.verdict === 'met'
 
       const hasVerifiedMutatingReq = windowRequests.some(
@@ -2376,314 +1772,145 @@ export async function runAutonomous(
           r.status >= 200 &&
           r.status < 400
       )
-      const hasVerifiedSubmitEvidence = submissionCtx?.isSubmission
-        ? Boolean(verify.submissionVerified)
-        : Boolean(
-            hasVerifiedMutatingReq ||
-              post.pathname !== obs.pathname ||
-              (post.dialogs.length < obs.dialogs.length && verify.hasNewPositiveFeedback)
-          )
+      const hasVerifiedSubmitEvidence =
+        verify.intermediate || postView.kind === 'preview_confirm'
+          ? false
+          : turn.submissionCtx?.isSubmission
+            ? Boolean(verify.submissionVerified)
+            : Boolean(
+                hasVerifiedMutatingReq ||
+                  post.pathname !== obs.pathname ||
+                  (post.dialogs.length < obs.dialogs.length && verify.hasNewPositiveFeedback)
+              )
+      const authPrereqPlan = planAuthPrerequisiteGuard({
+        goal: opts.config.goal,
+        obs,
+        post,
+        executedActions: turn.executedActions,
+        actionSummaries: turn.actionSummaries,
+        actedInsideDialog: turn.actedInsideDialog,
+        submitLabel: turn.submissionCtx?.submitLabel,
+        decision,
+        verify,
+        regSubmitNeedsLoginVerify,
+        isAuthenticated: auth.isVerifiedAuthenticated,
+        memory,
+        ledger: state.ledger,
+      })
+
       if (
         !regSubmitNeedsLoginVerify &&
-        !attemptedLoginClickInTurn &&
-        (submissionCtx?.isSubmission ||
-          (attemptedSubmitClick &&
+        !turn.attemptedLoginClickInTurn &&
+        (turn.submissionCtx?.isSubmission ||
+          (state.attemptedSubmitClick &&
             effectiveExpect.kind === 'text_appears' &&
             /\b(success|thank|submitted|confirmed|registered|applied)\b/i.test(effectiveExpect.text || ''))) &&
         verify.verdict === 'met' &&
         hasVerifiedSubmitEvidence
       ) {
-        memory.recordFormSubmission({
-          stepId,
-          containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
-          label: submissionCtx?.submitLabel || 'Submit',
-        })
-        await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
-      } else if (confirmedPostRegLoginInTurn) {
-        memory.recordFormSubmission({
-          stepId,
-          containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
-          label: 'Register (verified via login)',
-        })
-        await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
-      }
-
-      const inRegContextPost =
-        isRegistrationPromptVisible(post) ||
-        /regist|sign[-_]?up|join|create[-_]?account/i.test(post.pathname || '') ||
-        post.dialogs.some((d) => /regist|sign[-_]?up|join|create\s*account/i.test(d.title || ''))
-      const hadCredBeforeStep = inRegContextPost
-        ? auth.detectRegistrationCredentialError(obs, turnPreFeedback?.errors)
-        : null
-      const postCredError = inRegContextPost
-        ? auth.detectRegistrationCredentialError(post, postFeedback.errors)
-        : null
-      const filledEmailInTurn = executedActions.some((a) => {
-        if (a.type !== 'fill') return false
-        if (a.valueRef === 'secret:reg.username') return true
-        const el = obs.elements.find((e) => e.id === a.agentId)
-        const postEl = post.elements.find((e) => e.id === a.agentId || (el?.sig && e.sig === el.sig))
-        const blob = `${el?.name || ''} ${el?.actionHint || ''} ${el?.inlineError || ''} ${el?.sig || ''} ${postEl?.name || ''}`
-        return Boolean(
-          el?.widget === 'email' ||
-            postEl?.widget === 'email' ||
-            /e-?mail|already\s*registered|duplicate/i.test(blob)
-        )
-      })
-      const filledPasswordInTurn = executedActions.some((a) => {
-        if (a.type !== 'fill') return false
-        if (a.valueRef === 'secret:reg.password') return true
-        const el = obs.elements.find((e) => e.id === a.agentId)
-        const postEl = post.elements.find((e) => e.id === a.agentId || (el?.sig && e.sig === el.sig))
-        return Boolean((el && isPasswordInputElement(el)) || (postEl && isPasswordInputElement(postEl)))
-      })
-      if (
-        awaitingDuplicateEmailRefill &&
-        filledEmailInTurn &&
-        auth.detectRegistrationCredentialError(post, postFeedback.errors)?.field !== 'email'
-      ) {
-        awaitingDuplicateEmailRefill = false
-        try {
-          const resolvedEmail = opts.vault.resolve('{{secret:reg.username}}').trim()
-          if (resolvedEmail) refilledEmailValue = resolvedEmail
-        } catch {
-          if (auth.regCapture.email) refilledEmailValue = auth.regCapture.email
-        }
-        if (!clickedPreviewInTurn) {
-          pendingNotes.push(
-            'Registration email has ALREADY been updated to the fresh email ([secret]) and the duplicate-email error is cleared. Do NOT fill the Email field again — click "Preview" or "Register" now.'
-          )
-        }
-      }
-      const clickedRegSubmitOrPreviewInTurn = executedActions.some((a) => {
-        if (a.type === 'press' && a.key.toLowerCase() === 'enter') return true
-        if (a.type !== 'click') return false
-        const clickedEl = obs.elements.find((e) => e.id === a.agentId)
-        return /\b(preview|register|submit|sign\s*up|create\s*account|join|next|continue|confirm)\b/i.test(
-          clickedEl?.name || ''
-        )
-      })
-      let unlockRegEmailFillAfterRecord = false
-      let unlockRegPasswordFillAfterRecord = false
-      if (postCredError) {
-        if (postCredError.field === 'email') unlockRegEmailFillAfterRecord = true
-        if (postCredError.field === 'password') unlockRegPasswordFillAfterRecord = true
-        const shouldHandleCredError =
-          postCredError.field === 'password'
-            ? !hadCredBeforeStep ||
-              hadCredBeforeStep.field !== 'password' ||
-              clickedRegSubmitOrPreviewInTurn ||
-              filledPasswordInTurn ||
-              windowRequests.length > 0
-            : !hadCredBeforeStep ||
-              hadCredBeforeStep.field !== 'email' ||
-              clickedRegSubmitOrPreviewInTurn ||
-              filledEmailInTurn ||
-              windowRequests.length > 0
-        if (shouldHandleCredError) {
-          const withinRetryLimit =
-            postCredError.field === 'password' ? regPasswordRetries < 2 : dupRegEmailRetries < 2
-          if (withinRetryLimit) {
-            if (postCredError.field === 'password') {
-              regPasswordRetries++
-            } else {
-              dupRegEmailRetries++
-            }
-            const credRes = await auth.handleRegistrationCredentialError(
-              post,
-              postFeedback.errors,
-              activePage
-            )
-            if (credRes.cancelledRun) {
-              reason = 'cancelled'
-              break
-            }
-            if (credRes.newPassword) {
-              const pwdCount = await activePage
-                .evaluate(() => {
-                  for (const prev of Array.from(document.querySelectorAll('[data-agent-pwd-refill]'))) {
-                    prev.removeAttribute('data-agent-pwd-refill')
-                  }
-                  const isVis = (el: Element): boolean => {
-                    const s = window.getComputedStyle(el)
-                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
-                      return false
-                    }
-                    const r = el.getBoundingClientRect()
-                    return r.width > 1 && r.height > 1
-                  }
-                  const pwds = Array.from(document.querySelectorAll('input[type="password"]')).filter(
-                    (el): el is HTMLInputElement =>
-                      el instanceof HTMLInputElement && isVis(el) && !el.disabled && !el.readOnly
-                  )
-                  pwds.forEach((inp, idx) => inp.setAttribute('data-agent-pwd-refill', String(idx)))
-                  return pwds.length
-                })
-                .catch(() => 0)
-
-              let directPwdRefillOk = false
-              if (pwdCount > 0) {
-                try {
-                  for (let idx = 0; idx < pwdCount; idx++) {
-                    const pwdLoc = activePage.locator(`[data-agent-pwd-refill="${idx}"]`).first()
-                    await pwdLoc.fill(credRes.newPassword, { timeout: 4000 })
-                    await pwdLoc.evaluate((el) => {
-                      el.removeAttribute('data-agent-pwd-refill')
-                      el.dispatchEvent(new Event('input', { bubbles: true }))
-                      el.dispatchEvent(new Event('change', { bubbles: true }))
-                      ;(el as HTMLElement).blur()
-                    })
-                  }
-                  await activePage.waitForTimeout(400).catch(() => {})
-                  post = await safeObserve(activePage, activeTelemetry, opts.vault, {
-                    detectEmptySections: isCompleteProfileGoal,
-                  })
-                  directPwdRefillOk = true
-                } catch {
-                  await activePage
-                    .evaluate(() => {
-                      for (const el of Array.from(document.querySelectorAll('[data-agent-pwd-refill]'))) {
-                        el.removeAttribute('data-agent-pwd-refill')
-                      }
-                    })
-                    .catch(() => {})
-                }
-              }
-
-              if (directPwdRefillOk) {
-                for (const key of Array.from(memory.triedActionKeys)) {
-                  if (
-                    (/\bclick\b/i.test(key) && /\b(preview|register|submit)\b/i.test(key)) ||
-                    (/\bfill\b/i.test(key) && /\bpassword\b/i.test(key))
-                  ) {
-                    memory.triedActionKeys.delete(key)
-                  }
-                }
-                pendingNotes.push(
-                  `Registration password was updated ([secret]) to fix Website error: "${credRes.error || postCredError.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`
-                )
-              } else if (credRes.note) {
-                pendingNotes.push(credRes.note.split(credRes.newPassword).join('[secret]'))
-              }
-            } else if (credRes.newEmail) {
-              const foundEmailInput = await activePage
-                .evaluate(() => {
-                  for (const prev of Array.from(document.querySelectorAll('[data-agent-dup-email-refill]'))) {
-                    prev.removeAttribute('data-agent-dup-email-refill')
-                  }
-                  const isVis = (el: Element): boolean => {
-                    const s = window.getComputedStyle(el)
-                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) {
-                      return false
-                    }
-                    const r = el.getBoundingClientRect()
-                    return r.width > 1 && r.height > 1
-                  }
-                  const inputs = Array.from(
-                    document.querySelectorAll(
-                      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="password"])'
-                    )
-                  ).filter(
-                    (el): el is HTMLInputElement =>
-                      el instanceof HTMLInputElement && isVis(el) && !el.disabled && !el.readOnly
-                  )
-                  const getLabelText = (inp: HTMLInputElement): string => {
-                    const parts: string[] = []
-                    if (inp.id) {
-                      const lbl = document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)
-                      if (lbl) parts.push(lbl.textContent || '')
-                    }
-                    const wrapLabel = inp.closest('label')
-                    if (wrapLabel) parts.push(wrapLabel.textContent || '')
-                    const container = inp.closest('.form-group, .field, .mb-3, .input-group, div, td')
-                    if (container) {
-                      for (const l of Array.from(
-                        container.querySelectorAll(
-                          'label, .invalid-feedback, .error-message, .text-danger, span.error, p.error'
-                        )
-                      )) {
-                        parts.push(l.textContent || '')
-                      }
-                    }
-                    return parts.join(' ').replace(/\s+/g, ' ').trim()
-                  }
-                  const emailRe = /email|already\s*registered/i
-                  const target =
-                    inputs.find((inp) => inp.type.toLowerCase() === 'email') ||
-                    inputs.find((inp) => {
-                      const meta = [
-                        inp.name || '',
-                        inp.id || '',
-                        inp.placeholder || '',
-                        inp.getAttribute('aria-label') || '',
-                        getLabelText(inp),
-                      ].join(' ')
-                      return emailRe.test(meta)
-                    })
-                  if (!target) return false
-                  target.setAttribute('data-agent-dup-email-refill', '1')
-                  return true
-                })
-                .catch(() => false)
-
-              let directRefillOk = false
-              if (foundEmailInput) {
-                const emailLoc = activePage.locator('[data-agent-dup-email-refill="1"]').first()
-                try {
-                  await emailLoc.fill(credRes.newEmail, { timeout: 4000 })
-                  await emailLoc.evaluate((el) => {
-                    el.removeAttribute('data-agent-dup-email-refill')
-                    el.dispatchEvent(new Event('input', { bubbles: true }))
-                    el.dispatchEvent(new Event('change', { bubbles: true }))
-                    ;(el as HTMLElement).blur()
-                  })
-                  await activePage.waitForTimeout(400).catch(() => {})
-                  post = await safeObserve(activePage, activeTelemetry, opts.vault, {
-                    detectEmptySections: isCompleteProfileGoal,
-                  })
-                  directRefillOk = true
-                } catch {
-                  await emailLoc
-                    .evaluate((el) => el.removeAttribute('data-agent-dup-email-refill'))
-                    .catch(() => {})
-                }
-              }
-
-              if (directRefillOk) {
-                awaitingDuplicateEmailRefill = false
-                refilledEmailValue = credRes.newEmail
-                for (const key of Array.from(memory.triedActionKeys)) {
-                  if (/\bclick\b/i.test(key) && /\b(preview|register|submit)\b/i.test(key)) {
-                    memory.triedActionKeys.delete(key)
-                  }
-                }
-                pendingNotes.push(
-                  'Registration email has ALREADY been updated to the fresh email ([secret]) and the duplicate-email error is cleared. Do NOT fill the Email field again — click "Preview" or "Register" now.'
-                )
-              } else {
-                awaitingDuplicateEmailRefill = true
-                if (credRes.note) {
-                  pendingNotes.push(credRes.note.split(credRes.newEmail).join('[secret]'))
-                }
-              }
-            } else if (credRes.note) {
-              pendingNotes.push(credRes.note)
-            }
-          } else {
-            pendingNotes.push(
-              `Website error: "${postCredError.error}" persisted after 2 ${postCredError.field} retries. Do not retry the same ${postCredError.field}; mark the registration item failed or blocked referencing this website error.`
-            )
+        if (authPrereqPlan.skipPrimarySubmissionLedger) {
+          // Capture custom registration credentials without crediting the pending non-auth target form
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: turn.submissionCtx?.submitLabel || 'Register',
+          })
+          try {
+            await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
+          } finally {
+            memory.submissionLedger.pop()
           }
+        } else {
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: turn.submissionCtx?.submitLabel || 'Submit',
+          })
+          state.lastMetFormSubmitStepId = stepId
+          state.hasCreatedRecordInRun = true
+          for (const draft of state.pendingCreatedRecordDrafts) {
+            state.createdRecordHints.add(draft)
+          }
+          for (const val of state.pendingSubmittedEntityValues.values()) {
+            state.submittedEntityValues.add(val)
+          }
+          state.createdRecordHints.add(state.runDemoHandle)
+          state.pendingCreatedRecordDrafts.clear()
+          state.pendingSubmittedEntityValues.clear()
+          await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
         }
+      } else if (confirmedPostRegLoginInTurn) {
+        if (authPrereqPlan.skipPrimarySubmissionLedger) {
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: 'Register (verified via login)',
+          })
+          try {
+            await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
+          } finally {
+            memory.submissionLedger.pop()
+          }
+        } else {
+          memory.recordFormSubmission({
+            stepId,
+            containerSig: buildContainerSig(obs.pathname, obs.dialogs[0]?.title, obs.forms[0]?.id),
+            label: 'Register (verified via login)',
+          })
+          state.lastMetFormSubmitStepId = stepId
+          for (const val of state.pendingSubmittedEntityValues.values()) {
+            state.submittedEntityValues.add(val)
+          }
+          state.pendingSubmittedEntityValues.clear()
+          await auth.maybeEmitCapturedRegistration(memory, obs.url, obs.title)
+        }
+      } else if (
+        !authPrereqPlan.skipPrimarySubmissionLedger &&
+        !regSubmitNeedsLoginVerify &&
+        !turn.attemptedLoginClickInTurn &&
+        activeChecklistItem &&
+        inferItemKind(activeChecklistItem) === 'form_submit' &&
+        verify.verdict === 'met' &&
+        hasVerifiedSubmitEvidence &&
+        turn.executedActions.some((a) => a.type === 'click' || a.type === 'press')
+      ) {
+        // Record submitted entity values even when a custom-labeled submit button bypassed submissionCtx heuristics
+        state.lastMetFormSubmitStepId = stepId
+        for (const val of state.pendingSubmittedEntityValues.values()) {
+          state.submittedEntityValues.add(val)
+        }
+        state.pendingSubmittedEntityValues.clear()
+      }
+
+      const regCredRecovery = await handleRegistrationCredentialErrorRecovery({
+        page: activePage,
+        telemetry: activeTelemetry,
+        obs,
+        post,
+        postFeedback,
+        windowRequestsCount: windowRequests.length,
+        isCompleteProfileGoal,
+        memory,
+        auth,
+        vault: opts.vault,
+        state,
+        turn,
+        pendingNotes,
+      })
+      post = regCredRecovery.post
+      if (regCredRecovery.cancelledRun) {
+        reason = 'cancelled'
+        break
       }
 
       const ranZeroStandardChecks =
-        (attemptedStandardChecksInTurn || executedActions.some((a) => a.type === 'standardChecks')) &&
-        ranStandardChecksCount === 0
-      if (ranNonSkippedStandardChecks > 0) {
-        if (stdFindings.length === 0) {
+        (turn.attemptedStandardChecksInTurn ||
+          turn.executedActions.some((a) => a.type === 'standardChecks')) &&
+        turn.ranStandardChecksCount === 0
+      if (turn.ranNonSkippedStandardChecks > 0) {
+        if (turn.stdFindings.length === 0) {
           memory.recordValidationRun(
-            standardChecksContainerSig ||
+            turn.standardChecksContainerSig ||
               currentFormContainerSig ||
               buildContainerSig(obs.pathname, obs.dialogs[0]?.title)
           )
@@ -2699,51 +1926,27 @@ export async function runAutonomous(
       }
 
       lastVerdict = verify.verdict
+      lastVerifyDetail = verify.detail
 
-      for (const cap of stepCaptures) {
-        let safeAction: AgentAction = cap.action
-        if (cap.action.type === 'fill') {
-          if (cap.action.valueRef) {
-            const { value: _dropped, ...rest } = cap.action
-            safeAction = rest
-          } else {
-            const matchedKey =
-              typeof cap.action.value === 'string'
-                ? opts.vault.keyFor(cap.action.value)
-                : undefined
-            if (matchedKey) {
-              const { value: _dropped, ...rest } = cap.action
-              safeAction = { ...rest, valueRef: `secret:${matchedKey}` }
-            } else if (cap.isPassword) {
-              safeAction = { ...cap.action, value: '[secret]' }
-            } else if (cap.action.value !== undefined) {
-              safeAction = { ...cap.action, value: opts.vault.scrub(cap.action.value) }
-            }
-          }
-        }
-        recordedSteps.push({
-          stepId,
-          url: cap.url,
-          framePath: cap.framePath ?? [],
-          action: safeAction,
-          locator: cap.locator,
-          expect: effectiveExpect,
-          verdict: verify.verdict,
-          mutating:
-            cap.action.type === 'click' ||
-            cap.action.type === 'fill' ||
-            cap.action.type === 'select' ||
-            cap.action.type === 'check',
-          videoOffsetMs: Math.max(0, Date.now() - runStartedAt),
-        })
+      // 3f. Record replay steps, emit findings/screenshot/hooks, and check completion or stall
+      for (const cap of turn.stepCaptures) {
+        recordedSteps.push(
+          buildRecordedStep(cap, {
+            stepId,
+            expect: effectiveExpect,
+            verdict: verify.verdict,
+            runStartedAt,
+            vault: opts.vault,
+          })
+        )
       }
 
       const postVisibleValidationErr = auth.extractVisibleFieldValidationError(
         post,
         postFeedback.errors
       )
-      const scrubbedActionSummaries = actionSummaries.map((s) => opts.vault.scrub(s))
-      const scrubbedBlockedReasons = blockedReasons.map((s) => {
+      const scrubbedActionSummaries = turn.actionSummaries.map((s) => opts.vault.scrub(s))
+      const scrubbedBlockedReasons = turn.blockedReasons.map((s) => {
         const scrubbed = opts.vault.scrub(s)
         if (postVisibleValidationErr && /skipped\s*[—-]\s*already tried/i.test(scrubbed)) {
           return `Website error: "${postVisibleValidationErr}"`
@@ -2758,37 +1961,82 @@ export async function runAutonomous(
       ) {
         verify.detail = `Website error: "${postVisibleValidationErr}"`
       }
-
-      // Capture step screenshot for every step so UI always has visual evidence
-      let screenshotPath: string | undefined
-      const shotFile = path.join(session.shotDir, `${stepId}.png`)
-      await activePage
-        .screenshot({
-          path: shotFile,
-          fullPage: false,
-          mask: [activePage.locator('input[type="password"], [data-secret-masked="true"]')],
-        })
-        .catch(() => {})
-      if (fs.existsSync(shotFile)) {
-        screenshotPath = shotFile
+      if (
+        !(hasVerifiedSubmitEvidence && verify.verdict === 'met') &&
+        (verify.verdict !== 'met' || Boolean(postVisibleValidationErr) || ledgerNewErrors.length > 0)
+      ) {
+        const minWordSources = [
+          verify.detail,
+          postVisibleValidationErr || '',
+          ...ledgerNewErrors,
+          ...postFeedback.errors,
+          ...post.alerts,
+          ...(post.visibleValidationHints ?? []),
+          ...capturedFeedback.filter((ev) => ev.tone === 'danger').map((ev) => ev.text),
+        ]
+        for (const source of minWordSources) {
+          const minWordHint = buildMinWordCountHint(source)
+          if (minWordHint) {
+            if (!pendingNotes.includes(minWordHint)) {
+              pendingNotes.push(minWordHint)
+            }
+            break
+          }
+        }
       }
 
-      const modelFindings: Finding[] = (decision.reportedIssues || [])
-        .filter((iss) => iss.category !== 'console_network')
-        .map((iss) => ({
-          id: crypto.randomUUID(),
-          category: iss.category,
-          severity: iss.severity,
-          title: opts.vault.scrub(iss.title).slice(0, 160),
-          detail: opts.vault.scrub(iss.detail).slice(0, 1000),
-          source: 'model',
-          stepId,
-          checklistItemId: decision.checklistItemId,
-          url: post.url,
-          fingerprint: post.fingerprint,
-          evidence: {},
-        }))
-      await emitUniqueFindings([...stdFindings, ...verify.findings, ...modelFindings])
+      const rawModelFindings = buildModelFindings(decision, post, stepId, opts.vault)
+      const { kept: modelFindings, blockedCount: blockedPrematureRegFindings } =
+        filterPrematureRegistrationFindings(rawModelFindings, state.ledger.hasConfirmedSubmit())
+      if (
+        blockedPrematureRegFindings > 0 &&
+        !pendingNotes.includes(PREMATURE_REG_SUBMIT_NUDGE)
+      ) {
+        pendingNotes.push(PREMATURE_REG_SUBMIT_NUDGE)
+      }
+      await emitUniqueFindings([...turn.stdFindings, ...verify.findings, ...modelFindings])
+
+      const isInternalStep = turn.executedActions.length === 0
+      const stepHasFinding = (state.findingsByStepId.get(stepId) ?? []).some((f) => f.severity !== 'info')
+      const hasErrorMutatingReq = windowRequests.some(
+        (r) =>
+          r.sameOrigin &&
+          ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method.toUpperCase()) &&
+          r.status !== null &&
+          r.status >= 400
+      )
+      const isMainEvent =
+        Boolean(turn.submissionCtx?.isSubmission && verify.submissionVerified) ||
+        Boolean(verify.hasNewPositiveFeedback) ||
+        post.pathname !== obs.pathname ||
+        post.dialogs.length !== obs.dialogs.length ||
+        turn.attemptedLoginClickInTurn ||
+        turn.attemptedOtpSubmitInTurn ||
+        confirmedPostRegLoginInTurn
+      const shouldCaptureStepScreenshot = isInternalStep
+        ? stepHasFinding
+        : stepIndex === 0 ||
+          stepId === 'step_001' ||
+          verify.verdict !== 'met' ||
+          stepHasFinding ||
+          hasErrorMutatingReq ||
+          isMainEvent ||
+          turn.executedActions.some((a) => a.type === 'scroll')
+
+      let screenshotPath: string | undefined = undefined
+      if (shouldCaptureStepScreenshot) {
+        const shotFile = path.join(session.shotDir, `${stepId}.png`)
+        await activePage
+          .screenshot({
+            path: shotFile,
+            fullPage: false,
+            mask: [activePage.locator('input[type="password"], [data-secret-masked="true"]')],
+          })
+          .catch(() => {})
+        if (fs.existsSync(shotFile)) {
+          screenshotPath = shotFile
+        }
+      }
 
       const isMultiStepFormRun =
         isCompleteProfileGoal ||
@@ -2796,22 +2044,42 @@ export async function runAutonomous(
         obs.pageType === 'form_progressive' ||
         /regist|sign[-_]?up|onboard|wizard/i.test(`${opts.config.goal} ${obs.pathname}`)
 
-      const loggedDecision: AgentDecision = { ...decision, expect: effectiveExpect }
+      const loggedDecision: AgentDecision = {
+        ...decision,
+        expect: effectiveExpect,
+        itemUpdates: authPrereqPlan.filteredItemUpdates,
+      }
 
-      stepOutcomeById.set(stepId, {
+      state.stepOutcomeById.set(stepId, {
         verdict: verify.verdict,
         detail: verify.detail,
         url: post.url,
       })
+      if (turn.executedActions.length > 0 && verify.verdict === 'met') {
+        state.lastMetStepByPath.set(normalizeRoutePath(post.url, post.url), stepId)
+      }
+      if (decision.checklistItemId) {
+        const prevStats = state.itemStepStats.get(decision.checklistItemId) ?? { met: 0, nonMet: 0 }
+        if (turn.executedActions.length > 0 && verify.verdict === 'met') {
+          prevStats.met += 1
+        } else {
+          prevStats.nonMet += 1
+          prevStats.lastNonMetDetail = verify.detail || scrubbedActionSummaries[0] || prevStats.lastNonMetDetail
+          if (scrubbedBlockedReasons[0]) {
+            prevStats.lastBlockedReason = scrubbedBlockedReasons[0]
+          }
+        }
+        state.itemStepStats.set(decision.checklistItemId, prevStats)
+      }
 
       const unlockZeroStandardChecksKey =
-        ranZeroStandardChecks && shouldSkipLockZeroStandardChecks
+        ranZeroStandardChecks && turn.shouldSkipLockZeroStandardChecks
       const preRecordTriedKeys = unlockZeroStandardChecksKey
         ? new Set(memory.triedActionKeys)
         : undefined
       memory.record(
         obs.structuralFp,
-        executedActions,
+        turn.executedActions,
         post.structuralFp,
         verify.verdict,
         loggedDecision,
@@ -2823,25 +2091,29 @@ export async function runAutonomous(
           diff: verify.diffSummary,
           actionSummaries: scrubbedActionSummaries,
           detail: verify.detail,
-          containerSig: standardChecksContainerSig || currentFormContainerSig,
-          ...(lastFailedAction ? { failedAction: lastFailedAction } : {}),
+          containerSig: turn.standardChecksContainerSig || currentFormContainerSig,
+          ...(turn.lastFailedAction ? { failedAction: turn.lastFailedAction } : {}),
           activeFormContainerSig:
             post.forms.length > 0
               ? buildContainerSig(post.pathname, post.dialogs[0]?.title, post.forms[0]?.id)
               : currentFormContainerSig,
           isNavOrAuthStep: Boolean(
             post.pathname !== obs.pathname ||
-              executedActions.some((a) => a.type === 'navigate' || a.type === 'goBack') ||
+              turn.executedActions.some((a) => a.type === 'navigate' || a.type === 'goBack') ||
               (obs.dialogs.length > post.dialogs.length &&
                 !isLoginPromptVisible(post) &&
                 !isOtpPromptVisible(post).visible &&
-                executedActions.some((a) => a.type === 'click' || a.type === 'press')) ||
-              (attemptedLoginClickInTurn &&
+                turn.executedActions.some((a) => a.type === 'click' || a.type === 'press')) ||
+              (turn.attemptedLoginClickInTurn &&
                 !isLoginPromptVisible(post) &&
                 !isOtpPromptVisible(post).visible) ||
-              (attemptedOtpSubmitInTurn && !isOtpPromptVisible(post).visible)
+              (turn.attemptedOtpSubmitInTurn && !isOtpPromptVisible(post).visible)
           ),
-          internal: executedActions.length === 0,
+          internal: turn.executedActions.length === 0,
+          pageHealthy:
+            !post.mainContent?.isEmpty &&
+            !postVisibleValidationErr &&
+            !hasPageBlockingOutageOrChallenge(post, state),
           ...(isMultiStepFormRun
             ? {
                 maxFormSteps: Math.max(
@@ -2859,71 +2131,33 @@ export async function runAutonomous(
           if (
             !preRecordTriedKeys.has(key) &&
             (/\bstandardChecks\b/i.test(key) ||
-              (executedActions.length > 0 &&
-                executedActions.every((a) => a.type === 'standardChecks')))
+              (turn.executedActions.length > 0 &&
+                turn.executedActions.every((a) => a.type === 'standardChecks')))
           ) {
             memory.triedActionKeys.delete(key)
           }
         }
+      }
+      if (unlockUploadRetryAfterRecord) {
+        clearUploadTriedKeys(memory, obs, post, currentFormContainerSig)
       }
       if (
-        unlockRegEmailFillAfterRecord ||
-        unlockRegPasswordFillAfterRecord ||
+        regCredRecovery.unlockRegEmailFillAfterRecord ||
+        regCredRecovery.unlockRegPasswordFillAfterRecord ||
         unlockPublicEmailRetryAfterRecord
       ) {
-        const emailTokens = new Set<string>()
-        const passwordTokens = new Set<string>()
-        const submitTokens = new Set<string>()
-        if (unlockPublicEmailRetryAfterRecord && submissionAgentId) {
-          submitTokens.add(submissionAgentId)
-        }
-        for (const el of [...obs.elements, ...post.elements]) {
-          if (
-            el.widget === 'email' ||
-            (el.role === 'textbox' && /\b(e-?mail)\b/i.test(el.name || ''))
-          ) {
-            if (el.id) emailTokens.add(el.id)
-            if (el.sig) emailTokens.add(el.sig)
-          }
-          if (isPasswordInputElement(el)) {
-            if (el.id) passwordTokens.add(el.id)
-            if (el.sig) passwordTokens.add(el.sig)
-          }
-          if (
-            isClickableObservedElement(el) &&
-            /\b(preview|register|submit|sign\s*up|create\s*account|join|next|continue|confirm|apply|send|save)\b/i.test(
-              el.name || ''
-            )
-          ) {
-            if (el.id) submitTokens.add(el.id)
-            if (el.sig) submitTokens.add(el.sig)
-          }
-        }
-        const shouldUnlockEmail =
-          unlockRegEmailFillAfterRecord || unlockPublicEmailRetryAfterRecord
-        for (const key of Array.from(memory.triedActionKeys)) {
-          const isEmailFillKey =
-            shouldUnlockEmail &&
-            /\bfill\b/i.test(key) &&
-            (/\bemail\b/i.test(key) || Array.from(emailTokens).some((t) => key.includes(t)))
-          const isPasswordFillKey =
-            unlockRegPasswordFillAfterRecord &&
-            /\bfill\b/i.test(key) &&
-            (/\bpassword\b/i.test(key) || Array.from(passwordTokens).some((t) => key.includes(t)))
-          const isSubmitClickKey =
-            /\bclick\b/i.test(key) &&
-            (/\b(preview|register|submit|apply|send|confirm)\b/i.test(key) ||
-              Array.from(submitTokens).some((t) => key.includes(t)))
-          if (isEmailFillKey || isPasswordFillKey || isSubmitClickKey) {
-            memory.triedActionKeys.delete(key)
-          }
-        }
+        unlockCredentialRetryKeys(memory, obs, post, {
+          unlockRegEmailFill: regCredRecovery.unlockRegEmailFillAfterRecord,
+          unlockRegPasswordFill: regCredRecovery.unlockRegPasswordFillAfterRecord,
+          unlockPublicEmailRetry: unlockPublicEmailRetryAfterRecord,
+          submissionAgentId: turn.submissionAgentId,
+        })
       }
-      if (executedActions.length === 0 && scrubbedBlockedReasons.length > 0) {
+      if (turn.executedActions.length === 0 && scrubbedBlockedReasons.length > 0) {
         memory.note(scrubbedBlockedReasons.join('; '))
       }
 
-      if (verify.verdict === 'met' && ranNonSkippedStandardChecks > 0 && stdFindings.length === 0) {
+      if (verify.verdict === 'met' && turn.ranNonSkippedStandardChecks > 0 && turn.stdFindings.length === 0) {
         const targetItem = decision.checklistItemId ? memory.item(decision.checklistItemId) : undefined
         if (
           targetItem &&
@@ -2940,68 +2174,34 @@ export async function runAutonomous(
         }
       }
 
+      applyAuthPrerequisitePostRecord({
+        plan: authPrereqPlan,
+        decision,
+        stepId,
+        goal: opts.config.goal,
+        memory,
+        state,
+        pendingNotes,
+      })
+      syncPendingPrimaryWorkflowAfterAuth({
+        planActive: authPrereqPlan.active,
+        obs,
+        executedActions: turn.executedActions,
+        goal: opts.config.goal,
+        memory,
+        state,
+      })
+
       if (confirmedPostRegLoginInTurn) {
-        const unverifiedMatch = verify.detail.match(
-          /^Account creation confirmed via login check — Website error:\s*"([^"]+)"/i
-        )
-        const isConfirmedViaUnverified =
-          Boolean(unverifiedMatch) || ACCOUNT_UNVERIFIED_RE.test(verify.detail)
-        const formattedUnverifiedError = unverifiedMatch?.[1] || ''
-        const regPassReason = isConfirmedViaUnverified
-          ? verify.detail
-          : `Account creation confirmed via login check (${verify.detail})`
-
-        const openRegItems = memory.scope.items.filter(
-          (i) =>
-            (i.status === 'pending' || i.status === 'in_progress') &&
-            (inferItemKind(i) === 'form_submit' || inferItemKind(i) === 'auth')
-        )
-        const primaryRegItem =
-          openRegItems.find((i) =>
-            /\b(regist|sign[\s-]*up|create\s+account|join|submit)\b/i.test(
-              `${i.title} ${i.scenarios.join(' ')}`
-            )
-          ) || openRegItems[0]
-
-        if (primaryRegItem) {
-          memory.transition(primaryRegItem.id, 'passed', {
-            stepId,
-            reason: regPassReason,
-            force: true,
-          })
-        }
-
-        if (isConfirmedViaUnverified) {
-          const blockedReason = formattedUnverifiedError
-            ? `Account created, awaiting email activation (${formattedUnverifiedError})`
-            : 'Account created, awaiting email activation'
-          for (const item of memory.scope.items) {
-            if (item.status !== 'pending' && item.status !== 'in_progress') continue
-            if (primaryRegItem && item.id === primaryRegItem.id) continue
-            const kind = inferItemKind(item)
-            const blob = `${item.title} ${item.scenarios.join(' ')}`
-            if (
-              kind === 'auth' ||
-              /\b(profile|dashboard|account|logged[\s-]*in|post[\s-]*login|login|sign[\s-]*in|settings|view\s+profile|edit\s+profile|complete\s+profile)\b/i.test(
-                blob
-              )
-            ) {
-              memory.transition(item.id, 'blocked', {
-                stepId,
-                reason: blockedReason,
-                force: true,
-              })
-            }
-          }
-          pendingNotes.push(
-            `Account creation is CONFIRMED (${regPassReason}). Any remaining post-login items have been marked blocked awaiting email activation; call "finish" if no other open items remain.`
-          )
-        } else {
-          pendingNotes.push(
-            `Account creation and login are CONFIRMED (${regPassReason}). Proceed with any remaining open checklist items or call "finish".`
-          )
-        }
-        auth.completePostRegLoginVerification()
+        reconcilePostRegLoginConfirmation({
+          verifyDetail: verify.detail,
+          stepId,
+          goal: opts.config.goal,
+          memory,
+          auth,
+          pendingNotes,
+          ledger: state.ledger,
+        })
       }
 
       await hooks.onStep?.({
@@ -3015,86 +2215,131 @@ export async function runAutonomous(
         postUrl: post.url,
         screenshotPath,
         durationMs: Date.now() - stepStart,
-        internal: executedActions.length === 0,
-        executedActionsCount: executedActions.length,
+        internal: turn.executedActions.length === 0,
+        executedActionsCount: turn.executedActions.length,
+        ...(capturedFeedback.length > 0 ? { capturedFeedback } : {}),
       })
       await hooks.onChecklist?.(memory.scope)
       await hooks.onBudget?.(budget.snapshot())
 
       prevObs = obs
+      prevTurnEndedWithFill =
+        turn.executedActions.length > 0 &&
+        turn.executedActions[turn.executedActions.length - 1].type === 'fill'
+      state.lastTurnHadBlockedAction =
+        turn.blockedReasons.length > 0 || Boolean(turn.lastFailedAction)
+      state.lastTurnTransitionedView = didTurnTransitionView({
+        preObs: obs,
+        postObs: post,
+        preViewKind: preView.kind,
+        postViewKind: postView.kind,
+        ledgerRole: ledgerStep.role,
+        executedActions: turn.executedActions,
+      })
       obs = post
       latestObs = post
+      recordBrokenImages(post)
+      if (!capturedPostAuthSiteSignals && auth.isVerifiedAuthenticated) {
+        capturedPostAuthSiteSignals = true
+        await recordSiteSignals(activePage)
+      }
 
-      const hasRemainingEmptyProfileSections = hasRemainingEmptySections(post)
+      const hasRemainingEmptyProfileSections = hasRemainingEmptySections(
+        post,
+        isCompleteProfileGoal,
+        state.attemptedSectionTriggers
+      )
+
+      reconcileHonestItemStatuses(memory, state, opts.config.goal)
 
       const allItemsTerminal =
         memory.scope.items.length > 0 &&
         memory.scope.items.every((i) => i.status !== 'pending' && i.status !== 'in_progress')
       if (
         allItemsTerminal &&
+        !authPrereqPlan.overrideGoalComplete &&
         !auth.isPostRegLoginVerify &&
         !regSubmitNeedsLoginVerify &&
         !hasRemainingEmptyProfileSections
       ) {
-        const SERVER_ERROR_CHECK_RE =
-          /something went wrong|server error|internal(?:\s+server)?\s+error|\bhttp\s+5\d{2}\b|\b(?:500|502|503|504)\b/i
-        const hasServerErrorFailedItem = memory.scope.items.some((item) => {
-          if (item.status !== 'failed') return false
-          if (item.note && SERVER_ERROR_CHECK_RE.test(item.note)) return true
-          for (const sid of item.evidenceStepIds ?? []) {
-            const stepFindings = findingsByStepId.get(sid) ?? []
-            if (
-              stepFindings.some(
-                (f) =>
-                  (f.request && f.request.status >= 500 && f.request.status <= 599) ||
-                  SERVER_ERROR_CHECK_RE.test(`${f.title} ${f.detail}`)
-              )
-            ) {
-              return true
-            }
-            const outcome = stepOutcomeById.get(sid)
-            if (outcome && outcome.verdict !== 'met' && SERVER_ERROR_CHECK_RE.test(outcome.detail)) {
-              return true
-            }
-          }
-          return false
-        })
-        reason = hasServerErrorFailedItem ? 'blocked_by_site_error' : 'goal_complete'
+        reason = hasServerErrorFailedItem(memory.scope, state)
+          ? 'blocked_by_site_error'
+          : 'goal_complete'
         break
       }
 
-      maybePushFinalSubmitNote(post)
+      maybePushFinalSubmitNote(post, memory, pendingNotes, {
+        isRegistrationGoal,
+        isCompleteProfileGoal,
+        attemptedSectionTriggers: state.attemptedSectionTriggers,
+      })
 
-      const stall = memory.checkStall()
-      if (stall === 'stuck') {
-        if (postVisibleValidationErr) {
-          const siteErrNote = `Website error: "${postVisibleValidationErr}"`
-          const targetItem = decision.checklistItemId ? memory.item(decision.checklistItemId) : undefined
-          for (const item of memory.scope.items) {
-            if (
-              item.status === 'in_progress' ||
-              (targetItem && item.id === targetItem.id && item.status === 'pending')
-            ) {
-              memory.transition(item.id, 'failed', {
-                stepId,
-                reason: siteErrNote,
-                force: true,
-              })
-            }
-          }
-          if (!llmError) llmError = siteErrNote
+      // Stall breaker: force a strategy switch first, then terminate as 'stuck' if state still does not change
+      const stallRes = handleStallBreaker({
+        memory,
+        decision,
+        stepId,
+        postVisibleValidationErr,
+        pendingHints,
+        pendingNotes,
+      })
+      if (stallRes.status === 'stuck') {
+        if (stallRes.siteErrNote) {
+          if (!llmError) llmError = stallRes.siteErrNote
           await hooks.onChecklist?.(memory.scope)
         }
         reason = 'stuck'
         break
       }
-      if (stall === 'force_change') {
-        pendingHints.push('stuck')
-        pendingNotes.push('No state change over recent steps; switch to another checklist item or path.')
+    }
+    const reconciled = reconcileHonestItemStatuses(memory, state, opts.config.goal)
+    // Finalize any leftover in_progress items so finished runs never stay stuck on "Testing"
+    let finalizedInProgress = false
+    for (const item of memory.scope.items) {
+      if (item.status !== 'in_progress') continue
+      item.status = 'blocked'
+      if (!item.note || !item.note.trim()) {
+        item.note = `Run ended (${reason}) before this check finished.`
       }
+      finalizedInProgress = true
+    }
+    if (reconciled || finalizedInProgress) {
+      await hooks.onChecklist?.(memory.scope)
     }
   } finally {
+    // 4. Final cleanup (Site Info, AI usage finalization, session persistence, browser close)
     session.context.off('page', onNewPage)
+    // Non-blocking passive Site Info assembly (never fails run teardown)
+    try {
+      if (!activePage.isClosed()) {
+        const lastSnap = siteSignalsList[siteSignalsList.length - 1]
+        if (!lastSnap || lastSnap.url !== activePage.url()) {
+          await recordSiteSignals(activePage)
+        }
+      }
+      const safeCookies = await captureSafeCookieFlags(session.context)
+      const mergedNetwork = mergeSiteTelemetry(
+        allTelemetries.map((t) => t.getSiteTelemetry())
+      )
+      siteInfo = buildSiteInfoSummary({
+        targetUrl: opts.startUrl || opts.policy.baseUrl,
+        network: mergedNetwork,
+        signalsList: siteSignalsList,
+        cookies: safeCookies,
+        brokenImages: runBrokenImages,
+        vault: opts.vault,
+      })
+    } catch {
+      // Never block cleanup or report persistence if Site Info extraction fails
+    }
+    // Finalize run token & credit usage on both passed and failed/stopped runs without blocking cleanup
+    try {
+      const finalized = usageTracker.finalize()
+      if (finalized.totalCalls > 0) usage = finalized
+    } catch {
+      // Never block cleanup or report persistence if usage finalization fails
+    }
+    // Only persist storageState when verified authenticated and not terminated by auth/error/challenge/cancel
     const nonSaveReasons = new Set<string>([
       'auth_lost',
       'llm_failure',
@@ -3119,5 +2364,7 @@ export async function runAutonomous(
     recordedSteps,
     ...(llmError ? { error: llmError } : {}),
     videoPath,
+    ...(siteInfo ? { siteInfo } : {}),
+    ...(usage ? { usage } : {}),
   }
 }

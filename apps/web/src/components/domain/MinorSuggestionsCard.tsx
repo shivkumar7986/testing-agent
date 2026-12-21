@@ -1,9 +1,12 @@
 'use client'
 
+// Theme-aware grouped accessibility and HTML polish observations derived from info-level run findings.
+// Main entry points: MinorSuggestionsCard, groupMinorSuggestions.
 import React, { useState } from 'react'
-import { ChevronDown, ChevronRight } from 'lucide-react'
-import { Card } from '@/components/ui/card'
+import { ChevronDown, ChevronRight, ChevronUp } from 'lucide-react'
 import type { StepLog } from '@/mocks/data/runs.mock'
+
+// --- Types & Constants ---
 
 export interface MinorSuggestionFinding {
   id: string
@@ -30,6 +33,17 @@ interface PageSuggestionGroup {
   rawCount: number
 }
 
+interface MinorSuggestionsCardProps {
+  findings: MinorSuggestionFinding[]
+  logs?: StepLog[]
+  fallbackPath?: string
+  defaultOpen?: boolean
+  embedded?: boolean
+}
+
+// --- Helpers ---
+
+// Resolves the pathname where an info-level finding was recorded.
 function resolvePagePathForFinding(
   f: MinorSuggestionFinding,
   logs: StepLog[],
@@ -54,6 +68,7 @@ function resolvePagePathForFinding(
   return fallbackPath || '/'
 }
 
+// Extracts element tag and readable label from non-semantic clickable finding titles.
 function parseNonSemanticElement(title: string): { tag: string; label: string } | null {
   const m = title.match(/^Non-semantic clickable <([^>]+)>\s*"([^"]*)"/i)
   if (!m) return null
@@ -66,26 +81,14 @@ function parseNonSemanticElement(title: string): { tag: string; label: string } 
   return { tag, label: `<${tag}> ${cleanLabel}` }
 }
 
-interface MinorSuggestionsCardProps {
-  findings: MinorSuggestionFinding[]
-  logs?: StepLog[]
-  fallbackPath?: string
-  defaultOpen?: boolean
-  embedded?: boolean
-}
-
-export function MinorSuggestionsCard({
-  findings,
-  logs = [],
-  fallbackPath = '/',
-  defaultOpen = false,
-  embedded = false,
-}: MinorSuggestionsCardProps) {
-  const [open, setOpen] = useState(defaultOpen)
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
-
+// Groups info-level findings by page path and combines repeated non-semantic element notices.
+export function groupMinorSuggestions(
+  findings: MinorSuggestionFinding[],
+  logs: StepLog[] = [],
+  fallbackPath = '/'
+): PageSuggestionGroup[] {
   const infoItems = findings.filter((f) => f.severity === 'info')
-  if (infoItems.length === 0) return null
+  if (infoItems.length === 0) return []
 
   const pageMap = new Map<
     string,
@@ -115,9 +118,9 @@ export function MinorSuggestionsCard({
     }
   }
 
-  const pageGroups: PageSuggestionGroup[] = Array.from(pageMap.entries()).map(([pagePath, b]) => {
+  return Array.from(pageMap.entries()).map(([pagePath, b]) => {
     const suggestions: GroupedSuggestion[] = []
-    let rawCount = b.otherItems.length + b.nonSemanticLabels.length
+    const rawCount = b.otherItems.length + b.nonSemanticLabels.length
 
     if (b.nonSemanticLabels.length > 0) {
       const tagsList = Array.from(b.nonSemanticTags).slice(0, 3).join(', ')
@@ -147,134 +150,165 @@ export function MinorSuggestionsCard({
 
     return { pagePath, suggestions, rawCount }
   })
+}
 
-  const totalGroups = pageGroups.reduce((acc, pg) => acc + pg.suggestions.length, 0)
+// --- Component ---
 
-  const bodyContent = (
-    <div
-      className={
-        embedded
-          ? 'rounded-lg border border-[var(--border)] divide-y divide-[var(--border)] overflow-hidden'
-          : 'border-t border-[var(--border)] divide-y divide-[var(--border)]'
-      }
-    >
-      {pageGroups.map((pg) => (
-        <div key={pg.pagePath} className="divide-y divide-[var(--border)]">
-          <div className="px-4 py-2 bg-[var(--surface-elevated)]/40 flex items-center justify-between gap-2 text-[12px]">
-            <span>
-              <span className="text-[var(--text-muted)]">Page: </span>
-              <code className="mono-data font-semibold text-[var(--text)]">{pg.pagePath}</code>
-            </span>
-            <span className="text-[11.5px] mono-data text-[var(--text-muted)]">
-              {pg.rawCount} {pg.rawCount === 1 ? 'observation' : 'observations'}
-            </span>
-          </div>
+// Renders quiet theme-aware info-level observations either embedded inside Issues or standalone.
+export function MinorSuggestionsCard({
+  findings,
+  logs = [],
+  fallbackPath = '/',
+  defaultOpen = false,
+  embedded = false,
+}: MinorSuggestionsCardProps) {
+  const [open, setOpen] = useState(defaultOpen)
+  const [openRows, setOpenRows] = useState<Record<string, boolean>>({})
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
 
-          {pg.suggestions.map((sg) => {
+  const infoItems = findings.filter((f) => f.severity === 'info')
+  if (infoItems.length === 0) return null
+
+  const pageGroups = groupMinorSuggestions(findings, logs, fallbackPath)
+
+  if (embedded) {
+    return (
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]/70 overflow-hidden">
+        {pageGroups.flatMap((pg) =>
+          pg.suggestions.map((sg) => {
+            const isRowOpen = Boolean(openRows[sg.key])
             const isAllShown = Boolean(expandedGroups[sg.key])
             const visibleItems = isAllShown ? sg.items : sg.items.slice(0, 6)
             const hiddenCount = sg.items.length - visibleItems.length
 
             return (
-              <div key={sg.key} className="px-4 py-3 space-y-2 text-[12.5px]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--text)]">{sg.title}</span>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {sg.items.length > 0 && (
-                      <span className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] mono-data text-[var(--text)]">
-                        {sg.items.length} elements
-                      </span>
-                    )}
-                    <span className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] text-[11px] text-[var(--text-muted)]">
-                      {sg.categoryTag}
-                    </span>
+              <article key={sg.key}>
+                <button
+                  type="button"
+                  aria-expanded={isRowOpen}
+                  onClick={() =>
+                    setOpenRows((prev) => ({ ...prev, [sg.key]: !prev[sg.key] }))
+                  }
+                  className="w-full px-4 py-3 flex items-start justify-between gap-3 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-start gap-2">
+                      <span className="mt-[7px] h-1.5 w-1.5 rounded-full bg-[var(--text-muted)] shrink-0" />
+                      <h4 className="text-[13px] font-medium text-[var(--text)] leading-snug break-words">
+                        {sg.title}
+                      </h4>
+                    </div>
+                    <div className="pl-3.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-[var(--text-muted)]">
+                      <span>{sg.categoryTag}</span>
+                      <span className="text-[var(--text-muted)]/60">·</span>
+                      <span className="font-mono truncate max-w-[220px]">{pg.pagePath}</span>
+                      {sg.items.length > 0 && (
+                        <>
+                          <span className="text-[var(--text-muted)]/60">·</span>
+                          <span className="font-mono tabular-nums">
+                            {sg.items.length}{' '}
+                            {sg.items.length === 1 ? 'element' : 'elements'}
+                          </span>
+                        </>
+                      )}
+                    </div>
                   </div>
-                </div>
 
-                {sg.items.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {visibleItems.map((el) => (
-                      <span
-                        key={el}
-                        className="inline-flex items-center px-2 py-0.5 rounded text-[11.5px] bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text)]"
-                      >
-                        {el}
-                      </span>
-                    ))}
-                    {hiddenCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedGroups((prev) => ({ ...prev, [sg.key]: true }))
-                        }
-                        className="px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
-                      >
-                        +{hiddenCount} more
-                      </button>
+                  <span className="mt-0.5 shrink-0 text-[var(--text-muted)]">
+                    {isRowOpen ? (
+                      <ChevronUp className="h-4 w-4" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4" />
                     )}
-                    {isAllShown && sg.items.length > 6 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedGroups((prev) => ({ ...prev, [sg.key]: false }))
-                        }
-                        className="px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--text-muted)] hover:underline cursor-pointer"
-                      >
-                        Show less
-                      </button>
+                  </span>
+                </button>
+
+                {isRowOpen && (
+                  <div className="border-t border-[var(--border)] bg-[var(--surface-elevated)]/40 px-4 py-3 pl-8 space-y-2 text-[12px] text-[var(--text-muted)]">
+                    {sg.items.length > 0 && (
+                      <div className="space-y-1">
+                        <p className="font-mono text-[11.5px] text-[var(--text)] leading-relaxed break-words">
+                          {visibleItems.join(', ')}
+                        </p>
+                        {hiddenCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedGroups((prev) => ({ ...prev, [sg.key]: true }))
+                            }
+                            className="text-[11.5px] font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                          >
+                            +{hiddenCount} more
+                          </button>
+                        )}
+                        {isAllShown && sg.items.length > 6 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedGroups((prev) => ({ ...prev, [sg.key]: false }))
+                            }
+                            className="text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text)] underline cursor-pointer"
+                          >
+                            Show less
+                          </button>
+                        )}
+                      </div>
                     )}
+
+                    <p className="leading-relaxed">{sg.impact}</p>
+                    <p className="leading-relaxed">
+                      <span className="font-medium text-[var(--text)]">Suggested fix: </span>
+                      {sg.fix}
+                    </p>
                   </div>
                 )}
-
-                <div className="text-[11.5px] text-[var(--text-muted)] space-y-0.5">
-                  <p>{sg.impact}</p>
-                  <p className="text-[var(--text)]">
-                    <span className="font-semibold text-[var(--text-muted)]">Suggested fix: </span>
-                    {sg.fix}
-                  </p>
-                </div>
-              </div>
+              </article>
             )
-          })}
-        </div>
-      ))}
-    </div>
-  )
-
-  if (embedded) {
-    return bodyContent
+          })
+        )}
+      </div>
+    )
   }
 
   return (
-    <Card className="overflow-hidden">
+    <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen((prev) => !prev)}
         aria-expanded={open}
-        className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
+        className="w-full px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
       >
-        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           {open ? (
             <ChevronDown className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
           ) : (
             <ChevronRight className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
           )}
-          <span className="text-[13.5px] font-semibold text-[var(--text)]">
-            Minor suggestions
-          </span>
-          <span className="text-[12px] mono-data text-[var(--text-muted)]">
-            ({totalGroups} {totalGroups === 1 ? 'group' : 'groups'} · {infoItems.length} elements)
+          <span className="text-[13px] font-medium text-[var(--text)]">
+            Other observations{' '}
+            <span className="font-mono font-normal text-[var(--text-muted)]">
+              ({infoItems.length})
+            </span>
           </span>
           <span className="text-[12px] text-[var(--text-muted)] truncate">
-            — Accessibility &amp; HTML best practices
+            · Accessibility &amp; HTML best practices
           </span>
         </div>
-        <span className="text-[12px] font-medium text-[var(--primary)] shrink-0">
+        <span className="text-[12px] font-medium text-[var(--text)] shrink-0">
           {open ? 'Hide' : 'Show'}
         </span>
       </button>
 
-      {open && bodyContent}
-    </Card>
+      {open && (
+        <div className="border-t border-[var(--border)] p-4 bg-[var(--surface-elevated)]/40">
+          <MinorSuggestionsCard
+            embedded
+            findings={findings}
+            logs={logs}
+            fallbackPath={fallbackPath}
+          />
+        </div>
+      )}
+    </section>
   )
 }

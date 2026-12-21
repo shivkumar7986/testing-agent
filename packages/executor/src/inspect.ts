@@ -1,12 +1,17 @@
+// Deterministic single-step and two-step login form auto-submission helper for AuthController.
+// Edit this file when adjusting login container scoping, input selectors, or submit button matching.
 import type { Locator, Page } from 'playwright'
 
-/** Shared helper to fill and submit a standard login form scoped to its form/modal container. */
+// --- Main Flow ---
+
+/** Fills and submits a standard single-step or two-step login form scoped to its form or modal container. */
 export async function submitLoginForm(
   page: Page,
   opts: { username: string; password: string; submitLabel?: string; timeoutMs?: number }
 ): Promise<void> {
   const timeoutMs = opts.timeoutMs ?? 8000
 
+  // Prefer the tightest visible container (password form -> modal -> non-chrome form -> page)
   const findLoginScope = async (): Promise<Locator | Page> => {
     const formWithPwd = page.locator('form:has(input[type="password"]:visible)').first()
     if ((await formWithPwd.count().catch(() => 0)) > 0) return formWithPwd
@@ -31,6 +36,7 @@ export async function submitLoginForm(
 
   let scope: Locator | Page = await findLoginScope()
   const isRootPageScope = scope === page
+  // Avoid matching header/nav/footer search bars or newsletter inputs when no tighter login container was found
   const excludeChrome = isRootPageScope ? ':not(header *):not(nav *):not(footer *)' : ''
 
   const userLoc = scope
@@ -46,6 +52,7 @@ export async function submitLoginForm(
 
   const passVisible = await passLoc.isVisible().catch(() => false)
   if (!passVisible) {
+    // Two-step login flow: advance past email/username screen and wait for the password field
     const nextBtn = scope
       .locator(
         `button:has-text("Continue")${excludeChrome}, button:has-text("Next")${excludeChrome}, button[type="submit"]${excludeChrome}, input[type="submit"]${excludeChrome}`
@@ -97,6 +104,7 @@ export async function submitLoginForm(
           .locator('visible=true')
           .first()
 
+  // Non-blocking navigation/load waits support both full reloads and SPA logins
   await Promise.all([
     page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {}),
     submitBtn.click({ timeout: 4000 }),

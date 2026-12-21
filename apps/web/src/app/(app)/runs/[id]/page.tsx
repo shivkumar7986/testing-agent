@@ -6,12 +6,15 @@ import type { CredentialResponse, OtpResponse } from '@testing-agent/shared'
 import { RunExecutionView } from '@/components/domain/RunExecutionView'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useRunSocket } from '@/lib/socket'
-import { apiClient } from '@/lib/apiClient'
+import { apiClient, fetchIssueTaskDraft } from '@/lib/apiClient'
+import type { IssueView } from '@/lib/reportModel'
+import { useUIStore } from '@/stores/ui.store'
 import { mockSocket } from '@/mocks/mockSocket'
 import { toast } from 'sonner'
 
 export default function RunPage({ params }: { params: { id: string } }) {
   const router = useRouter()
+  const openFormDrawer = useUIStore((s) => s.openFormDrawer)
   const {
     run,
     setRun,
@@ -174,6 +177,12 @@ export default function RunPage({ params }: { params: { id: string } }) {
     toast.info('Run execution stopped')
   }
 
+  async function handleCreateTaskFromIssue(issue: IssueView) {
+    if (!issue.trackedIssueId) return
+    const draft = await fetchIssueTaskDraft(issue.trackedIssueId)
+    openFormDrawer('create-task', { initialDraft: draft })
+  }
+
   return (
     <RunExecutionView
       variant="run"
@@ -194,6 +203,7 @@ export default function RunPage({ params }: { params: { id: string } }) {
       onDismissSavedCredential={() => setSavedCredentialNotice(null)}
       onCancel={handleCancel}
       onRerun={handleRerun}
+      onCreateTaskFromIssue={handleCreateTaskFromIssue}
     />
   )
 }

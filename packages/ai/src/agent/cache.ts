@@ -1,5 +1,12 @@
+// Action key serialization and per-fingerprint tracking of untried interactive DOM controls.
+// Edit this file when changing action deduplication keys or how `FrontierCache` filters untried elements.
+
+// --- Action Key Helpers ---
+
+/** ASCII Unit Separator (`\u001f`) joining segments in composite action keys. */
 export const ACTION_KEY_SEP = '\u001f'
 
+/** Encodes a fingerprint, action type, target, and optional extra metadata into a single lookup key. */
 export function formatActionKey(parts: {
   fp: string
   type: string
@@ -9,6 +16,7 @@ export function formatActionKey(parts: {
   return [parts.fp, parts.type, parts.target, parts.extra ?? ''].join(ACTION_KEY_SEP)
 }
 
+/** Decodes a composite action key into `{ fp, type, target, extra }`, supporting legacy `|` keys as fallback. */
 export function parseActionKey(
   key: string
 ): { fp: string; type: string; target: string; extra: string } | null {
@@ -17,6 +25,7 @@ export function parseActionKey(
     if (!fp || !type) return null
     return { fp, type, target, extra }
   }
+  // Legacy pipe-delimited format (`fp|type|target=val`) kept for backward compatibility
   const first = key.indexOf('|')
   if (first < 0) return null
   const fp = key.slice(0, first)
@@ -27,6 +36,8 @@ export function parseActionKey(
   const targetPart = rest.slice(second + 1).split(/[=:]/)[0]
   return { fp, type, target: targetPart, extra: '' }
 }
+
+// --- Types ---
 
 export interface CachedFrontier {
   fingerprint: string
@@ -51,12 +62,16 @@ export interface FrontierObservation {
   elements: FrontierElement[]
 }
 
+// --- Frontier Cache ---
+
+/** Tracks untried interactive elements per structural DOM fingerprint across an autonomous run. */
 export class FrontierCache {
   private readonly states = new Map<string, CachedFrontier>()
 
+  /** Recomputes and caches enabled, unoccluded, untried controls for the observation's structural fingerprint. */
   update(obs: FrontierObservation, triedKeys: Set<string>, stepIndex: number): CachedFrontier {
     const fp = obs.structuralFp || obs.fingerprint
-    // Include clickable non-semantic controls (div/span buttons) so modern/custom UIs stay visible in frontier
+    // Include clickable non-semantic controls (div/span buttons) so custom UIs stay visible in frontier
     const untriedEls = obs.elements.filter(
       (e) =>
         e.state.enabled &&
@@ -73,10 +88,12 @@ export class FrontierCache {
     return entry
   }
 
+  /** Returns the cached frontier snapshot for a DOM fingerprint, if visited. */
   get(fingerprint: string): CachedFrontier | undefined {
     return this.states.get(fingerprint)
   }
 
+  /** Returns untried element signatures recorded for a DOM fingerprint. */
   getUntriedFrontier(fingerprint: string): string[] {
     return this.states.get(fingerprint)?.untriedElementSigs ?? []
   }

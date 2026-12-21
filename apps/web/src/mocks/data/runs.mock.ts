@@ -1,5 +1,23 @@
 import type { StatusValue } from '@/components/domain/StatusBadge'
-import type { RunOverviewSummary } from '@testing-agent/shared'
+import type {
+  FindingLifecycleTag,
+  IssueDeltaSummary,
+  ReportSummary,
+  RunOverviewSummary,
+  RunUsageSummary,
+  SiteInfoSummary,
+  TrackedIssueLinkedTask,
+  TrackedIssueStatus,
+} from '@testing-agent/shared'
+
+export interface FindingTrackedIssueMeta {
+  id: string
+  status: TrackedIssueStatus
+  firstSeenRunNumber: number | null
+  occurrenceCount: number
+  reopenedCount: number
+  linkedTasks?: TrackedIssueLinkedTask[]
+}
 
 export interface StepLog {
   id: string
@@ -82,8 +100,11 @@ export interface Run {
   } | null
   terminationReason?: string | null
   overview?: RunOverviewSummary | null
+  siteInfo?: SiteInfoSummary | null
+  usage?: RunUsageSummary | null
+  issueDelta?: IssueDeltaSummary | null
   videoUrl?: string | null
-  report?: { id: string } | null
+  report?: { id: string; summary?: ReportSummary | null } | null
   findings?: Array<{
     id: string
     stepId?: string | null
@@ -92,6 +113,9 @@ export interface Run {
     title: string
     detail: string
     evidence?: string | null
+    trackedIssueId?: string | null
+    lifecycleTag?: FindingLifecycleTag | null
+    trackedIssue?: FindingTrackedIssueMeta | null
   }>
   status: StatusValue
   executor: string

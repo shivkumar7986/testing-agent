@@ -92,6 +92,19 @@ export function AddWebsiteDrawer({
       return
     }
 
+    if (trimmedLoginUrl) {
+      if (!trimmedLoginUrl.startsWith('http://') && !trimmedLoginUrl.startsWith('https://')) {
+        setError('Login URL must begin with http:// or https://')
+        return
+      }
+      try {
+        new URL(trimmedLoginUrl)
+      } catch {
+        setError('Please enter a valid Login URL')
+        return
+      }
+    }
+
     setLoading(true)
     try {
       const existingSites = await apiClient.getWebsites()
@@ -112,13 +125,13 @@ export function AddWebsiteDrawer({
         ? await apiClient.updateWebsite(editingSite.id, {
             name: trimmedName,
             baseUrl: trimmedBaseUrl,
-            loginUrl: trimmedLoginUrl || trimmedBaseUrl + '/login',
+            loginUrl: trimmedLoginUrl,
             environment: defaultEnv,
           })
         : await apiClient.createWebsite({
             name: trimmedName,
             baseUrl: trimmedBaseUrl,
-            loginUrl: trimmedLoginUrl || trimmedBaseUrl + '/login',
+            loginUrl: trimmedLoginUrl,
             environment: defaultEnv,
             status: 'active',
           })

@@ -23,7 +23,8 @@ fi
 echo "3/3 Packing clean changed-files.zip..."
 rm -f changed-files.zip
 
-git status --porcelain | while IFS= read -r line; do
+# -uall expands untracked directories so newly created sub-modules are included
+git status --porcelain -uall | while IFS= read -r line; do
   status="${line:0:2}"
   file="${line:3}"
   # Skip deleted files

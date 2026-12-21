@@ -1,3 +1,5 @@
+// Authenticates users, manages sessions, and signs access, refresh, and media-scoped tokens.
+// Exports `authService` consumed by auth routes.
 import crypto from 'node:crypto'
 import argon2 from 'argon2'
 import jwt from 'jsonwebtoken'
@@ -5,6 +7,8 @@ import { prisma } from '@testing-agent/db'
 import { env } from '../../config/env'
 import { hashToken } from '../../utils/crypto'
 import { AppError } from '../../utils/errors'
+
+// --- Token Helpers ---
 
 const REFRESH_SECRET = () => env.JWT_REFRESH_SECRET || env.JWT_SECRET
 
@@ -16,6 +20,15 @@ function signAccessToken(user: { id: string; email: string; name: string; role: 
   )
 }
 
+// Signs a media-scoped JWT tied to the DB session lifetime for browser <img> and <video> tags.
+function signMediaToken(user: { id: string; email: string; name: string; role: string }, sessionId: string) {
+  return jwt.sign(
+    { sub: user.id, sid: sessionId, email: user.email, name: user.name, role: user.role, type: 'media' },
+    env.JWT_SECRET,
+    { expiresIn: env.SESSION_TTL_HOURS * 3600 }
+  )
+}
+
 function signRefreshToken(userId: string, sessionId: string) {
   return jwt.sign(
     { sub: userId, sid: sessionId, type: 'refresh', jti: crypto.randomUUID() },
@@ -23,6 +36,8 @@ function signRefreshToken(userId: string, sessionId: string) {
     { expiresIn: env.JWT_REFRESH_EXPIRES_IN as jwt.SignOptions['expiresIn'] }
   )
 }
+
+// --- Service ---
 
 export const authService = {
   async login(email: string, password: string, meta: { ip?: string; userAgent?: string }) {
@@ -77,6 +92,7 @@ export const authService = {
 
     const accessToken = signAccessToken(user, session.id)
     const refreshToken = signRefreshToken(user.id, session.id)
+    const mediaToken = signMediaToken(user, session.id)
 
     await prisma.session.update({
       where: { id: session.id },
@@ -88,6 +104,7 @@ export const authService = {
       sessionId: session.id,
       accessToken,
       refreshToken,
+      mediaToken,
     }
   },
 
@@ -120,6 +137,7 @@ export const authService = {
 
     const accessToken = signAccessToken(session.user, session.id)
     const nextRefreshToken = signRefreshToken(session.userId, session.id)
+    const mediaToken = signMediaToken(session.user, session.id)
 
     await prisma.session.update({
       where: { id: session.id },
@@ -138,6 +156,7 @@ export const authService = {
       },
       accessToken,
       refreshToken: nextRefreshToken,
+      mediaToken,
     }
   },
 

@@ -50,7 +50,7 @@
 
 /* ==================== PURE WHITE (MINIMAL LIGHT) ==================== */
 :root[data-theme='white'] {
-  --bg: #F8FAFC;
+  --bg: #FFFFFF;
   --surface: #FFFFFF;
   --surface-elevated: #F4F4F5;
   --border: #E4E4E7;

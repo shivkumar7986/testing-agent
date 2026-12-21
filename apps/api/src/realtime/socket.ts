@@ -1,8 +1,9 @@
+// Configures the Socket.IO server with strict CORS, active DB session verification, and run room joins.
+// Exports `initSocket`.
 import type http from 'node:http'
 import { Server } from 'socket.io'
-import jwt from 'jsonwebtoken'
-import { env } from '../config/env'
 import { isAllowedWebOrigin } from '../config/cors'
+import { verifySessionToken, type AuthPayload } from '../middleware/auth'
 import { assertRunAccess } from '../middleware/runAccess'
 import { getLatestRunFrame } from './eventBridge'
 import {
@@ -10,8 +11,10 @@ import {
   getPendingCredentialPrompt,
   getPendingOtpPrompt,
 } from '../queues/producers'
-import type { AuthPayload } from '../middleware/auth'
 
+// --- Socket Initialization ---
+
+// Initializes the authenticated Socket.IO server on the given HTTP server.
 export function initSocket(server: http.Server) {
   const io = new Server(server, {
     cors: {
@@ -20,12 +23,12 @@ export function initSocket(server: http.Server) {
     },
   })
 
-  io.use((socket, next) => {
-    const token = socket.handshake.auth?.token as string | undefined
+  io.use(async (socket, next) => {
+    const token =
+      typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token.trim() : ''
     if (!token) return next(new Error('Unauthorized'))
     try {
-      const payload = jwt.verify(token, env.JWT_SECRET) as AuthPayload
-      socket.data.user = payload
+      socket.data.user = await verifySessionToken(token)
       next()
     } catch {
       next(new Error('Unauthorized'))

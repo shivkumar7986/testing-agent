@@ -1,22 +1,51 @@
 'use client'
 
+// Theme-aware form-validation summarizer and 4-column validation audit table.
+// Main entry points: ValidationCoverageCard, summarizeValidationCoverage, isValidationCheckLog.
 import React, { useState } from 'react'
-import { ChevronDown, ChevronRight } from 'lucide-react'
-import { Card } from '@/components/ui/card'
-import { StatusBadge, type StatusValue } from '@/components/domain/StatusBadge'
+import { Camera, ChevronDown, ChevronRight } from 'lucide-react'
+import { getApiBaseUrl } from '@/lib/apiBase'
 import type { StepLog } from '@/mocks/data/runs.mock'
+import { cn } from '@/lib/utils'
 
-export function isValidationCheckLog(log: StepLog): boolean {
-  const resp = (log as any)?.responseSummary
-  if ((log as any)?.requestSummary) return false
-  const actionStr = log.action || (log as any)?.checkPerformed || ''
-  if (/^(step_\d+):/i.test(actionStr)) return false
-  return Boolean(
-    resp?.inputName ||
-      resp?.testedFields ||
-      resp?.verifiedSummary ||
-      log.caseId === '00000000-0000-4000-8000-000000000002'
-  )
+// --- Types & Constants ---
+
+export interface ValidationRuleRow {
+  key: string
+  rawRuleName: string
+  ruleName: string
+  status: 'passed' | 'failed'
+  fields: string[]
+  errors: string[]
+  summaries: string[]
+  screenshotUrl: string | null
+  screenshotLogId: string | null
+}
+
+export interface ValidationFormGroup {
+  key: string
+  formName: string
+  pageName: string
+  requiredFields: string[]
+  rows: ValidationRuleRow[]
+  passedCount: number
+  failedCount: number
+}
+
+export interface ValidationCoverageSummary {
+  totalChecks: number
+  totalPassed: number
+  totalFailed: number
+  groups: ValidationFormGroup[]
+}
+
+interface ValidationCoverageCardProps {
+  logs: StepLog[]
+  fallbackPath?: string
+  websiteName?: string
+  defaultOpen?: boolean
+  standalone?: boolean
+  onOpenScreenshot?: (logId: string) => void
 }
 
 const FRIENDLY_RULE_TITLES: Record<string, string> = {
@@ -30,6 +59,43 @@ const FRIENDLY_RULE_TITLES: Record<string, string> = {
   'Password input masking': 'Password masking',
   'File upload type restriction check': 'File type restrictions',
   'Invalid credentials rejected': 'Invalid credentials blocked',
+}
+
+// --- Helpers ---
+
+// Identifies form-validation suite step logs so they stay separated from autonomous actions.
+export function isValidationCheckLog(log: StepLog): boolean {
+  const resp = (log as any)?.responseSummary
+  if ((log as any)?.requestSummary) return false
+  const actionStr = log.action || (log as any)?.checkPerformed || ''
+  if (/^(step_\d+):/i.test(actionStr)) return false
+  return Boolean(
+    resp?.inputName ||
+      resp?.testedFields ||
+      resp?.verifiedSummary ||
+      log.caseId === '00000000-0000-4000-8000-000000000002'
+  )
+}
+
+// Resolves a validation step screenshot path using the shared API base URL (avoids circular imports).
+function resolveValidationScreenshotUrl(log: StepLog): string | null {
+  const rawShot = (log as any)?.responseSummary?.screenshot
+  if (typeof rawShot !== 'string' || !rawShot) return null
+  if (
+    rawShot.startsWith('http://') ||
+    rawShot.startsWith('https://') ||
+    rawShot.startsWith('data:')
+  ) {
+    return rawShot
+  }
+  const apiBase = getApiBaseUrl().replace(/\/+$/, '')
+  if (rawShot.startsWith('/api/v1/screenshots/')) {
+    return `${apiBase}${rawShot.replace(/^\/api\/v1/, '')}`
+  }
+  const parts = rawShot.replace(/\\/g, '/').split('/').filter(Boolean)
+  if (parts.length === 0) return null
+  const shotRel = parts.length >= 2 ? parts.slice(-2).join('/') : parts[0]
+  return `${apiBase}/screenshots/${shotRel.split('/').map(encodeURIComponent).join('/')}`
 }
 
 function toFriendlyRuleTitle(rawRuleName: string): string {
@@ -134,33 +200,7 @@ function resolvePageAndForm(
   return { pageName, formName }
 }
 
-export interface ValidationRuleRow {
-  key: string
-  rawRuleName: string
-  ruleName: string
-  status: 'passed' | 'failed'
-  fields: string[]
-  errors: string[]
-  summaries: string[]
-}
-
-export interface ValidationFormGroup {
-  key: string
-  formName: string
-  pageName: string
-  requiredFields: string[]
-  rows: ValidationRuleRow[]
-  passedCount: number
-  failedCount: number
-}
-
-export interface ValidationCoverageSummary {
-  totalChecks: number
-  totalPassed: number
-  totalFailed: number
-  groups: ValidationFormGroup[]
-}
-
+// Aggregates raw form-validation step logs into per-form coverage groups with optional screenshots.
 export function summarizeValidationCoverage(
   logs: StepLog[],
   fallbackPath = '/',
@@ -202,6 +242,7 @@ export function summarizeValidationCoverage(
     const ruleName = toFriendlyRuleTitle(rawRuleName)
     const inputs = extractLegacyInputNames(v)
     const status: 'passed' | 'failed' = v.status === 'failed' ? 'failed' : 'passed'
+    const shotUrl = resolveValidationScreenshotUrl(v)
 
     let row = group.rows.find((r) => r.rawRuleName === rawRuleName)
     if (!row) {
@@ -213,10 +254,16 @@ export function summarizeValidationCoverage(
         fields: [],
         errors: [],
         summaries: [],
+        screenshotUrl: shotUrl,
+        screenshotLogId: shotUrl ? v.id : null,
       }
       group.rows.push(row)
-    } else if (status === 'failed') {
-      row.status = 'failed'
+    } else {
+      if (status === 'failed') row.status = 'failed'
+      if (!row.screenshotUrl && shotUrl) {
+        row.screenshotUrl = shotUrl
+        row.screenshotLogId = v.id
+      }
     }
 
     for (const inp of inputs) {
@@ -255,20 +302,16 @@ export function summarizeValidationCoverage(
   return { totalChecks, totalPassed, totalFailed, groups }
 }
 
-interface ValidationCoverageCardProps {
-  logs: StepLog[]
-  fallbackPath?: string
-  websiteName?: string
-  defaultOpen?: boolean
-  standalone?: boolean
-}
+// --- Component ---
 
+// Renders the minimalist theme-aware 4-column form validation table inside a single surface card.
 export function ValidationCoverageCard({
   logs,
   fallbackPath = '/',
   websiteName,
   defaultOpen = false,
   standalone = false,
+  onOpenScreenshot,
 }: ValidationCoverageCardProps) {
   const [open, setOpen] = useState(defaultOpen || standalone)
   const { totalChecks, totalPassed, totalFailed, groups } = summarizeValidationCoverage(
@@ -276,145 +319,171 @@ export function ValidationCoverageCard({
     fallbackPath,
     websiteName
   )
+
   if (totalChecks === 0) return null
 
   const headlineContext =
     groups.length === 1
-      ? `${groups[0].formName} · Page: ${groups[0].pageName}`
+      ? `${groups[0].formName} · ${groups[0].pageName}`
       : `${groups.length} forms audited`
-
   const isExpanded = standalone || open
 
   const groupsBody = (
-    <div className={standalone ? 'divide-y divide-[var(--border)]' : 'border-t border-[var(--border)] divide-y divide-[var(--border)]'}>
+    <div
+      className={cn(
+        'divide-y divide-[var(--border)]',
+        !standalone && 'border-t border-[var(--border)]'
+      )}
+    >
       {groups.map((g) => {
         const groupTotal = g.rows.length || 1
         const passPct = Math.round((g.passedCount / groupTotal) * 100)
         const failPct = 100 - passPct
 
         return (
-          <div key={g.key} className="divide-y divide-[var(--border)]">
-            {/* Compact Per-Form Group Header */}
-            <div className="px-4 py-3 bg-[var(--surface-elevated)]/40 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                  <span>
-                    <span className="text-[var(--text-muted)]">Form: </span>
-                    <b className="text-[var(--text)]">{g.formName}</b>
-                  </span>
-                  <span>
-                    <span className="text-[var(--text-muted)]">Page: </span>
-                    <b className="text-[var(--text)]">{g.pageName}</b>
-                  </span>
+          <div key={g.key}>
+            {/* Form header + 3px progress bar + quiet required fields line */}
+            <div className="px-5 py-4 space-y-2.5 bg-[var(--surface)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13.5px]">
+                  <h3 className="font-semibold text-[var(--text)]">{g.formName}</h3>
+                  <span className="text-[var(--text-muted)]/60">·</span>
+                  <span className="text-[12.5px] text-[var(--text-muted)]">{g.pageName}</span>
                 </div>
-                <div className="flex items-center gap-2 text-[11.5px] mono-data">
-                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                    {g.passedCount}/{g.rows.length} passed
+
+                <div className="flex items-center gap-1.5 font-mono text-[12px] tabular-nums">
+                  <span className="text-[var(--text)] font-medium">{g.passedCount} passed</span>
+                  <span className="text-[var(--text-muted)]/60">·</span>
+                  <span
+                    className={cn(
+                      g.failedCount > 0
+                        ? 'text-rose-700 dark:text-rose-400 font-medium'
+                        : 'text-[var(--text-muted)]'
+                    )}
+                  >
+                    {g.failedCount} failed
                   </span>
-                  {g.failedCount > 0 && (
-                    <span className="text-rose-600 dark:text-rose-400 font-medium">
-                      · {g.failedCount} failed
-                    </span>
-                  )}
                 </div>
               </div>
 
-              {/* Slim Progress Bar */}
-              <div className="h-1.5 w-full rounded-full overflow-hidden bg-[var(--border)] flex">
+              <div className="h-[3px] w-full rounded-full overflow-hidden bg-[var(--track-bg)] flex">
                 {g.passedCount > 0 && (
                   <div
-                    className="h-full bg-emerald-500/80 transition-all"
+                    className="h-full bg-emerald-500 transition-all"
                     style={{ width: `${passPct}%` }}
                   />
                 )}
                 {g.failedCount > 0 && (
                   <div
-                    className="h-full bg-rose-500/80 transition-all"
+                    className="h-full bg-rose-500 transition-all"
                     style={{ width: `${failPct}%` }}
                   />
                 )}
               </div>
 
               {g.requiredFields.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                  <span className="font-medium text-[var(--text-muted)] mr-1">
-                    Required fields ({g.requiredFields.length}):
-                  </span>
-                  {g.requiredFields.map((rf) => (
-                    <span
-                      key={rf}
-                      className="px-2 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--text)]"
-                    >
-                      {rf}
-                    </span>
-                  ))}
-                </div>
+                <p className="text-[12px] text-[var(--text-muted)] leading-relaxed">
+                  <span className="font-medium text-[var(--text)]">Required fields: </span>
+                  {g.requiredFields.join(', ')}
+                </p>
               )}
             </div>
 
-            {/* Clean 3-Column Table Header */}
-            <div className="hidden md:grid grid-cols-12 gap-3 px-4 py-2 bg-[var(--surface-elevated)]/20 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              <div className="col-span-4">Validation Check</div>
-              <div className="col-span-4">Fields Tested</div>
-              <div className="col-span-4">Result</div>
-            </div>
+            {/* 4-column table: Validation Check, Fields Tested, Result, Evidence */}
+            <div className="overflow-x-auto border-t border-[var(--border)]">
+              <table className="w-full min-w-[680px] text-left border-collapse">
+                <thead>
+                  <tr className="!h-auto !bg-[var(--surface-elevated)]/60 border-b border-[var(--border)] text-[11px] uppercase tracking-wider">
+                    <th className="!h-auto !py-2.5 px-5 w-[24%] !font-medium !text-[var(--text-muted)]">
+                      Validation Check
+                    </th>
+                    <th className="!h-auto !py-2.5 px-4 w-[28%] !font-medium !text-[var(--text-muted)]">
+                      Fields Tested
+                    </th>
+                    <th className="!h-auto !py-2.5 px-4 w-[36%] !font-medium !text-[var(--text-muted)]">
+                      Result
+                    </th>
+                    <th className="!h-auto !py-2.5 px-5 w-[12%] text-right !font-medium !text-[var(--text-muted)]">
+                      Evidence
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border)]/70 text-[13px]">
+                  {g.rows.map((r) => {
+                    const isSemanticCheck =
+                      r.rawRuleName === 'Semantic form controls & accessibility'
+                    const fieldsText = isSemanticCheck
+                      ? formatAccessibilityInventory(r.fields, r.status)
+                      : r.fields.join(', ')
+                    const resultSummary =
+                      r.status === 'failed'
+                        ? r.errors.join(' · ') || 'Validation did not block invalid input'
+                        : isSemanticCheck
+                          ? 'All controls properly labeled'
+                          : r.summaries[0] || 'Blocked invalid input cleanly'
 
-            {/* Rows (Failed First) */}
-            {g.rows.map((r) => {
-              const isSemanticCheck = r.rawRuleName === 'Semantic form controls & accessibility'
-              const resultText =
-                r.status === 'failed'
-                  ? r.errors.join(' · ') || 'Validation did not block invalid input'
-                  : isSemanticCheck
-                  ? 'All controls properly labeled'
-                  : r.summaries[0] || 'Blocked invalid input cleanly'
-
-              return (
-                <div
-                  key={r.key}
-                  className="px-4 py-3 grid grid-cols-1 md:grid-cols-12 gap-2 md:gap-3 items-start text-[12.5px]"
-                >
-                  {/* Col 1: Validation Check */}
-                  <div className="md:col-span-4 flex items-center gap-2.5 min-w-0">
-                    <StatusBadge status={r.status as StatusValue} />
-                    <span className="font-medium text-[var(--text)]">{r.ruleName}</span>
-                  </div>
-
-                  {/* Col 2: Fields Tested */}
-                  <div className="md:col-span-4 min-w-0">
-                    {isSemanticCheck ? (
-                      <span className="text-[12px] text-[var(--text)]">
-                        {formatAccessibilityInventory(r.fields, r.status)}
-                      </span>
-                    ) : (
-                      <div className="flex flex-wrap gap-1.5">
-                        {r.fields.map((fld) => (
-                          <span
-                            key={fld}
-                            className="inline-flex items-center px-2 py-0.5 rounded text-[11.5px] bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--text)]"
+                    return (
+                      <tr
+                        key={r.key}
+                        className="align-top hover:bg-[var(--hover-row)] transition-colors"
+                      >
+                        <td className="py-3.5 px-5 font-medium text-[var(--text)] leading-snug">
+                          {r.ruleName}
+                        </td>
+                        <td className="py-3.5 px-4 text-[12.5px] text-[var(--text-muted)] leading-relaxed">
+                          {fieldsText}
+                        </td>
+                        <td className="py-3.5 px-4 space-y-1">
+                          <div className="inline-flex items-center gap-1.5 text-[12px] font-medium">
+                            <span
+                              className={cn(
+                                'h-1.5 w-1.5 rounded-full shrink-0',
+                                r.status === 'failed'
+                                  ? 'bg-rose-600 dark:bg-rose-500'
+                                  : 'bg-emerald-500'
+                              )}
+                            />
+                            <span
+                              className={
+                                r.status === 'failed'
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : 'text-[var(--text)]'
+                              }
+                            >
+                              {r.status === 'failed' ? 'Failed' : 'Passed'}
+                            </span>
+                          </div>
+                          <p
+                            className={cn(
+                              'text-[12px] leading-relaxed break-words',
+                              r.status === 'failed'
+                                ? 'text-rose-700 dark:text-rose-400'
+                                : 'text-[var(--text-muted)]'
+                            )}
                           >
-                            {fld}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Col 3: Result */}
-                  <div className="md:col-span-4 min-w-0">
-                    {r.status === 'failed' ? (
-                      <p className="text-[12px] leading-5 text-rose-600 dark:text-rose-400">
-                        {resultText}
-                      </p>
-                    ) : (
-                      <p className="text-[12px] leading-5 text-[var(--text-muted)]">
-                        {resultText}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
+                            {resultSummary}
+                          </p>
+                        </td>
+                        <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                          {r.screenshotUrl && r.screenshotLogId && onOpenScreenshot ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenScreenshot(r.screenshotLogId!)}
+                              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text)] hover:text-[var(--primary)] underline-offset-2 hover:underline cursor-pointer no-print"
+                            >
+                              <Camera className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                              <span>View capture</span>
+                            </button>
+                          ) : (
+                            <span className="font-mono text-[12px] text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )
       })}
@@ -422,39 +491,44 @@ export function ValidationCoverageCard({
   )
 
   if (standalone) {
-    return <Card className="overflow-hidden">{groupsBody}</Card>
+    return (
+      <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+        {groupsBody}
+      </section>
+    )
   }
 
   return (
-    <Card className="overflow-hidden">
+    <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen((prev) => !prev)}
         aria-expanded={open}
-        className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
+        className="w-full px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--hover-row)] transition-colors cursor-pointer"
       >
-        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 text-[13px]">
           {open ? (
             <ChevronDown className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
           ) : (
             <ChevronRight className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
           )}
-          <span className="text-[13.5px] font-semibold text-[var(--text)]">
-            Validation coverage
-          </span>
-          <span className="text-[12px] mono-data text-[var(--text-muted)]">
-            ({totalPassed}/{totalChecks} passed{totalFailed > 0 ? ` · ${totalFailed} failed` : ''})
+          <span className="font-semibold text-[var(--text)]">Form Validation</span>
+          <span className="font-mono text-[12px] tabular-nums text-[var(--text-muted)]">
+            {totalPassed}/{totalChecks} passed
+            {totalFailed > 0 && (
+              <span className="text-rose-700 dark:text-rose-400"> · {totalFailed} failed</span>
+            )}
           </span>
           <span className="text-[12px] text-[var(--text-muted)] truncate">
-            — {headlineContext}
+            · {headlineContext}
           </span>
         </div>
-        <span className="text-[12px] font-medium text-[var(--primary)] shrink-0">
+        <span className="text-[12px] font-medium text-[var(--text)] shrink-0">
           {open ? 'Hide' : 'Show'}
         </span>
       </button>
 
       {isExpanded && groupsBody}
-    </Card>
+    </section>
   )
 }
