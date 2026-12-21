@@ -94,11 +94,14 @@ function buildSemanticDiff(pre: Observation, post: Observation): string {
   return parts.join('; ')
 }
 
-/** Returns the first newly captured danger-toned feedback event, ignoring vanished async-progress flashes. */
-function findNewDangerFeedback(ctx?: VerifyContext): CapturedFeedbackEvent | undefined {
+/** Returns the first newly captured danger-toned feedback event, ignoring vanished async-progress flashes and optional predicates. */
+function findNewDangerFeedback(
+  ctx?: VerifyContext,
+  shouldIgnore?: (ev: CapturedFeedbackEvent) => boolean
+): CapturedFeedbackEvent | undefined {
   // Defense-in-depth: never reject a step on transient loading/checking flashes that vanished before settle
   const events = (ctx?.capturedFeedback ?? []).filter(
-    (ev) => ev.persisted || !isTransientProgressText(ev.text)
+    (ev) => (ev.persisted || !isTransientProgressText(ev.text)) && !shouldIgnore?.(ev)
   )
   return (
     events.find(
@@ -109,6 +112,8 @@ function findNewDangerFeedback(ctx?: VerifyContext): CapturedFeedbackEvent | und
   )
 }
 
+const CONFIRMATION_TEXT_RE =
+  /\b(thanks?\s+for|thank\s+you|has\s+been\s+sent|submitted\s+successfully|successfully\s+submitted|message\s+(?:has\s+been\s+)?sent|request\s+received|we(?:'ve|\s+have)\s+received)\b/i
 const INLINE_FIELD_HINT_RE =
   /\b(only\s+(?:numeric|digits?|numbers?)|(?:numeric|digits?|numbers?)\s+only|invalid\s+(?:e-?mail|phone|mobile|url|format|number)|(?:please\s+)?enter\s+(?:a\s+)?valid|must\s+be\s+(?:numeric|\d+\s+digits?|at\s+least)|required\s+field|field\s+is\s+required)\b/i
 const NUMERIC_HINT_RE =
@@ -118,6 +123,49 @@ const URL_HINT_RE = /\b(invalid\s+url|valid\s+url)\b/i
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const SERVER_OR_AUTH_DANGER_RE =
   /\b(something\s+went\s+wrong|internal\s+server|server\s+error|failed\s+to|could\s+not|unable\s+to|denied|forbidden|unauthoriz|already\s+(?:exists|registered|taken)|incorrect|wrong\s+password|invalid\s+credentials?|account\s+not\s+verified|blocked|suspended|expired|error\s+occurred)\b/i
+
+/** Returns true when captured feedback contains a success-toned or explicit confirmation/thank-you event. */
+function hasPositiveConfirmationEvent(capturedFeedback: CapturedFeedbackEvent[]): boolean {
+  return capturedFeedback.some((ev) => {
+    if (ev.tone === 'danger' || ev.tone === 'warning') return false
+    if (ev.tone === 'success' || ev.kind === 'confirmation') return true
+    return CONFIRMATION_TEXT_RE.test(ev.text) && !ERROR_FEEDBACK_RE.test(ev.text)
+  })
+}
+
+/** Returns true when any filled value in the step already satisfies the format constraint described by `text`. */
+function filledValueSatisfiesFormatHint(text: string, filledValues: string[]): boolean {
+  if (NUMERIC_HINT_RE.test(text)) {
+    const digitLenMatch = text.match(/\b(\d+)\s+digits?\b/i)
+    const requiredLen = digitLenMatch ? Number(digitLenMatch[1]) : 0
+    return filledValues.some((v) => {
+      const cleaned = v.replace(/[\s\-()+]/g, '')
+      return /^\d+$/.test(cleaned) && (requiredLen === 0 || cleaned.length === requiredLen)
+    })
+  }
+  if (EMAIL_HINT_RE.test(text)) {
+    return filledValues.some((v) => SIMPLE_EMAIL_RE.test(v))
+  }
+  if (URL_HINT_RE.test(text)) {
+    return filledValues.some((v) => /^https?:\/\/\S+\.\S+/i.test(v))
+  }
+  return false
+}
+
+/** Returns true when a transient danger event in a fill+submit batch is overridden by confirmation or a satisfied format fill. */
+function isBenignTransientDangerOnSubmit(
+  ev: CapturedFeedbackEvent,
+  ctx: VerifyContext | undefined,
+  hasConfirmedSubmitWithPositive: boolean
+): boolean {
+  if (ev.persisted) return false
+  if (hasConfirmedSubmitWithPositive) return true
+  if (SERVER_OR_AUTH_DANGER_RE.test(ev.text) || !INLINE_FIELD_HINT_RE.test(ev.text)) {
+    return false
+  }
+  const filledValues = extractFilledValuesFromSummaries(ctx)
+  return filledValues.length > 0 && filledValueSatisfiesFormatHint(ev.text, filledValues)
+}
 
 // Extracts filled input values recorded in step action summaries.
 function extractFilledValuesFromSummaries(ctx?: VerifyContext): string[] {
@@ -155,26 +203,7 @@ function isBenignFillFieldHint(
   // Ignore transient floating format tooltips that vanished before settle
   if (!ev.persisted && (!normEv || !postTextNorm.includes(normEv))) return true
 
-  const filledValues = extractFilledValuesFromSummaries(ctx)
-  if (NUMERIC_HINT_RE.test(ev.text)) {
-    const digitLenMatch = ev.text.match(/\b(\d+)\s+digits?\b/i)
-    const requiredLen = digitLenMatch ? Number(digitLenMatch[1]) : 0
-    if (
-      filledValues.some((v) => {
-        const cleaned = v.replace(/[\s\-()+]/g, '')
-        return /^\d+$/.test(cleaned) && (requiredLen === 0 || cleaned.length === requiredLen)
-      })
-    ) {
-      return true
-    }
-  }
-  if (EMAIL_HINT_RE.test(ev.text) && filledValues.some((v) => SIMPLE_EMAIL_RE.test(v))) {
-    return true
-  }
-  if (URL_HINT_RE.test(ev.text) && filledValues.some((v) => /^https?:\/\/\S+\.\S+/i.test(v))) {
-    return true
-  }
-  return false
+  return filledValueSatisfiesFormatHint(ev.text, extractFilledValuesFromSummaries(ctx))
 }
 
 /** Returns true when danger feedback matches pre-action static text/hints or a stale pre-redirect hint after a 2xx submit. */
@@ -634,20 +663,20 @@ export async function verifyExpectation(
     const modalClosedWithPositive = modalClosed && newSuccesses.length > 0
 
     const isRegSignupSubmit = isRegistrationSignupSubmit(pre, label)
-    // Only exempt ACCOUNT_UNVERIFIED_RE danger feedback when this step itself is a registration/signup submit
-    const isExemptRegUnverifiedDanger = Boolean(
-      dangerFeedback &&
-        isRegSignupSubmit &&
-        ACCOUNT_UNVERIFIED_RE.test(dangerFeedback.text)
-    )
     const hasConfirmed2xx =
       sameOriginMutatingSuccess.length > 0 || confirmed2xxMutatingReqs.length > 0
-    const isStaleDanger = Boolean(
-      dangerFeedback &&
-        isStaleOrPreNavDangerFeedback(dangerFeedback, pre, post, hasConfirmed2xx)
+    const formHiddenOrNavigated = post.forms.length < pre.forms.length || routeChangedCleanly
+    const hasConfirmedSubmitWithPositive =
+      (hasPositiveConfirmationEvent(capturedFeedback) || newSuccesses.length > 0) &&
+      (hasConfirmed2xx || formHiddenOrNavigated)
+    // Filter out exempt reg-unverified, stale pre-nav, and transient fill-time hints while preserving persistent danger errors
+    const blockingDangerFeedback = findNewDangerFeedback(
+      ctx,
+      (ev) =>
+        (isRegSignupSubmit && ACCOUNT_UNVERIFIED_RE.test(ev.text)) ||
+        isStaleOrPreNavDangerFeedback(ev, pre, post, hasConfirmed2xx) ||
+        isBenignTransientDangerOnSubmit(ev, ctx, hasConfirmedSubmitWithPositive)
     )
-    const blockingDangerFeedback =
-      isExemptRegUnverifiedDanger || isStaleDanger ? undefined : dangerFeedback
     const hasNonUnverifiedNewError = newErrors.some((err) => !ACCOUNT_UNVERIFIED_RE.test(err))
 
     if (
@@ -1081,15 +1110,29 @@ export async function verifyExpectation(
     !ctx?.actionSummaries?.some((s) =>
       /\b(?:Clicked|Click|Pressed\s+"Enter"|Submitted)\b/i.test(s)
     )
-  const isIgnoredFillHint = Boolean(
-    isFillOnlyStep && dangerFeedback && isBenignFillFieldHint(dangerFeedback, pre, post, ctx)
-  )
 
   // Block optimistic non-submission passes (POST 200, url_changes, dialog_closes, state_toggles) on danger feedback
-  if (!ctx?.isSubmission && dangerFeedback && !isIgnoredFillHint && expect.kind !== 'validation_error') {
+  if (!ctx?.isSubmission && dangerFeedback && expect.kind !== 'validation_error') {
     const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
     const hasMutatingReq = (ctx?.windowRequests ?? []).some(
       (r) => r.sameOrigin && mutatingMethods.has(r.method.toUpperCase())
+    )
+    const hasConfirmed2xxReq = (ctx?.windowRequests ?? []).some(
+      (r) =>
+        r.sameOrigin &&
+        mutatingMethods.has(r.method.toUpperCase()) &&
+        r.status !== null &&
+        r.status >= 200 &&
+        r.status < 400
+    )
+    const hasConfirmedPositive =
+      (hasPositiveConfirmationEvent(capturedFeedback) || newSuccesses.length > 0) &&
+      (hasConfirmed2xxReq || post.forms.length < pre.forms.length || routeChangedCleanly)
+    const nonSubBlockingDanger = findNewDangerFeedback(
+      ctx,
+      (ev) =>
+        (isFillOnlyStep && isBenignFillFieldHint(ev, pre, post, ctx)) ||
+        isBenignTransientDangerOnSubmit(ev, ctx, hasConfirmedPositive)
     )
     const triggeredInteractiveAction = Boolean(
       ctx?.actionSummaries?.some((s) =>
@@ -1097,13 +1140,14 @@ export async function verifyExpectation(
       )
     )
     if (
+      nonSubBlockingDanger &&
       !backEditNavClick &&
       (hasMutatingReq ||
         (triggeredInteractiveAction && !routeChangedCleanly) ||
         (expect.kind === 'url_changes' && !routeChangedCleanly))
     ) {
       return buildDangerFeedbackOutcome(
-        dangerFeedback,
+        nonSubBlockingDanger,
         diffSummary,
         findings,
         newSuccesses.length > 0

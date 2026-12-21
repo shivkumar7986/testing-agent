@@ -102,6 +102,31 @@ function looksLikeErrorPage(obs: Observation): boolean {
   )
 }
 
+/** Returns true when the step executed only scroll action(s) with no clicks, fills, or submissions. */
+function isScrollOnlyStep(ctx?: VerifyContext): boolean {
+  if (!ctx || ctx.isSubmission) return false
+  if (ctx.actionType === 'scroll') return true
+  const summaries = (ctx.actionSummaries ?? []).filter((s) => s.trim().length > 0)
+  if (summaries.length === 0) return false
+  return summaries.every((s) => /^\s*scroll(?:ed|ing)?\b/i.test(s))
+}
+
+/** Returns true when a scroll-only step moved the viewport or completed without hitting a dead end. */
+function didScrollMoveViewport(pre: Observation, post: Observation, ctx?: VerifyContext): boolean {
+  if (pre.scroll && post.scroll && post.scroll.scrollY !== pre.scroll.scrollY) {
+    return true
+  }
+  if (ctx?.blockedReasons && ctx.blockedReasons.length > 0) return false
+  const stuckAtBottom = Boolean(
+    pre.scroll &&
+      post.scroll &&
+      pre.scroll.scrollY === post.scroll.scrollY &&
+      pre.scroll.atBottom &&
+      post.scroll.atBottom
+  )
+  return !stuckAtBottom && (ctx?.executedActionsCount ?? 1) > 0
+}
+
 // --- Expectation Evaluation ---
 
 /** Evaluates `expect.kind` against `pre`/`post` observations and applies non-submission retry and in-place fallbacks. */
@@ -431,14 +456,20 @@ export async function evaluateExpectation(
       const urlChangedToNewView =
         (post.pathname !== pre.pathname || post.url !== pre.url) && !looksLikeErrorPage(post)
       const newErr = formattedNewError || newErrors[0] || null
+      const scrollViewportMoved = isScrollOnlyStep(ctx) && didScrollMoveViewport(pre, post, ctx)
 
       // Strict before/after diff: reject text that was already present with no new occurrence or route change
       if (preVisibleCount > 0 && !revealedPwdAfterForgotLink) {
         if (effectivePostVisibleCount <= preVisibleCount && !urlChangedToNewView) {
-          met = false
-          detail = newErr
-            ? `Website error: "${newErr}"`
-            : `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${preVisibleCount} -> ${effectivePostVisibleCount})`
+          if (scrollViewportMoved && effectivePostVisibleCount > 0 && !newErr) {
+            met = true
+            detail = `Scrolled viewport; "${expect.text}" is present on page`
+          } else {
+            met = false
+            detail = newErr
+              ? `Website error: "${newErr}"`
+              : `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${preVisibleCount} -> ${effectivePostVisibleCount})`
+          }
         } else if (effectivePostVisibleCount > 0 && !newErr) {
           met = true
           detail = urlChangedToNewView
@@ -453,10 +484,15 @@ export async function evaluateExpectation(
         detail = `Visible text "${expect.text}" confirmed`
       } else if (postFieldCount > 0) {
         if (preFieldCount > 0 && postFieldCount <= preFieldCount && !urlChangedToNewView) {
-          met = false
-          detail = newErr
-            ? `Website error: "${newErr}"`
-            : `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${preFieldCount} -> ${postFieldCount})`
+          if (scrollViewportMoved && !newErr) {
+            met = true
+            detail = `Scrolled viewport; "${expect.text}" is present on page`
+          } else {
+            met = false
+            detail = newErr
+              ? `Website error: "${newErr}"`
+              : `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${preFieldCount} -> ${postFieldCount})`
+          }
         } else {
           met = true
           detail = `Visible text "${expect.text}" confirmed`
@@ -793,10 +829,20 @@ export async function evaluateExpectation(
         const unchangedField =
           liveBodyCount === 0 && preFieldCount > 0 && liveFieldCount <= preFieldCount && sameRoute
         if (!(preHasForgotPwdOnly && postHasPwdInput) && (unchangedVisible || unchangedField)) {
-          met = false
-          const prevC = unchangedVisible ? preVisibleCount : preFieldCount
           const nextC = unchangedVisible ? liveBodyCount : liveFieldCount
-          detail = `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${prevC} -> ${nextC})`
+          if (
+            nextC > 0 &&
+            newErrors.length === 0 &&
+            isScrollOnlyStep(ctx) &&
+            didScrollMoveViewport(pre, post, ctx)
+          ) {
+            met = true
+            detail = `Scrolled viewport; "${expect.text}" is present on page`
+          } else {
+            met = false
+            const prevC = unchangedVisible ? preVisibleCount : preFieldCount
+            detail = `Text "${expect.text}" was already on page before the action (occurrences unchanged: ${prevC} -> ${nextC})`
+          }
         } else {
           met = true
           detail = `Visible text "${expect.text}" confirmed after render`
