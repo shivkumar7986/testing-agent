@@ -601,6 +601,11 @@ export async function runAutonomous(
     let prevObs: Observation | null = null
     let prevTurnEndedWithFill = false
     let lastVerdict: 'met' | 'not_met' | 'unclear' | undefined
+    let lastVerifyDetail = ''
+    const goalRequiresAuthOrAccount =
+      /\b(log\s*in|login|sign\s*in|sign[\s-]*up|regist\w*|create\s+(?:an?\s+)?account|auth\w*|otp|2fa|checkout|check\s*out|place\s+(?:an?\s+)?order|apply|post\s+(?:an?\s+)?ad|my\s+account|profile|dashboard|settings)\b/i.test(
+        opts.config.goal
+      )
 
     // 3. Main step loop: Observe -> Decide -> Act -> Verify
     while (true) {
@@ -634,16 +639,41 @@ export async function runAutonomous(
         break
       }
 
-      const passiveAuth = await auth.handlePassiveObservation(activePage, obs, pendingNotes)
-      if (passiveAuth === 'cancelled') {
-        reason = 'cancelled'
-        break
+      const hasAuthRequirement = Boolean(
+        opts.autoAuth ||
+          (opts.availableCredentials && opts.availableCredentials.length > 0) ||
+          memory.scope.items.some((i) => inferItemKind(i) === 'auth') ||
+          goalRequiresAuthOrAccount
+      )
+      const isUnexpectedAuthDialogDetail =
+        /Unexpected sign-in\/auth dialog opened/i.test(lastVerifyDetail) &&
+        (obs.dialogs.length > 0 || isLoginPromptVisible(obs))
+      const isMidRunNonNavLoginOverlay = Boolean(
+        stepIndex > 0 &&
+          prevObs &&
+          obs.pathname === prevObs.pathname &&
+          obs.dialogs.length > prevObs.dialogs.length &&
+          isLoginPromptVisible(obs) &&
+          !hasAuthRequirement
+      )
+      if (isUnexpectedAuthDialogDetail || isMidRunNonNavLoginOverlay) {
+        const dismissNote =
+          'Unexpected sign-in/auth dialog opened mid-run on a non-auth step. Do NOT sign in or request credentials — dismiss the dialog (Escape or its close button) and retry with the actual search/navigation control.'
+        if (!pendingNotes.includes(dismissNote)) {
+          pendingNotes.push(dismissNote)
+        }
+      } else {
+        const passiveAuth = await auth.handlePassiveObservation(activePage, obs, pendingNotes)
+        if (passiveAuth === 'cancelled') {
+          reason = 'cancelled'
+          break
+        }
+        if (passiveAuth === 'auth_lost') {
+          reason = 'auth_lost'
+          break
+        }
+        await syncVerifiedStorageState()
       }
-      if (passiveAuth === 'auth_lost') {
-        reason = 'auth_lost'
-        break
-      }
-      await syncVerifiedStorageState()
 
       // 3b. Prepare observation & vision screenshot, then call LLM (decideStep)
       const stepStart = Date.now()
@@ -1703,24 +1733,29 @@ export async function runAutonomous(
         pendingNotes,
       })
 
-      const postAuthRes = await auth.evaluatePostAction(
-        obs,
-        post,
-        stepId,
-        verify,
-        {
-          attemptedLoginClickInTurn: turn.attemptedLoginClickInTurn,
-          attemptedOtpSubmitInTurn: turn.attemptedOtpSubmitInTurn,
-        },
-        memory,
-        pendingNotes,
-        postFeedback.errors
+      const unexpectedAuthOverlayThisStep = /Unexpected sign-in\/auth dialog opened/i.test(
+        verify.detail || ''
       )
-      if (postAuthRes === 'auth_lost') {
-        reason = 'auth_lost'
-        break
+      if (!unexpectedAuthOverlayThisStep) {
+        const postAuthRes = await auth.evaluatePostAction(
+          obs,
+          post,
+          stepId,
+          verify,
+          {
+            attemptedLoginClickInTurn: turn.attemptedLoginClickInTurn,
+            attemptedOtpSubmitInTurn: turn.attemptedOtpSubmitInTurn,
+          },
+          memory,
+          pendingNotes,
+          postFeedback.errors
+        )
+        if (postAuthRes === 'auth_lost') {
+          reason = 'auth_lost'
+          break
+        }
+        await syncVerifiedStorageState()
       }
-      await syncVerifiedStorageState()
 
       const confirmedPostRegLoginInTurn =
         (auth.isPostRegLoginVerify ||
@@ -1891,6 +1926,7 @@ export async function runAutonomous(
       }
 
       lastVerdict = verify.verdict
+      lastVerifyDetail = verify.detail
 
       // 3f. Record replay steps, emit findings/screenshot/hooks, and check completion or stall
       for (const cap of turn.stepCaptures) {

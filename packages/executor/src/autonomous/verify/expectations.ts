@@ -774,7 +774,7 @@ export async function evaluateExpectation(
         )
         .map((e) => `${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
     )
-    const revealedStructuralControls = post.elements.some(
+    const newlyRevealedControls = post.elements.filter(
       (e) =>
         (e.region === 'main' || e.region === 'modal' || e.region === 'popup') &&
         (['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role) ||
@@ -783,8 +783,9 @@ export async function evaluateExpectation(
           e.inDialog) &&
         !preFormCtrlKeys.has(`${e.region}|${e.role}|${e.widget || ''}|${e.name}`)
     )
+    const revealedStructuralControls = newlyRevealedControls.length > 0
     const preHeadSet = new Set(pre.headings.map((h) => h.trim().toLowerCase()))
-    const revealedNewHeading = post.headings.some((h) => {
+    const newlyRevealedHeadings = post.headings.filter((h) => {
       const clean = h.trim()
       return (
         clean.length >= 3 &&
@@ -792,10 +793,76 @@ export async function evaluateExpectation(
         !preHeadSet.has(clean.toLowerCase())
       )
     })
+    const revealedNewHeading = newlyRevealedHeadings.length > 0
     const openedStructOverlay =
       post.dialogs.length > pre.dialogs.length || post.forms.length > pre.forms.length
+    const openedNewOverlay =
+      post.dialogs.length > pre.dialogs.length || /\bopened\s+overlay\b/i.test(diffSummary)
 
-    if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
+    if (expect.kind === 'url_changes') {
+      const authOverlayRe =
+        /\b(sign\s*in|log\s*in|login|register|sign\s*up|create\s+account|forgot\s+password|otp|verify\s+(email|mobile|phone))\b/i
+      const preDialogTitles = new Set(pre.dialogs.map((d) => (d.title || '').trim().toLowerCase()))
+      const newDialogTitleText = post.dialogs
+        .filter((d) => !preDialogTitles.has((d.title || '').trim().toLowerCase()))
+        .map((d) => d.title || '')
+        .join(' ')
+      const newOverlayText = [
+        newDialogTitleText,
+        ...newlyRevealedHeadings,
+        ...newlyRevealedControls.map((e) => e.name || ''),
+      ]
+        .filter(Boolean)
+        .join(' ')
+      const hasNewPasswordOrOtp =
+        newlyRevealedControls.some((e) => e.widget === 'password' || e.widget === 'otp_group') ||
+        (!pre.elements.some((e) => e.inDialog && (e.widget === 'password' || e.widget === 'otp_group')) &&
+          post.elements.some((e) => e.inDialog && (e.widget === 'password' || e.widget === 'otp_group')))
+      const actionTargetText = [
+        ctx?.submitLabel || '',
+        ...(ctx?.actionSummaries ?? []),
+        expect.text || '',
+      ].join(' ')
+      const targetedAuth = authOverlayRe.test(actionTargetText)
+
+      if (
+        openedNewOverlay &&
+        (hasNewPasswordOrOtp || authOverlayRe.test(newOverlayText)) &&
+        !targetedAuth
+      ) {
+        met = false
+        detail =
+          'Unexpected sign-in/auth dialog opened instead of navigating (clicked wrong CTA — dismiss the dialog and use the actual search/navigation control)'
+      } else if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
+        const expectNeedle = (expect.text || '').trim()
+        const sameUrl = post.pathname === pre.pathname && post.url === pre.url
+        const hasNewExpectedNonInputText = (() => {
+          if (!expectNeedle) return true
+          const newHeadingHit =
+            countOccurrences(post.headings.join(' '), expectNeedle) >
+            countOccurrences(pre.headings.join(' '), expectNeedle)
+          const newBodyHit =
+            Boolean(post.bodyTextSample?.trim()) &&
+            countOccurrences(post.bodyTextSample || '', expectNeedle) >
+              countOccurrences(pre.bodyTextSample || '', expectNeedle)
+          const newTableHit =
+            countOccurrences(
+              post.tables.flatMap((t) => t.sampleRows.flat()).join(' '),
+              expectNeedle
+            ) >
+            countOccurrences(
+              pre.tables.flatMap((t) => t.sampleRows.flat()).join(' '),
+              expectNeedle
+            )
+          return newHeadingHit || newBodyHit || newTableHit
+        })()
+        // Reject overlay-only diffs when expect.text never appeared in new rendered results/headings
+        if (!(expectNeedle && sameUrl && openedNewOverlay && !hasNewExpectedNonInputText)) {
+          met = true
+          detail = `UI updated in-place (${diffSummary})`
+        }
+      }
+    } else if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
       met = true
       detail = `UI updated in-place (${diffSummary})`
     }

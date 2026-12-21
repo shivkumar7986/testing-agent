@@ -139,6 +139,68 @@ export async function observeFrameElements(
           .join(' ')
       }
 
+      const searchIconAttrRe =
+        /\b(search|magnif|find)\b|fa-search|icon-search|bi-search|lucide-search|ri-search/i
+      const searchInputHintRe =
+        /\b(search|find|query|keyword|looking\s+for|business|location|city|where|place|address|zip|pincode)\b/i
+      const inferIconOnlySearchLabel = (el: Element, iconOnly = false): string => {
+        const tag = el.tagName.toLowerCase()
+        const typeAttr = (el.getAttribute('type') || '').toLowerCase()
+        const isImgInput = tag === 'input' && typeAttr === 'image'
+        if (!['button', 'a', 'span'].includes(tag) && !isImgInput) return ''
+        if (
+          tag === 'span' &&
+          !(
+            el.getAttribute('role') === 'button' ||
+            el.hasAttribute('onclick') ||
+            el.matches('[class*="btn" i]') ||
+            window.getComputedStyle(el).cursor === 'pointer'
+          )
+        ) {
+          return ''
+        }
+
+        const iconNodes = [el, ...Array.from(el.querySelectorAll('i, svg, span, img'))]
+        for (const node of iconNodes) {
+          const attrMeta = [
+            typeof (node as HTMLElement).className === 'string'
+              ? (node as HTMLElement).className
+              : node.getAttribute('class') || '',
+            node.id || '',
+            node.getAttribute('data-icon') || '',
+            node.getAttribute('data-lucide') || '',
+            node.getAttribute('name') || '',
+            node.getAttribute('src') || '',
+            node.getAttribute('alt') || '',
+            node.getAttribute('title') || '',
+            node.getAttribute('aria-label') || '',
+          ].join(' ')
+          if (searchIconAttrRe.test(attrMeta)) return 'Search'
+        }
+        if (iconOnly) return ''
+
+        const isSubmitCtrl =
+          isImgInput || (tag === 'button' && (!typeAttr || typeAttr === 'submit'))
+        if (!isSubmitCtrl) return ''
+        const container = el.closest('form, [role="search"], .search-bar, .search-box, .input-group')
+        if (!container) return ''
+        const hasSearchOrLocationInput = Array.from(container.querySelectorAll('input')).some((inp) => {
+          const t = (inp.getAttribute('type') || 'text').toLowerCase()
+          if (['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'password'].includes(t)) {
+            return false
+          }
+          if (t === 'search') return true
+          const hint = [
+            inp.getAttribute('name') || '',
+            inp.id || '',
+            inp.getAttribute('placeholder') || '',
+            inp.getAttribute('aria-label') || '',
+          ].join(' ')
+          return searchInputHintRe.test(hint)
+        })
+        return hasSearchOrLocationInput ? 'Search' : ''
+      }
+
       const resolveImageInputLabel = (el: Element): string => {
         const inp = el as HTMLInputElement
         const ariaLabelledBy = (el.getAttribute('aria-labelledby') || '')
@@ -147,18 +209,26 @@ export async function observeFrameElements(
           .map((lid) => norm(document.getElementById(lid)?.textContent || ''))
           .filter(Boolean)
           .join(' ')
+        const explicitLabel = firstNonEmpty(
+          el.getAttribute('aria-label'),
+          ariaLabelledBy,
+          el.getAttribute('alt'),
+          el.getAttribute('title'),
+          inp.value || el.getAttribute('value')
+        )
+        if (explicitLabel) return explicitLabel
+        const inferredSearchIcon = inferIconOnlySearchLabel(el, true)
+        if (inferredSearchIcon) return inferredSearchIcon
+        const srcStem = cleanImageSrcStem(el.getAttribute('src') || '')
+        if (srcStem) return srcStem
+        const inferredSearchSubmit = inferIconOnlySearchLabel(el, false)
+        if (inferredSearchSubmit) return inferredSearchSubmit
         const rawName = el.getAttribute('name') || inp.name || ''
         const rawId = el.id || ''
         // Skip ASP.NET / WebForms mangled names so src stem or form fallback wins cleanly.
         const safeName = isMangledFrameworkAttr(rawName) ? '' : humanizeId(rawName)
         const safeId = isMangledFrameworkAttr(rawId) ? '' : humanizeId(rawId)
         return firstNonEmpty(
-          el.getAttribute('aria-label'),
-          ariaLabelledBy,
-          el.getAttribute('alt'),
-          el.getAttribute('title'),
-          inp.value || el.getAttribute('value'),
-          cleanImageSrcStem(el.getAttribute('src') || ''),
           safeName,
           safeId,
           el.closest('form') ? 'Submit' : 'Image Button'
@@ -2439,6 +2509,16 @@ export async function observeFrameElements(
           )
           name = (thumbLabel || `Gallery image ${galleryImgIdx++}`).slice(0, 80)
         } else {
+          const hasAccessibleName = Boolean(
+            firstNonEmpty(
+              el.getAttribute('aria-label'),
+              ariaLabelledByText,
+              el.getAttribute('title'),
+              el.getAttribute('alt'),
+              el.textContent
+            )
+          )
+          const inferredSearchLabel = !hasAccessibleName ? inferIconOnlySearchLabel(el) : ''
           name = firstNonEmpty(
             isFileTrigger ? fileTriggerMap.get(el) : '',
             el.getAttribute('aria-label'),
@@ -2456,6 +2536,7 @@ export async function observeFrameElements(
               : isContentEditable
                 ? ''
                 : el.textContent,
+            inferredSearchLabel,
             humanizeId(el.getAttribute('name') || inp.name || ''),
             humanizeId(idAttr),
             isContentEditable ? 'Rich Text Editor' : '',

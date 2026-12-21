@@ -135,7 +135,8 @@ Core Rules:
 27. SCREENSHOT AS VISUAL GROUND TRUTH: When a screenshot is attached, cross-check DOM text against what is visibly rendered:
    - If a "Sign In" / "Log In" button is visibly displayed in the header/top bar, the user is NOT logged in — never treat the screen as an authenticated profile or dashboard.
    - If the screen visibly shows "Edit" + "SUBMIT" buttons, a registration breadcrumb, or placeholder copy ("Lorem Ipsum"), it is a preview/review step — click the final submit CTA rather than claiming submission or profile verification passed.
-   - Use FORM_MANIFEST for below-the-fold field completeness and the screenshot for screen meaning and visual state verification.`
+   - Use FORM_MANIFEST for below-the-fold field completeness and the screenshot for screen meaning and visual state verification.
+28. SEARCH BARS & ACCIDENTAL MODALS: For search bars, submit ONLY via the Search button (magnifying glass / "Search") inside the search bar or by pressing Enter in the search input — NEVER click unrelated promotional or auth CTAs like "POST A FREE AD NOW", "Post Ad", "Sign In", or "Login". If an unexpected login/sign-in dialog opens during a public search/browsing task, dismiss it (Escape or close button) and retry with the actual search control instead of signing in.`
 
 /** Conditional prompt module appended when `[POPUP]` or `[MODAL]` overlays are open. */
 export const MODAL_MODULE_PROMPT = `
