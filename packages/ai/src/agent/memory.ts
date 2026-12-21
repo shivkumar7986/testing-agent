@@ -256,6 +256,7 @@ export class RunMemory {
   private consecutiveStalls = 0
   private consecutiveNoOpSteps = 0
   private consecutiveScrolls = 0
+  private readonly scrolledRoutes = new Set<string>()
   private forcedChanges = 0
   private readonly recentActionSigs: string[] = []
   private readonly activeCycleSigs = new Set<string>()
@@ -718,6 +719,16 @@ export class RunMemory {
     } else if (actions.length > 0) {
       this.consecutiveScrolls = 0
     }
+    if (
+      url &&
+      actions.some(
+        (a) =>
+          (a.type === 'scroll' && a.direction === 'down') ||
+          (a.type === 'press' && 'key' in a && /^end$/i.test(String(a.key ?? '')))
+      )
+    ) {
+      this.scrolledRoutes.add(normalizeStepRoute(url))
+    }
     const isNewState = !this.visitedFingerprints.has(postFingerprint)
     this.visitedFingerprints.add(preFingerprint)
     this.visitedFingerprints.add(postFingerprint)
@@ -906,6 +917,44 @@ export class RunMemory {
     }
   }
 
+  // Keeps a passed item's note aligned with verdict="met" steps rather than labels from failed/skipped attempts.
+  private alignPassedItemNote(item: ChecklistItem, proposedNote?: string): string | undefined {
+    const cleanNote = proposedNote?.trim()
+    const metOutcomes = item.evidenceStepIds
+      .filter((id) => !this.internalStepIds.has(id) && this.passedStepIds.has(id))
+      .map((id) => this.stepOutcomes.get(id))
+      .filter((o): o is NonNullable<typeof o> => Boolean(o && o.verdict === 'met' && o.detail?.trim()))
+    if (metOutcomes.length === 0) return cleanNote
+    const latestMetDetail = metOutcomes[metOutcomes.length - 1].detail.trim().slice(0, 200)
+    if (!cleanNote) return latestMetDetail
+
+    const nonMetDetails = item.evidenceStepIds
+      .filter((id) => this.failedStepIds.has(id) || this.unclearStepIds.has(id))
+      .map((id) => this.stepOutcomes.get(id)?.detail || '')
+      .filter(Boolean)
+    const metActionCorpus = this.recentSteps
+      .filter((s) => s.verdict === 'met' && item.evidenceStepIds.includes(s.stepId))
+      .flatMap((s) => s.actions)
+      .join(' ')
+      .toLowerCase()
+    const metCorpus = `${metOutcomes.map((o) => o.detail.toLowerCase()).join(' ')} ${metActionCorpus}`
+    const nonMetCorpus = nonMetDetails.join(' ').toLowerCase()
+    const proposedLabels = Array.from(cleanNote.matchAll(/["']([^"']{3,60})["']/g))
+      .map((m) => m[1].trim().toLowerCase())
+      .filter(Boolean)
+    const citesFailedOnlyLabel = proposedLabels.some(
+      (lbl) => nonMetCorpus.includes(lbl) && !metCorpus.includes(lbl)
+    )
+    const noteLooksLikeFailureOnly =
+      /\b(skipped|failed|not\s+found|could\s+not|unable\s+to|did\s+not\s+work)\b/i.test(cleanNote) &&
+      !/\b(passed|verified|confirmed|opened|submitted|navigated|updated|completed)\b/i.test(cleanNote)
+
+    if (citesFailedOnlyLabel || noteLooksLikeFailureOnly) {
+      return `Verified: ${latestMetDetail}`.slice(0, 200)
+    }
+    return cleanNote
+  }
+
   /** Applies model-proposed `itemUpdates`, rejecting unverified `'passed'` claims and recording why in `rejectionNotes`. */
   applyItemUpdates(
     updates: AgentDecision['itemUpdates'],
@@ -1065,10 +1114,29 @@ export class RunMemory {
         }
       }
 
+      if (
+        u.status === 'skipped' &&
+        (/pagination/i.test(item.title || '') || item.area === 'pagination')
+      ) {
+        const route = ctx?.currentUrl ? normalizeStepRoute(ctx.currentUrl) : ''
+        const hasScrolledDown = route
+          ? this.scrolledRoutes.has(route)
+          : this.scrolledRoutes.size > 0
+        if (!hasScrolledDown) {
+          if (item.status === 'pending') this.transition(item.id, 'in_progress')
+          rejectionNotes.push(
+            `Cannot skip ${item.id} ("${item.title}") yet — you have not scrolled down to the bottom of the current results page to check for pagination controls. Run { "type": "scroll", "direction": "down" } (or press "End") first.`
+          )
+          continue
+        }
+      }
+
       const lastEvStepId = item.evidenceStepIds[item.evidenceStepIds.length - 1]
+      const finalReason =
+        u.status === 'passed' ? this.alignPassedItemNote(item, u.note) : u.note
       const changed = this.transition(item.id, u.status, {
         stepId: u.status === 'passed' ? lastEvStepId : undefined,
-        reason: u.note,
+        reason: finalReason,
         force: u.status !== 'passed',
       })
       if (changed) accepted++

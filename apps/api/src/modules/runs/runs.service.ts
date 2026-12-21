@@ -61,26 +61,26 @@ export const runsService = {
       ...(filters.taskId ? { taskId: filters.taskId } : {}),
       ...(statusFilter ? { status: statusFilter } : {}),
       ...((filters.websiteId && filters.websiteId !== 'all') ||
-      (filters.websiteName && filters.websiteName !== 'all')
+        (filters.websiteName && filters.websiteName !== 'all')
         ? {
-            task: {
-              ...(filters.websiteId && filters.websiteId !== 'all'
-                ? { websiteId: filters.websiteId }
-                : {}),
-              ...(filters.websiteName && filters.websiteName !== 'all'
-                ? { website: { name: filters.websiteName } }
-                : {}),
-            },
-          }
+          task: {
+            ...(filters.websiteId && filters.websiteId !== 'all'
+              ? { websiteId: filters.websiteId }
+              : {}),
+            ...(filters.websiteName && filters.websiteName !== 'all'
+              ? { website: { name: filters.websiteName } }
+              : {}),
+          },
+        }
         : {}),
       ...(filters.search
         ? {
-            OR: [
-              { id: { contains: filters.search } },
-              { task: { title: { contains: filters.search } } },
-              { task: { website: { name: { contains: filters.search } } } },
-            ],
-          }
+          OR: [
+            { id: { contains: filters.search } },
+            { task: { title: { contains: filters.search } } },
+            { task: { website: { name: { contains: filters.search } } } },
+          ],
+        }
         : {}),
     }
 
@@ -250,17 +250,17 @@ export const runsService = {
     taskId: string,
     overrides:
       | {
-          goal?: string
-          startUrl?: string
-          maxSteps?: number
-          maxWallMs?: number
-          allowDestructive?: boolean
-          vision?: 'off' | 'on_demand' | 'always'
-          recordVideo?: boolean
-          viewport?: 'desktop' | 'tablet' | 'mobile'
-          formValidation?: 'auto' | 'always' | 'off'
-          routing?: ModelRoutingConfig
-        }
+        goal?: string
+        startUrl?: string
+        maxSteps?: number
+        maxWallMs?: number
+        allowDestructive?: boolean
+        vision?: 'off' | 'on_demand' | 'always'
+        recordVideo?: boolean
+        viewport?: 'desktop' | 'tablet' | 'mobile'
+        formValidation?: 'auto' | 'always' | 'off'
+        routing?: ModelRoutingConfig
+      }
       | undefined,
     idempotencyKey: string | undefined,
     actor: { sub: string; name: string; role: string },
@@ -331,8 +331,8 @@ export const runsService = {
     })
     const existingSummary =
       existingReport?.summary &&
-      typeof existingReport.summary === 'object' &&
-      !Array.isArray(existingReport.summary)
+        typeof existingReport.summary === 'object' &&
+        !Array.isArray(existingReport.summary)
         ? (existingReport.summary as Record<string, unknown>)
         : {}
     const cancelledSummary = {

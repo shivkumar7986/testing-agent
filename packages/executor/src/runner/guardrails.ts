@@ -857,6 +857,71 @@ function hasEditedFormOnCurrentPage(
   return false
 }
 
+const SEARCH_OR_FILTER_ITEM_RE = /\b(search|filter|facet|sort|category)\b/i
+const SEARCH_OR_FILTER_CLICK_RE =
+  /\b(search|filter|apply\s+filter|sort|find)\b|\(\s*\d[\d,]*\s*\)\s*$/i
+const RESET_CONTROL_LABEL_RE = /^(?:all|clear|reset|show\s+all|view\s+all)$/i
+
+// Prevents ping-ponging back to a search/filter click that already succeeded with verdict "met".
+function checkDuplicateSearchOrFilterClick(opts: {
+  action: AgentAction
+  targetEl?: Observation['elements'][number]
+  activeItem?: TestScope['items'][number]
+  memory: RunMemory
+  currentUrl: string
+}): { blocked: boolean; note: string; reason: string } | null {
+  const { action, targetEl, activeItem, memory, currentUrl } = opts
+  if (action.type !== 'click' || !targetEl) return null
+  const label = (targetEl.name || '').trim()
+  if (!label || !SEARCH_OR_FILTER_CLICK_RE.test(label)) return null
+  if (PAGINATION_LABEL_RE.test(label) || RESET_CONTROL_LABEL_RE.test(label)) return null
+
+  const labelNorm = label.toLowerCase()
+  const currentBase = currentUrl.split('#')[0]
+  const alreadyMetSameClick = memory.recentSteps.some((step) => {
+    if (step.verdict !== 'met') return false
+    if (
+      step.url &&
+      step.url.split('#')[0] !== currentBase &&
+      !RESULTS_COUNT_SUFFIX_RE.test(label)
+    ) {
+      return false
+    }
+    return step.actions.some((a) => {
+      const low = a.toLowerCase()
+      return low.includes('click') && low.includes(labelNorm)
+    })
+  })
+  if (!alreadyMetSameClick) return null
+
+  const searchFilterItemPassed = memory.scope.items.some(
+    (item) =>
+      item.status === 'passed' &&
+      (item.area === 'search_filter_sort' ||
+        ((inferItemKind(item) === 'form_submit' || inferItemKind(item) === 'navigation') &&
+          SEARCH_OR_FILTER_ITEM_RE.test(item.title || '')))
+  )
+  const activeIsSamePassed = Boolean(
+    activeItem &&
+      activeItem.status === 'passed' &&
+      (activeItem.area === 'search_filter_sort' ||
+        SEARCH_OR_FILTER_ITEM_RE.test(activeItem.title || ''))
+  )
+
+  if (searchFilterItemPassed || activeIsSamePassed) {
+    return {
+      blocked: true,
+      reason: `Skipped duplicate search/filter click "${label}" — already succeeded`,
+      note: `Skipped duplicate search/filter click "${label}" because it already succeeded (verdict: "met") and the search/filter item is already passed. Move on to the next open checklist item or call finish.`,
+    }
+  }
+  return {
+    blocked: false,
+    reason: '',
+    note: `Warning: "${label}" already succeeded (verdict: "met") in an earlier step — do not ping-pong back and forth repeating the same search/filter click.`,
+  }
+}
+
 /** Runs all pre-action safety, rewrite, reload, upload-loop, navigation-loop, and already-tried guardrails. */
 export function applyPreActionGuardrails(opts: {
   action: AgentAction
@@ -1140,6 +1205,27 @@ export function applyPreActionGuardrails(opts: {
       )
       barrierNote(actionIdx, `repeated navigation "${btnLabel}" was skipped`)
       return { blocked: true }
+    }
+  }
+
+  const dupSearchFilterCheck = checkDuplicateSearchOrFilterClick({
+    action,
+    targetEl,
+    activeItem,
+    memory,
+    currentUrl: currentObs.url,
+  })
+  if (dupSearchFilterCheck) {
+    if (dupSearchFilterCheck.blocked) {
+      const btnLabel = targetEl?.name?.trim() || targetId || 'search/filter'
+      skippedLabels.push(`${targetId || action.type} "${btnLabel}"`)
+      blockedReasons.push(dupSearchFilterCheck.reason)
+      pendingNotes.push(dupSearchFilterCheck.note)
+      barrierNote(actionIdx, `duplicate search/filter click "${btnLabel}" was skipped`)
+      return { blocked: true }
+    }
+    if (!pendingNotes.includes(dupSearchFilterCheck.note)) {
+      pendingNotes.push(dupSearchFilterCheck.note)
     }
   }
 

@@ -201,6 +201,93 @@ export async function observeFrameElements(
         return hasSearchOrLocationInput ? 'Search' : ''
       }
 
+      const floatingSupportRe =
+        /\b(feedback|contact|support|help|chat|enquir(?:y|ies)?|inquiry|callback)\b/i
+      const extractBgImageUrl = (node: Element): string => {
+        const bg = window.getComputedStyle(node).backgroundImage || ''
+        const m = bg.match(/url\(\s*['"]?([^'")]+)['"]?\s*\)/i)
+        return m?.[1] || ''
+      }
+      const isNearViewportEdge = (r: DOMRect): boolean => {
+        const vw = window.innerWidth || document.documentElement?.clientWidth || 1280
+        const vh = window.innerHeight || document.documentElement?.clientHeight || 720
+        return r.left <= 60 || r.right >= vw - 60 || r.bottom >= vh - 60
+      }
+      const hasFixedOrStickyContainer = (el: Element, includeSelf = true): boolean => {
+        let cur: Element | null = includeSelf ? el : el.parentElement
+        for (
+          let d = 0;
+          d < 4 && cur && cur !== document.body && cur !== document.documentElement;
+          d++
+        ) {
+          const pos = window.getComputedStyle(cur).position
+          if (pos === 'fixed' || pos === 'sticky') return true
+          cur = cur.parentElement
+        }
+        return false
+      }
+      // Keeps compact fixed/sticky edge tabs (e.g. vertical slide-out Feedback handles) visible
+      // even when their parent drawer extends outside the viewport.
+      const isFloatingEdgeTrigger = (el: Element): boolean => {
+        const tag = el.tagName.toLowerCase()
+        if (!['a', 'button', 'div', 'span', 'img'].includes(tag)) return false
+        const vw = window.innerWidth || document.documentElement?.clientWidth || 1280
+        const vh = window.innerHeight || document.documentElement?.clientHeight || 720
+        const r = el.getBoundingClientRect()
+        if (r.width < 8 || r.height < 8 || r.width > 260 || r.height > 260) return false
+        if (r.right <= 2 || r.left >= vw - 2 || r.bottom <= 2 || r.top >= vh - 2) return false
+        if (!isNearViewportEdge(r)) return false
+        const elStyle = window.getComputedStyle(el)
+        if (
+          elStyle.display === 'none' ||
+          elStyle.visibility === 'hidden' ||
+          elStyle.visibility === 'collapse' ||
+          parseFloat(elStyle.opacity || '1') <= 0.05 ||
+          el.getAttribute('aria-hidden') === 'true' ||
+          el.hasAttribute('hidden') ||
+          el.hasAttribute('inert')
+        ) {
+          return false
+        }
+        if (!hasFixedOrStickyContainer(el, true)) return false
+        return (
+          tag === 'a' ||
+          tag === 'button' ||
+          elStyle.cursor === 'pointer' ||
+          el.hasAttribute('onclick') ||
+          Boolean(el.querySelector('img, a'))
+        )
+      }
+      const inferFloatingEdgeTriggerLabel = (el: Element): string => {
+        const r = el.getBoundingClientRect()
+        if (!isNearViewportEdge(r) || !hasFixedOrStickyContainer(el, true)) return ''
+        const childImg = el.tagName === 'IMG' ? el : el.querySelector('img')
+        const attrHint = firstNonEmpty(
+          el.getAttribute('title'),
+          el.getAttribute('alt'),
+          childImg?.getAttribute('alt'),
+          childImg?.getAttribute('title'),
+          childImg ? cleanImageSrcStem(childImg.getAttribute('src') || '') : '',
+          cleanImageSrcStem(extractBgImageUrl(el)),
+          childImg ? cleanImageSrcStem(extractBgImageUrl(childImg)) : ''
+        )
+        if (attrHint) return attrHint
+        const metaBlob = [
+          el.id || '',
+          typeof (el as HTMLElement).className === 'string'
+            ? (el as HTMLElement).className
+            : el.getAttribute('class') || '',
+          el.parentElement?.id || '',
+          typeof (el.parentElement as HTMLElement | null)?.className === 'string'
+            ? (el.parentElement as HTMLElement).className
+            : '',
+        ].join(' ')
+        const m = metaBlob.match(floatingSupportRe)
+        if (!m?.[1]) return ''
+        const word = m[1].toLowerCase()
+        return word.charAt(0).toUpperCase() + word.slice(1)
+      }
+
       const resolveImageInputLabel = (el: Element): string => {
         const inp = el as HTMLInputElement
         const ariaLabelledBy = (el.getAttribute('aria-labelledby') || '')
@@ -261,7 +348,11 @@ export async function observeFrameElements(
         return isOffViewportRect(r, win)
       }
 
-      const isHiddenOrClippedNode = (node: Element, win: Window = window): boolean => {
+      const isHiddenOrClippedNode = (
+        node: Element,
+        win: Window = window,
+        ignoreOffViewportFixed = false
+      ): boolean => {
         if (
           node.getAttribute('aria-hidden') === 'true' ||
           node.hasAttribute('hidden') ||
@@ -285,6 +376,7 @@ export async function observeFrameElements(
         if (clipsOverflow && (r.width <= 1 || r.height <= 1)) return true
         // Collapse via CSS transform (e.g. scale(0) or scaleX(0)) even when overflow is visible.
         if (s.transform && s.transform !== 'none' && (r.width <= 1 || r.height <= 1)) return true
+        if (ignoreOffViewportFixed) return false
         return isOffViewportFixedOrSticky(s, r, win)
       }
 
@@ -312,25 +404,30 @@ export async function observeFrameElements(
         return !fixedHostScrollsY && (r.bottom <= 2 || r.top >= vh - 2)
       }
 
-      const isCollapsedAncestor = (el: Element, win: Window = window): boolean => {
+      const isCollapsedAncestor = (
+        el: Element,
+        win: Window = window,
+        ignoreOffViewportFixed = false
+      ): boolean => {
         const doc = el.ownerDocument
         const chain: Element[] = []
         let cur: Element | null = el.parentElement
         let collapsed = false
         while (cur && cur !== doc?.body && cur !== doc?.documentElement) {
-          const cached = win === window ? collapsedCache.get(cur) : undefined
+          const useCache = win === window && !ignoreOffViewportFixed
+          const cached = useCache ? collapsedCache.get(cur) : undefined
           if (cached !== undefined) {
             collapsed = cached
             break
           }
           chain.push(cur)
-          if (isHiddenOrClippedNode(cur, win)) {
+          if (isHiddenOrClippedNode(cur, win, ignoreOffViewportFixed)) {
             collapsed = true
             break
           }
           cur = cur.parentElement
         }
-        if (win === window) {
+        if (win === window && !ignoreOffViewportFixed) {
           for (const ancestor of chain) {
             collapsedCache.set(ancestor, collapsed)
           }
@@ -359,11 +456,11 @@ export async function observeFrameElements(
         }
       })()
 
-      const isDirectBoxVis = (node: Element): boolean => {
+      const isDirectBoxVis = (node: Element, allowOffViewportFixedAncestor = false): boolean => {
         if (isHiddenOrClippedNode(node)) return false
         const r = node.getBoundingClientRect()
         if (r.width <= 1 || r.height <= 1) return false
-        if (isCollapsedAncestor(node)) return false
+        if (isCollapsedAncestor(node, window, allowOffViewportFixedAncestor)) return false
         return !isOffViewportInFixedAncestor(node)
       }
 
@@ -449,7 +546,7 @@ export async function observeFrameElements(
             !isOffViewportFixedOrSticky(s, r, window) &&
             !isCollapsedAncestor(el) &&
             !isOffViewportInFixedAncestor(el)
-          if (isStyledZeroOpacitySelect || isDirectBoxVis(el)) {
+          if (isStyledZeroOpacitySelect || isDirectBoxVis(el, isFloatingEdgeTrigger(el))) {
             res = true
           } else if (resolveStyledInputProxy(el)) {
             res = true
@@ -1041,6 +1138,7 @@ export async function observeFrameElements(
             }
           }
           if (!isVis(el)) return
+          if (el.tagName === 'IMG' && (inModalContext || !isFloatingEdgeTrigger(el))) return
           const hasVisibleNestedControl = Array.from(
             el.querySelectorAll('a, button, select, textarea, input:not([type="hidden"])')
           ).some(isVis)
@@ -1074,7 +1172,10 @@ export async function observeFrameElements(
             })()
           const style = window.getComputedStyle(el)
           const isPointerControl =
-            style.cursor === 'pointer' || (el.tagName === 'A' && hasBtnClass) || isPointerLabel
+            style.cursor === 'pointer' ||
+            (el.tagName === 'A' && hasBtnClass) ||
+            isPointerLabel ||
+            isFloatingEdgeTrigger(el)
           if (isPointerControl) {
             seen.add(el)
             candidates.push({ el, fromPopup })
@@ -1090,7 +1191,9 @@ export async function observeFrameElements(
         }
 
         const pointerCandidates = Array.from(
-          root.querySelectorAll(inModalContext ? 'div, span, a, label, li, figure' : 'div, span, a, label, li')
+          root.querySelectorAll(
+            inModalContext ? 'div, span, a, label, li, figure' : 'div, span, a, label, li, img'
+          )
         )
         for (const el of pointerCandidates) {
           pushIfCandidate(el, false)
@@ -2519,6 +2622,7 @@ export async function observeFrameElements(
             )
           )
           const inferredSearchLabel = !hasAccessibleName ? inferIconOnlySearchLabel(el) : ''
+          const inferredEdgeLabel = !hasAccessibleName ? inferFloatingEdgeTriggerLabel(el) : ''
           name = firstNonEmpty(
             isFileTrigger ? fileTriggerMap.get(el) : '',
             el.getAttribute('aria-label'),
@@ -2537,6 +2641,7 @@ export async function observeFrameElements(
                 ? ''
                 : el.textContent,
             inferredSearchLabel,
+            inferredEdgeLabel,
             humanizeId(el.getAttribute('name') || inp.name || ''),
             humanizeId(idAttr),
             isContentEditable ? 'Rich Text Editor' : '',

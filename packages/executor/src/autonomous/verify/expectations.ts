@@ -245,11 +245,81 @@ export async function evaluateExpectation(
       }
 
       const expectedText = (expect.text || '').trim().toLowerCase()
+      const destMatchesExpectedText = (): boolean => {
+        if (!expectedText) return true
+        // Exclude persistent header/footer controls so global nav links never validate unrelated navigation
+        const destHaystack = [
+          postPath,
+          post.title,
+          ...post.headings,
+          ...post.elements
+            .filter(
+              (e) =>
+                e.region !== 'header' &&
+                e.region !== 'footer' &&
+                ['textbox', 'combobox', 'checkbox', 'radio', 'button', 'submit', 'file'].includes(
+                  e.role
+                )
+            )
+            .map((e) => e.name || ''),
+        ]
+          .join(' ')
+          .toLowerCase()
+        return destHaystack.includes(expectedText)
+      }
+      const inPageNavMatched = inPageNavigated && destMatchesExpectedText()
+      const inPageNavUnrelated = inPageNavigated && !inPageNavMatched
+
+      const formCtrlRoles = new Set(['textbox', 'combobox', 'checkbox', 'radio', 'file', 'submit'])
+      const ctrlSig = (e: Observation['elements'][number]) =>
+        `${e.role}:${e.widget || ''}:${(e.name || '').trim().toLowerCase()}`
+      const preCtrlCounts = new Map<string, number>()
+      for (const e of pre.elements) {
+        if (!formCtrlRoles.has(e.role)) continue
+        const k = ctrlSig(e)
+        preCtrlCounts.set(k, (preCtrlCounts.get(k) ?? 0) + 1)
+      }
+      const newFormCtrls = post.elements.filter((e) => {
+        if (!formCtrlRoles.has(e.role)) return false
+        const k = ctrlSig(e)
+        const preCount = preCtrlCounts.get(k) ?? 0
+        if (preCount > 0) {
+          preCtrlCounts.set(k, preCount - 1)
+          return false
+        }
+        return true
+      })
+      const hasNewInputCtrl = newFormCtrls.some((e) =>
+        ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
+      )
+      const hasNewSubmitOrMultiple =
+        newFormCtrls.some(
+          (e) => e.role === 'submit' || /\b(submit|send|save)\b/i.test(e.name || '')
+        ) || newFormCtrls.length >= 2
+      const preHeadingLower = new Set(pre.headings.map((h) => h.trim().toLowerCase()))
+      const slideOutTextMatched =
+        !expectedText ||
+        post.headings.some(
+          (h) => h.toLowerCase().includes(expectedText) && !preHeadingLower.has(h.trim().toLowerCase())
+        ) ||
+        newFormCtrls.some((e) => (e.name || '').toLowerCase().includes(expectedText)) ||
+        ((post.bodyTextSample || '').toLowerCase().includes(expectedText) &&
+          !(pre.bodyTextSample || '').toLowerCase().includes(expectedText))
+      const slideOutPanelOpened =
+        !openedNewOverlay &&
+        !modalViewSwitched &&
+        !authFormOpened &&
+        !inPageNavigated &&
+        hasNewInputCtrl &&
+        hasNewSubmitOrMultiple &&
+        slideOutTextMatched
+
       const inPageTextVisible =
         !openedNewOverlay &&
         !modalViewSwitched &&
         !authFormOpened &&
         !inPageNavigated &&
+        !slideOutPanelOpened &&
         Boolean(expectedText) &&
         (() => {
           const toHaystack = (o: Observation) =>
@@ -270,7 +340,8 @@ export async function evaluateExpectation(
         openedNewOverlay ||
         modalViewSwitched ||
         authFormOpened ||
-        inPageNavigated ||
+        inPageNavMatched ||
+        slideOutPanelOpened ||
         inPageTextVisible
       detail = openedNewOverlay
         ? `Overlay opened (${post.dialogs[0]?.title || 'Popup'})`
@@ -278,11 +349,15 @@ export async function evaluateExpectation(
           ? `Modal view switched (${post.dialogs[0]?.title || 'updated'})`
           : authFormOpened
             ? 'Auth/form view opened'
-            : inPageNavigated
+            : inPageNavMatched
               ? `Navigated to ${postPath} (form/view opened in page)`
-              : inPageTextVisible
-                ? `View opened in page ("${expect.text?.trim()}")`
-                : 'No dialog or popup opened'
+              : slideOutPanelOpened
+                ? 'Slide-out form/panel opened'
+                : inPageTextVisible
+                  ? `View opened in page ("${expect.text?.trim()}")`
+                  : inPageNavUnrelated
+                    ? `Navigated to unrelated page ${postPath} instead of opening "${expect.text?.trim()}"`
+                    : 'No dialog or popup opened'
       break
     }
     case 'dialog_closes':

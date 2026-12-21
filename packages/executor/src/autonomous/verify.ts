@@ -109,6 +109,57 @@ function findNewDangerFeedback(ctx?: VerifyContext): CapturedFeedbackEvent | und
   )
 }
 
+const INLINE_FIELD_HINT_RE =
+  /\b(only\s+numeric|numeric\s+only|digits?\s+only|numbers?\s+only|invalid\s+(?:email|phone|mobile|url|format|number)|please\s+enter\s+(?:a\s+)?valid|must\s+be\s+(?:numeric|\d+\s+digits?|at\s+least)|required\s+field|field\s+is\s+required)\b/i
+const SERVER_OR_AUTH_DANGER_RE =
+  /\b(something\s+went\s+wrong|internal\s+server|server\s+error|failed\s+to|could\s+not|unable\s+to|denied|forbidden|unauthoriz|already\s+(?:exists|registered|taken)|incorrect|wrong\s+password|invalid\s+credentials?|account\s+not\s+verified|blocked|suspended|expired|error\s+occurred)\b/i
+
+/** Returns true when danger feedback matches pre-action static text/hints or a stale pre-redirect hint after a 2xx submit. */
+function isStaleOrPreNavDangerFeedback(
+  ev: CapturedFeedbackEvent,
+  pre: Observation,
+  post: Observation,
+  hasConfirmed2xx: boolean
+): boolean {
+  const normEv = normFeedbackMsg(ev.text)
+  if (!normEv) return true
+
+  const preNormItems = [
+    ...(pre.errors ?? []),
+    ...(pre.visibleValidationHints ?? []),
+    ...pre.alerts,
+    ...pre.elements.map((e) => e.inlineError || ''),
+    ...pre.elements.map((e) => e.name || ''),
+    ...pre.elements.map((e) => e.constraints?.validationMessage || ''),
+    ...pre.telemetry.dialogMessages,
+  ]
+    .map(normFeedbackMsg)
+    .filter(Boolean)
+  const preBodyNorm = normFeedbackMsg(pre.bodyTextSample || '')
+  const existedInPre =
+    preNormItems.some((t) => t === normEv) ||
+    (normEv.length >= 6 && preBodyNorm.includes(normEv))
+  if (existedInPre) return true
+
+  const urlChanged =
+    pre.url.split('#')[0] !== post.url.split('#')[0] ||
+    pre.pathname !== post.pathname
+  if (!hasConfirmed2xx || !urlChanged || SERVER_OR_AUTH_DANGER_RE.test(ev.text)) {
+    return false
+  }
+  const postBodyNorm = normFeedbackMsg(
+    [
+      ...(post.errors ?? []),
+      ...(post.visibleValidationHints ?? []),
+      ...post.alerts,
+      post.bodyTextSample || '',
+    ].join(' ')
+  )
+  const existsInPost = normEv.length >= 4 && postBodyNorm.includes(normEv)
+  // Do not let a pre-navigation inline field hint override a successful 2xx redirect
+  return INLINE_FIELD_HINT_RE.test(ev.text) || (!ev.persisted && !existsInPost)
+}
+
 /** Returns true only when the submitted control and pre-action page are both a registration/sign-up form. */
 function isRegistrationSignupSubmit(pre: Observation, submitLabel: string): boolean {
   const cleanLabel = submitLabel.trim()
@@ -324,7 +375,7 @@ export async function verifyExpectation(
         verdict: 'not_met',
         detail: `Form standard validation checks failed (${failed.length}/${ctx.standardChecks.total} failed): ${failed
           .slice(0, 2)
-          .join('; ')}`,
+          .join('; ')} (defects recorded as findings — mark form_validation checklist item done with these defects and proceed to valid submission; do not re-run validation)`,
         diffSummary,
         findings,
       }
@@ -526,7 +577,14 @@ export async function verifyExpectation(
         isRegSignupSubmit &&
         ACCOUNT_UNVERIFIED_RE.test(dangerFeedback.text)
     )
-    const blockingDangerFeedback = isExemptRegUnverifiedDanger ? undefined : dangerFeedback
+    const hasConfirmed2xx =
+      sameOriginMutatingSuccess.length > 0 || confirmed2xxMutatingReqs.length > 0
+    const isStaleDanger = Boolean(
+      dangerFeedback &&
+        isStaleOrPreNavDangerFeedback(dangerFeedback, pre, post, hasConfirmed2xx)
+    )
+    const blockingDangerFeedback =
+      isExemptRegUnverifiedDanger || isStaleDanger ? undefined : dangerFeedback
     const hasNonUnverifiedNewError = newErrors.some((err) => !ACCOUNT_UNVERIFIED_RE.test(err))
 
     if (
@@ -740,95 +798,108 @@ export async function verifyExpectation(
           ctx.postView?.unauthTrigger === false &&
           !post.elements.some((e) => e.widget === 'password'))
       ) {
-        if (expect.kind !== 'validation_error') {
-          const unavailableNotice = await findNewUnavailableNotice(
-            page,
-            pre,
-            post,
-            ctx.preFeedback,
-            postFeedback
-          )
-          if (unavailableNotice) {
-            return buildFeatureUnavailableOutcome(
-              label,
-              unavailableNotice,
-              post.url,
-              post.pathname,
-              stepId,
-              diffSummary,
-              findings
-            )
+        if (expect.kind === 'validation_error') {
+          const confirmedReq = sameOriginMutatingSuccess[0] ?? confirmed2xxMutatingReqs[0]
+          const reqLabel = confirmedReq
+            ? `${confirmedReq.method} HTTP ${confirmedReq.status}`
+            : routeChangedCleanly
+              ? `navigated to ${post.pathname}`
+              : 'POST HTTP 200'
+          return {
+            verdict: 'not_met',
+            detail: `Form accepted invalid/empty input without validation error (${reqLabel})`,
+            diffSummary,
+            findings,
+            submissionVerified: false,
+            hasNewPositiveFeedback: newSuccesses.length > 0,
           }
+        }
+        const unavailableNotice = await findNewUnavailableNotice(
+          page,
+          pre,
+          post,
+          ctx.preFeedback,
+          postFeedback
+        )
+        if (unavailableNotice) {
+          return buildFeatureUnavailableOutcome(
+            label,
+            unavailableNotice,
+            post.url,
+            post.pathname,
+            stepId,
+            diffSummary,
+            findings
+          )
+        }
 
-          const submitValidationRe =
-            /must\s+(?:have|contain|be)|at\s+least|uppercase|lowercase|invalid|cannot\s+be|required|failed|error/i
-          const readObsToasts = (obs: Observation): string[] => {
-            const raw = (obs as Observation & { toasts?: unknown }).toasts
-            return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : []
-          }
-          const preValidationSet = new Set(
-            [
-              ...pre.alerts,
-              ...pre.elements.map((e) => e.inlineError || ''),
-              ...pre.elements.map((e) => e.constraints?.validationMessage || ''),
-              ...(pre.visibleValidationHints ?? []),
-              ...pre.telemetry.dialogMessages,
-              ...(ctx.preFeedback?.errors ?? []),
-              ...(ctx.preFeedback?.statuses ?? []),
-              ...readObsToasts(pre),
-            ]
-              .map(normFeedbackMsg)
-              .filter(Boolean)
-          )
-          const hasConfirmedSubmitSignal =
-            hasNewSuccessFeedback ||
-            sameOriginMutatingSuccess.length > 0 ||
-            confirmed2xxMutatingReqs.length > 0
-          const postValidationCandidates = [
-            ...post.alerts,
-            ...post.elements.map((e) => e.inlineError || ''),
-            // Ignore empty required-field constraint messages caused by post-submit form resets
-            ...post.elements.map((e) =>
-              isResetEmptyFieldConstraint(e, pre, ctx, hasConfirmedSubmitSignal)
-                ? ''
-                : e.constraints?.validationMessage || ''
-            ),
-            ...(post.visibleValidationHints ?? []),
-            ...post.telemetry.dialogMessages,
-            ...postFeedback.errors,
-            ...postFeedback.statuses,
-            ...readObsToasts(post),
+        const submitValidationRe =
+          /must\s+(?:have|contain|be)|at\s+least|uppercase|lowercase|invalid|cannot\s+be|required|failed|error/i
+        const readObsToasts = (obs: Observation): string[] => {
+          const raw = (obs as Observation & { toasts?: unknown }).toasts
+          return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : []
+        }
+        const preValidationSet = new Set(
+          [
+            ...pre.alerts,
+            ...pre.elements.map((e) => e.inlineError || ''),
+            ...pre.elements.map((e) => e.constraints?.validationMessage || ''),
+            ...(pre.visibleValidationHints ?? []),
+            ...pre.telemetry.dialogMessages,
+            ...(ctx.preFeedback?.errors ?? []),
+            ...(ctx.preFeedback?.statuses ?? []),
+            ...readObsToasts(pre),
           ]
-          const newValidationErr = postValidationCandidates.find((msg) => {
-            const normMsg = normFeedbackMsg(msg)
-            if (!normMsg || preValidationSet.has(normMsg)) return false
-            if (/\b(?:without\s+error|no\s+errors?)\b/i.test(msg)) return false
-            return submitValidationRe.test(msg)
-          })
-          const confirmedReqsForRejection =
-            sameOriginMutatingSuccess.length > 0
-              ? sameOriginMutatingSuccess
-              : confirmed2xxMutatingReqs
-          const reqRejection =
-            confirmedReqsForRejection.map(extractFailedReqRejection).find(Boolean) || null
-          const rawRejectionText = newValidationErr || reqRejection
-          if (rawRejectionText) {
-            const newErrorText =
-              formatSiteError(rawRejectionText) || rawRejectionText.replace(/\s+/g, ' ').trim().slice(0, 220)
-            return {
-              verdict: 'not_met',
-              detail: `Submit rejected by validation error: "${newErrorText}"`,
-              diffSummary,
-              findings,
-              submissionVerified: false,
-              hasNewPositiveFeedback: newSuccesses.length > 0,
-            }
+            .map(normFeedbackMsg)
+            .filter(Boolean)
+        )
+        const hasConfirmedSubmitSignal =
+          hasNewSuccessFeedback ||
+          sameOriginMutatingSuccess.length > 0 ||
+          confirmed2xxMutatingReqs.length > 0
+        const postValidationCandidates = [
+          ...post.alerts,
+          ...post.elements.map((e) => e.inlineError || ''),
+          // Ignore empty required-field constraint messages caused by post-submit form resets
+          ...post.elements.map((e) =>
+            isResetEmptyFieldConstraint(e, pre, ctx, hasConfirmedSubmitSignal)
+              ? ''
+              : e.constraints?.validationMessage || ''
+          ),
+          ...(post.visibleValidationHints ?? []),
+          ...post.telemetry.dialogMessages,
+          ...postFeedback.errors,
+          ...postFeedback.statuses,
+          ...readObsToasts(post),
+        ]
+        const newValidationErr = postValidationCandidates.find((msg) => {
+          const normMsg = normFeedbackMsg(msg)
+          if (!normMsg || preValidationSet.has(normMsg)) return false
+          if (/\b(?:without\s+error|no\s+errors?)\b/i.test(msg)) return false
+          return submitValidationRe.test(msg)
+        })
+        const confirmedReqsForRejection =
+          sameOriginMutatingSuccess.length > 0
+            ? sameOriginMutatingSuccess
+            : confirmed2xxMutatingReqs
+        const reqRejection =
+          confirmedReqsForRejection.map(extractFailedReqRejection).find(Boolean) || null
+        const rawRejectionText = newValidationErr || reqRejection
+        if (rawRejectionText) {
+          const newErrorText =
+            formatSiteError(rawRejectionText) || rawRejectionText.replace(/\s+/g, ' ').trim().slice(0, 220)
+          return {
+            verdict: 'not_met',
+            detail: `Submit rejected by validation error: "${newErrorText}"`,
+            diffSummary,
+            findings,
+            submissionVerified: false,
+            hasNewPositiveFeedback: newSuccesses.length > 0,
           }
         }
 
         if (
           ctx.postView?.kind === 'preview_confirm' &&
-          expect.kind !== 'validation_error' &&
           isPreviewSubmitClickOrPress(ctx)
         ) {
           return buildIntermediatePreviewOutcome(label, diffSummary, findings)

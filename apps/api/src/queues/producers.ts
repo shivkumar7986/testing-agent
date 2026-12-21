@@ -1403,10 +1403,10 @@ async function executeAutonomousRun(params: {
   const effectiveOverview =
     isCancelled && !wasCancelled
       ? buildFallbackRunOverview({
-          ...overviewInput,
-          finalStatus: 'cancelled',
-          terminationReason: 'cancelled',
-        })
+        ...overviewInput,
+        finalStatus: 'cancelled',
+        terminationReason: 'cancelled',
+      })
       : overview
   const effectivePassRate = isCancelled && totalItems === 0 ? 0 : passRate
 
@@ -1883,11 +1883,11 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       : String(err?.code || 'fatal_error').slice(0, 60)
     const effectiveOverview = wasCancelled
       ? buildFallbackRunOverview({
-          ...overviewInput,
-          finalStatus: 'cancelled',
-          terminationReason: 'cancelled',
-          terminationDetail: undefined,
-        })
+        ...overviewInput,
+        finalStatus: 'cancelled',
+        terminationReason: 'cancelled',
+        terminationDetail: undefined,
+      })
       : overview
     const reportSummary = {
       mode: 'autonomous',
