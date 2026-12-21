@@ -468,7 +468,7 @@ export async function verifyExpectation(
         verdict: 'not_met',
         detail: `Form standard validation checks failed (${failed.length}/${ctx.standardChecks.total} failed): ${failed
           .slice(0, 2)
-          .join('; ')} (defects recorded as findings — mark form_validation checklist item done with these defects and proceed to valid submission; do not re-run validation)`,
+          .join('; ')} (defects recorded as findings — mark this form_validation item "failed" [NOT "passed"] citing these defects, then proceed directly to valid form submission; do NOT re-run validation)`,
         diffSummary,
         findings,
       }
@@ -1234,8 +1234,9 @@ export async function verifyExpectation(
     !forcedServerError &&
     !pageError &&
     !detail.includes('already on page') &&
-    // Unexpected auth dialog opening is the failure itself, not ambiguous positive progress.
+    // Unexpected auth dialog opening or homepage-alias redirect is the failure itself, not ambiguous progress.
     !/Unexpected sign-in\/auth dialog opened/i.test(detail) &&
+    !/Redirected to homepage/i.test(detail) &&
     post.fingerprint !== pre.fingerprint &&
     post.telemetry.consoleErrors.length === 0 &&
     sameOriginFailedReqs.length === 0

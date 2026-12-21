@@ -75,9 +75,11 @@ export type ProofPredicate =
   | { kind: 'unauth_trigger_absent' }
   | { kind: 'deps_passed'; itemIds: string[] }
   | { kind: 'nav_action_executed'; itemId: string }
+  | { kind: 'no_failed_standard_checks'; itemId: string }
 
 export type ContractCategory =
   | 'form_submit'
+  | 'form_validation'
   | 'login_auth'
   | 'post_login_content'
   | 'navigation'
@@ -947,6 +949,17 @@ export class EvidenceLedger {
       )
     })
   }
+
+  /** Returns true if the latest `standardChecks` run for `itemId` (or unattributed) ended `not_met`. */
+  hasFailedStandardChecks(itemId: string): boolean {
+    const relevant = this.steps.filter(
+      (s) =>
+        s.actionType === 'standardChecks' &&
+        (!s.checklistItemId || s.checklistItemId === itemId)
+    )
+    const latest = relevant[relevant.length - 1]
+    return latest?.verdict === 'not_met'
+  }
 }
 
 // --- Proof Contracts & Pass Gate ---
@@ -1006,6 +1019,14 @@ export function compileContract(item: ChecklistItem, scopeItems: ChecklistItem[]
       itemId: item.id,
       category: 'navigation',
       requires: [{ kind: 'nav_action_executed', itemId: item.id }],
+    }
+  }
+
+  if (kind === 'form_validation') {
+    return {
+      itemId: item.id,
+      category: 'form_validation',
+      requires: [{ kind: 'no_failed_standard_checks', itemId: item.id }],
     }
   }
 
@@ -1098,6 +1119,15 @@ export function evaluatePass(
           failures.push('no link/navigation click was executed for this navigation item')
           nudgeHint ||=
             'No link/navigation click was executed for this navigation item — click the target link(s) or use navigate before marking it passed.'
+        }
+        break
+      }
+      case 'no_failed_standard_checks': {
+        if (ledger.hasFailedStandardChecks(pred.itemId)) {
+          hasOpenLatchFailure = true
+          failures.push('standardChecks found real validation defects')
+          nudgeHint ||=
+            'standardChecks found real validation defects — mark this form_validation item "failed" (not "passed") and move on'
         }
         break
       }

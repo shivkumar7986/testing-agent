@@ -18,6 +18,10 @@ export const FORWARD_SUBMIT_BTN_RE =
 export const EDIT_PROFILE_BTN_RE =
   /^(?:edit(?:\s+(?:profile|details|info|information))?)$/i
 
+/** Regex matching core utility footer links pinned ahead of generic directory/category links. */
+export const FOOTER_UTILITY_LINK_RE =
+  /\b(contact|support|help|faq|feedback|about|privacy|terms|sitemap|career|sign\s*in|login|register)\b/i
+
 /** Returns true if an `ObservedElement` represents a clickable button, link, menuitem, or submit control. */
 export function isClickableObservedElement(e: ObservedElement): boolean {
   if (/\btype=(?:submit|image)\b/i.test(e.actionHint || '')) return true
@@ -309,6 +313,16 @@ export function serializeObservation(
           ...group.filter(isObsForwardBtn),
           ...group.filter((e) => !isObsForwardBtn(e) && !isObsEditBtn(e)),
           ...group.filter(isObsEditBtn),
+        ]
+      }
+    } else if (reg === 'footer') {
+      // Pin core utility navigation links ahead of generic directory/category links
+      const isUtilityFooterLink = (e: ObservedElement) =>
+        FOOTER_UTILITY_LINK_RE.test(`${e.name || ''} ${e.hrefPath || ''}`)
+      if (group.some(isUtilityFooterLink)) {
+        group = [
+          ...group.filter(isUtilityFooterLink),
+          ...group.filter((e) => !isUtilityFooterLink(e)),
         ]
       }
     }

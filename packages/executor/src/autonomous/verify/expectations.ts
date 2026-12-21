@@ -52,6 +52,50 @@ function isPasswordOrOtpEl(e: Observation['elements'][number]): boolean {
   )
 }
 
+const HOMEPAGE_PATH_RE = /^\/(index(\.(php|html?|aspx?))?|home)?\/?$/i
+const HOME_TARGET_TEXT_RE = /^(?:home|homepage|home\s+page|index|main\s+page)$/i
+
+/** Returns true for `/` and common homepage alias routes such as `/index`, `/index.php`, or `/home`. */
+function isHomepagePath(pathname: string): boolean {
+  const clean = (pathname || '/').split(/[?#]/)[0] || '/'
+  return HOMEPAGE_PATH_RE.test(clean)
+}
+
+/** Returns true when two URLs have different query strings. */
+function didQuerySearchChange(preUrl: string, postUrl: string): boolean {
+  try {
+    return new URL(postUrl).search !== new URL(preUrl).search
+  } catch {
+    return false
+  }
+}
+
+/** Extracts a requested non-homepage route path from a `navigate` action summary, if any. */
+function getNonHomeNavigateTarget(ctx?: VerifyContext): string | null {
+  if (ctx?.actionType !== 'navigate') return null
+  for (const s of ctx.actionSummaries ?? []) {
+    const m = s.match(
+      /\b(?:navigat(?:ed|e)\s+(?:to\s+)?|opened\s+)["']?(https?:\/\/[^\s"'(),;]+|\/[^\s"'(),;]*)/i
+    )
+    if (!m?.[1]) continue
+    let candidatePath = m[1]
+    if (/^https?:\/\//i.test(candidatePath)) {
+      try {
+        candidatePath = new URL(candidatePath).pathname
+      } catch {
+        continue
+      }
+    }
+    if (!isHomepagePath(candidatePath)) return candidatePath
+  }
+  return null
+}
+
+/** Builds the standard failure detail when navigation/target expectation lands on a homepage alias. */
+function homepageRedirectDetail(postPath: string): string {
+  return `Redirected to homepage (${postPath}) instead of requested target — route may not exist; locate and click the actual link on page instead of guessing paths`
+}
+
 /** Counts non-overlapping case-insensitive occurrences of normalized `needle` in `haystack`. */
 function countOccurrences(haystack: string, needle: string): number {
   const normNeedle = needle.replace(/\s+/g, ' ').trim().toLowerCase()
@@ -163,11 +207,31 @@ export async function evaluateExpectation(
     isAuthViewPre &&
     Boolean(ctx?.actionSummaries?.some((s) => /\bClicked\s+"(?:continue|next|proceed)"/i.test(s)))
 
+  const bothHomepageAlias = isHomepagePath(pre.pathname) && isHomepagePath(post.pathname)
+  const queryChangedOnHomepage = bothHomepageAlias && didQuerySearchChange(pre.url, post.url)
+  const nonHomeNavTarget = getNonHomeNavigateTarget(ctx)
+  const expectTargetTrimmed = (expect.text || '').trim()
+  const homepageAliasRedirect =
+    isHomepagePath(post.pathname) &&
+    (Boolean(nonHomeNavTarget) ||
+      Boolean(
+        expectTargetTrimmed &&
+          !HOME_TARGET_TEXT_RE.test(expectTargetTrimmed) &&
+          !queryChangedOnHomepage
+      ))
+
   // --- Primary Expectation Switch ---
 
   switch (expect.kind) {
     case 'url_changes': {
-      met = post.pathname !== pre.pathname || post.url !== pre.url
+      if (homepageAliasRedirect) {
+        met = false
+        detail = homepageRedirectDetail(post.pathname)
+        break
+      }
+      met = bothHomepageAlias
+        ? queryChangedOnHomepage
+        : post.pathname !== pre.pathname || post.url !== pre.url
       if (met) {
         detail = `Navigated to ${post.pathname}`
       } else {
@@ -787,8 +851,23 @@ export async function evaluateExpectation(
     const liveUrl = new URL(page.url())
     const livePath = `${liveUrl.pathname}${liveUrl.search}`
     if (expect.kind === 'url_changes' && livePath !== pre.pathname) {
-      met = true
-      detail = `Navigated to ${livePath}`
+      const liveBothHome = isHomepagePath(pre.pathname) && isHomepagePath(liveUrl.pathname)
+      const liveQueryChanged = liveBothHome && didQuerySearchChange(pre.url, liveUrl.href)
+      const liveAliasRedirect =
+        isHomepagePath(liveUrl.pathname) &&
+        (Boolean(nonHomeNavTarget) ||
+          Boolean(
+            expectTargetTrimmed &&
+              !HOME_TARGET_TEXT_RE.test(expectTargetTrimmed) &&
+              !liveQueryChanged
+          ))
+      if (liveAliasRedirect) {
+        met = false
+        detail = homepageRedirectDetail(livePath)
+      } else if (!liveBothHome || liveQueryChanged) {
+        met = true
+        detail = `Navigated to ${livePath}`
+      }
     } else if (expect.kind === 'text_appears' && expect.text && !detail.includes('already on page')) {
       const needle = expect.text.trim().toLowerCase()
       const preVisibleCount = countOccurrences(buildVisibleTextCorpus(pre), needle)
@@ -853,7 +932,7 @@ export async function evaluateExpectation(
   }
 
   // Recognize clean in-page AJAX login / overlay completion when URL stays on the same route
-  if (!met && !ctx?.isSubmission && expect.kind === 'url_changes') {
+  if (!met && !ctx?.isSubmission && expect.kind === 'url_changes' && !homepageAliasRedirect) {
     const nonDialogSig = (o: Observation) =>
       o.elements
         .filter((e) => !e.inDialog && (e.region === 'header' || e.region === 'main'))
@@ -922,66 +1001,72 @@ export async function evaluateExpectation(
       post.dialogs.length > pre.dialogs.length || /\bopened\s+overlay\b/i.test(diffSummary)
 
     if (expect.kind === 'url_changes') {
-      const authOverlayRe =
-        /\b(sign\s*in|log\s*in|login|register|sign\s*up|create\s+account|forgot\s+password|otp|verify\s+(email|mobile|phone))\b/i
-      const preDialogTitles = new Set(pre.dialogs.map((d) => (d.title || '').trim().toLowerCase()))
-      const newDialogTitleText = post.dialogs
-        .filter((d) => !preDialogTitles.has((d.title || '').trim().toLowerCase()))
-        .map((d) => d.title || '')
-        .join(' ')
-      const newOverlayText = [
-        newDialogTitleText,
-        ...newlyRevealedHeadings,
-        ...newlyRevealedControls.map((e) => e.name || ''),
-      ]
-        .filter(Boolean)
-        .join(' ')
-      const hasNewPasswordOrOtp =
-        newlyRevealedControls.some((e) => e.widget === 'password' || e.widget === 'otp_group') ||
-        (!pre.elements.some((e) => e.inDialog && (e.widget === 'password' || e.widget === 'otp_group')) &&
-          post.elements.some((e) => e.inDialog && (e.widget === 'password' || e.widget === 'otp_group')))
-      const actionTargetText = [
-        ctx?.submitLabel || '',
-        ...(ctx?.actionSummaries ?? []),
-        expect.text || '',
-      ].join(' ')
-      const targetedAuth = authOverlayRe.test(actionTargetText)
-
-      if (
-        openedNewOverlay &&
-        (hasNewPasswordOrOtp || authOverlayRe.test(newOverlayText)) &&
-        !targetedAuth
-      ) {
+      if (homepageAliasRedirect) {
+        // Never allow structural in-place diffs to override a failed homepage-alias redirect
         met = false
-        detail =
-          'Unexpected sign-in/auth dialog opened instead of navigating (clicked wrong CTA — dismiss the dialog and use the actual search/navigation control)'
-      } else if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
-        const expectNeedle = (expect.text || '').trim()
-        const sameUrl = post.pathname === pre.pathname && post.url === pre.url
-        const hasNewExpectedNonInputText = (() => {
-          if (!expectNeedle) return true
-          const newHeadingHit =
-            countOccurrences(post.headings.join(' '), expectNeedle) >
-            countOccurrences(pre.headings.join(' '), expectNeedle)
-          const newBodyHit =
-            Boolean(post.bodyTextSample?.trim()) &&
-            countOccurrences(post.bodyTextSample || '', expectNeedle) >
-              countOccurrences(pre.bodyTextSample || '', expectNeedle)
-          const newTableHit =
-            countOccurrences(
-              post.tables.flatMap((t) => t.sampleRows.flat()).join(' '),
-              expectNeedle
-            ) >
-            countOccurrences(
-              pre.tables.flatMap((t) => t.sampleRows.flat()).join(' '),
-              expectNeedle
-            )
-          return newHeadingHit || newBodyHit || newTableHit
-        })()
-        // Reject overlay-only diffs when expect.text never appeared in new rendered results/headings
-        if (!(expectNeedle && sameUrl && openedNewOverlay && !hasNewExpectedNonInputText)) {
-          met = true
-          detail = `UI updated in-place (${diffSummary})`
+        detail = homepageRedirectDetail(post.pathname)
+      } else {
+        const authOverlayRe =
+          /\b(sign\s*in|log\s*in|login|register|sign\s*up|create\s+account|forgot\s+password|otp|verify\s+(email|mobile|phone))\b/i
+        const preDialogTitles = new Set(pre.dialogs.map((d) => (d.title || '').trim().toLowerCase()))
+        const newDialogTitleText = post.dialogs
+          .filter((d) => !preDialogTitles.has((d.title || '').trim().toLowerCase()))
+          .map((d) => d.title || '')
+          .join(' ')
+        const newOverlayText = [
+          newDialogTitleText,
+          ...newlyRevealedHeadings,
+          ...newlyRevealedControls.map((e) => e.name || ''),
+        ]
+          .filter(Boolean)
+          .join(' ')
+        const hasNewPasswordOrOtp =
+          newlyRevealedControls.some((e) => e.widget === 'password' || e.widget === 'otp_group') ||
+          (!pre.elements.some((e) => e.inDialog && (e.widget === 'password' || e.widget === 'otp_group')) &&
+            post.elements.some((e) => e.inDialog && (e.widget === 'password' || e.widget === 'otp_group')))
+        const actionTargetText = [
+          ctx?.submitLabel || '',
+          ...(ctx?.actionSummaries ?? []),
+          expect.text || '',
+        ].join(' ')
+        const targetedAuth = authOverlayRe.test(actionTargetText)
+
+        if (
+          openedNewOverlay &&
+          (hasNewPasswordOrOtp || authOverlayRe.test(newOverlayText)) &&
+          !targetedAuth
+        ) {
+          met = false
+          detail =
+            'Unexpected sign-in/auth dialog opened instead of navigating (clicked wrong CTA — dismiss the dialog and use the actual search/navigation control)'
+        } else if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
+          const expectNeedle = (expect.text || '').trim()
+          const sameUrl = post.pathname === pre.pathname && post.url === pre.url
+          const hasNewExpectedNonInputText = (() => {
+            if (!expectNeedle) return true
+            const newHeadingHit =
+              countOccurrences(post.headings.join(' '), expectNeedle) >
+              countOccurrences(pre.headings.join(' '), expectNeedle)
+            const newBodyHit =
+              Boolean(post.bodyTextSample?.trim()) &&
+              countOccurrences(post.bodyTextSample || '', expectNeedle) >
+                countOccurrences(pre.bodyTextSample || '', expectNeedle)
+            const newTableHit =
+              countOccurrences(
+                post.tables.flatMap((t) => t.sampleRows.flat()).join(' '),
+                expectNeedle
+              ) >
+              countOccurrences(
+                pre.tables.flatMap((t) => t.sampleRows.flat()).join(' '),
+                expectNeedle
+              )
+            return newHeadingHit || newBodyHit || newTableHit
+          })()
+          // Reject overlay-only diffs when expect.text never appeared in new rendered results/headings
+          if (!(expectNeedle && sameUrl && openedNewOverlay && !hasNewExpectedNonInputText)) {
+            met = true
+            detail = `UI updated in-place (${diffSummary})`
+          }
         }
       }
     } else if (openedStructOverlay || revealedStructuralControls || revealedNewHeading) {
@@ -990,12 +1075,15 @@ export async function evaluateExpectation(
     }
   }
 
-  const urlChanged = post.pathname !== pre.pathname || post.url !== pre.url
+  const urlChanged = bothHomepageAlias
+    ? queryChangedOnHomepage
+    : post.pathname !== pre.pathname || post.url !== pre.url
   const isErrorPage =
     /\b(404|403|500|502|503|not\s+found|server\s+error|something\s+went\s+wrong|access\s+denied)\b/i.test(
       `${post.title} ${post.headings.slice(0, 2).join(' ')}`
     )
-  const routeChangedCleanly = urlChanged && !isErrorPage
+  const routeChangedCleanly =
+    urlChanged && !isErrorPage && !(expect.kind === 'url_changes' && homepageAliasRedirect)
 
   // Do not false-fail text_appears when a clean route navigation succeeded with zero errors
   if (!met && !ctx?.isSubmission && expect.kind === 'text_appears') {

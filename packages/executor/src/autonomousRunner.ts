@@ -2292,7 +2292,18 @@ export async function runAutonomous(
         break
       }
     }
-    if (reconcileHonestItemStatuses(memory, state, opts.config.goal)) {
+    const reconciled = reconcileHonestItemStatuses(memory, state, opts.config.goal)
+    // Finalize any leftover in_progress items so finished runs never stay stuck on "Testing"
+    let finalizedInProgress = false
+    for (const item of memory.scope.items) {
+      if (item.status !== 'in_progress') continue
+      item.status = 'blocked'
+      if (!item.note || !item.note.trim()) {
+        item.note = `Run ended (${reason}) before this check finished.`
+      }
+      finalizedInProgress = true
+    }
+    if (reconciled || finalizedInProgress) {
       await hooks.onChecklist?.(memory.scope)
     }
   } finally {

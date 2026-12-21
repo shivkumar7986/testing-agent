@@ -905,6 +905,9 @@ export function buildReportModel(params: {
   const buildItemSteps = (logsForItem: StepLog[]): HumanizedStep[] =>
     logsForItem.map((l) => humanizedByLogId.get(l.id) || humanizeStep(l, { fallbackPath }))
 
+  const runStatus = String(run.status || '').toLowerCase()
+  const isRunActive = runStatus === 'running' || runStatus === 'queued'
+
   scopeItems.forEach((item, idx) => {
     const evIds = new Set(item.evidenceStepIds || [])
     const matchedLogs = primaryLogs.filter((l) => {
@@ -926,7 +929,7 @@ export function buildReportModel(params: {
       (f) => f.severity === 'critical' || f.severity === 'major'
     ).length
 
-    const status = (
+    const rawStatus = (
       item.status === 'passed' ||
         item.status === 'failed' ||
         item.status === 'blocked' ||
@@ -936,6 +939,9 @@ export function buildReportModel(params: {
         ? item.status
         : 'pending'
     ) as TestedItemView['status']
+    // Finalize stale in_progress items for finished runs so the UI renders Blocked instead of Testing
+    const status: TestedItemView['status'] =
+      rawStatus === 'in_progress' && !isRunActive ? 'blocked' : rawStatus
 
     const cleanNote = item.note ? redactSensitiveText(item.note) : undefined
     const failedStep = steps.find((s) => s.status === 'failed')
@@ -954,7 +960,10 @@ export function buildReportModel(params: {
           ? cleanNote
           : failedStep?.technical.resultDetail || 'Failed during execution.'
     } else if (status === 'blocked') {
-      plainResult = cleanNote || 'Could not be tested because a prerequisite or prompt blocked progress.'
+      plainResult =
+        rawStatus === 'in_progress'
+          ? cleanNote || 'Run ended before this check finished.'
+          : cleanNote || 'Could not be tested because a prerequisite or prompt blocked progress.'
     } else if (status === 'skipped') {
       plainResult = cleanNote || 'Could not be tested during this run.'
     } else if (status === 'in_progress') {
