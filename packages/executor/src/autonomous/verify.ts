@@ -110,9 +110,72 @@ function findNewDangerFeedback(ctx?: VerifyContext): CapturedFeedbackEvent | und
 }
 
 const INLINE_FIELD_HINT_RE =
-  /\b(only\s+numeric|numeric\s+only|digits?\s+only|numbers?\s+only|invalid\s+(?:email|phone|mobile|url|format|number)|please\s+enter\s+(?:a\s+)?valid|must\s+be\s+(?:numeric|\d+\s+digits?|at\s+least)|required\s+field|field\s+is\s+required)\b/i
+  /\b(only\s+(?:numeric|digits?|numbers?)|(?:numeric|digits?|numbers?)\s+only|invalid\s+(?:e-?mail|phone|mobile|url|format|number)|(?:please\s+)?enter\s+(?:a\s+)?valid|must\s+be\s+(?:numeric|\d+\s+digits?|at\s+least)|required\s+field|field\s+is\s+required)\b/i
+const NUMERIC_HINT_RE =
+  /\b(only\s+(?:numeric|digits?|numbers?)|(?:numeric|digits?|numbers?)\s+only|must\s+be\s+(?:numeric|\d+\s+digits?)|valid\s+(?:phone|mobile|number))\b/i
+const EMAIL_HINT_RE = /\b(invalid\s+e-?mail|valid\s+e-?mail)\b/i
+const URL_HINT_RE = /\b(invalid\s+url|valid\s+url)\b/i
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const SERVER_OR_AUTH_DANGER_RE =
   /\b(something\s+went\s+wrong|internal\s+server|server\s+error|failed\s+to|could\s+not|unable\s+to|denied|forbidden|unauthoriz|already\s+(?:exists|registered|taken)|incorrect|wrong\s+password|invalid\s+credentials?|account\s+not\s+verified|blocked|suspended|expired|error\s+occurred)\b/i
+
+// Extracts filled input values recorded in step action summaries.
+function extractFilledValuesFromSummaries(ctx?: VerifyContext): string[] {
+  const values: string[] = []
+  for (const s of ctx?.actionSummaries ?? []) {
+    const withMatch = s.match(/(?:with|to|=)\s+"([^"]+)"/i)
+    if (withMatch?.[1]) values.push(withMatch[1].trim())
+    const typedMatch = s.match(/\b(?:Typed|Entered)\s+"([^"]+)"/i)
+    if (typedMatch?.[1]) values.push(typedMatch[1].trim())
+  }
+  return values
+}
+
+/** Returns true when a non-submit fill step surfaced a field-format hint that is transient, pre-existing, or already satisfied. */
+function isBenignFillFieldHint(
+  ev: CapturedFeedbackEvent,
+  pre: Observation,
+  post: Observation,
+  ctx?: VerifyContext
+): boolean {
+  if (SERVER_OR_AUTH_DANGER_RE.test(ev.text)) return false
+  if (!INLINE_FIELD_HINT_RE.test(ev.text)) return false
+  if (isStaleOrPreNavDangerFeedback(ev, pre, post, false)) return true
+
+  const normEv = normFeedbackMsg(ev.text)
+  const postTextNorm = normFeedbackMsg(
+    [
+      ...(post.errors ?? []),
+      ...(post.visibleValidationHints ?? []),
+      ...post.alerts,
+      ...post.elements.map((e) => e.inlineError || ''),
+      post.bodyTextSample || '',
+    ].join(' ')
+  )
+  // Ignore transient floating format tooltips that vanished before settle
+  if (!ev.persisted && (!normEv || !postTextNorm.includes(normEv))) return true
+
+  const filledValues = extractFilledValuesFromSummaries(ctx)
+  if (NUMERIC_HINT_RE.test(ev.text)) {
+    const digitLenMatch = ev.text.match(/\b(\d+)\s+digits?\b/i)
+    const requiredLen = digitLenMatch ? Number(digitLenMatch[1]) : 0
+    if (
+      filledValues.some((v) => {
+        const cleaned = v.replace(/[\s\-()+]/g, '')
+        return /^\d+$/.test(cleaned) && (requiredLen === 0 || cleaned.length === requiredLen)
+      })
+    ) {
+      return true
+    }
+  }
+  if (EMAIL_HINT_RE.test(ev.text) && filledValues.some((v) => SIMPLE_EMAIL_RE.test(v))) {
+    return true
+  }
+  if (URL_HINT_RE.test(ev.text) && filledValues.some((v) => /^https?:\/\/\S+\.\S+/i.test(v))) {
+    return true
+  }
+  return false
+}
 
 /** Returns true when danger feedback matches pre-action static text/hints or a stale pre-redirect hint after a 2xx submit. */
 function isStaleOrPreNavDangerFeedback(
@@ -925,6 +988,9 @@ export async function verifyExpectation(
             .trim()
             .slice(0, 180)
           evParts.push(`success: "${successMsg}"`)
+        } else if (confirmedReq && post.forms.length < pre.forms.length) {
+          // Support image-only thank-you states where AJAX 2xx hides the form without confirmation text
+          evParts.push('form hidden after submit')
         }
         detail = `Submitted "${label}" (${evParts.join('; ')})`
       } else if (sameOriginMutatingReqs.length === 0) {
@@ -1008,8 +1074,19 @@ export async function verifyExpectation(
 
   const backEditNavClick = isBackEditOrNavControl(ctx)
 
+  const isFillOnlyStep =
+    !ctx?.isSubmission &&
+    ctx?.actionType !== 'click' &&
+    ctx?.actionType !== 'press' &&
+    !ctx?.actionSummaries?.some((s) =>
+      /\b(?:Clicked|Click|Pressed\s+"Enter"|Submitted)\b/i.test(s)
+    )
+  const isIgnoredFillHint = Boolean(
+    isFillOnlyStep && dangerFeedback && isBenignFillFieldHint(dangerFeedback, pre, post, ctx)
+  )
+
   // Block optimistic non-submission passes (POST 200, url_changes, dialog_closes, state_toggles) on danger feedback
-  if (!ctx?.isSubmission && dangerFeedback && expect.kind !== 'validation_error') {
+  if (!ctx?.isSubmission && dangerFeedback && !isIgnoredFillHint && expect.kind !== 'validation_error') {
     const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
     const hasMutatingReq = (ctx?.windowRequests ?? []).some(
       (r) => r.sameOrigin && mutatingMethods.has(r.method.toUpperCase())
