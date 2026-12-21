@@ -1,3 +1,5 @@
+// Run lifecycle service for querying runs, triggering autonomous executions, approvals, credentials, and cleanup.
+// Exports `runsService` consumed by run routes and socket/queue handlers.
 import fs from 'node:fs'
 import path from 'node:path'
 import { prisma } from '@testing-agent/db'
@@ -19,6 +21,8 @@ import { AppError } from '../../utils/errors'
 import { resolvePageWindow, type PaginationMeta } from '../../utils/pagination'
 import { FINDING_TRACKED_ISSUE_SELECT } from '../issues/issues.service'
 
+// --- Helpers ---
+
 function findRecordedVideoUrl(runId: string): string | null {
   try {
     const shotRoot = path.resolve(process.env.SCREENSHOT_DIR || '/tmp/sentinel-shots')
@@ -32,6 +36,8 @@ function findRecordedVideoUrl(runId: string): string | null {
     return null
   }
 }
+
+// --- Service ---
 
 export const runsService = {
   async list(filters: {
@@ -249,7 +255,7 @@ export const runsService = {
           maxSteps?: number
           maxWallMs?: number
           allowDestructive?: boolean
-          vision?: 'off' | 'on_demand'
+          vision?: 'off' | 'on_demand' | 'always'
           recordVideo?: boolean
           viewport?: 'desktop' | 'tablet' | 'mobile'
           formValidation?: 'auto' | 'always' | 'off'
@@ -304,17 +310,42 @@ export const runsService = {
     if (!run || run.finishedAt) {
       throw new AppError(409, 'RUN_ALREADY_FINISHED', 'Cannot cancel a completed run')
     }
-    markRunCancelled(runId)
-    const updated = await prisma.run.update({
-      where: { id: runId },
-      data: { status: 'cancelled', finishedAt: new Date() },
+
+    const finishedAt = new Date()
+    // Claim finishedAt atomically so concurrent worker completion cannot trip trg_run_immutable_after_finish
+    const claimed = await prisma.run.updateMany({
+      where: { id: runId, finishedAt: null },
+      data: { status: 'cancelled', terminationReason: 'cancelled', finishedAt },
     })
+    if (claimed.count === 0) {
+      throw new AppError(409, 'RUN_ALREADY_FINISHED', 'Cannot cancel a completed run')
+    }
+
+    markRunCancelled(runId)
+    const updated = await prisma.run.findUniqueOrThrow({ where: { id: runId } })
     await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
+
+    const existingReport = await prisma.report.findUnique({
+      where: { runId },
+      select: { summary: true },
+    })
+    const existingSummary =
+      existingReport?.summary &&
+      typeof existingReport.summary === 'object' &&
+      !Array.isArray(existingReport.summary)
+        ? (existingReport.summary as Record<string, unknown>)
+        : {}
+    const cancelledSummary = {
+      ...existingSummary,
+      stoppedByUser: true,
+      terminationReason: 'cancelled',
+    }
     await prisma.report.upsert({
       where: { runId },
-      update: { passRate: 0, summary: { stoppedByUser: true } },
-      create: { runId, passRate: 0, summary: { stoppedByUser: true } },
+      update: { passRate: 0, summary: cancelledSummary as any },
+      create: { runId, passRate: 0, summary: cancelledSummary as any },
     })
+
     emitRunEvent(runId, 'run.cancelled', updated, run.triggeredById)
     return updated
   },

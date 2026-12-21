@@ -175,7 +175,7 @@ export async function detectForm(
         Array.from(root.querySelectorAll('input, textarea, select')).filter((el) => {
           if (!isVisibleEl(el)) return false
           const t = (el.getAttribute('type') || 'text').toLowerCase()
-          return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+          return !['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(t)
         }).length
 
       const hintEl = hintId ? document.querySelector(`[data-agent-id="${CSS.escape(hintId)}"]`) : null
@@ -322,7 +322,7 @@ export async function detectForm(
         const visInputs = Array.from(formEl.querySelectorAll('input, textarea, select')).filter((el) => {
           if (!isVisibleEl(el)) return false
           const t = (el.getAttribute('type') || 'text').toLowerCase()
-          return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+          return !['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(t)
         })
         if (visInputs.length === 1) {
           const inp = visInputs[0]
@@ -343,7 +343,7 @@ export async function detectForm(
           if (!isVisibleEl(el)) return false
           if (el.closest(PAGE_CHROME_EXCLUDE_SEL)) return false
           const t = (el.getAttribute('type') || 'text').toLowerCase()
-          return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)
+          return !['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(t)
         }).length
 
       const findHintContainer = (el: Element): Element | null => {
@@ -388,7 +388,7 @@ export async function detectForm(
         for (const inp of Array.from(root.querySelectorAll('input'))) {
           if (!isVisibleEl(inp)) continue
           const t = (inp.getAttribute('type') || 'text').toLowerCase()
-          if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes(t)) continue
+          if (['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(t)) continue
           const id = inp.getAttribute('id') || ''
           const lblEl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null
           const closestLbl = inp.closest('label')
@@ -413,7 +413,7 @@ export async function detectForm(
           const nonPwdCount = Array.from(root.querySelectorAll('input, textarea, select')).filter((el) => {
             if (!isVisibleEl(el)) return false
             const t = (el.getAttribute('type') || 'text').toLowerCase()
-            return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file', 'password'].includes(t)
+            return !['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'password'].includes(t)
           }).length
           if (allPwdCount >= 2 && nonPwdCount === 0) return true
         }
@@ -723,7 +723,7 @@ export async function detectForm(
           const html = el as HTMLInputElement
           if (!isVisibleEl(html) || html.disabled || html.readOnly || !isAllowedInTarget(html)) return false
           const t = (el.getAttribute('type') || 'text').toLowerCase()
-          return !['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio', 'file'].includes(t)
+          return !['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(t)
         })
 
         const fields: FormField[] = inputs.map((el, idx) => {
@@ -910,7 +910,9 @@ export async function detectForm(
         }
 
         const getSubmitControlText = (b: Element) =>
-          ((b as HTMLInputElement).value || b.textContent || '').replace(/\s+/g, ' ').trim()
+          ((b as HTMLInputElement).value || b.getAttribute('alt') || b.getAttribute('aria-label') || b.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
 
         const hasPasswordField = fields.some((f) => f.kind === 'password')
         const modalTitleTxt = activeModal?.querySelector('h1, h2, h3, h4, h5, .modal-title')?.textContent || ''
@@ -935,7 +937,7 @@ export async function detectForm(
           const isAnchor = tag === 'a'
           const isNativeSubmit =
             (tag === 'button' && ((b as HTMLButtonElement).type || 'submit').toLowerCase() === 'submit') ||
-            (tag === 'input' && (b as HTMLInputElement).type.toLowerCase() === 'submit')
+            (tag === 'input' && ['submit', 'image'].includes((b as HTMLInputElement).type.toLowerCase()))
           if (!isNativeSubmit) {
             const wrap = b.closest('p, small, span, li, div')
             if (
@@ -980,7 +982,7 @@ export async function detectForm(
           )
 
         const nativeSubmitCandidates = Array.from(
-          targetForm.querySelectorAll('button[type="submit"], input[type="submit"]')
+          targetForm.querySelectorAll('button[type="submit"], input[type="submit"], input[type="image"]')
         ).filter((b) => isVisibleEl(b) && isAllowedInTarget(b) && !isDisallowedAuthAnchor(b))
         const nativeSubmitBtn =
           nativeSubmitCandidates.find((b) => !isDraftBtn(b)) || nativeSubmitCandidates[0] || null
@@ -1013,7 +1015,7 @@ export async function detectForm(
               hintEl.tagName.toLowerCase() === 'a' ||
               hintEl.getAttribute('role') === 'button' ||
               (hintEl.tagName.toLowerCase() === 'input' &&
-                ['submit', 'button'].includes((hintEl as HTMLInputElement).type.toLowerCase())))
+                ['submit', 'button', 'image'].includes((hintEl as HTMLInputElement).type.toLowerCase())))
             ? hintEl
             : null
 
@@ -1058,12 +1060,13 @@ export async function detectForm(
           submitSelector = stamped.selector
           submitStdId = stamped.stdId
           const sid = submitEl.getAttribute('id')
-          const stype = submitEl.getAttribute('type')
+          const stype = (submitEl.getAttribute('type') || '').toLowerCase()
           const stag = submitEl.tagName.toLowerCase()
           const stxt = ((submitEl as HTMLInputElement).value || submitEl.textContent || '').replace(/\s+/g, ' ').trim()
           if (sid) submitFallbackSelector = `#${CSS.escape(sid)}`
-          else if (stype === 'submit') submitFallbackSelector = `${scopePrefix}${stag}[type="submit"]`
-          else if (stxt) submitFallbackSelector = `${scopePrefix}${stag}:has-text("${stxt.slice(0, 40)}")`
+          else if (stype === 'submit' || stype === 'image') {
+            submitFallbackSelector = `${scopePrefix}${stag}[type="${stype}"]`
+          } else if (stxt) submitFallbackSelector = `${scopePrefix}${stag}:has-text("${stxt.slice(0, 40)}")`
         }
 
         return {

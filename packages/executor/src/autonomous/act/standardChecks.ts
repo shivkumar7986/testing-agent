@@ -31,7 +31,7 @@ export async function runScopedStandardChecks(
     .evaluate(
       ({ explicitSel, fallbackSel, requestedId }): ModalStandardChecksProbe => {
         const fieldSel =
-          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea'
         const isBackdropOrSidebar = (node: Element): boolean => {
           if (
             node.matches(
@@ -148,7 +148,7 @@ export async function runScopedStandardChecks(
           /\b(submit|apply|save|send|register|confirm|create|update|continue|next|finish|post|publish|request)\b|^\s*add(?:\s+(?:post|category|new(?:\s+\w+)?|item|entry|record|user|member|blog|article|page|product|list|video|album|skill|skills|education|experience|service|award))?\s*$/i
         const getBtnLabel = (btn: Element): string =>
           (btn instanceof HTMLInputElement
-            ? btn.value || ''
+            ? btn.value || btn.getAttribute('alt') || btn.getAttribute('aria-label') || ''
             : (btn as HTMLElement).innerText || btn.textContent || btn.getAttribute('aria-label') || ''
           )
             .replace(/\s+/g, ' ')
@@ -243,7 +243,7 @@ export async function runScopedStandardChecks(
 
           const pickSubmitFromScope = (scope: Element): Element | null => {
             const explicitSubmits = Array.from(
-              scope.querySelectorAll('button[type="submit"], input[type="submit"]')
+              scope.querySelectorAll('button[type="submit"], input[type="submit"], input[type="image"]')
             ).filter(isEligibleBtn)
             if (explicitSubmits.length > 0) return explicitSubmits[explicitSubmits.length - 1]
 
@@ -266,12 +266,12 @@ export async function runScopedStandardChecks(
           let submitBtn: Element | null = null
           if (
             requestedEl &&
-            requestedEl.matches('button, input[type="submit"], input[type="button"], [role="button"]') &&
+            requestedEl.matches('button, input[type="submit"], input[type="image"], input[type="button"], [role="button"]') &&
             isEligibleBtn(requestedEl)
           ) {
             const isExplicitOrLabeled =
               requestedEl.matches(
-                'button[type="submit"], input[type="submit"], button:not([type="button"]):not([type="reset"])'
+                'button[type="submit"], input[type="submit"], input[type="image"], button:not([type="button"]):not([type="reset"])'
               ) || submitLabelRe.test(getBtnLabel(requestedEl))
             if (isExplicitOrLabeled) submitBtn = requestedEl
           }

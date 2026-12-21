@@ -104,12 +104,29 @@ export async function observeFrameElements(
           .replace(/([a-z])([A-Z])/g, '$1 $2')
           .trim()
 
+      const isMangledFrameworkAttr = (raw: string): boolean => {
+        const trimmed = norm(raw)
+        if (!trimmed) return true
+        if (/^(?:ctl\d+[$_]|__)/i.test(trimmed) || trimmed.includes('$')) return true
+        const lastToken = trimmed.split(/[$_.-]+/).pop() || ''
+        if (/^(?:log|img|image|btn\d+|button\d*|ibtn\d*|imgbtn\d*)$/i.test(lastToken)) return true
+        if (/^(?:btn|button|img|image|log)$/i.test(trimmed)) return true
+        return /^(?:btn|img|ctl|el|ctrl)[_-]?\d+$/i.test(trimmed)
+      }
+
       const cleanImageSrcStem = (rawSrc: string): string => {
         const cleanPath = norm(rawSrc).split(/[?#]/)[0] || ''
         if (!cleanPath) return ''
         const seg = cleanPath.split('/').pop() || ''
         const stem = seg.replace(/\.[a-z0-9]{1,6}$/i, '').trim()
-        if (!stem || /^\d+$/.test(stem) || /^[0-9a-f]{12,}$/i.test(stem)) return ''
+        if (
+          !stem ||
+          /^\d+$/.test(stem) ||
+          /^[0-9a-f]{12,}$/i.test(stem) ||
+          /^(?:img|image|icon|btn\d*|button\d*|pixel|spacer|blank|log|1x1)$/i.test(stem)
+        ) {
+          return ''
+        }
         const spaced = stem
           .replace(/[_-]+/g, ' ')
           .replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -130,15 +147,20 @@ export async function observeFrameElements(
           .map((lid) => norm(document.getElementById(lid)?.textContent || ''))
           .filter(Boolean)
           .join(' ')
+        const rawName = el.getAttribute('name') || inp.name || ''
+        const rawId = el.id || ''
+        // Skip ASP.NET / WebForms mangled names so src stem or form fallback wins cleanly.
+        const safeName = isMangledFrameworkAttr(rawName) ? '' : humanizeId(rawName)
+        const safeId = isMangledFrameworkAttr(rawId) ? '' : humanizeId(rawId)
         return firstNonEmpty(
           el.getAttribute('aria-label'),
           ariaLabelledBy,
           el.getAttribute('alt'),
           el.getAttribute('title'),
           inp.value || el.getAttribute('value'),
-          humanizeId(el.getAttribute('name') || inp.name || ''),
-          humanizeId(el.id || ''),
           cleanImageSrcStem(el.getAttribute('src') || ''),
+          safeName,
+          safeId,
           el.closest('form') ? 'Submit' : 'Image Button'
         )
       }
@@ -1494,6 +1516,9 @@ export async function observeFrameElements(
         return [...forward, ...middle, ...edit]
       }
 
+      const nonForwardImageCtaRe =
+        /\b(edit|back|modify|cancel|close|previous|search|filter|find|reset|clear|log\s*out|sign\s*out)\b/i
+
       const isFinalSubmitButton = (el: Element): boolean => {
         if (isInNavOrTable(el) || !isClickableRoleOrControl(el)) return false
         const label = getBtnLabel(el)
@@ -1501,9 +1526,11 @@ export async function observeFrameElements(
           el.tagName.toLowerCase() === 'input' &&
           (el.getAttribute('type') || '').toLowerCase() === 'image' &&
           Boolean(el.closest('form'))
+        if (isImageFormBtn && isCtrlEnabled(el) && !nonForwardImageCtaRe.test(label)) {
+          return true
+        }
         return (
-          (isCtrlEnabled(el) &&
-            (forwardProgressBtnRe.test(label) || (isImageFormBtn && /\bsubmit\b/i.test(label)))) ||
+          (isCtrlEnabled(el) && forwardProgressBtnRe.test(label)) ||
           finalSubmitNameRe.test(label)
         )
       }
@@ -1741,13 +1768,25 @@ export async function observeFrameElements(
         /(?:\brequired\b|\bmust\s+|\binvalid\b|\bnot\s+allowed\b|\bcharacters?\b|\bminimum\b|\bplease\s+(?:enter|select)\b|\bmatch\b|at\s+least|uppercase|lowercase)/i
       const editableFieldQuery =
         'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea'
+      const isActiveHelpBlockError = (node: Element, txt: string): boolean => {
+        if (!node.classList.contains('help-block')) return true
+        if (isRedValidationColor(node) || validationPhraseRe.test(txt)) return true
+        let cur: Element | null = node
+        for (let depth = 0; depth < 5 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+          if (cur.tagName === 'FORM') break
+          const cls = typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''
+          if (/(?:^|[\s_-])(?:errors?|invalid|danger)(?:$|[\s_-])/i.test(cls)) return true
+          cur = cur.parentElement
+        }
+        return false
+      }
 
       const extractInlineError = (el: Element): string | undefined => {
         const inlineErrSel =
           '.invalid-feedback, .invalid, .error-message, .form-error, .field-error, label.error, span.error, p.error, div.error, .error, .err, .validation, .help-block, [role="alert"], .alert-danger, .alert-error, .text-danger, [class*="text-red-"], [class*="field-error" i], [class*="validation" i], [id$="-error"]'
         const staticAuthSwitchRe =
           /(?:^|[^a-z])already\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*\?|\balready\s+(?:registered|have\s+an?\s+account|a\s+member|signed\s+up)\s*[:\-–—|]?\s*(?:sign\s*in|log\s*in|login)\b/i
-        const readErrNode = (node: Element | null, minLen = 3): string | undefined => {
+        const readErrNode = (node: Element | null, minLen = 3, allowHelpBlock = false): string | undefined => {
           if (!node || !isVis(node) || node.closest('button, a')) return undefined
           if (activeDialog && (node === activeDialog || node.contains(activeDialog))) {
             return undefined
@@ -1761,6 +1800,7 @@ export async function observeFrameElements(
             return undefined
           }
           const t = norm(node.textContent || '')
+          if (!allowHelpBlock && !isActiveHelpBlockError(node, t)) return undefined
           if ((t.match(/\*/g) || []).length >= 2 || /^[*\s]+$/.test(t) || staticAuthSwitchRe.test(t)) {
             return undefined
           }
@@ -1780,8 +1820,9 @@ export async function observeFrameElements(
         }
         const errMsgAttr = el.getAttribute('aria-errormessage')
         if (errMsgAttr) {
+          const isAriaInvalid = el.getAttribute('aria-invalid') === 'true'
           for (const lid of errMsgAttr.split(/\s+/)) {
-            const found = readErrNode(document.getElementById(lid))
+            const found = readErrNode(document.getElementById(lid), 3, isAriaInvalid)
             if (found) return found
           }
         }
@@ -1822,6 +1863,10 @@ export async function observeFrameElements(
           }
         }
         let wrapper: Element | null = el.closest('.form-group, .field, .mb-3, .input-group, fieldset, td')
+        // Ignore multi-input containers so errors on one field never bleed onto sibling inputs
+        if (wrapper && Array.from(wrapper.querySelectorAll(editableFieldQuery)).filter(isVis).length > 1) {
+          wrapper = null
+        }
         if (!wrapper) {
           let cur: Element | null = el.parentElement
           for (let depth = 0; depth < 3 && cur && cur !== document.body && cur.tagName.toLowerCase() !== 'form'; depth++) {
@@ -3131,6 +3176,7 @@ export async function observeFrameElements(
             txt.length >= 4 &&
             txt.length <= maxLen &&
             !/^[*\s]+$/.test(txt) &&
+            isActiveHelpBlockError(node, txt) &&
             !isFormOrModalAlertNoise(node, txt)
           ) {
             alertSet.add(txt)
@@ -3409,7 +3455,8 @@ export async function observeFrameElements(
             !OAUTH_RE.test(e.name) &&
             NEXT_OR_SUBMIT_RE.test(e.name)
         )
-        if (mainInputs.length >= 2 || mainNextBtn) {
+        // Require at least 1 editable control so 0-input preview/CTA screens stay forms.length === 0.
+        if (mainInputs.length >= 2 || (mainInputs.length >= 1 && mainNextBtn)) {
           const manifest = buildFormManifest(mainInputs, queryRoot)
           const missingRequired = mainInputs
             .filter((e) => isMissingControl(e, queryRoot))
@@ -3442,7 +3489,7 @@ export async function observeFrameElements(
       // Extract deduplicated inline & form-level validation errors paired with nearest field labels
       const formErrors: string[] = []
       const seenFormErrKeys = new Set<string>()
-      const seenBareErrMsgKeys = new Set<string>()
+      const bareErrIdx = new Map<string, number>()
       const cleanFieldErrLabel = (raw: string | undefined): string =>
         norm(raw || '')
           .replace(/[*:\s]+$/g, '')
@@ -3463,10 +3510,20 @@ export async function observeFrameElements(
         const fullKey = formatted.toLowerCase()
         const bareKey = msg.toLowerCase()
         if (seenFormErrKeys.has(fullKey)) return
-        // Avoid adding an unlabeled duplicate when a labeled version of the exact same message exists
-        if ((!cleanLbl || formatted === msg) && seenBareErrMsgKeys.has(bareKey)) return
+        const existingIdx = bareErrIdx.get(bareKey)
+        if (existingIdx !== undefined) {
+          // Keep the first best-labeled entry when the exact same message repeats across the form
+          const existingBareOnly = formErrors[existingIdx].toLowerCase() === bareKey
+          const newIsLabeled = Boolean(cleanLbl && formatted !== msg)
+          if (existingBareOnly && newIsLabeled) {
+            seenFormErrKeys.delete(formErrors[existingIdx].toLowerCase())
+            formErrors[existingIdx] = formatted
+            seenFormErrKeys.add(fullKey)
+          }
+          return
+        }
         seenFormErrKeys.add(fullKey)
-        seenBareErrMsgKeys.add(bareKey)
+        bareErrIdx.set(bareKey, formErrors.length)
         formErrors.push(formatted)
       }
 
@@ -3483,19 +3540,136 @@ export async function observeFrameElements(
         return activeDialog ? [activeDialog] : document.body ? [document.body] : []
       })()
 
+      const compareScoreTuples = (a: number[], b: number[]): number => {
+        for (let i = 0; i < a.length; i++) {
+          if (a[i] !== b[i]) return a[i] - b[i]
+        }
+        return 0
+      }
+
+      const resolveNearestControl = (
+        errNode: Element,
+        group: Element,
+        visCtrls: HTMLInputElement[]
+      ): HTMLInputElement | undefined => {
+        if (visCtrls.includes(errNode as HTMLInputElement)) {
+          return errNode as HTMLInputElement
+        }
+        if (visCtrls.length <= 1) return visCtrls[0]
+
+        let walk: Element | null = errNode.parentElement
+        while (walk && walk !== group && group.contains(walk)) {
+          const subCtrls = Array.from(walk.querySelectorAll(editableFieldQuery)).filter(
+            isVis
+          ) as HTMLInputElement[]
+          if (subCtrls.length === 1) return subCtrls[0]
+          if (subCtrls.length > 1) break
+          walk = walk.parentElement
+        }
+
+        const errRect = errNode.getBoundingClientRect()
+        let bestCtrl = visCtrls[0]
+        let bestScore: number[] | null = null
+        for (let i = 0; i < visCtrls.length; i++) {
+          const c = visCtrls[i]
+          const cr = c.getBoundingClientRect()
+          const vertGap =
+            errRect.top >= cr.bottom
+              ? errRect.top - cr.bottom
+              : cr.top >= errRect.bottom
+                ? cr.top - errRect.bottom
+                : 0
+          const horizGap =
+            errRect.left >= cr.right
+              ? errRect.left - cr.right
+              : cr.left >= errRect.right
+                ? cr.left - errRect.right
+                : 0
+          const invalidRank =
+            c.getAttribute('aria-invalid') === 'true' || hasRedValidationBorder(c) ? 0 : 1
+          const precedesErr =
+            c.compareDocumentPosition(errNode) & Node.DOCUMENT_POSITION_FOLLOWING ? 0 : 1
+          // Snap gaps to 4px buckets so tied rects fall back to invalid state and closest preceding DOM order
+          const score = [
+            Math.round(vertGap / 4),
+            Math.round(horizGap / 4),
+            invalidRank,
+            precedesErr,
+            precedesErr === 0 ? -i : i,
+          ]
+          if (!bestScore || compareScoreTuples(score, bestScore) < 0) {
+            bestScore = score
+            bestCtrl = c
+          }
+        }
+        return bestCtrl
+      }
+
       const resolveNearestFieldLabel = (errNode: Element, scopeRoot: Element): string => {
         const group =
           errNode.closest('.form-group, .field, .mb-3, .input-group, fieldset, td, tr') ||
           errNode.parentElement
         if (!group || !scopeRoot.contains(group)) return ''
-        const ctrl = Array.from(group.querySelectorAll(editableFieldQuery)).find(isVis) as
-          | HTMLInputElement
-          | undefined
+        const visCtrls = Array.from(group.querySelectorAll(editableFieldQuery)).filter(
+          isVis
+        ) as HTMLInputElement[]
+        const ctrl = resolveNearestControl(errNode, group, visCtrls)
         if (ctrl?.id) {
           const forLbl = Array.from(
             scopeRoot.querySelectorAll(`label[for="${CSS.escape(ctrl.id)}"]`)
           ).find((n) => n !== errNode && !errNode.contains(n) && isVis(n) && !isErrorLabelNode(n))
           if (forLbl) return cleanFieldErrLabel(forLbl.textContent || '')
+        }
+        if (ctrl) {
+          const wrapLbl = ctrl.closest('label')
+          if (
+            wrapLbl &&
+            wrapLbl !== errNode &&
+            !errNode.contains(wrapLbl) &&
+            isVis(wrapLbl) &&
+            !isErrorLabelNode(wrapLbl)
+          ) {
+            return cleanFieldErrLabel(wrapLbl.textContent || '')
+          }
+          if (visCtrls.length > 1) {
+            let walk: Element | null = ctrl.parentElement
+            while (walk && walk !== group && group.contains(walk)) {
+              if (Array.from(walk.querySelectorAll(editableFieldQuery)).filter(isVis).length > 1) break
+              const subLbl = Array.from(
+                walk.querySelectorAll('label:not(.error), .form-label, .control-label, legend')
+              ).find(
+                (n) =>
+                  n !== errNode &&
+                  !errNode.contains(n) &&
+                  !n.contains(errNode) &&
+                  isVis(n) &&
+                  !isErrorLabelNode(n) &&
+                  !isRedValidationColor(n)
+              )
+              if (subLbl) return cleanFieldErrLabel(subLbl.textContent || '')
+              walk = walk.parentElement
+            }
+            let prev: Element | null = ctrl.previousElementSibling
+            while (prev) {
+              if (prev.matches(editableFieldQuery) || prev.querySelector(editableFieldQuery)) break
+              if (
+                prev.matches('label:not(.error), .form-label, .control-label') &&
+                prev !== errNode &&
+                !errNode.contains(prev) &&
+                isVis(prev) &&
+                !isErrorLabelNode(prev) &&
+                !isRedValidationColor(prev)
+              ) {
+                return cleanFieldErrLabel(prev.textContent || '')
+              }
+              prev = prev.previousElementSibling
+            }
+            return cleanFieldErrLabel(
+              ctrl.getAttribute('aria-label') ||
+                ctrl.getAttribute('placeholder') ||
+                humanizeId(ctrl.name || ctrl.id || '')
+            )
+          }
         }
         const groupLbl = Array.from(
           group.querySelectorAll('label:not(.error), .form-label, .control-label, legend')
@@ -3533,7 +3707,14 @@ export async function observeFrameElements(
             continue
           }
           const txt = norm(errNode.textContent || '')
-          if (txt.length < 3 || txt.length > 180 || isFormOrModalAlertNoise(errNode, txt)) continue
+          if (
+            txt.length < 3 ||
+            txt.length > 180 ||
+            !isActiveHelpBlockError(errNode, txt) ||
+            isFormOrModalAlertNoise(errNode, txt)
+          ) {
+            continue
+          }
           pushFormError(resolveNearestFieldLabel(errNode, root), txt)
         }
 

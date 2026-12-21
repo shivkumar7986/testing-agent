@@ -11,7 +11,11 @@ import {
   serializeObservation,
   type Observation,
 } from '../autonomous/observe'
-import type { EvidenceLedger, LatchRecord } from '../autonomous/proofGate'
+import {
+  isNativeSubmitOrImageHint,
+  type EvidenceLedger,
+  type LatchRecord,
+} from '../autonomous/proofGate'
 import { ACCOUNT_UNVERIFIED_RE } from '../autonomous/verify'
 import {
   AUTH_PREREQUISITE_ITEM_NOTE,
@@ -655,11 +659,22 @@ function reconcileFinishRequestInner(opts: {
       (inferItemKind(i) === 'form_submit' ||
         (inferItemKind(i) === 'auth' && i.risk === 'mutating'))
   )
-  const hasVisibleFinalSubmit = obs.elements.some(
-    (e) =>
-      isClickableObservedElement(e) &&
-      /^(?:register|submit|confirm|complete registration)$/i.test((e.name || '').trim())
-  )
+  const PREVIEW_NON_SUBMIT_RE =
+    /\b(?:preview|edit|back|modify|cancel|close|previous|sign[\s-]*in|log[\s-]*in|login|log[\s-]*out|sign[\s-]*out)\b/i
+  const hasVisibleFinalSubmit = obs.elements.some((e) => {
+    if (!isClickableObservedElement(e)) return false
+    const name = (e.name || '').trim()
+    if (/^(?:register|submit|confirm|complete registration)$/i.test(name)) return true
+    return (
+      e.state.enabled !== false &&
+      e.region !== 'header' &&
+      e.region !== 'footer' &&
+      e.region !== 'sidebar' &&
+      !e.rowContext &&
+      isNativeSubmitOrImageHint(e) &&
+      !PREVIEW_NON_SUBMIT_RE.test(name)
+    )
+  })
   const previewClickedWithoutFinalSubmit = state.clickedPreviewInRun && !state.clickedFinalSubmitInRun
   if (
     !hasOutageOrChallenge &&

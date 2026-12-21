@@ -21,6 +21,7 @@ export interface ChatOptions {
   model?: string
   signal?: AbortSignal
   jsonSchema?: Record<string, unknown>
+  jsonMode?: boolean
   images?: { mimeType: 'image/jpeg'; base64: string }[]
   temperature?: number
   // Optional stage label and callback for per-run token usage tracking
@@ -122,12 +123,13 @@ export function resolveGeminiCallTimeoutMs(env: NodeJS.ProcessEnv = process.env)
   return Math.min(120_000, Math.max(10_000, Math.floor(raw)))
 }
 
-/** Builds Gemini `generationConfig` with stage-capped `thinkingConfig` when supported by the model. */
+/** Builds Gemini `generationConfig` with optional JSON output and stage-capped `thinkingConfig` when supported. */
 export function buildGeminiGenerationConfig(opts: {
   model: string
   stage?: TokenStage
   temperature?: number
   jsonSchema?: Record<string, unknown>
+  jsonMode?: boolean
   disableThinkingConfig?: boolean
   unsupportedModels?: Set<string>
   env?: NodeJS.ProcessEnv
@@ -138,11 +140,12 @@ export function buildGeminiGenerationConfig(opts: {
     !opts.disableThinkingConfig &&
     !blockedModels.has(normModel) &&
     isThinkingCapableGeminiModel(normModel)
+  const useJsonMode = Boolean(opts.jsonSchema || opts.jsonMode)
 
   return {
     temperature: opts.temperature ?? 0.2,
     maxOutputTokens: 16384,
-    responseMimeType: 'application/json',
+    ...(useJsonMode ? { responseMimeType: 'application/json' } : {}),
     ...(opts.jsonSchema ? { responseJsonSchema: opts.jsonSchema } : {}),
     ...(includeThinking
       ? { thinkingConfig: { thinkingBudget: resolveGeminiThinkingBudget(opts.stage, opts.env) } }
@@ -503,15 +506,23 @@ export class GeminiProvider implements LLMProvider {
     }
   }
 
-  /** Orders enabled API keys with immediately ready keys first, then earliest cooldown expiry. */
-  private getOrderedCandidateKeys(): GeminiKeyEntry[] {
+  /** Returns enabled API keys (ready first, else sorted by earliest cooldown) and remaining cooldown wait if none are ready. */
+  private getCandidateKeyState(): { candidates: GeminiKeyEntry[]; cooldownWaitMs: number } {
     const now = Date.now()
     const enabled = this.keys.filter((k) => !this.disabledKeys.has(k.id))
+    if (enabled.length === 0) return { candidates: [], cooldownWaitMs: 0 }
+
     const ready = enabled.filter((k) => (this.cooldownUntil.get(k.id) ?? 0) <= now)
-    if (ready.length > 0) return ready
-    return [...enabled].sort(
+    if (ready.length > 0) return { candidates: ready, cooldownWaitMs: 0 }
+
+    const sorted = [...enabled].sort(
       (a, b) => (this.cooldownUntil.get(a.id) ?? 0) - (this.cooldownUntil.get(b.id) ?? 0)
     )
+    const earliestExpiry = this.cooldownUntil.get(sorted[0].id) ?? now
+    return {
+      candidates: sorted,
+      cooldownWaitMs: Math.max(0, earliestExpiry - now),
+    }
   }
 
   /** Runs schema-validated structured JSON generation with single-turn repair. */
@@ -549,6 +560,7 @@ export class GeminiProvider implements LLMProvider {
         stage,
         temperature: opts.temperature,
         jsonSchema: opts.jsonSchema,
+        jsonMode: opts.jsonMode,
         disableThinkingConfig,
       })
       return {
@@ -565,9 +577,18 @@ export class GeminiProvider implements LLMProvider {
     for (let retryIdx = 0; retryIdx <= maxRetries; retryIdx++) {
       const attempt = retryIdx + 1
       opts.signal?.throwIfAborted()
-      const candidates = this.getOrderedCandidateKeys()
+      let { candidates, cooldownWaitMs } = this.getCandidateKeyState()
       if (candidates.length === 0) {
         throw new GenerationError('PROVIDER_AUTH', 'All configured Gemini API keys failed authentication')
+      }
+      if (cooldownWaitMs > 0) {
+        // Wait for the earliest rate-limit cooldown (clamped 1s..15s) instead of immediately hitting limited keys
+        const waitMs = Math.min(15_000, Math.max(1_000, cooldownWaitMs))
+        await sleepAbortable(waitMs, opts.signal)
+        ;({ candidates } = this.getCandidateKeyState())
+        if (candidates.length === 0) {
+          throw new GenerationError('PROVIDER_AUTH', 'All configured Gemini API keys failed authentication')
+        }
       }
 
       let lastErr: any = null
@@ -768,9 +789,11 @@ export class GeminiProvider implements LLMProvider {
       if (!canRetry) {
         throw lastErr || new GenerationError('PROVIDER_ERROR', 'All Gemini API keys failed')
       }
-      // Short jittered backoff prevents multi-minute stalls on transient 429/503/timeouts
-      const backoffMs = Math.min(3_000, 500 * 2 ** retryIdx + Math.floor(Math.random() * 350))
-      await sleepAbortable(backoffMs, opts.signal)
+      // Use short jittered backoff only when at least one key is ready; otherwise wait on cooldownWaitMs above
+      if (this.getCandidateKeyState().cooldownWaitMs === 0) {
+        const backoffMs = Math.min(3_000, 500 * 2 ** retryIdx + Math.floor(Math.random() * 350))
+        await sleepAbortable(backoffMs, opts.signal)
+      }
     }
 
     throw new GenerationError('PROVIDER_ERROR', 'All Gemini API keys failed')
@@ -989,6 +1012,7 @@ async function runStructuredGeneration<T>(
       model: effectiveModel,
       signal: req.signal,
       jsonSchema,
+      jsonMode: true,
       images: attempt === 0 ? req.images : undefined,
       temperature: req.temperature ?? (attempt === 0 ? 0.1 : 0.2),
       stage: usageStage,

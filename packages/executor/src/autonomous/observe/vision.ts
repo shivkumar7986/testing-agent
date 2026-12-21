@@ -37,8 +37,25 @@ async function injectSomLayer(page: Page): Promise<void> {
       let rendered = 0
       for (const el of nodes) {
         if (rendered >= 150) break
+        const style = window.getComputedStyle(el)
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          parseFloat(style.opacity || '1') <= 0.05
+        ) {
+          continue
+        }
         const r = el.getBoundingClientRect()
-        if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > window.innerHeight) continue
+        if (
+          r.width < 4 ||
+          r.height < 4 ||
+          r.bottom < 0 ||
+          r.top > window.innerHeight ||
+          r.right <= 0 ||
+          r.left >= window.innerWidth
+        ) {
+          continue
+        }
         const id = el.getAttribute('data-agent-id') || ''
         const tag = document.createElement('span')
         tag.textContent = id

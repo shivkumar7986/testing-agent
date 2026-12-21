@@ -194,6 +194,14 @@ describe('Phase 4: Prefix stability, ledger compression, thinking cap & timeout 
     assert.ok(!capturedSystems[0].includes('qa888@example.com'))
     assert.ok(capturedUserContents[1].includes('<turn_guidance>'))
     assert.ok(capturedUserContents[1].includes('<ledger_summary>'))
+    // Prompt caching order: <turn_guidance> precedes <checklist>, <recent_steps>, and <notes>
+    const guidanceIdx = capturedUserContents[1].indexOf('<turn_guidance>')
+    const checklistIdx = capturedUserContents[1].indexOf('<checklist>')
+    const recentStepsIdx = capturedUserContents[1].indexOf('<recent_steps>')
+    const notesIdx = capturedUserContents[1].indexOf('<notes>')
+    assert.ok(guidanceIdx >= 0 && checklistIdx > guidanceIdx)
+    assert.ok(recentStepsIdx > guidanceIdx)
+    assert.ok(notesIdx > guidanceIdx)
   })
 
   it('compresses 14 steps to the last 5 while strictly retaining open auth latch, Proof Gate denial, and filled-field milestones', () => {
@@ -332,6 +340,25 @@ describe('Phase 4: Prefix stability, ledger compression, thinking cap & timeout 
       env: {},
     })
     assert.deepEqual(execCfg.thinkingConfig, { thinkingBudget: 512 })
+    assert.equal(execCfg.responseMimeType, undefined)
+    assert.equal('responseMimeType' in execCfg, false)
+
+    const schemaCfg = buildGeminiGenerationConfig({
+      model: 'gemini-flash-latest',
+      stage: 'executor',
+      jsonSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+      env: {},
+    })
+    assert.equal(schemaCfg.responseMimeType, 'application/json')
+    assert.ok(schemaCfg.responseJsonSchema)
+
+    const jsonModeCfg = buildGeminiGenerationConfig({
+      model: 'gemini-flash-latest',
+      stage: 'planner',
+      jsonMode: true,
+      env: {},
+    })
+    assert.equal(jsonModeCfg.responseMimeType, 'application/json')
 
     const execZeroCfg = buildGeminiGenerationConfig({
       model: 'gemini-2.5-flash',
@@ -380,5 +407,120 @@ describe('Phase 4: Prefix stability, ledger compression, thinking cap & timeout 
     // Fast request resolves cleanly
     const ok = await runWithCallTimeout(200, undefined, async () => 'done')
     assert.equal(ok, 'done')
+  })
+
+  it('detects Edit -> Preview 2-step cycles repeating 3 times and caps consecutive scrolls at 4', () => {
+    const scope = makeScope([makeItem({ id: 'chk-1', title: 'Complete registration form', kind: 'form_submit' })])
+    const memory = new RunMemory(scope)
+    const editDecision: AgentDecision = {
+      thought: 'Click Edit',
+      checklistItemId: 'chk-1',
+      actions: [{ type: 'click', agentId: 'e_edit' }],
+      expect: { kind: 'state_toggles' },
+      itemUpdates: [],
+      reportedIssues: [],
+    }
+    const previewDecision: AgentDecision = {
+      thought: 'Click Preview',
+      checklistItemId: 'chk-1',
+      actions: [{ type: 'click', agentId: 'e_preview' }],
+      expect: { kind: 'state_toggles' },
+      itemUpdates: [],
+      reportedIssues: [],
+    }
+
+    // 3 repeats of Edit -> Preview on visited states must trigger force_change on step 6 and stuck on step 8
+    for (let cycle = 0; cycle < 3; cycle++) {
+      const editStepId = `step_${String(cycle * 2 + 1).padStart(3, '0')}`
+      memory.record(
+        'sfp-preview',
+        editDecision.actions,
+        'sfp-form',
+        'met',
+        editDecision,
+        editStepId,
+        'https://example.test/register',
+        8,
+        { sigLookup: () => 'main|button|Edit|1' }
+      )
+      assert.equal(memory.checkStall(), null)
+
+      const previewStepId = `step_${String(cycle * 2 + 2).padStart(3, '0')}`
+      memory.record(
+        'sfp-form',
+        previewDecision.actions,
+        'sfp-preview',
+        'met',
+        previewDecision,
+        previewStepId,
+        'https://example.test/register',
+        8,
+        { sigLookup: () => 'main|button|Preview & Submit|1' }
+      )
+      assert.equal(memory.checkStall(), cycle === 2 ? 'force_change' : null)
+    }
+
+    // A 4th cycle must not reset forcedChanges on the met Edit click and must return stuck on Preview
+    memory.record(
+      'sfp-preview',
+      editDecision.actions,
+      'sfp-form',
+      'met',
+      editDecision,
+      'step_007',
+      'https://example.test/register',
+      8,
+      { sigLookup: () => 'main|button|Edit|1' }
+    )
+    assert.equal(memory.checkStall(), null)
+
+    memory.record(
+      'sfp-form',
+      previewDecision.actions,
+      'sfp-preview',
+      'met',
+      previewDecision,
+      'step_008',
+      'https://example.test/register',
+      8,
+      { sigLookup: () => 'main|button|Preview & Submit|1' }
+    )
+    assert.equal(memory.checkStall(), 'stuck')
+
+    // Real form mutation (fill) clears pre-mutation cycle tracking so Edit -> Preview does not false-trigger
+    const mutMem = new RunMemory(scope)
+    const fillDecision: AgentDecision = {
+      thought: 'Update address field',
+      checklistItemId: 'chk-1',
+      actions: [{ type: 'fill', agentId: 'e_addr', value: '42 Industrial Road' }],
+      expect: { kind: 'state_toggles' },
+      itemUpdates: [],
+      reportedIssues: [],
+    }
+    for (let cycle = 0; cycle < 2; cycle++) {
+      mutMem.record('sfp-preview', editDecision.actions, 'sfp-form', 'met', editDecision, `m_${cycle}_a`, 'https://example.test/register')
+      mutMem.record('sfp-form', previewDecision.actions, 'sfp-preview', 'met', previewDecision, `m_${cycle}_b`, 'https://example.test/register')
+    }
+    mutMem.record('sfp-form', fillDecision.actions, 'sfp-form-dirty', 'met', fillDecision, 'm_fill', 'https://example.test/register')
+    mutMem.record('sfp-preview', editDecision.actions, 'sfp-form', 'met', editDecision, 'm_2_a', 'https://example.test/register')
+    mutMem.record('sfp-form', previewDecision.actions, 'sfp-preview', 'met', previewDecision, 'm_2_b', 'https://example.test/register')
+    assert.equal(mutMem.checkStall(), null)
+
+    // Scroll cap: 4 consecutive scrolls trigger alreadyTried
+    const scrollMem = new RunMemory(scope)
+    const scrollAction = { type: 'scroll' as const, direction: 'down' as const }
+    const scrollDecision: AgentDecision = {
+      thought: 'Scroll page',
+      checklistItemId: 'chk-1',
+      actions: [scrollAction],
+      expect: { kind: 'state_toggles' },
+      itemUpdates: [],
+      reportedIssues: [],
+    }
+    for (let i = 0; i < 4; i++) {
+      assert.equal(scrollMem.alreadyTried('sfp-1', scrollAction), false)
+      scrollMem.record('sfp-1', [scrollAction], 'sfp-1', 'met', scrollDecision, `s_${i}`, 'https://example.test/')
+    }
+    assert.equal(scrollMem.alreadyTried('sfp-1', scrollAction), true)
   })
 })

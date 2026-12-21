@@ -19,6 +19,7 @@ import {
   isClickableObservedElement,
   type Observation,
 } from '../autonomous/observe'
+import { isNativeSubmitOrImageHint } from '../autonomous/proofGate'
 import type { attachTelemetry } from '../autonomous/telemetry'
 import {
   ACCOUNT_UNVERIFIED_RE,
@@ -152,8 +153,9 @@ export function handleActionFailure(opts: {
 
   const isProgressionSubmitClick =
     action.type === 'click' &&
-    /^(?:preview|register|submit|confirm|next|continue)$/i.test((targetEl?.name || '').trim())
-  const isSkippedDisabledSummary = /skipped\s*\(disabled\)/i.test(res.summary || '')
+    (/^(?:preview|register|submit|confirm|next|continue)$/i.test((targetEl?.name || '').trim()) ||
+      Boolean(targetEl && isNativeSubmitOrImageHint(targetEl)))
+  const isSkippedDisabledSummary = /skipped\s*\(disabled/i.test(res.summary || '')
 
   if (!res.error && !(isProgressionSubmitClick && isSkippedDisabledSummary)) {
     return false
@@ -187,9 +189,20 @@ export function handleActionFailure(opts: {
     if (errorHints.length > 0) {
       detailParts.push(`Visible error/helper hints: [${errorHints.map((h) => `"${h}"`).join(', ')}].`)
     }
-    pendingNotes.push(
-      `"${btnName}" is currently disabled. ${detailParts.join(' ')} Check any required/agreement checkbox or fix any visible error/length/format rule, then click "${btnName}" once enabled.`
-    )
+    const hasMissingRequired = currentObs.forms.some((f) => f.missingRequired.length > 0)
+    if (currentObs.forms.length === 0) {
+      pendingNotes.push(
+        `"${btnName}" is currently disabled (${scrubbedErr}). ${detailParts.join(' ')} Inspect the page DOM state instead of filling missing_required fields.`
+      )
+    } else if (hasMissingRequired) {
+      pendingNotes.push(
+        `"${btnName}" is currently disabled (${scrubbedErr}). ${detailParts.join(' ')} Fill remaining missing_required fields in FORM_STATUS, check any required/agreement checkbox, or fix any visible error/length/format rule, then click "${btnName}" once enabled.`
+      )
+    } else {
+      pendingNotes.push(
+        `"${btnName}" is currently disabled (${scrubbedErr}). ${detailParts.join(' ')} Check any required/agreement checkbox or fix any visible error/length/format rule, then click "${btnName}" once enabled.`
+      )
+    }
   } else {
     pendingNotes.push(`Action error: ${scrubbedErr}. Try another element, value, or mark item blocked/failed.`)
   }
@@ -1027,10 +1040,9 @@ export async function handleRegistrationCredentialErrorRecovery(opts: {
                 memory.triedActionKeys.delete(key)
               }
             }
-            const pwdNote =
-              credRes.adaptedSpecialCharPolicy && credRes.note
-                ? credRes.note
-                : `Registration password was updated ([secret]) to fix Website error: "${credRes.error || postCredError.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`
+            const pwdNote = credRes.adaptedSpecialCharPolicy
+              ? 'Password policy rejects special characters (only letters, digits, hyphen, underscore allowed). Visible password inputs were ALREADY updated and refilled with a compliant password (secret:reg.password). Do NOT refill password fields again unless a new password error appears; verify any fields cleared on reload before submitting again.'
+              : `Registration password was updated ([secret]) to fix Website error: "${credRes.error || postCredError.error}". Do NOT refill password again unless a new error appears; continue filling remaining fields or click "Preview" / "Register".`
             if (!pendingNotes.includes(pwdNote)) {
               pendingNotes.push(pwdNote)
             }

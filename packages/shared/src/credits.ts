@@ -7,11 +7,22 @@ import { z } from 'zod'
 // Every 10,000 tokens counts as 1 credit (rounded up)
 export const TOKENS_PER_CREDIT = 10_000
 
-// Gemini API pricing in USD per 1 million tokens
+// Gemini API pricing in USD per 1 million tokens (more specific keys listed before broader prefixes)
 export const MODEL_RATES_PER_1M: Record<string, { input: number; output: number; cached: number }> = {
+  // Flash-Lite tiers (published rates; `*-latest` uses conservative 3.x Flash-Lite estimate)
+  'gemini-flash-lite-latest': { input: 0.30, output: 2.50, cached: 0.03 },
+  'gemini-3.5-flash-lite': { input: 0.30, output: 2.50, cached: 0.03 },
+  'gemini-3.1-flash-lite': { input: 0.25, output: 1.50, cached: 0.025 },
+  'gemini-2.5-flash-lite': { input: 0.10, output: 0.40, cached: 0.01 },
+  // Flash tiers (`3.7`/`3.8` reflect intro rate through 2026-12-31; standard $1.50/$7.50/$0.15 from 2027-01-01)
+  'gemini-flash-latest': { input: 0.75, output: 3.75, cached: 0.075 },
+  'gemini-3.8-flash': { input: 0.75, output: 3.75, cached: 0.075 },
+  'gemini-3.7-flash': { input: 0.75, output: 3.75, cached: 0.075 },
   'gemini-2.5-flash': { input: 0.15, output: 0.60, cached: 0.0375 },
-  'gemini-2.5-pro': { input: 1.25, output: 10.00, cached: 0.3125 },
   'gemini-2.0-flash': { input: 0.10, output: 0.40, cached: 0.025 },
+  // Pro tiers (`gemini-pro-latest` uses conservative <=200k Pro estimate)
+  'gemini-pro-latest': { input: 2.00, output: 12.00, cached: 0.20 },
+  'gemini-2.5-pro': { input: 1.25, output: 10.00, cached: 0.3125 },
 }
 
 // Default rate applied when an unrecognized model name is reported
@@ -60,8 +71,14 @@ export type RunUsageSummary = z.infer<typeof RunUsageSummarySchema>
  * if the model is unrecognized.
  */
 export function getModelRate(model: string) {
-  const normalized = (model || '').toLowerCase()
-  for (const [key, rate] of Object.entries(MODEL_RATES_PER_1M)) {
+  const normalized = (model || '').replace(/^models\//, '').trim().toLowerCase()
+  if (!normalized) return FALLBACK_RATE
+  if (Object.prototype.hasOwnProperty.call(MODEL_RATES_PER_1M, normalized)) {
+    return MODEL_RATES_PER_1M[normalized]
+  }
+  // Check longer/more-specific keys (e.g. `*-flash-lite`) before broader prefixes (e.g. `*-flash`)
+  const sortedEntries = Object.entries(MODEL_RATES_PER_1M).sort(([a], [b]) => b.length - a.length)
+  for (const [key, rate] of sortedEntries) {
     // Substring match handles versioned or preview model suffixes
     if (normalized.includes(key)) return rate
   }

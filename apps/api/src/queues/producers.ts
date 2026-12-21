@@ -1,3 +1,5 @@
+// Background run queue, autonomous execution runner, and interactive prompt bridges.
+// Exports `runQueue`, `markRunCancelled`, `recoverStaleWork`, and prompt/context helpers.
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { prisma } from '@testing-agent/db'
@@ -448,6 +450,60 @@ function resolvePromptRequiredFields(prompt: CredentialPrompt): CredentialFieldK
   return ['username', 'password']
 }
 
+// --- Run Finalization Helpers ---
+
+interface RunFinishSnapshot {
+  status: string
+  finishedAt: Date | null
+}
+
+// Reads current run status and finishedAt so workers never mutate an already-finished row.
+async function fetchRunFinishSnapshot(runId: string): Promise<RunFinishSnapshot | null> {
+  return prisma.run.findUnique({
+    where: { id: runId },
+    select: { status: true, finishedAt: true },
+  })
+}
+
+// Atomically transitions an unfinished run row and updates task status only if this worker claimed finish.
+async function finalizeUnfinishedRunRecord(params: {
+  runId: string
+  taskId: string
+  taskStatus: 'completed' | 'failed'
+  runData: Record<string, any>
+  existingSnapshot: RunFinishSnapshot | null
+}) {
+  const { runId, taskId, taskStatus, runData, existingSnapshot } = params
+  let claimedFinish = false
+
+  if (!existingSnapshot?.finishedAt) {
+    const claimed = await prisma.run.updateMany({
+      where: { id: runId, finishedAt: null },
+      data: runData as any,
+    })
+    claimedFinish = claimed.count > 0
+  }
+
+  if (claimedFinish) {
+    await prisma.task.update({
+      where: { id: taskId },
+      data: { status: taskStatus },
+    })
+  }
+
+  const runWithDetails = await prisma.run.findUnique({
+    where: { id: runId },
+    include: {
+      stepLogs: { orderBy: { startedAt: 'asc' } },
+      findings: { orderBy: { createdAt: 'asc' } },
+    },
+  })
+
+  return { claimedFinish, runWithDetails }
+}
+
+// --- Autonomous Run Execution ---
+
 async function executeAutonomousRun(params: {
   run: any
   startedAt: Date
@@ -548,6 +604,8 @@ async function executeAutonomousRun(params: {
     shotDir,
     recordVideo: config.recordVideo !== false,
     viewport: config.viewport,
+    vision: config.vision,
+    providerHasVision: provider.capabilities.vision,
     onFrame: (image) => emitRunEvent(runId, 'run.frame', { image }),
   })
 
@@ -591,6 +649,7 @@ async function executeAutonomousRun(params: {
       loginPath,
       formValidation: config.formValidation,
       observationText: scopeObservationText,
+      screenshotBase64: prepared.initialScreenshotBase64,
       model: run.task.model || undefined,
       routing: config.routing,
       signal,
@@ -609,10 +668,15 @@ async function executeAutonomousRun(params: {
       })),
     }
 
-    await prisma.run.update({ where: { id: runId }, data: { testScope: scope as any } })
-    emitRunEvent(runId, 'run.scope', scope)
+    if (!signal.aborted) {
+      await prisma.run.updateMany({
+        where: { id: runId, finishedAt: null },
+        data: { testScope: scope as any },
+      })
+      emitRunEvent(runId, 'run.scope', scope)
+    }
   } catch (err) {
-    await prepared.session.close({ saveStorageState: false }).catch(() => {})
+    await prepared.session.close({ saveStorageState: false }).catch(() => { })
     throw err
   }
 
@@ -1083,11 +1147,21 @@ async function executeAutonomousRun(params: {
         return approved
       },
       onChecklist: async (updatedScope) => {
-        await prisma.run.update({ where: { id: runId }, data: { testScope: updatedScope as any } }).catch(() => {})
+        await prisma.run
+          .updateMany({
+            where: { id: runId, finishedAt: null },
+            data: { testScope: updatedScope as any },
+          })
+          .catch(() => { })
         emitRunEvent(runId, 'run.checklist', updatedScope)
       },
       onBudget: async (snap) => {
-        await prisma.run.update({ where: { id: runId }, data: { budgetState: snap as any } }).catch(() => {})
+        await prisma.run
+          .updateMany({
+            where: { id: runId, finishedAt: null },
+            data: { budgetState: snap as any },
+          })
+          .catch(() => { })
         emitRunEvent(runId, 'run.budget', snap)
       },
       onFinding: async (f) => {
@@ -1153,12 +1227,12 @@ async function executeAutonomousRun(params: {
         const cleanCapturedFeedback =
           ev.capturedFeedback && ev.capturedFeedback.length > 0
             ? ev.capturedFeedback
-                .slice(0, 4)
-                .map(
-                  (fb) =>
-                    `[${fb.tone}/${fb.kind}${fb.persisted ? '' : '/transient'}] "${vault.scrub(fb.text)}"`
-                )
-                .join('; ')
+              .slice(0, 4)
+              .map(
+                (fb) =>
+                  `[${fb.tone}/${fb.kind}${fb.persisted ? '' : '/transient'}] "${vault.scrub(fb.text)}"`
+              )
+              .join('; ')
             : undefined
         const cleanPreUrl = vault.scrub(ev.preUrl)
         const cleanPostUrl = vault.scrub(ev.postUrl)
@@ -1223,10 +1297,7 @@ async function executeAutonomousRun(params: {
       ? 100
       : 0
 
-  const currentDbRun = await prisma.run.findUnique({
-    where: { id: runId },
-    select: { status: true },
-  })
+  const currentDbRun = await fetchRunFinishSnapshot(runId)
   const wasCancelled =
     signal.aborted || result.reason === 'cancelled' || currentDbRun?.status === 'cancelled'
 
@@ -1296,7 +1367,7 @@ async function executeAutonomousRun(params: {
       preUrl: step.requestSummary?.preUrl,
       postUrl: step.requestSummary?.postUrl,
       ...(typeof step.responseSummary?.capturedFeedback === 'string' &&
-      step.responseSummary.capturedFeedback.trim()
+        step.responseSummary.capturedFeedback.trim()
         ? { capturedFeedback: step.responseSummary.capturedFeedback.trim() }
         : {}),
       errorMessage: step.errorMessage,
@@ -1321,9 +1392,28 @@ async function executeAutonomousRun(params: {
   // Finalize combined planner + executor + summary token usage for DB persistence and socket emit
   const runUsage = safeFinalizeUsage(usageTracker) ?? result.usage
 
+  // Re-check DB right before persisting so concurrent cancelRun is never overwritten or triggered after finish
+  const latestDbRun = await fetchRunFinishSnapshot(runId)
+  if (!latestDbRun) {
+    return { ok: false, mode: 'autonomous', reason: 'deleted' }
+  }
+  const isCancelled = wasCancelled || signal.aborted || latestDbRun.status === 'cancelled'
+  const effectiveFinalStatus = isCancelled ? 'cancelled' : finalStatus
+  const effectiveTerminationReason = isCancelled ? 'cancelled' : result.reason
+  const effectiveOverview =
+    isCancelled && !wasCancelled
+      ? buildFallbackRunOverview({
+          ...overviewInput,
+          finalStatus: 'cancelled',
+          terminationReason: 'cancelled',
+        })
+      : overview
+  const effectivePassRate = isCancelled && totalItems === 0 ? 0 : passRate
+
   const reportSummary = {
     mode: 'autonomous',
-    terminationReason: wasCancelled ? 'cancelled' : result.reason,
+    ...(isCancelled ? { stoppedByUser: true } : {}),
+    terminationReason: effectiveTerminationReason,
     ...(result.error ? { terminationDetail: result.error } : {}),
     totalItems,
     passedItems,
@@ -1336,48 +1426,71 @@ async function executeAutonomousRun(params: {
     internalSteps,
     findingsCount: findings.length,
     ...(videoUrl ? { videoUrl } : {}),
-    overview,
+    overview: effectiveOverview,
     ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
     ...(runUsage ? { usage: runUsage } : {}),
   }
   const createdReport = await prisma.report.upsert({
     where: { runId },
-    update: { summary: reportSummary, passRate },
+    update: { summary: reportSummary, passRate: effectivePassRate },
     create: {
       runId,
       summary: reportSummary,
-      passRate,
+      passRate: effectivePassRate,
       shareToken: crypto.randomBytes(16).toString('hex'),
     },
   })
 
-  const finishedRun = await prisma.run.update({
-    where: { id: runId },
-    data: {
-      status: finalStatus,
-      terminationReason: wasCancelled ? 'cancelled' : result.reason,
+  const { claimedFinish, runWithDetails: finishedRun } = await finalizeUnfinishedRunRecord({
+    runId,
+    taskId: run.taskId,
+    taskStatus: effectiveFinalStatus === 'passed' ? 'completed' : 'failed',
+    existingSnapshot: latestDbRun,
+    runData: {
+      status: effectiveFinalStatus,
+      terminationReason: effectiveTerminationReason,
       budgetState: result.budget as any,
       testScope: result.scope as any,
       recordedSteps: result.recordedSteps as any,
       finishedAt,
       durationMs: finishedAt.getTime() - startedAt.getTime(),
     },
-    include: {
-      stepLogs: { orderBy: { startedAt: 'asc' } },
-      findings: { orderBy: { createdAt: 'asc' } },
-    },
   })
+  if (!finishedRun) {
+    return { ok: false, mode: 'autonomous', reason: 'deleted' }
+  }
 
-  await prisma.task.update({
-    where: { id: run.taskId },
-    data: { status: finalStatus === 'passed' ? 'completed' : 'failed' },
-  })
+  let persistedOverview = effectiveOverview
+  let persistedReportSummary = reportSummary
+  const racedCancelled = !claimedFinish && finishedRun.status === 'cancelled'
+  if (racedCancelled && !isCancelled) {
+    persistedOverview = buildFallbackRunOverview({
+      ...overviewInput,
+      finalStatus: 'cancelled',
+      terminationReason: 'cancelled',
+    })
+    persistedReportSummary = {
+      ...reportSummary,
+      stoppedByUser: true,
+      terminationReason: 'cancelled',
+      overview: persistedOverview,
+    }
+    await prisma.report.update({
+      where: { id: createdReport.id },
+      data: {
+        passRate: totalItems === 0 ? 0 : effectivePassRate,
+        summary: persistedReportSummary,
+      },
+    })
+  }
 
   const { issueDelta, findings: reconciledFindings } = await safeReconcileRunIssues(
     runId,
     finishedRun.findings
   )
-  const finalReportSummary = issueDelta ? { ...reportSummary, issueDelta } : reportSummary
+  const finalReportSummary = issueDelta
+    ? { ...persistedReportSummary, issueDelta }
+    : persistedReportSummary
 
   emitRunEvent(
     runId,
@@ -1388,8 +1501,8 @@ async function executeAutonomousRun(params: {
       taskTitle: run.task.title,
       websiteName: run.task.website.name,
       environment: run.task.website.environment,
-      passRate,
-      overview,
+      passRate: isCancelled || racedCancelled ? (totalItems === 0 ? 0 : effectivePassRate) : passRate,
+      overview: persistedOverview,
       ...(result.siteInfo ? { siteInfo: result.siteInfo } : {}),
       ...(runUsage ? { usage: runUsage } : {}),
       ...(issueDelta ? { issueDelta } : {}),
@@ -1399,7 +1512,11 @@ async function executeAutonomousRun(params: {
     ownerUserId
   )
 
-  return { ok: true, mode: 'autonomous', reason: wasCancelled ? 'cancelled' : result.reason }
+  return {
+    ok: true,
+    mode: 'autonomous',
+    reason: isCancelled || racedCancelled ? 'cancelled' : result.reason,
+  }
 }
 
 export async function buildWebsiteExecutionContext(
@@ -1462,15 +1579,15 @@ export async function buildWebsiteExecutionContext(
   const savedStorageState =
     !options.skipSavedSession && !options.skipPreloadedLoginSecrets && creds.length > 0
       ? (primaryCredId ? loadSavedSession(website.id, primaryCredId) : undefined) ||
-        loadSavedSession(website.id, runRoleSlug)
+      loadSavedSession(website.id, runRoleSlug)
       : undefined
   const primaryCred =
     !options.skipPreloadedLoginSecrets && roleId && creds[0]
       ? {
-          loginUrl: website.loginUrl || '/',
-          username: decryptSecret(creds[0].usernameEncrypted),
-          password: decryptSecret(creds[0].passwordEncrypted),
-        }
+        loginUrl: website.loginUrl || '/',
+        username: decryptSecret(creds[0].usernameEncrypted),
+        password: decryptSecret(creds[0].passwordEncrypted),
+      }
       : undefined
 
   const policy: Policy = {
@@ -1620,12 +1737,15 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   if (!run) throw new Error('Run not found')
 
   if (signal.aborted) {
-    await prisma.run.update({ where: { id: runId }, data: { status: 'cancelled', finishedAt: new Date() } })
+    await prisma.run.updateMany({
+      where: { id: runId, finishedAt: null },
+      data: { status: 'cancelled', terminationReason: 'cancelled', finishedAt: new Date() },
+    })
     return { cancelled: true }
   }
   if (run.mode !== 'autonomous') {
-    await prisma.run.update({
-      where: { id: runId },
+    await prisma.run.updateMany({
+      where: { id: runId, finishedAt: null },
       data: { status: 'error', terminationReason: 'unsupported_mode', finishedAt: new Date() },
     })
     throw new Error('Only autonomous runs are supported')
@@ -1634,7 +1754,13 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
   const startedAt = new Date()
   const ownerUserId: string | undefined = run.triggeredById || undefined
   registerRunOwner(runId, ownerUserId)
-  await prisma.run.update({ where: { id: runId }, data: { status: 'running', executor: 'playwright', startedAt } })
+  const startedClaim = await prisma.run.updateMany({
+    where: { id: runId, finishedAt: null },
+    data: { status: 'running', executor: 'playwright', startedAt },
+  })
+  if (startedClaim.count === 0) {
+    return { cancelled: true }
+  }
   emitRunEvent(runId, 'run.started', { runId }, ownerUserId)
 
   let activeVault: SecretVault | undefined
@@ -1671,14 +1797,15 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
       usageTracker,
     })
   } catch (err: any) {
-    const existing = await prisma.run
-      .findUnique({ where: { id: runId }, select: { status: true } })
-      .catch(() => null)
+    const existing = await fetchRunFinishSnapshot(runId).catch(() => null)
     if (signal.aborted || existing?.status === 'cancelled') {
-      if (existing && existing.status !== 'cancelled') {
+      if (existing && !existing.finishedAt) {
         await prisma.run
-          .update({ where: { id: runId }, data: { status: 'cancelled', finishedAt: new Date() } })
-          .catch(() => {})
+          .updateMany({
+            where: { id: runId, finishedAt: null },
+            data: { status: 'cancelled', terminationReason: 'cancelled', finishedAt: new Date() },
+          })
+          .catch(() => { })
       }
       return { cancelled: true }
     }
@@ -1700,7 +1827,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         title: 'Autonomous Run Error',
         detail: `${errMsg}${cleanExtraMsg ? ` (${cleanExtraMsg})` : ''}`,
       },
-    }).catch(() => {})
+    }).catch(() => { })
     const [stepLogs, findings] = await Promise.all([
       prisma.stepLog.findMany({ where: { runId }, orderBy: { startedAt: 'asc' } }),
       prisma.runFinding.findMany({ where: { runId }, orderBy: { createdAt: 'asc' } }),
@@ -1735,7 +1862,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         preUrl: step.requestSummary?.preUrl,
         postUrl: step.requestSummary?.postUrl,
         ...(typeof step.responseSummary?.capturedFeedback === 'string' &&
-        step.responseSummary.capturedFeedback.trim()
+          step.responseSummary.capturedFeedback.trim()
           ? { capturedFeedback: step.responseSummary.capturedFeedback.trim() }
           : {}),
         errorMessage: step.errorMessage,
@@ -1746,38 +1873,75 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
     const overview = buildFallbackRunOverview(overviewInput)
     // Persist any tokens already spent before the run errored out
     const errorUsage = safeFinalizeUsage(usageTracker)
+    const latestDbRun = await fetchRunFinishSnapshot(runId)
+    if (!latestDbRun) {
+      return { cancelled: true }
+    }
+    const wasCancelled = signal.aborted || latestDbRun.status === 'cancelled'
+    const effectiveTerminationReason = wasCancelled
+      ? 'cancelled'
+      : String(err?.code || 'fatal_error').slice(0, 60)
+    const effectiveOverview = wasCancelled
+      ? buildFallbackRunOverview({
+          ...overviewInput,
+          finalStatus: 'cancelled',
+          terminationReason: 'cancelled',
+          terminationDetail: undefined,
+        })
+      : overview
     const reportSummary = {
       mode: 'autonomous',
-      terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
-      terminationDetail: errMsg,
+      ...(wasCancelled ? { stoppedByUser: true } : {}),
+      terminationReason: effectiveTerminationReason,
+      ...(wasCancelled ? {} : { terminationDetail: errMsg }),
       totalSteps: stepLogs.length,
       findingsCount: findings.length,
-      overview,
+      overview: effectiveOverview,
       ...(errorUsage ? { usage: errorUsage } : {}),
     }
     const report = await prisma.report.upsert({
       where: { runId },
-      update: { summary: reportSummary },
+      update: { summary: reportSummary, ...(wasCancelled ? { passRate: 0 } : {}) },
       create: {
         runId,
         summary: reportSummary,
         passRate: 0,
       },
     })
-    const erroredRun = await prisma.run.update({
-      where: { id: runId },
-      data: {
-        status: 'error',
-        terminationReason: String(err?.code || 'fatal_error').slice(0, 60),
+    const { claimedFinish, runWithDetails: erroredRun } = await finalizeUnfinishedRunRecord({
+      runId,
+      taskId: run.taskId,
+      taskStatus: 'failed',
+      existingSnapshot: latestDbRun,
+      runData: {
+        status: wasCancelled ? 'cancelled' : 'error',
+        terminationReason: effectiveTerminationReason,
         finishedAt,
         durationMs: finishedAt.getTime() - startedAt.getTime(),
       },
-      include: {
-        stepLogs: { orderBy: { startedAt: 'asc' } },
-        findings: { orderBy: { createdAt: 'asc' } },
-      },
     })
-    await prisma.task.update({ where: { id: run.taskId }, data: { status: 'failed' } })
+    if (!erroredRun || wasCancelled || (!claimedFinish && erroredRun.status === 'cancelled')) {
+      if (erroredRun?.status === 'cancelled' && !wasCancelled) {
+        const cancelledSummary = {
+          ...reportSummary,
+          stoppedByUser: true,
+          terminationReason: 'cancelled',
+          overview: buildFallbackRunOverview({
+            ...overviewInput,
+            finalStatus: 'cancelled',
+            terminationReason: 'cancelled',
+            terminationDetail: undefined,
+          }),
+        }
+        await prisma.report
+          .update({
+            where: { id: report.id },
+            data: { passRate: 0, summary: cancelledSummary },
+          })
+          .catch(() => { })
+      }
+      return { cancelled: true }
+    }
     const { issueDelta, findings: reconciledFindings } = await safeReconcileRunIssues(
       runId,
       erroredRun.findings
@@ -1792,7 +1956,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
         taskTitle: run.task.title,
         websiteName: run.task.website.name,
         environment: run.task.website.environment,
-        overview,
+        overview: effectiveOverview,
         ...(errorUsage ? { usage: errorUsage } : {}),
         ...(issueDelta ? { issueDelta } : {}),
         report: { id: report.id, summary: finalReportSummary },
@@ -1809,7 +1973,7 @@ async function processExecuteRun({ data, signal }: { jobId: string; data: RunJob
 export async function recoverStaleWork() {
   try {
     const result = await prisma.run.updateMany({
-      where: { status: { in: ['queued', 'running'] } },
+      where: { status: { in: ['queued', 'running'] }, finishedAt: null },
       data: { status: 'error', finishedAt: new Date() },
     })
     if (result.count > 0) {

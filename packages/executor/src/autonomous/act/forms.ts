@@ -743,6 +743,29 @@ export async function executeSelectAction({
 
 // --- Fill Execution ---
 
+/** Dispatches bubbling input, keyup, change, optional jQuery, and blur events on a rich-text editor. */
+async function dispatchRichTextEvents(loc: Locator): Promise<void> {
+  await loc
+    .evaluate((el) => {
+      const h = el as HTMLElement
+      h.dispatchEvent(new Event('input', { bubbles: true }))
+      h.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }))
+      h.dispatchEvent(new Event('change', { bubbles: true }))
+      try {
+        const win = h.ownerDocument?.defaultView as any
+        const jq = win?.jQuery || win?.$
+        if (jq && typeof jq === 'function') {
+          jq(h).trigger('input').trigger('keyup').trigger('change')
+        }
+      } catch {
+        // ignore non-jQuery pages
+      }
+      h.dispatchEvent(new FocusEvent('blur', { bubbles: true }))
+      h.blur()
+    })
+    .catch(() => { })
+}
+
 /** Verifies non-empty fill value stuck in DOM without leaking raw secret strings in error messages. */
 async function verifyStandardInputReadback(
   loc: Locator,
@@ -925,42 +948,61 @@ export async function executeFillAction({
     }
 
     if (rawVal.length > 0) {
-      await loc.pressSequentially(rawVal, { delay: 5 })
+      if (rawVal.length <= 120) {
+        await loc.pressSequentially(rawVal, { delay: 5 })
+      } else {
+        // Insert bulk via execCommand/innerText and type the trailing 4 chars so keystroke word counters stay fast.
+        const bulk = rawVal.slice(0, -4)
+        const tail = rawVal.slice(-4)
+        await loc
+          .evaluate((el, text) => {
+            const h = el as HTMLElement
+            const doc = h.ownerDocument
+            h.focus()
+            const sel = doc?.getSelection?.()
+            if (doc && sel) {
+              const range = doc.createRange()
+              range.selectNodeContents(h)
+              range.collapse(false)
+              sel.removeAllRanges()
+              sel.addRange(range)
+            }
+            let inserted = false
+            try {
+              inserted = Boolean(doc?.execCommand?.('insertText', false, text))
+            } catch {
+              inserted = false
+            }
+            const lenAfter = (h.innerText || h.textContent || '').replace(/[\u200B\uFEFF]/g, '').trim().length
+            if (!inserted || lenAfter === 0) {
+              h.innerText = text
+            }
+            if (doc && sel) {
+              const endRange = doc.createRange()
+              endRange.selectNodeContents(h)
+              endRange.collapse(false)
+              sel.removeAllRanges()
+              sel.addRange(endRange)
+            }
+          }, bulk)
+          .catch(() => { })
+        await loc.pressSequentially(tail, { delay: 5 })
+      }
     }
-    await loc
-      .evaluate((el) => {
-        const h = el as HTMLElement
-        h.dispatchEvent(new Event('input', { bubbles: true }))
-        h.dispatchEvent(new FocusEvent('blur', { bubbles: true }))
-        h.blur()
-      })
-      .catch(() => { })
+    await dispatchRichTextEvents(loc)
 
     const expectedTrimmed = rawVal.replace(/\s+/g, ' ').trim()
     let actualText = await readEditableText()
     if (expectedTrimmed.length > 0 && actualText.length === 0) {
-      // Fallback once to direct text assignment + input/keyup/change/blur dispatch if keyboard typing didn't stick
+      // Fallback once to direct text assignment + input/keyup/change/blur dispatch if typing didn't stick
       await loc
         .evaluate((el, text) => {
           const h = el as HTMLElement
           h.focus()
           h.innerText = text
-          h.dispatchEvent(new Event('input', { bubbles: true }))
-          h.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }))
-          h.dispatchEvent(new Event('change', { bubbles: true }))
-          try {
-            const win = h.ownerDocument?.defaultView as any
-            const jq = win?.jQuery || win?.$
-            if (jq && typeof jq === 'function') {
-              jq(h).trigger('input').trigger('keyup').trigger('change')
-            }
-          } catch {
-            // ignore non-jQuery pages
-          }
-          h.dispatchEvent(new FocusEvent('blur', { bubbles: true }))
-          h.blur()
         }, rawVal)
         .catch(() => { })
+      await dispatchRichTextEvents(loc)
       actualText = await readEditableText()
       if (actualText.length === 0) {
         return {

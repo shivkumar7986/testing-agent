@@ -140,7 +140,7 @@ export async function promptForRegistrationCredsFlow(
   opts.vault.set('reg.username', dummyEmail)
   opts.vault.set('reg.password', dummyPwd)
   pendingNotes.push(
-    `User skipped custom registration credentials. Proceed with unique dummy email "${dummyEmail}" (or valueRef "secret:reg.username") and strong password "${dummyPwd}" (or valueRef "secret:reg.password").`
+    `User skipped custom registration credentials. Proceed with unique dummy email "${dummyEmail}" (or valueRef "secret:reg.username") and use valueRef "secret:reg.password" for password & confirm-password fields.`
   )
   return 'dummy'
 }

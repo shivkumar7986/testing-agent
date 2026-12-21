@@ -250,6 +250,26 @@ function buildIntermediatePreviewOutcome(
 const PREVIEW_OR_SUBMIT_CLICK_RE =
   /\b(preview|submit|register|sign[\s-]*up|create\s+(?:an?\s+|your\s+)?account|complete(?:\s+registration)?|confirm|finish|next|continue|proceed|save|apply|send)\b/i
 
+const BACK_EDIT_OR_NAV_CTRL_RE =
+  /^\s*(?:edit(?:\s+(?:details|profile|info|information))?|go\s+back|back|previous|cancel|close|revise|modify)\s*$/i
+
+/** Returns true when a click targets an Edit, Back, Cancel, or Close navigation control rather than a submit CTA. */
+function isBackEditOrNavControl(ctx?: VerifyContext): boolean {
+  if (!ctx || ctx.actionType !== 'click') return false
+  const summaryLabel = (ctx.actionSummaries ?? [])
+    .map((s) => s.match(/^(?:Clicked|Click)\s+"([^"]+)"/i)?.[1] || '')
+    .find(Boolean)
+  const label = (ctx.submitLabel || summaryLabel || '').trim()
+  return Boolean(label && BACK_EDIT_OR_NAV_CTRL_RE.test(label))
+}
+
+/** Counts visible editable form controls in an observation. */
+function countEditableControls(obs: Observation): number {
+  return obs.elements.filter((e) =>
+    ['textbox', 'combobox', 'checkbox', 'radio', 'file'].includes(e.role)
+  ).length
+}
+
 /** Only allow preview_confirm outcomes after an actual click/press submit or preview action. */
 function isPreviewSubmitClickOrPress(ctx?: VerifyContext): boolean {
   if (!ctx) return false
@@ -915,6 +935,8 @@ export async function verifyExpectation(
 
   // --- Post-Verification Guards & Verdict ---
 
+  const backEditNavClick = isBackEditOrNavControl(ctx)
+
   // Block optimistic non-submission passes (POST 200, url_changes, dialog_closes, state_toggles) on danger feedback
   if (!ctx?.isSubmission && dangerFeedback && expect.kind !== 'validation_error') {
     const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -927,9 +949,10 @@ export async function verifyExpectation(
       )
     )
     if (
-      hasMutatingReq ||
-      (triggeredInteractiveAction && !routeChangedCleanly) ||
-      (expect.kind === 'url_changes' && !routeChangedCleanly)
+      !backEditNavClick &&
+      (hasMutatingReq ||
+        (triggeredInteractiveAction && !routeChangedCleanly) ||
+        (expect.kind === 'url_changes' && !routeChangedCleanly))
     ) {
       return buildDangerFeedbackOutcome(
         dangerFeedback,
@@ -971,7 +994,23 @@ export async function verifyExpectation(
         isPreviewSubmitClickOrPress(ctx) ||
         ctx.actionSummaries?.some((s) => /\b(?:Clicked|Click|Pressed\s+"Enter")\b/i.test(s))
     )
-    if (newObsErrors.length > 0 && triggeredSubmitOrClick) {
+    if (backEditNavClick) {
+      // Returning via Edit/Back/Cancel from preview may re-expose stale inline errors; never fail the navigation click
+      const reopenedEditableForm =
+        sameOriginFailedReqs.length === 0 &&
+        (post.forms.length > pre.forms.length ||
+          countEditableControls(post) > countEditableControls(pre))
+      if (!met && reopenedEditableForm) {
+        met = true
+        detail = `Opened editable form (${diffSummary})`
+      }
+      const staleErrSummary =
+        (newObsErrors.length > 0 ? formatSiteErrors(newObsErrors, 6, 520) : '') ||
+        formattedNewError
+      if (met && staleErrSummary) {
+        detail = `${detail} (existing form errors visible: "${staleErrSummary}")`
+      }
+    } else if (newObsErrors.length > 0 && triggeredSubmitOrClick) {
       const fullObsErr = formatSiteErrors(newObsErrors, 6, 520) || formattedNewError
       met = false
       submissionVerdictOverride = 'not_met'

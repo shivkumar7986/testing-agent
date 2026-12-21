@@ -386,3 +386,83 @@ test('buildExcelReportWorkbook generates clean 4-sheet QA workbook with formulas
   }
   assert.ok(sawMaskedSecret, 'Expected masked [secret] placeholder in workbook cells')
 })
+
+test('buildExcelReportWorkbook preserves actualResult for in_progress items with step logs while keeping unexecuted pending items blank', async () => {
+  const partialRun: ExcelRunInput = {
+    id: 'run-uuid-946',
+    runNumber: 946,
+    mode: 'autonomous',
+    status: 'cancelled',
+    goal: 'Submit shipping address and verify confirmation email.',
+    startedAt: '2026-12-10T11:00:00.000Z',
+    finishedAt: '2026-12-10T11:00:45.000Z',
+    durationMs: 45_000,
+    task: {
+      title: 'Partial Checkout Run',
+      priority: 'medium',
+      website: {
+        name: 'Acme Storefront',
+        baseUrl: 'https://shop.example.com',
+        environment: 'staging',
+      },
+    },
+    testScope: {
+      goal: 'Submit shipping address and verify confirmation email.',
+      startPath: '/checkout',
+      pathPrefixes: ['/checkout'],
+      items: [
+        {
+          id: 'chk-inprog',
+          area: 'forms',
+          kind: 'form_submit',
+          title: 'Submit shipping address form',
+          scenarios: ['Fill shipping details and click Save Address'],
+          risk: 'mutating',
+          status: 'in_progress',
+          evidenceStepIds: ['step_001'],
+        },
+        {
+          id: 'chk-pending',
+          area: 'other',
+          kind: 'other',
+          title: 'Verify confirmation email',
+          scenarios: ['Confirmation receipt appears after order submit'],
+          risk: 'safe',
+          status: 'pending',
+          evidenceStepIds: [],
+        },
+      ],
+    },
+    stepLogs: [
+      {
+        id: 'log-inprog-1',
+        caseId: 'case-1',
+        stepId: 's1',
+        status: 'failed',
+        checkPerformed: 'Submit shipping address form',
+        requestSummary: {
+          autonomousStepId: 'step_001',
+          checklistItemId: 'chk-inprog',
+          actions: ['Clicked "Save Address"'],
+          expect: { kind: 'url_changes' },
+        },
+        responseSummary: {
+          detail: 'POST /api/shipping timed out after 15000ms',
+          verdict: 'not_met',
+        },
+        errorMessage: 'Navigation timeout after 15000ms',
+      },
+    ],
+  }
+
+  const { buffer } = await buildExcelReportWorkbook(partialRun)
+  const parsed = new ExcelJS.Workbook()
+  await parsed.xlsx.load(Uint8Array.from(buffer).buffer)
+
+  const casesSheet = parsed.getWorksheet('Test Cases')!
+  assert.equal(casesSheet.getCell('J2').value, 'Not Run')
+  assert.match(String(casesSheet.getCell('I2').value || ''), /POST \/api\/shipping timed out after 15000ms/)
+
+  assert.equal(casesSheet.getCell('J3').value, 'Not Run')
+  assert.equal(String(casesSheet.getCell('I3').value ?? ''), '')
+})

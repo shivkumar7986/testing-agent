@@ -14,6 +14,7 @@ import {
   classifyView,
   compileContract,
   evaluatePass,
+  isNativeSubmitOrImageHint,
   makePassGate,
   sessionFingerprint,
 } from '../proofGate'
@@ -32,6 +33,7 @@ import {
   checkPreviewPrematureAuthGuard,
   ensurePreviewScreenPinnedNote,
   filterPrematureRegistrationFindings,
+  findPreviewFinalSubmitCta,
   resolveNavigationPath,
   syncPreviewScreenState,
 } from '../../autonomousRunner'
@@ -1448,10 +1450,184 @@ describe('proofGate Phase 1 replays', () => {
 
     assert.equal(deriveCompliantPassword('QaPass123!', 'The Postal Code field is required.'), null)
     assert.equal(deriveCompliantPassword('QaPass123!', 'Email already registered'), null)
-    assert.equal(
-      deriveCompliantPassword('QaPass123!', 'Username: Only hyphen and Underscore is allowed'),
-      null
-    )
+    assert.equal(deriveCompliantPassword('QaPass123!', 'Username: Only hyphen and Underscore is allowed'), null)
     assert.equal(deriveCompliantPassword('QaPass123!', ''), null)
+  })
+
+  it('14. Native Submit & Image-Submit Preview Recognition: detects type=image and localized type=submit CTAs while excluding non-submit controls', () => {
+    assert.equal(isNativeSubmitOrImageHint({ actionHint: 'type=image #ctl00_log' }), true)
+    assert.equal(isNativeSubmitOrImageHint({ actionHint: 'type=submit btn' }), true)
+    assert.equal(isNativeSubmitOrImageHint({ actionHint: 'type=button' }), false)
+
+    const entered = ['Test Corp', 'qa.image@example.test', 'Mumbai']
+    const headerSignIn = makeEl({ id: 'e1', tag: 'a', role: 'link', name: 'Sign in', region: 'header' })
+    const backImageBtn = makeEl({
+      id: 'e2',
+      tag: 'input',
+      role: 'button',
+      name: 'Back',
+      actionHint: 'type=image',
+    })
+    const localizedImgSubmit = makeEl({
+      id: 'e3',
+      tag: 'input',
+      role: 'button',
+      name: 'Enviar',
+      actionHint: 'type=image',
+    })
+
+    const previewObs = makeObs({
+      url: 'https://example.test/register',
+      pathname: '/register',
+      headings: ['Preview Details'],
+      bodyTextSample: 'Test Corp qa.image@example.test Mumbai',
+      forms: [],
+      elements: [headerSignIn, backImageBtn, localizedImgSubmit],
+    })
+
+    const view = classifyView(previewObs, entered, { preEditableCount: 5 })
+    assert.equal(view.kind, 'preview_confirm')
+    assert.deepEqual(view.submitCtas, ['Enviar'])
+
+    const cta = findPreviewFinalSubmitCta(previewObs.elements)
+    assert.deepEqual(cta, { agentId: 'e3', name: 'Enviar' })
+
+    const state = createRunnerLoopState()
+    state.activePreviewViewHash = view.viewHash
+    assert.equal(
+      checkPreviewPrematureAuthGuard({
+        action: { type: 'click', agentId: 'e3' },
+        obs: previewObs,
+        state,
+      }).blocked,
+      false
+    )
+    const blockedAuth = checkPreviewPrematureAuthGuard({
+      action: { type: 'click', agentId: 'e1' },
+      obs: previewObs,
+      state,
+    })
+    assert.equal(blockedAuth.blocked, true)
+    if (blockedAuth.blocked) {
+      assert.match(blockedAuth.nudge, /"Enviar" button \[e3\]/)
+    }
+  })
+
+  it('15. Stale-Error Nav Guard: clicking "Edit" from preview_confirm back to a form with stale obs.errors returns verdict met', async () => {
+    const entered = ['Acme QA Co', 'qa99@example.test', 'Mumbai']
+    const previewObs = makeObs({
+      url: 'https://example.test/register',
+      pathname: '/register',
+      headings: ['Preview Registration Details'],
+      bodyTextSample: 'Acme QA Co qa99@example.test Mumbai',
+      forms: [],
+      elements: [
+        makeEl({ id: 'e10', tag: 'button', role: 'button', name: 'Edit' }),
+        makeEl({ id: 'e11', tag: 'button', role: 'button', name: 'SUBMIT', actionHint: 'type=submit' }),
+      ],
+      fingerprint: 'fp-preview',
+      structuralFp: 'sfp-preview',
+    })
+    const formWithStaleErrorsObs = makeObs({
+      url: 'https://example.test/register',
+      pathname: '/register',
+      headings: ['Register Business'],
+      errors: [
+        'Password: Must 6-50 characters long.',
+        'Postal Code: The Postal Code field is required.',
+      ],
+      forms: [
+        {
+          id: 'reg-form',
+          fields: ['Company', 'Password', 'Postal Code'],
+          requiredCount: 3,
+          unfilledRequiredIds: ['e3'],
+          missingRequired: [{ id: 'e3', name: 'Postal Code' }],
+        },
+      ],
+      elements: [
+        makeEl({ id: 'e1', tag: 'input', role: 'textbox', name: 'Company', state: { enabled: true, value: 'Acme QA Co' } }),
+        makeEl({
+          id: 'e2',
+          tag: 'input',
+          role: 'textbox',
+          widget: 'password',
+          name: 'Password',
+          inlineError: 'Must 6-50 characters long.',
+          state: { enabled: true, value: '' },
+        }),
+        makeEl({
+          id: 'e3',
+          tag: 'input',
+          role: 'textbox',
+          name: 'Postal Code',
+          inlineError: 'The Postal Code field is required.',
+          state: { enabled: true, value: '' },
+        }),
+        makeEl({ id: 'e4', tag: 'button', role: 'button', name: 'Preview & Submit', actionHint: 'type=submit' }),
+      ],
+      fingerprint: 'fp-form-stale',
+      structuralFp: 'sfp-form-stale',
+    })
+
+    const postView = classifyView(formWithStaleErrorsObs, entered, { preEditableCount: 0 })
+    assert.equal(postView.kind, 'form')
+
+    const editStateOutcome = await verifyExpectation(
+      makeMockPage({ url: 'https://example.test/register' }),
+      { kind: 'state_toggles' },
+      previewObs,
+      formWithStaleErrorsObs,
+      'step_edit_state',
+      {
+        actionType: 'click',
+        isSubmission: false,
+        submitLabel: 'Edit',
+        baseOrigin: 'https://example.test',
+        postView,
+        actionSummaries: ['Clicked "Edit"'],
+        postFeedback: { errors: [], successes: [], statuses: [] },
+      }
+    )
+    assert.equal(editStateOutcome.verdict, 'met')
+    assert.match(editStateOutcome.detail, /existing form errors visible/i)
+
+    const editUrlOutcome = await verifyExpectation(
+      makeMockPage({ url: 'https://example.test/register' }),
+      { kind: 'url_changes' },
+      previewObs,
+      formWithStaleErrorsObs,
+      'step_edit_url',
+      {
+        actionType: 'click',
+        isSubmission: false,
+        submitLabel: 'Edit',
+        baseOrigin: 'https://example.test',
+        postView,
+        actionSummaries: ['Clicked "Edit"'],
+        postFeedback: { errors: [], successes: [], statuses: [] },
+      }
+    )
+    assert.equal(editUrlOutcome.verdict, 'met')
+    assert.match(editUrlOutcome.detail, /existing form errors visible/i)
+
+    // Non-navigation forward button clicks still fail when new obs.errors appear
+    const forwardOutcome = await verifyExpectation(
+      makeMockPage({ url: 'https://example.test/register' }),
+      { kind: 'state_toggles' },
+      previewObs,
+      formWithStaleErrorsObs,
+      'step_forward_fail',
+      {
+        actionType: 'click',
+        isSubmission: false,
+        submitLabel: 'Preview & Submit',
+        baseOrigin: 'https://example.test',
+        postView,
+        actionSummaries: ['Clicked "Preview & Submit"'],
+        postFeedback: { errors: [], successes: [], statuses: [] },
+      }
+    )
+    assert.equal(forwardOutcome.verdict, 'not_met')
   })
 })

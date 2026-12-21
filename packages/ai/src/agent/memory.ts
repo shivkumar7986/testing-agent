@@ -151,6 +151,68 @@ function stepNumericIndex(stepId?: string): number {
   return m ? Number(m[1]) : 0
 }
 
+const ACTION_CYCLE_BUFFER_LIMIT = 12
+
+/** Builds a compact `${preFp}|${actionTypesAndTargets}` signature for rolling cycle detection. */
+function buildStepActionSig(
+  preFingerprint: string,
+  actions: AgentAction[],
+  sigLookup?: (a: AgentAction) => string | undefined
+): string {
+  const parts = actions.map((a) => {
+    const target =
+      sigLookup?.(a) ||
+      ('agentId' in a && a.agentId
+        ? a.agentId
+        : 'direction' in a
+          ? a.direction
+          : 'path' in a
+            ? a.path
+            : 'key' in a
+              ? a.key
+              : 'region' in a && a.region
+                ? a.region
+                : '')
+    return target ? `${a.type}(${target})` : a.type
+  })
+  return `${preFingerprint}|${parts.join(',')}`
+}
+
+/** Returns the repeating 2-step or 3-step action pattern when it repeats >= 3 times in `sigs`. */
+function detectRepeatingCycle(sigs: string[]): string[] | null {
+  for (const len of [2, 3]) {
+    if (sigs.length < len * 3) continue
+    const tail = sigs.slice(-len * 3)
+    const pattern = tail.slice(0, len)
+    if (new Set(pattern).size < 2) continue
+    if (tail.every((s, idx) => s === pattern[idx % len])) return pattern
+  }
+  for (const len of [3, 2]) {
+    if (sigs.length < len * 3) continue
+    const pattern = sigs.slice(-len)
+    if (new Set(pattern).size < 2) continue
+    let matches = 0
+    let i = 0
+    while (i <= sigs.length - len) {
+      let equal = true
+      for (let j = 0; j < len; j++) {
+        if (sigs[i + j] !== pattern[j]) {
+          equal = false
+          break
+        }
+      }
+      if (equal) {
+        matches++
+        i += len
+      } else {
+        i++
+      }
+    }
+    if (matches >= 3) return pattern
+  }
+  return null
+}
+
 // --- Run Memory ---
 
 /** Tracks checklist progress, action/click locks, validation/submission ledgers, and stall state for a run. */
@@ -191,6 +253,13 @@ export class RunMemory {
   private consecutiveNoOpSteps = 0
   private consecutiveScrolls = 0
   private forcedChanges = 0
+  private readonly recentActionSigs: string[] = []
+  private readonly activeCycleSigs = new Set<string>()
+  private pendingCycleStall = false
+  private cycleStallTriggered = false
+  private lastCycleLen = 2
+  private stepsSinceCycleForce = 0
+  private lastRecordedSubmissionCount = 0
   private activeItemId: string | undefined
   private passGate?: PassGateFn
   onPassDenied?: (itemId: string, decision: PassGateDecision) => void
@@ -338,7 +407,7 @@ export class RunMemory {
 
   /** Checks whether an action is currently locked on this page state (always allowing meta/navigation actions). */
   alreadyTried(fingerprint: string, a: AgentAction, elementSig?: string, containerSig?: string): boolean {
-    if (a.type === 'scroll') return this.consecutiveScrolls >= 8
+    if (a.type === 'scroll') return this.consecutiveScrolls >= 4
     if (
       a.type === 'finish' ||
       a.type === 'goBack' ||
@@ -687,18 +756,72 @@ export class RunMemory {
       }
     }
 
+    const hasFormMutation = actions.some(
+      (a) => a.type === 'fill' || a.type === 'select' || a.type === 'check' || a.type === 'upload'
+    )
+    const newSubmissionRecorded = this.submissionLedger.length > this.lastRecordedSubmissionCount
+    this.lastRecordedSubmissionCount = this.submissionLedger.length
+
+    let stepSig = ''
+    let cyclePattern: string[] | null = null
+    if (!isInternal && actions.length > 0) {
+      if (hasFormMutation || newSubmissionRecorded) {
+        this.recentActionSigs.length = 0
+        this.activeCycleSigs.clear()
+        this.pendingCycleStall = false
+        this.cycleStallTriggered = false
+        this.stepsSinceCycleForce = 0
+      } else {
+        if (this.cycleStallTriggered) {
+          this.stepsSinceCycleForce++
+        }
+        stepSig = buildStepActionSig(preFingerprint, actions, opts?.sigLookup)
+        this.recentActionSigs.push(stepSig)
+        if (this.recentActionSigs.length > ACTION_CYCLE_BUFFER_LIMIT) {
+          this.recentActionSigs.shift()
+        }
+        cyclePattern = detectRepeatingCycle(this.recentActionSigs)
+        if (cyclePattern) {
+          for (const s of cyclePattern) this.activeCycleSigs.add(s)
+          const readyForCycleStall =
+            !this.cycleStallTriggered || this.stepsSinceCycleForce >= this.lastCycleLen
+          if (!isNewState && readyForCycleStall) {
+            this.lastCycleLen = cyclePattern.length
+            this.pendingCycleStall = true
+          }
+        }
+      }
+    }
+
     const accepted = opts?.skipItemUpdates
       ? 0
       : this.applyItemUpdates(decision.itemUpdates, opts?.rejectionNotes, opts?.activeFormContainerSig, {
           currentUrl: url,
           pageHealthy: opts?.pageHealthy,
         })
+    const inActiveCycle = Boolean(
+      stepSig &&
+        this.activeCycleSigs.has(stepSig) &&
+        !isNewState &&
+        !hasFormMutation &&
+        !newSubmissionRecorded
+    )
     const metAction =
       verdict === 'met' && actions.some((a) => a.type !== 'scroll' && a.type !== 'hover')
-    const madeProgress = isNewState || accepted > 0 || metAction
+    const madeProgress =
+      isNewState ||
+      hasFormMutation ||
+      newSubmissionRecorded ||
+      (!cyclePattern && !inActiveCycle && (accepted > 0 || metAction))
     if (madeProgress) {
       this.consecutiveStalls = 0
       this.forcedChanges = 0
+      this.pendingCycleStall = false
+      if (isNewState || hasFormMutation || newSubmissionRecorded || !inActiveCycle) {
+        this.activeCycleSigs.clear()
+        this.cycleStallTriggered = false
+        this.stepsSinceCycleForce = 0
+      }
     } else {
       this.consecutiveStalls++
     }
@@ -891,15 +1014,25 @@ export class RunMemory {
 
   // -- Stall & Findings Tracking --
 
-  /** Checks consecutive no-op or zero-progress steps and returns `'force_change'`, `'stuck'`, or `null`. */
+  /** Checks consecutive no-op, repeating cycle, or zero-progress steps and returns `'force_change'`, `'stuck'`, or `null`. */
   checkStall(): 'stuck' | 'force_change' | null {
     const noOpThresholdReached = this.consecutiveNoOpSteps >= 3
-    if (!noOpThresholdReached && this.consecutiveStalls < 4) return null
+    const cycleThresholdReached = this.pendingCycleStall
+    if (!noOpThresholdReached && !cycleThresholdReached && this.consecutiveStalls < 4) {
+      return null
+    }
     if (noOpThresholdReached) {
       this.consecutiveNoOpSteps = 0
       this.consecutiveStalls = 0
       this.forcedChanges++
       if (this.forcedChanges >= 2) return 'stuck'
+    } else if (cycleThresholdReached) {
+      this.pendingCycleStall = false
+      this.consecutiveStalls = 0
+      this.forcedChanges++
+      if (this.cycleStallTriggered || this.forcedChanges >= 2) return 'stuck'
+      this.cycleStallTriggered = true
+      this.stepsSinceCycleForce = 0
     } else {
       this.consecutiveStalls = 0
       this.forcedChanges++

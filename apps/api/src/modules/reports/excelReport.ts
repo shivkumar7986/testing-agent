@@ -744,8 +744,12 @@ function buildNormalizedTestCases(run: ExcelRunInput): NormalizedTestCaseRow[] {
     ].filter(Boolean)
 
     const noteText = redactSecrets(item.note)
+    // Preserve executed step outcomes and notes on partial/in_progress items; leave genuinely unexecuted rows blank
+    const hasExecutionEvidence = linkedLogs.length > 0 || Boolean(noteText)
     const actualResult =
-      status === 'Not Run' ? '' : [noteText, compiled.actualText].filter(Boolean).join('\n') || `Status: ${status}`
+      status === 'Not Run' && !hasExecutionEvidence
+        ? ''
+        : [noteText, compiled.actualText].filter(Boolean).join('\n') || `Status: ${status}`
 
     return {
       tcId,

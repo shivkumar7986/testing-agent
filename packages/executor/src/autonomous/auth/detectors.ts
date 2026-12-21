@@ -784,7 +784,10 @@ export function isRegistrationPromptVisible(obs: Observation): boolean {
     (e) =>
       e.region !== 'header' &&
       e.region !== 'footer' &&
-      (e.role === 'button' || e.role === 'submit') &&
+      (e.role === 'button' ||
+        e.role === 'submit' ||
+        (e.role === 'link' &&
+          (/\bbtn\b/i.test(e.actionHint || '') || /\bpreview|register\b/i.test(e.name || '')))) &&
       /\b(regist\w*|sign[\s-]*up|create\s+account|join|preview|next|continue|submit)\b/i.test(
         e.name || ''
       ) &&

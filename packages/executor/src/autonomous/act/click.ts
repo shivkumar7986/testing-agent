@@ -65,6 +65,17 @@ interface ClickNavTracker {
   cleanup: () => void
 }
 
+export type DisabledReason =
+  | 'native_disabled'
+  | 'aria_disabled'
+  | 'css_disabled_class'
+  | 'pointer_events_none'
+
+export interface DisabledCheckResult {
+  disabled: boolean
+  reason?: DisabledReason
+}
+
 interface ClickAttemptOutcome {
   clicked: boolean
   navigatedDuringClick: boolean
@@ -119,6 +130,7 @@ function isFinalSubmitClick(label: string, meta: ClickSubmitMeta): boolean {
   }
   if (/\bsign\s*up\b/i.test(label) && (!meta.inForm || meta.formFieldCount < 2)) return false
   if (meta.isNativeSubmit && meta.formFieldCount >= 1) return true
+  if (meta.isNativeSubmit && meta.inForm) return true
   if (meta.inForm && meta.formFieldCount >= 1 && /\bapply\b/i.test(label)) return true
   if (
     meta.inForm &&
@@ -266,30 +278,65 @@ async function inspectClickSubmitMeta(loc: Locator, obs: Observation): Promise<C
 }
 
 /** Polls up to 2.5s for async client-side validation to enable a disabled submit/CTA button before skipping. */
-async function waitForEnabledIfCta(
+export async function waitForEnabledIfCta(
   page: Page,
   loc: Locator,
-  isSubmitOrCta: boolean
-): Promise<boolean> {
-  const checkDisabled = async (): Promise<boolean> => {
+  isSubmitOrCta: boolean,
+  isNativeSubmit?: boolean
+): Promise<DisabledCheckResult> {
+  const checkDisabled = async (): Promise<DisabledCheckResult> => {
+    const domProbe: DisabledCheckResult & { isNativeSubmitEl: boolean } =
+      await evaluateLocatorBounded<DisabledCheckResult & { isNativeSubmitEl: boolean }>(
+        loc,
+        (el) => {
+          const tag = el.tagName.toLowerCase()
+          const type = ((el as HTMLInputElement).type || '').toLowerCase()
+          const isNativeSubmitEl =
+            (tag === 'button' && (!type || type === 'submit')) ||
+            (tag === 'input' && (type === 'submit' || type === 'image'))
+          if (Boolean((el as HTMLButtonElement).disabled) || el.matches(':disabled')) {
+            return { disabled: true, reason: 'native_disabled', isNativeSubmitEl }
+          }
+          if (el.getAttribute('aria-disabled') === 'true' || Boolean(el.closest('[aria-disabled="true"]'))) {
+            return { disabled: true, reason: 'aria_disabled', isNativeSubmitEl }
+          }
+          if (getComputedStyle(el).pointerEvents === 'none') {
+            return { disabled: true, reason: 'pointer_events_none', isNativeSubmitEl }
+          }
+          if (el.classList.contains('disabled')) {
+            return { disabled: true, reason: 'css_disabled_class', isNativeSubmitEl }
+          }
+          return { disabled: false, isNativeSubmitEl }
+        },
+        1000
+      ).catch((): DisabledCheckResult & { isNativeSubmitEl: boolean } => ({
+        disabled: false,
+        isNativeSubmitEl: false,
+      }))
+
+    if (domProbe.disabled) {
+      const effectiveNativeSubmit = isNativeSubmit ?? domProbe.isNativeSubmitEl
+      // Allow clicks on native submit controls carrying only a decorative .disabled CSS class.
+      if (domProbe.reason === 'css_disabled_class' && effectiveNativeSubmit) {
+        return { disabled: false, reason: 'css_disabled_class' }
+      }
+      return { disabled: true, reason: domProbe.reason }
+    }
+
     const attrDisabled = await loc.isDisabled({ timeout: 1000 }).catch(() => false)
-    if (attrDisabled) return true
-    return evaluateLocatorBounded(
-      loc,
-      (el) => el.classList.contains('disabled') || getComputedStyle(el).pointerEvents === 'none',
-      1000
-    ).catch(() => false)
+    if (attrDisabled) return { disabled: true, reason: 'native_disabled' }
+    return { disabled: false }
   }
 
-  let disabled = await checkDisabled()
-  if (!disabled || !isSubmitOrCta) return disabled
+  let check = await checkDisabled()
+  if (!check.disabled || !isSubmitOrCta) return check
 
   const enableDeadline = Date.now() + 2500
-  while (Date.now() < enableDeadline && disabled) {
+  while (Date.now() < enableDeadline && check.disabled) {
     await page.waitForTimeout(150).catch(() => { })
-    disabled = await checkDisabled()
+    check = await checkDisabled()
   }
-  return disabled
+  return check
 }
 
 // --- Navigation & DOM Click Helpers ---
@@ -1759,11 +1806,21 @@ export async function executeClickAction({
       label
     )
 
-  if (await waitForEnabledIfCta(page, loc, isSubmitOrCta)) {
+  const disabledCheck = await waitForEnabledIfCta(
+    page,
+    loc,
+    isSubmitOrCta,
+    clickMeta.isNativeSubmit
+  )
+  if (disabledCheck.disabled) {
+    const reason = disabledCheck.reason || 'native_disabled'
+    const hasMissingRequired = obs.forms.some((f) => f.missingRequired.length > 0)
     return {
       stale: false,
-      error: `Button "${label}" is DISABLED — fill remaining missing_required fields in FORM_STATUS first.`,
-      summary: `Click "${label}" skipped (disabled)`,
+      error: hasMissingRequired
+        ? `Button "${label}" is DISABLED (${reason}) — fill remaining missing_required fields in FORM_STATUS first.`
+        : `Button "${label}" is DISABLED (${reason}).`,
+      summary: `Click "${label}" skipped (disabled: ${reason})`,
     }
   }
 

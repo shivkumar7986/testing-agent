@@ -28,7 +28,7 @@ import {
   type Observation,
   type ObservedFormSummary,
 } from '../autonomous/observe'
-import type { ViewKind } from '../autonomous/proofGate'
+import { isNativeSubmitOrImageHint, type ViewKind } from '../autonomous/proofGate'
 import {
   hasOpenFormSubmitItem,
   isRegFormSubmitItem,
@@ -393,7 +393,7 @@ export function checkPreSubmitRequiredInvariant(opts: {
   }
 
   const btnLabel = (targetEl.name || '').trim()
-  const isNativeSubmitHint = /\btype=submit\b/i.test(targetEl.actionHint || '')
+  const isNativeSubmitHint = isNativeSubmitOrImageHint(targetEl)
   const matchedDirectForm = obs.forms.find(
     (f) => f.submitId === targetEl.id || f.nextBtn?.id === targetEl.id
   )
@@ -515,7 +515,10 @@ export function findPreviewFinalSubmitCta(
     elements.find((e) => {
       if (!isCandidate(e)) return false
       const name = (e.name || '').trim()
-      return PREVIEW_FINAL_SUBMIT_FALLBACK_RE.test(name) && !PREVIEW_NON_SUBMIT_RE.test(name)
+      return (
+        (PREVIEW_FINAL_SUBMIT_FALLBACK_RE.test(name) || isNativeSubmitOrImageHint(e)) &&
+        !PREVIEW_NON_SUBMIT_RE.test(name)
+      )
     })
 
   if (!el) return null
@@ -545,7 +548,11 @@ function isPreviewFinalSubmitControl(
   if (finalSubmitCta && el.id === finalSubmitCta.agentId) return true
   const label = (el.name || '').trim()
   if (!label || PREVIEW_NON_SUBMIT_RE.test(label)) return false
-  return FORWARD_SUBMIT_BTN_RE.test(label) || PREVIEW_FINAL_SUBMIT_FALLBACK_RE.test(label)
+  return (
+    FORWARD_SUBMIT_BTN_RE.test(label) ||
+    PREVIEW_FINAL_SUBMIT_FALLBACK_RE.test(label) ||
+    isNativeSubmitOrImageHint(el)
+  )
 }
 
 function isPreviewAuthTriggerControl(el: Observation['elements'][number]): boolean {

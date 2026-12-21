@@ -503,7 +503,7 @@ export class AuthController {
             ? hasRegPwd
               ? `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for email and valueRef "secret:reg.password" for password & confirm-password fields.`
               : `REGISTRATION CREDENTIALS READY (email: ${this.state.activeRegEmail}). Use valueRef "secret:reg.username" for the email/username field.`
-            : `User skipped custom registration credentials. Proceed with unique dummy email "${this.state.activeRegEmail || nextUniqueDummyEmail(this.state.rejectedRegEmails)}" and strong password "${this.regCapture.password || 'QaPass123!'}".`
+            : `User skipped custom registration credentials. Proceed with unique dummy email "${this.state.activeRegEmail || nextUniqueDummyEmail(this.state.rejectedRegEmails)}" (or valueRef "secret:reg.username") and use valueRef "secret:reg.password" for password & confirm-password fields.`
         )
       }
       return {

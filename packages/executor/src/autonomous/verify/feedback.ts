@@ -531,6 +531,33 @@ export async function collectFeedback(page: Page): Promise<PageFeedback> {
             )
             if (matchedLabels.size >= 3) continue
 
+            const isRedErrorColor = (node: Element): boolean => {
+              const color = window.getComputedStyle(node).color || ''
+              const m = color.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?/i)
+              if (!m) return false
+              if (m[4] !== undefined && parseFloat(m[4]) <= 0.05) return false
+              return Number(m[1]) >= 160 && Number(m[2]) <= 95 && Number(m[3]) <= 95
+            }
+            const hasHelpBlockErrorClass = (node: Element): boolean => {
+              let cur: Element | null = node
+              for (let depth = 0; depth < 5 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+                if (cur.tagName === 'FORM') break
+                const curCls = typeof (cur as HTMLElement).className === 'string' ? (cur as HTMLElement).className : ''
+                if (/(?:^|[\s_-])(?:errors?|invalid|danger)(?:$|[\s_-])/i.test(curCls)) return true
+                cur = cur.parentElement
+              }
+              return false
+            }
+            // Skip neutral grey Bootstrap .help-block helper text lacking error styling or error wording
+            if (
+              el.classList.contains('help-block') &&
+              !isRedErrorColor(el) &&
+              !hasHelpBlockErrorClass(el) &&
+              !errorHintRe.test(txt)
+            ) {
+              continue
+            }
+
             const cls = `${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('data-type') || ''}`
             const swalPopup = el.closest('.swal2-popup')
             const isSuccessStyled =

@@ -14,11 +14,12 @@ import {
 } from '../../autonomousRunner'
 import { detectForm } from '../../standards/detectForm'
 import { act } from '../act'
+import { executeClickAction, waitForEnabledIfCta } from '../act/click'
 import { DOM_HELPERS_INIT_SCRIPT } from '../domHelpers'
 import { observe, serializeObservation, type Observation, type ObservedElement } from '../observe'
 import { classifyView } from '../proofGate'
 import { attachTelemetry } from '../telemetry'
-import { verifyExpectation } from '../verify'
+import { collectFeedback, verifyExpectation } from '../verify'
 
 // --- Local HTTP Fixture Server ---
 
@@ -463,6 +464,58 @@ async function startFixtureServer(): Promise<FixtureServerHandle> {
 </html>`)
       return
     }
+    if (req.method === 'GET' && url.pathname === '/preview-image-mangled') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Preview Registration</title></head>
+<body>
+  <main>
+    <h1>Preview Registration</h1>
+    <h3>Test Corp</h3>
+    <p>qa.image@example.test · 9876543210 · Mumbai</p>
+    <form id="preview-confirm-form" method="post" action="/preview-image-submitted">
+      <button type="button" id="edit-btn">Edit</button>
+      <input type="image" name="ctl00$MainContent$log" src="/images/submit-btn.png" width="120" height="40" />
+    </form>
+  </main>
+</body>
+</html>`)
+      return
+    }
+    if (req.method === 'POST' && url.pathname === '/preview-image-submitted') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Registration Submitted</title></head>
+<body>
+  <main>
+    <h1>Registration Submitted</h1>
+    <p role="status">Thank you! Your registration has been submitted successfully.</p>
+  </main>
+</body>
+</html>`)
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/disabled-buttons') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Disabled Button Diagnostics</title></head>
+<body>
+  <main>
+    <h1>Submit Controls</h1>
+    <form id="disabled-test-form" onsubmit="event.preventDefault(); document.getElementById('status-msg').textContent = 'Clicked decorative button';">
+      <button type="submit" id="decorative-disabled-btn" class="disabled" style="pointer-events: auto;">Submit Decorative</button>
+      <button type="submit" id="native-disabled-btn" disabled>Submit Native</button>
+      <button type="submit" id="aria-disabled-btn" aria-disabled="true">Submit Aria</button>
+      <p id="status-msg" role="status"></p>
+    </form>
+  </main>
+</body>
+</html>`)
+      return
+    }
     if (req.method === 'GET' && url.pathname === '/inline-red-errors') {
       const withErrors = url.searchParams.get('errors') === '1'
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
@@ -484,6 +537,37 @@ async function startFixtureServer(): Promise<FixtureServerHandle> {
         ${withErrors ? '<div style="color: rgb(220, 38, 38);">The Postal Code field is required.</div>' : ''}
       </div>
       <button type="submit" id="submit-btn">Submit</button>
+    </form>
+  </main>
+</body>
+</html>`)
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/multi-input-errors') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Multi Input Validation</title></head>
+<body>
+  <main>
+    <h1>Business Details</h1>
+    <form id="multi-input-form" method="post" action="/multi-input-errors">
+      <div class="form-group">
+        <label for="biz_addr">Business Address *</label>
+        <input id="biz_addr" name="address" type="text" />
+        <span class="help-block" style="color: rgb(220, 38, 38);">The Address field is required.</span>
+        <label for="biz_web">Website Url</label>
+        <input id="biz_web" name="website" type="text" />
+        <span class="help-block" style="color: rgb(107, 114, 128);">Optional company website</span>
+      </div>
+      <div class="form-group">
+        <label for="mobile_num">Mobile</label>
+        <input id="mobile_num" name="mobile" type="text" />
+        <label for="phone_num">Phone</label>
+        <input id="phone_num" name="phone" type="text" />
+        <span class="help-block" style="color: rgb(220, 38, 38);">The Phone field is required.</span>
+      </div>
+      <button type="submit" id="multi-submit-btn">Save</button>
     </form>
   </main>
 </body>
@@ -1128,6 +1212,189 @@ describe('Phase 2 local fixture execution safeguards', () => {
       assert.equal(previewClickOutcome.verdict, 'not_met')
       assert.match(previewClickOutcome.detail, /Must 6-50 characters long/i)
       assert.match(previewClickOutcome.detail, /The Postal Code field is required/i)
+    } finally {
+      await context.close()
+    }
+  })
+
+  it('7. Mangled ASP.NET Image Submit: resolves ctl00$MainContent$log + submit-btn.png to "Submit Btn", excludes from detectForm fields, and sets isSubmission on preview click', async () => {
+    fixture.resetAccounts()
+    const { context, page, telemetry, vault } = await openFixturePage(
+      browser,
+      `${fixture.baseUrl}/preview-image-mangled`,
+      fixture.baseUrl
+    )
+    try {
+      const obs = await observe(page, telemetry, vault)
+      const imgBtn = requireElement(
+        obs,
+        (e) => e.tag === 'input' && /\btype=image\b/i.test(e.actionHint || ''),
+        'mangled <input type="image"> submit button'
+      )
+      assert.equal(imgBtn.name, 'Submit Btn')
+      assert.equal(/ctl00|Main\s*Content|Test Corp/i.test(imgBtn.name), false)
+      assert.equal(obs.forms.length, 0)
+
+      const stdForm = await detectForm(page)
+      assert.equal(stdForm.fields.length, 0, '<input type="image"> must be excluded from detectForm editable fields')
+      assert.ok(stdForm.submitSelector, 'detectForm must select <input type="image"> as submitSelector')
+      assert.match(stdForm.submitFallbackSelector || '', /input\[type="image"\]/)
+
+      const previewView = classifyView(obs, ['Test Corp', 'qa.image@example.test', 'Mumbai'], {
+        preEditableCount: 6,
+      })
+      assert.equal(previewView.kind, 'preview_confirm')
+      assert.ok(previewView.submitCtas.includes('Submit Btn'))
+      assert.equal(findPreviewFinalSubmitCta(obs.elements)?.agentId, imgBtn.id)
+
+      const clickRes = await act(
+        page,
+        { type: 'click', agentId: imgBtn.id },
+        obs,
+        fixture.baseUrl,
+        vault
+      )
+      assert.equal(clickRes.error, undefined)
+      assert.equal(clickRes.isSubmission, true, 'Clicking native <input type="image"> on 0-field preview form must set isSubmission: true')
+    } finally {
+      await context.close()
+    }
+  })
+
+  it('8. Fast Long Rich-Text Fill: fills 900+ char contenteditable description in < 4s, matches readback, and fires keyup word counter', async () => {
+    fixture.resetAccounts()
+    const { context, page, telemetry, vault } = await openFixturePage(
+      browser,
+      `${fixture.baseUrl}/register`,
+      fixture.baseUrl
+    )
+    try {
+      const obs = await observe(page, telemetry, vault)
+      const descEl = requireElement(
+        obs,
+        (e) => e.role === 'textbox' && e.widget === 'richtext' && /description/i.test(e.name),
+        'Description rich-text editor'
+      )
+
+      const words = Array.from({ length: 145 }, (_, idx) => `sensor${idx + 1}`)
+      const longCopy = words.join(' ')
+      assert.ok(longCopy.length >= 900, `Expected >= 900 chars, got ${longCopy.length}`)
+
+      const startedAt = Date.now()
+      const fillRes = await act(
+        page,
+        { type: 'fill', agentId: descEl.id, value: longCopy },
+        obs,
+        fixture.baseUrl,
+        vault
+      )
+      const elapsedMs = Date.now() - startedAt
+      assert.equal(fillRes.error, undefined)
+      assert.ok(elapsedMs < 4_000, `Expected fast rich-text fill < 4000ms, took ${elapsedMs}ms`)
+
+      const domState = await page.evaluate(() => {
+        const ed = document.getElementById('description-editor') as HTMLElement
+        const counter = document.getElementById('desc-word-count') as HTMLElement
+        return {
+          text: (ed.innerText || ed.textContent || '').replace(/\s+/g, ' ').trim(),
+          counterText: (counter.textContent || '').trim(),
+          keyupCount: Number(counter.getAttribute('data-keyup-count') || '0'),
+        }
+      })
+
+      assert.equal(domState.text, longCopy)
+      assert.ok(domState.keyupCount > 0, `Expected keyup events > 0, got ${domState.keyupCount}`)
+      assert.equal(domState.counterText, '145 words')
+    } finally {
+      await context.close()
+    }
+  })
+
+  it('9. Disabled Click Diagnostics: allows decorative class="disabled" on native submit while reporting exact native_disabled reason', async () => {
+    fixture.resetAccounts()
+    const { context, page, telemetry, vault } = await openFixturePage(
+      browser,
+      `${fixture.baseUrl}/disabled-buttons`,
+      fixture.baseUrl
+    )
+    try {
+      const obs = await observe(page, telemetry, vault)
+      const decorativeLoc = page.locator('#decorative-disabled-btn')
+      const nativeLoc = page.locator('#native-disabled-btn')
+      const ariaLoc = page.locator('#aria-disabled-btn')
+
+      const decorativeCheck = await waitForEnabledIfCta(page, decorativeLoc, true, true)
+      assert.equal(decorativeCheck.disabled, false, 'Decorative class="disabled" alone must not hard-skip native submit')
+      assert.equal(decorativeCheck.reason, 'css_disabled_class')
+
+      const decorativeClick = await executeClickAction({
+        page,
+        loc: decorativeLoc,
+        obs,
+        baseUrl: fixture.baseUrl,
+        label: 'Submit Decorative',
+      })
+      assert.equal(decorativeClick.error, undefined)
+      assert.equal(
+        await page.locator('#status-msg').textContent(),
+        'Clicked decorative button'
+      )
+
+      const nativeCheck = await waitForEnabledIfCta(page, nativeLoc, true, true)
+      assert.deepEqual(nativeCheck, { disabled: true, reason: 'native_disabled' })
+
+      const nativeClick = await executeClickAction({
+        page,
+        loc: nativeLoc,
+        obs,
+        baseUrl: fixture.baseUrl,
+        label: 'Submit Native',
+      })
+      assert.match(nativeClick.error || '', /native_disabled/)
+      assert.equal(nativeClick.summary, 'Click "Submit Native" skipped (disabled: native_disabled)')
+      assert.equal(/FORM_STATUS/i.test(nativeClick.error || ''), false)
+
+      const ariaCheck = await waitForEnabledIfCta(page, ariaLoc, true, true)
+      assert.deepEqual(ariaCheck, { disabled: true, reason: 'aria_disabled' })
+    } finally {
+      await context.close()
+    }
+  })
+
+  it('10. Multi-Input Error Bleed & Grey Help-Block Guard: binds shared-container errors once to closest input and ignores neutral grey .help-block', async () => {
+    fixture.resetAccounts()
+    const { context, page, telemetry, vault } = await openFixturePage(
+      browser,
+      `${fixture.baseUrl}/multi-input-errors`,
+      fixture.baseUrl
+    )
+    try {
+      const obs = await observe(page, telemetry, vault)
+      const addrEl = requireElement(obs, (e) => /business address/i.test(e.name), 'Business Address')
+      const webEl = requireElement(obs, (e) => /website url/i.test(e.name), 'Website Url')
+      const mobileEl = requireElement(obs, (e) => /mobile/i.test(e.name), 'Mobile')
+      const phoneEl = requireElement(obs, (e) => /phone/i.test(e.name), 'Phone')
+
+      assert.equal(addrEl.inlineError, 'The Address field is required.')
+      assert.equal(webEl.inlineError, undefined, 'Error from Business Address must not bleed onto Website Url')
+      assert.equal(mobileEl.inlineError, undefined, 'Error on Phone must not bleed onto Mobile')
+      assert.equal(phoneEl.inlineError, 'The Phone field is required.')
+
+      const errs = obs.errors ?? []
+      const addrMatches = errs.filter((e) => /The Address field is required\./i.test(e))
+      assert.equal(addrMatches.length, 1, `Expected single deduplicated Address error, got: ${JSON.stringify(errs)}`)
+      assert.match(addrMatches[0], /^Business Address:/i)
+      assert.equal(errs.some((e) => /Website Url/i.test(e)), false)
+
+      const phoneMatches = errs.filter((e) => /The Phone field is required\./i.test(e))
+      assert.equal(phoneMatches.length, 1, `Expected Phone error once, got: ${JSON.stringify(errs)}`)
+      assert.match(phoneMatches[0], /^Phone:/i)
+      assert.equal(errs.some((e) => /Mobile/i.test(e)), false)
+
+      const feedback = await collectFeedback(page)
+      assert.equal(errs.some((e) => /Optional company website/i.test(e)), false)
+      assert.equal(obs.alerts.some((a) => /Optional company website/i.test(a)), false)
+      assert.equal(feedback.errors.some((e) => /Optional company website/i.test(e)), false)
     } finally {
       await context.close()
     }

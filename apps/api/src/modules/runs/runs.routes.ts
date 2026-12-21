@@ -1,3 +1,5 @@
+// Express routes for listing, inspecting, rerunning, cancelling, and responding to run prompts.
+// Exports `runsRouter` mounted under the authenticated API v1 router.
 import { Router } from 'express'
 import { CredentialResponse, OtpResponse } from '@testing-agent/shared'
 import { requireAuth } from '../../middleware/auth'
@@ -6,6 +8,8 @@ import { assertRunAccess, assertStepLogAccess } from '../../middleware/runAccess
 import { validateBody } from '../../middleware/validate'
 import { isPaginatedRequest, parsePagination } from '../../utils/pagination'
 import { runsService } from './runs.service'
+
+// --- Routes ---
 
 export const runsRouter = Router()
 runsRouter.use(requireAuth)
@@ -72,12 +76,17 @@ runsRouter.post('/runs/:id/rerun', async (req, res, next) => {
       ...(prevTaskCfg.startPath ? { startUrl: prevTaskCfg.startPath } : {}),
       ...(typeof prevBudget.maxSteps === 'number' ? { maxSteps: prevBudget.maxSteps } : {}),
       ...(typeof prevBudget.maxWallMs === 'number' ? { maxWallMs: prevBudget.maxWallMs } : {}),
+      ...(typeof prevBudget.allowDestructive === 'boolean'
+        ? { allowDestructive: prevBudget.allowDestructive }
+        : {}),
       ...(prevTaskCfg.vision ? { vision: prevTaskCfg.vision } : {}),
       ...(prevTaskCfg.recordVideo !== undefined ? { recordVideo: Boolean(prevTaskCfg.recordVideo) } : {}),
       ...(prevTaskCfg.viewport ? { viewport: prevTaskCfg.viewport } : {}),
       ...(prevBudget.formValidation || prevTaskCfg.formValidation
         ? { formValidation: prevBudget.formValidation || prevTaskCfg.formValidation }
         : {}),
+      ...(prevTaskCfg.routing ? { routing: prevTaskCfg.routing } : {}),
+      ...(prevTaskCfg.safety ? { safety: prevTaskCfg.safety } : {}),
     }
     const run = await runsService.triggerAutonomousRun(
       prev.taskId,

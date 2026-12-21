@@ -520,7 +520,7 @@ async function evaluateFieldDomSnap(
           null
         const controlSet = new Set<Element>()
         const controlSelector =
-          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea'
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea'
         if (scopeRoot) {
           for (const c of Array.from(scopeRoot.querySelectorAll(controlSelector))) {
             if (isElVisible(c)) controlSet.add(c)

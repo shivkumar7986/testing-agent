@@ -254,6 +254,11 @@ function collectDistinctEnteredValues(enteredValues: string[]): string[] {
   return out
 }
 
+/** Returns true when an observed element carries a native submit or image-submit `actionHint`. */
+export function isNativeSubmitOrImageHint(e: Pick<ObservedElement, 'actionHint'>): boolean {
+  return /\btype=(?:submit|image)\b/i.test(e.actionHint || '')
+}
+
 function collectSubmitCtas(obs: Observation): string[] {
   const ctas: string[] = []
   for (const e of obs.elements) {
@@ -266,7 +271,8 @@ function collectSubmitCtas(obs: Observation): string[] {
     if (
       FORWARD_SUBMIT_BTN_RE.test(name) ||
       TERMINAL_SUBMIT_CTA_RE.test(name) ||
-      FORWARD_CTA_RE.test(name)
+      FORWARD_CTA_RE.test(name) ||
+      isNativeSubmitOrImageHint(e)
     ) {
       ctas.push(name)
     }

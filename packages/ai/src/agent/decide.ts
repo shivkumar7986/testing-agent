@@ -76,11 +76,12 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     disallowFinish: Boolean(ctx.disallowFinish),
   })
 
-  // Order user blocks from static-per-run to dynamic-per-turn so implicit prefix caching extends past systemInstruction
+  // Order user blocks from static/slow-changing to dynamic-per-turn so implicit prefix caching extends across turnGuidance and checklist
   const userContent = [
     `<goal>${ctx.goal}</goal>`,
     ctx.loginPath ? `<login_path>${ctx.loginPath}</login_path>` : '',
     `<form_validation_mode>${ctx.formValidation ?? 'auto'}</form_validation_mode>`,
+    turnGuidance ? `<turn_guidance>\n${turnGuidance}\n</turn_guidance>` : '',
     `<checklist>\n${checklistText}\n</checklist>`,
     ctx.ledgerSummary ? `<ledger_summary>\n${ctx.ledgerSummary}\n</ledger_summary>` : '',
     `<recent_steps>\n${recentText}\n</recent_steps>`,
@@ -88,7 +89,6 @@ export async function decideStep(provider: LLMProvider, ctx: DecideContext) {
     ctx.findingTitles.length ? `<findings>\n${ctx.findingTitles.slice(-10).join('\n')}\n</findings>` : '',
     ctx.hints.length ? `<hints>${ctx.hints.join(', ')}</hints>` : '',
     ctx.notes.length ? `<notes>\n${ctx.notes.join('\n')}\n</notes>` : '',
-    turnGuidance ? `<turn_guidance>\n${turnGuidance}\n</turn_guidance>` : '',
     `<budget stepsLeft="${ctx.stepsLeft}" msLeft="${ctx.msLeft}" triedActions="${ctx.triedActionsCount}"/>`,
     `<observation>\n${ctx.observationText}\n</observation>`,
   ]
