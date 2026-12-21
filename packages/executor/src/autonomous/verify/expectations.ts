@@ -102,6 +102,7 @@ function looksLikeErrorPage(obs: Observation): boolean {
   )
 }
 
+
 /** Returns true when the step executed only scroll action(s) with no clicks, fills, or submissions. */
 function isScrollOnlyStep(ctx?: VerifyContext): boolean {
   if (!ctx || ctx.isSubmission) return false
